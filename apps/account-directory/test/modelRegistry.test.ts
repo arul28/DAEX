@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AA_CODING_AGENTS_URL,
   AA_LEADERBOARD_URL,
-  AA_MEDIA_URLS,
   AA_MODELS_URL,
   handleModelRegistryRequest,
   MIN_AA_MODELS,
@@ -34,15 +33,9 @@ const MODELS_PAGE = fixture("aa-models-page.html");
 const AGENTS_PAGE = fixture("aa-coding-agents-page.html");
 const MODELS_DEV = fixture("models-dev.json");
 const LEADERBOARD_PAGE = fixture("aa-leaderboard-page.html");
-const MEDIA_PAGES = {
-  "text-to-speech": fixture("aa-text-to-speech-page.html"),
-  "speech-to-text": fixture("aa-speech-to-text-page.html"),
-  "speech-to-speech": fixture("aa-speech-to-speech-page.html"),
-};
 /** Rows the leaderboard fixture lists that no synthetic record page carries. */
 const LEADERBOARD_ONLY = 7;
-/** Leaderboard, records, agents, three speech leaderboards, models.dev. */
-const REFRESH_FETCHES = 7;
+const REFRESH_URLS = [AA_LEADERBOARD_URL, AA_MODELS_URL, AA_CODING_AGENTS_URL, MODELS_DEV_URL];
 
 const NOW = Date.UTC(2026, 8, 29, 12, 0, 0);
 const HOUR_MS = 3_600_000;
@@ -178,14 +171,18 @@ describe("models.dev prices", () => {
     });
   });
 
-  it("lists only the models OpenCode sells now, and still prices the ones it stopped selling", () => {
-    const apiJson = { ...(JSON.parse(MODELS_DEV) as object), ...OPENCODE_MODELS_DEV };
+  it("lists only the live models OpenCode and GitHub Copilot offer now, and still prices the ones they stopped offering", () => {
+    const apiJson = { ...(JSON.parse(MODELS_DEV) as object), ...LISTING_MODELS_DEV };
     expect(parseModelsDevListings(apiJson)).toEqual({
       opencode: { "big-pickle": { name: "Big Pickle" } },
       "opencode-go": {
         "glm-5.4": { name: "GLM-5.4", efforts: ["low", "high", "max"] },
         "glm-5.4-fast": { name: "GLM-5.4 Fast", efforts: ["low", "high", "max"] },
         "subq-savant-1.5": { name: "SubQ Savant 1.5", beta: true },
+      },
+      "github-copilot": {
+        "claude-opus-5.6": { name: "Claude Opus 5.6", efforts: ["low", "high", "max"] },
+        "gpt-6.3-astra": { name: "GPT-6.3 Astra", beta: true },
       },
     });
     expect(parseModelsDevPrices(apiJson)["opencode-go"]).toHaveProperty("kimi-k2");
@@ -213,8 +210,8 @@ function syntheticModelsPage(count: number, tag = "a"): string {
   return `<script>self.__next_f.push([1,${JSON.stringify(`3:${JSON.stringify(records)}\n`)}])</script>`;
 }
 
-/** Two channels as models.dev writes them: one model of each status, a `toggle` beside the efforts, and a `-fast` model. */
-const OPENCODE_MODELS_DEV = (() => {
+/** Three channels as models.dev writes them: one model of each status, a `toggle` beside the efforts, and a `-fast` model. */
+const LISTING_MODELS_DEV = (() => {
   const model = (name: string, extra: object = {}) => ({ name, cost: { input: 1, output: 3 }, ...extra });
   const efforts = { reasoning_options: [{ type: "toggle" }, { type: "effort", values: ["low", " High", "max", "max"] }] };
   return {
@@ -228,6 +225,14 @@ const OPENCODE_MODELS_DEV = (() => {
         "subq-savant-1.5": model("SubQ Savant 1.5", { status: "beta" }),
       },
     },
+    "github-copilot": {
+      models: {
+        "claude-opus-5.6": model("Claude Opus 5.6", efforts),
+        "gpt-6.3-astra": model("GPT-6.3 Astra", { status: "beta" }),
+        "old-model": model("Old Model", { status: "deprecated" }),
+        "preview-alpha": model("Preview Alpha", { status: "alpha" }),
+      },
+    },
   };
 })();
 
@@ -239,9 +244,6 @@ function sources(overrides: Partial<Record<"models" | "leaderboard" | "agents" |
     [AA_CODING_AGENTS_URL]: overrides.agents ?? AGENTS_PAGE,
     [MODELS_DEV_URL]: overrides.modelsDev ?? MODELS_DEV,
     [AA_LEADERBOARD_URL]: overrides.leaderboard ?? LEADERBOARD_PAGE,
-    [AA_MEDIA_URLS["text-to-speech"]]: MEDIA_PAGES["text-to-speech"],
-    [AA_MEDIA_URLS["speech-to-text"]]: MEDIA_PAGES["speech-to-text"],
-    [AA_MEDIA_URLS["speech-to-speech"]]: MEDIA_PAGES["speech-to-speech"],
   };
   const calls: string[] = [];
   const fetchImpl = (async (input: RequestInfo | URL) => {
@@ -279,8 +281,8 @@ describe("refreshModelRegistry", () => {
     expect(snapshot.sources).toEqual({
       artificialAnalysis: { fetchedAt: new Date(NOW).toISOString(), ok: true },
       modelsDev: { fetchedAt: new Date(NOW).toISOString(), ok: true },
-      media: { fetchedAt: new Date(NOW).toISOString(), ok: true },
     });
+    expect(snapshot.media).toEqual([]);
     expect(Object.keys(snapshot.prices).sort()).toEqual(["anthropic", "openai"]);
   });
 
@@ -322,10 +324,10 @@ describe("refreshModelRegistry", () => {
 
   it("keeps the previous prices and listings when models.dev fails", async () => {
     const env = makeEnv();
-    const modelsDev = JSON.stringify({ ...(JSON.parse(MODELS_DEV) as object), ...OPENCODE_MODELS_DEV });
+    const modelsDev = JSON.stringify({ ...(JSON.parse(MODELS_DEV) as object), ...LISTING_MODELS_DEV });
     await refreshModelRegistry(env, { now: () => NOW, fetchImpl: sources({ modelsDev }).fetchImpl });
     const before = newest(env);
-    expect(Object.keys(before.listings ?? {})).toEqual(["opencode", "opencode-go"]);
+    expect(Object.keys(before.listings ?? {})).toEqual(["opencode", "opencode-go", "github-copilot"]);
 
     await refreshModelRegistry(env, { now: () => NOW + HOUR_MS, fetchImpl: sources({ modelsDev: "{not json" }).fetchImpl });
     const after = newest(env);
@@ -363,7 +365,7 @@ describe("runModelRegistryCron", () => {
     const env = makeEnv();
     const first = sources();
     expect(await runModelRegistryCron(env, { now: () => NOW, fetchImpl: first.fetchImpl })).toMatchObject({ ran: true });
-    expect(first.calls).toHaveLength(REFRESH_FETCHES);
+    expect(first.calls.sort()).toEqual([...REFRESH_URLS].sort());
 
     const early = sources();
     expect(await runModelRegistryCron(env, { now: () => NOW + 23 * HOUR_MS, fetchImpl: early.fetchImpl }))
@@ -390,7 +392,7 @@ describe("runModelRegistryCron", () => {
     }
     // Each one stores the other sources' data, but only the wait ends the next.
     expect(ran).toEqual([1, 11, 31]);
-    expect(down.calls).toHaveLength(3 * REFRESH_FETCHES);
+    expect(down.calls).toHaveLength(3 * REFRESH_URLS.length);
 
     const up = (minute: number) => runModelRegistryCron(env, { now: () => NOW + minute * 60_000, fetchImpl: sources().fetchImpl });
     expect(await up(71)).toMatchObject({ ran: true, result: { stored: true } });
@@ -407,7 +409,7 @@ describe("runModelRegistryCron", () => {
     ]);
     expect(results.filter((result) => result.ran)).toHaveLength(1);
     expect(results).toContainEqual({ ran: false, reason: "claimed" });
-    expect(shared.calls).toHaveLength(REFRESH_FETCHES);
+    expect(shared.calls).toHaveLength(REFRESH_URLS.length);
     expect(env.DB.modelRegistrySnapshots).toHaveLength(1);
   });
 

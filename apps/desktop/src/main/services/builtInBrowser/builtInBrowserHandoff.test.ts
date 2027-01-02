@@ -10,6 +10,7 @@ import {
 } from "./builtInBrowserService";
 import { BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE } from "../../../shared/types/builtInBrowser";
 import { createBuiltInBrowserHandoffSessionListener } from "./builtInBrowserHandoffSession";
+import { editableFocus } from "./webInput";
 
 /**
  * Login handoff — the one state where the built-in browser is deliberately the
@@ -1139,5 +1140,178 @@ describe("built-in browser find-in-page highlight cleanup", () => {
     wc.stopFindCalls.length = 0;
     await service.closeTab({ tabId, chatSessionId: "chat-1" });
     expect(wc.stopFindCalls).toEqual(["clearSelection"]);
+  });
+});
+
+describe("built-in browser lease takeover, typeText whitespace, and hidden upload targets", () => {
+  it("blocks takeover while a chat is merely idle between turns, and allows parent or explicit same-lane takeover once ended", async () => {
+    const inactiveChats = new Set<string>();
+    const service = createBuiltInBrowserService({
+      isParentChat: (parent, child) => parent === "parent-cross-lane" && (child === "sub-1" || child === "personal-sub"),
+      isChatInactive: (chatId) => inactiveChats.has(chatId),
+    });
+    try {
+      const created = await service.createTab({
+        url: "https://subagent.test",
+        activate: true,
+        laneId: "lane-1",
+        chatSessionId: "sub-1",
+      });
+      const tabId = created.targetTabId!;
+
+      expect(() => service.getStatus({ tabId, laneId: "lane-1", chatSessionId: "parent-1" }))
+        .toThrow(/held by chat sub-1/);
+
+      // Going idle between turns (even though armChatIdleClose sets autoCloseAtMs) must NOT
+      // let same-lane, cross-lane, or lane-less callers hijack the tab.
+      service.chatBrowserLifecycle({ chatSessionId: "sub-1", state: "idle" });
+      expect(() => service.getStatus({ tabId, laneId: "lane-1", chatSessionId: "parent-1" }))
+        .toThrow(/held by chat sub-1/);
+      expect(() => service.getStatus({ tabId, chatSessionId: "personal-scout" }))
+        .toThrow(/held by chat sub-1/);
+      expect(() => service.getStatus({ tabId, laneId: "lane-2", chatSessionId: "parent-cross-lane" }))
+        .toThrow(/held by chat sub-1/);
+
+      // Once the owner actually ends (isChatInactive === true), same non-null lane can take over,
+      // while lane-less callers and unrelated cross-lane chats remain blocked.
+      inactiveChats.add("sub-1");
+      expect(() => service.getStatus({ tabId, chatSessionId: "personal-scout" }))
+        .toThrow(/held by chat sub-1/);
+      expect(() => service.getStatus({ tabId, laneId: "lane-2", chatSessionId: "unrelated-chat" }))
+        .toThrow(/held by chat sub-1/);
+      expect(() => service.getStatus({ tabId, laneId: "lane-1", chatSessionId: "parent-1" })).not.toThrow();
+      expect(service.claim({ tabId, laneId: "lane-1", chatSessionId: "parent-1" }).ownerChatSessionId).toBe("parent-1");
+
+      // Cross-lane parent can take over an ended subagent tab; unrelated cross-lane cannot.
+      const sub2 = await service.createTab({
+        url: "https://subagent-2.test",
+        activate: true,
+        laneId: "lane-1",
+        chatSessionId: "sub-1",
+      });
+      expect(() => service.getStatus({ tabId: sub2.targetTabId!, laneId: "lane-2", chatSessionId: "unrelated-chat" }))
+        .toThrow(/held by chat sub-1/);
+      expect(() => service.getStatus({ tabId: sub2.targetTabId!, laneId: "lane-2", chatSessionId: "parent-cross-lane" }))
+        .not.toThrow();
+
+      // A lane-less (personal) ended tab cannot be taken over by another lane-less chat unless it is its parent.
+      const personalTab = await service.createTab({
+        url: "https://personal.test",
+        activate: true,
+        chatSessionId: "personal-sub",
+      });
+      inactiveChats.add("personal-sub");
+      expect(() => service.getStatus({ tabId: personalTab.targetTabId!, chatSessionId: "other-personal" }))
+        .toThrow(/held by chat personal-sub/);
+      expect(() => service.getStatus({ tabId: personalTab.targetTabId!, chatSessionId: "parent-cross-lane" }))
+        .not.toThrow();
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("preserves leading, trailing, and whitespace-only text in typeText", async () => {
+    const { service, tabId } = await serviceWithOwnedTab();
+    const wc = fakes.webContentsInstances.at(-1)!;
+    const inserted: string[] = [];
+    wc.debugger.sendCommand = async (method: string, params?: Record<string, unknown>) => {
+      if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+        if (params.expression === editableFocus) return { result: { value: true } };
+        if (params.expression.includes("insert_text")) return { result: { value: "insert_text" } };
+      }
+      if (method === "Input.insertText" && typeof params?.text === "string") {
+        inserted.push(params.text);
+      }
+      return {};
+    };
+
+    await service.typeText({ tabId, laneId: "lane-1", chatSessionId: "chat-1", text: " hi ", observe: false });
+    expect(inserted.join("")).toBe(" hi ");
+
+    inserted.length = 0;
+    await service.typeText({ tabId, laneId: "lane-1", chatSessionId: "chat-1", text: " ", observe: false });
+    expect(inserted.join("")).toBe(" ");
+  });
+
+  it("uploads to hidden file inputs via CDP DOM node without focus hit-testing and resolves --trigger by text", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-upload-"));
+    const uploadPath = path.join(tmpDir, "fixture.txt");
+    fs.writeFileSync(uploadPath, "hello");
+    try {
+      const { service, tabId } = await serviceWithOwnedTab();
+      const wc = fakes.webContentsInstances.at(-1)! as unknown as {
+        debugger: { sendCommand: (m: string, p?: Record<string, unknown>) => Promise<unknown>; emit: (e: string, ...a: unknown[]) => void };
+      };
+      const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      wc.debugger.sendCommand = async (method: string, params?: Record<string, unknown>) => {
+        cdpCalls.push({ method, params });
+        if (method === "Runtime.evaluate" && params?.expression === "document.readyState") {
+          return { result: { value: "complete" } };
+        }
+        if (method === "Runtime.evaluate" && params?.returnByValue === false) {
+          return { result: { objectId: "hidden-file-input-obj" } };
+        }
+        return {};
+      };
+
+      await service.uploadFile({
+        tabId,
+        laneId: "lane-1",
+        chatSessionId: "chat-1",
+        selector: "input[type=file].sr-only",
+        paths: [uploadPath],
+        observe: false,
+      });
+      expect(cdpCalls.some((c) => c.method === "DOM.setFileInputFiles" && c.params?.objectId === "hidden-file-input-obj")).toBe(true);
+      expect(cdpCalls.some((c) => c.method === "Runtime.evaluate" && String(c.params?.expression ?? "").includes('"focus":true'))).toBe(false);
+
+      cdpCalls.length = 0;
+      wc.debugger.sendCommand = async (method: string, params?: Record<string, unknown>) => {
+        cdpCalls.push({ method, params });
+        if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+          if (params.expression === "document.readyState") return { result: { value: "complete" } };
+          if (params.expression.includes('"selector":"Upload photo"')) {
+            return { result: { value: { error: "No matching browser element was found for click." } } };
+          }
+          if (params.expression.includes('"text":"Upload photo"')) {
+            return {
+              result: {
+                value: {
+                  target: {
+                    index: 1,
+                    tagName: "button",
+                    label: "Upload photo",
+                    text: "Upload photo",
+                    disabled: false,
+                    center: { x: 80, y: 40 },
+                    frame: { x: 40, y: 20, width: 80, height: 40 },
+                  },
+                  snapshot: { url: "https://example.test", timeOrigin: 1, elements: [] },
+                  targetReachable: true,
+                },
+              },
+            };
+          }
+        }
+        if (method === "Input.dispatchMouseEvent" && params?.type === "mouseReleased") {
+          queueMicrotask(() => {
+            wc.debugger.emit("message", {}, "Page.fileChooserOpened", { backendNodeId: 777 });
+          });
+        }
+        return {};
+      };
+
+      await service.uploadFile({
+        tabId,
+        laneId: "lane-1",
+        chatSessionId: "chat-1",
+        triggerSelector: "Upload photo",
+        paths: [uploadPath],
+        observe: false,
+      });
+      expect(cdpCalls.some((c) => c.method === "DOM.setFileInputFiles" && c.params?.backendNodeId === 777)).toBe(true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

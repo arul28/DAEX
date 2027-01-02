@@ -37,18 +37,21 @@
  */
 
 import { signOutRelayMachine, type RelayAccountPurgeEnv } from "./activityRelay";
-import { alertSignupBurst, recordSignupIp, signupClientIp, signupUserAgent } from "./cloud/abuseSignals";
+import { alertSignupBurst, holdSuspiciousEmailAliasAccount, recordCanonicalGmailSignup, recordSignupIp, signupClientIp, signupUserAgent, suspiciousUnverifiedEmailAliasReason } from "./cloud/abuseSignals";
+import { cancelAccountSubscription } from "./cloud/billing";
+import { emailDomainOf, forgetNotBlocked, isCloudBlocked, isDomainBlocked, readBlockedEmailDomains } from "./cloud/blocks";
+import { ipPrefix48HashOf, ipPrefixHashOf } from "./cloud/unverifiedBackstop";
 import { eraseAccountData, recordAccountErasure } from "./accountErasure";
 import type { GithubAppEnv } from "./githubApp/grants";
 import { revokeSessionGrants, type MachineGrantRevokeEnv } from "./machineGrants";
-import { reportCloudFailure, type CloudEnv } from "./cloud/store";
+import { logCloud, reportCloudFailure, type CloudEnv } from "./cloud/store";
 import { deletedAccountKey, deletionRecorded } from "./cloud/deletedAccount";
 import { hasInternalFlag, lookupClerkUser } from "./cloud/email";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { verifyWebhookSignature } from "./webhookSignature";
 import { handleClerkEmailCreated } from "./newDeviceEmail";
 import { scheduleWelcomeEmail } from "./welcomeEmail";
-import type { CloudWaitUntil } from "./cloud/analytics";
+import { captureCloudSafety, type CloudWaitUntil } from "./cloud/analytics";
 import { queueGravityConversion, recordGravityOrganicSignup, recordGravitySignupAttribution, reportWaitingFirstAgentRuns, type GravityAdvertiserEnv } from "./cloud/gravityAdvertiser";
 import { redeemCodeAtSignUp } from "./cloud/promoCodes";
 import { parseClerkUserData } from "./laneShares/clerkAccount";
@@ -162,6 +165,7 @@ type ClerkUserData = {
   created_at?: unknown;
   updated_at?: unknown;
   deleted?: unknown;
+  email_addresses?: Array<{ email_address?: unknown }>;
   external_accounts?: Array<{ provider?: unknown }>;
   password_enabled?: unknown;
   private_metadata?: unknown;
@@ -315,6 +319,17 @@ const DELETIONS_KNOWN_MS = 23 * 3_600_000;
  */
 async function accountIsGone(env: SignupAnalyticsEnv & { DB: D1Database }, userId: string, eventAt: number): Promise<boolean> {
   if (await deletionRecorded(env, userId)) return true;
+  // Birth-blocked spam accounts fast-erased on `user.deleted` are re-keyed under `deleted:<hash>`
+  // in `cloud_blocks` without scheduling 24h `account_erasures` cron repeats.
+  try {
+    const fastErased = await env.DB.prepare(
+      "select 1 as one from cloud_blocks where user_id = ? and reason like 'blocked_email_domain:%' limit 1",
+    ).bind(await deletedAccountKey(userId)).first<{ one: number }>();
+    if (fastErased?.one === 1) return true;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : "unknown";
+    if (!/no such table/i.test(msg)) throw error;
+  }
   if (Date.now() - eventAt <= DELETIONS_KNOWN_MS) return false;
   const { kind } = await lookupClerkUser(env, userId);
   if (kind !== "found" && kind !== "missing") throw new Error(`Clerk lookup: ${kind}`);
@@ -430,12 +445,50 @@ export async function handleSignupAnalyticsRequest(
       const account = parseClerkUserData(payload.data);
       const eventAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp
         : typeof payload.data?.updated_at === "number" ? payload.data.updated_at : Date.now();
-      if (account) {
+      let updatedGone = false;
+      try {
+        updatedGone = await accountIsGone({ ...env, DB: env.DB }, updatedUserId, eventAt);
+      } catch (error) {
+        return accountCheckFailed(error);
+      }
+      if (Array.isArray(payload.data?.email_addresses)) {
         try {
-          if (await accountIsGone({ ...env, DB: env.DB }, updatedUserId, eventAt)) return json(200, { ignored: true });
+          const { domains } = await readBlockedEmailDomains({ DB: env.DB });
+          const matched = payload.data.email_addresses
+            .map((entry) => (typeof entry?.email_address === "string" ? entry.email_address.trim().toLowerCase() : ""))
+            .find((email) => isDomainBlocked(emailDomainOf(email), domains));
+          if (matched) {
+            const domain = emailDomainOf(matched);
+            const listedAs = updatedGone ? await deletedAccountKey(updatedUserId) : updatedUserId;
+            const now = Date.now();
+            if (!updatedGone) {
+              const acct = await env.DB.prepare(
+                "select user_id, stripe_subscription_id, stripe_customer_id from cloud_accounts where user_id = ?",
+              ).bind(updatedUserId).first<{ user_id: string; stripe_subscription_id: string | null; stripe_customer_id: string | null }>();
+              if (acct && (acct.stripe_subscription_id || acct.stripe_customer_id)) {
+                await cancelAccountSubscription({ ...env, DB: env.DB } as CloudEnv, acct, now, "blocked_account");
+              }
+            }
+            // Leave `email_hash` and `ip_prefix_hash` null on `user.updated`: domain blocks are
+            // enforced locally without Clerk API calls, `user.updated` may carry a Clerk Dashboard
+            // admin's IP rather than the end user's, and the distinct `blocked_email_domain_update:`
+            // prefix ensures later deletions of older accounts always run full GDPR erasure.
+            await env.DB.prepare(`
+              insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
+              select ?1, ?2, null, null, ?3
+              where not exists (select 1 from cloud_blocks where user_id = ?1)
+            `).bind(listedAs, `blocked_email_domain_update:${domain}`, now).run();
+            forgetNotBlocked(updatedUserId);
+            logCloud("cloud.blocked_email_domain_update", { userId: updatedUserId, domain });
+            captureCloudSafety(env, waitUntil, updatedUserId, "blocked_email_domain", "update", now, { operation: "signup" });
+          }
         } catch (error) {
-          return accountCheckFailed(error);
+          reportCloudFailure("cloud.blocked_email_domain_write_failed", { userId: updatedUserId, message: error instanceof Error ? error.message : "unknown" }, "signup");
+          return json(502, { error: "blocked_domain_write_failed" });
         }
+      }
+      if (updatedGone) return json(200, { ignored: true });
+      if (account) {
         try {
           await upsertClerkAccountCache(env.DB, updatedUserId, account, eventAt, { throwOnError: true });
         } catch (error) {
@@ -453,21 +506,62 @@ export async function handleSignupAnalyticsRequest(
   const userId = typeof payload.data?.id === "string" ? payload.data.id.trim() : "";
   if (!userId || userId.length > 512) return json(400, { error: "bad_user" });
 
+  let deletedBlockedAtBirth = false;
   if (payload.type === "user.deleted" && env.DB) {
-    // Before the capture, so a failure here asks Clerk to deliver again. The
-    // record first: the minute cron runs the deletion again until no token
-    // from before it works (`accountErasure.ts`), even if every delivery fails.
-    const erasureEnv = { ...env, DB: env.DB };
+    // Fast-path lightweight erasure for fresh `blocked_email_domain:*` spam accounts that never
+    // created a `cloud_accounts` row, so a spam wave auto-deleted from Clerk cannot flood
+    // `account_erasures` cron repeats or push legitimate GDPR erasures out of the relay list.
     try {
-      await recordAccountErasure(env.DB, userId, Date.now());
+      const goneKey = await deletedAccountKey(userId);
+      const fastCutoff = Date.now() - 15 * 60_000;
+      const birthBlocked = await env.DB.prepare(`
+        select 1 as one
+        from cloud_blocks
+        where user_id in (?1, ?2) and reason like 'blocked_email_domain:%' and created_at >= ?3
+          and not exists (select 1 from cloud_accounts where user_id = ?1)
+          and not exists (select 1 from machines where user_id = ?1)
+          and not exists (select 1 from account_projects where user_id = ?1)
+          and not exists (select 1 from lane_shares where giver_user_id = ?1 or receiver_user_id = ?1)
+          and not exists (select 1 from github_app_grants where user_id = ?1)
+          and not exists (select 1 from daex_hosted_repos where user_id = ?1)
+        limit 1
+      `).bind(userId, goneKey, fastCutoff).first<{ one: number }>();
+      if (birthBlocked?.one === 1) {
+        await env.DB.batch([
+          env.DB.prepare("update cloud_blocks set user_id = ? where user_id = ?").bind(goneKey, userId),
+          env.DB.prepare("update or replace cloud_signup_ips set user_id = ? where user_id = ?").bind(goneKey, userId),
+          env.DB.prepare("update or ignore cloud_signup_email_hashes set user_id = ? where user_id = ?").bind(goneKey, userId),
+          env.DB.prepare("delete from cloud_signup_email_hashes where user_id = ?").bind(userId),
+          env.DB.prepare("delete from cloud_signup_burst_holds where user_id = ?").bind(userId),
+          env.DB.prepare("delete from welcome_emails where user_id = ?").bind(userId),
+          env.DB.prepare("delete from lane_share_clerk_cache where user_id = ?").bind(userId),
+        ]);
+        forgetNotBlocked(userId);
+        deletedBlockedAtBirth = true;
+      }
     } catch (error) {
-      reportCloudFailure("account.erasure_record_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
-      return json(502, { error: "erasure_record_failed" });
+      const msg = error instanceof Error ? error.message : "unknown";
+      if (!/no such table/i.test(msg)) {
+        reportCloudFailure("account.blocked_spam_fast_erasure_failed", { userId, message: msg });
+      }
     }
-    const failure = await eraseAccountData(erasureEnv, userId);
-    if (failure) return json(502, { error: failure.error });
+    if (!deletedBlockedAtBirth) {
+      // Before the capture, so a failure here asks Clerk to deliver again. The
+      // record first: the minute cron runs the deletion again until no token
+      // from before it works (`accountErasure.ts`), even if every delivery fails.
+      const erasureEnv = { ...env, DB: env.DB };
+      try {
+        await recordAccountErasure(env.DB, userId, Date.now());
+      } catch (error) {
+        reportCloudFailure("account.erasure_record_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+        return json(502, { error: "erasure_record_failed" });
+      }
+      const failure = await eraseAccountData(erasureEnv, userId);
+      if (failure) return json(502, { error: failure.error });
+    }
   }
   let gone = false;
+  let blockedDomain: string | null = null;
   if (payload.type === "user.created" && env.DB) {
     const sentAt = typeof payload.timestamp === "number" && Number.isFinite(payload.timestamp) ? payload.timestamp : null;
     const createdAtMs = typeof payload.data?.created_at === "number" ? payload.data.created_at : sentAt ?? Date.now();
@@ -477,7 +571,77 @@ export async function handleSignupAnalyticsRequest(
     } catch (error) {
       return accountCheckFailed(error);
     }
-    if (!gone) {
+    const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
+    const rawSignupIp = madeHere ? null : signupClientIp(payload);
+    const signedUpAs = gone ? await deletedAccountKey(userId) : userId;
+    // Auto-block sign-ups from blocked email domains (e.g. reseller/bot farms) at birth: writes a
+    // `cloud_blocks` row for the account + its signup IP prefix (blocking provider-switching from
+    // the same host), best-effort deletes the spam user from Clerk, and skips welcome emails,
+    // promo redemption, Gravity conversion reporting, and PostHog `ade_signed_up` pollution.
+    if (Array.isArray(payload.data?.email_addresses)) {
+      try {
+        const { domains } = await readBlockedEmailDomains({ DB: env.DB });
+        const matched = payload.data.email_addresses
+          .map((entry) => (typeof entry?.email_address === "string" ? entry.email_address.trim().toLowerCase() : ""))
+          .find((email) => isDomainBlocked(emailDomainOf(email), domains));
+        if (matched) {
+          blockedDomain = emailDomainOf(matched);
+          const now = Date.now();
+          const signupIpPrefix = await ipPrefixHashOf(env, rawSignupIp);
+          const signupIpPrefix48 = await ipPrefix48HashOf(env, rawSignupIp);
+          // Leave `email_hash` null so automatic domain blocks never force per-request Clerk
+          // lookups in `identityBlocked`; record `ip_prefix_hash` (and a companion IPv6 `/48`
+          // row for budget VPS rotation) so unverified accounts switching to Gmail/Outlook from
+          // the same host are soft-held in `unverifiedBackstop.ts` for 7 days without hard-blocking
+          // paid or verified users sharing a NAT/VPN IP.
+          await env.DB.batch([
+            env.DB.prepare(`
+              insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
+              select ?1, ?2, null, ?3, ?4
+              where not exists (select 1 from cloud_blocks where user_id = ?1 and reason like 'blocked_email_domain:%')
+            `).bind(signedUpAs, `blocked_email_domain:${blockedDomain}`, signupIpPrefix, now),
+            ...(signupIpPrefix ? [env.DB.prepare(`
+              update cloud_blocks set ip_prefix_hash = coalesce(ip_prefix_hash, ?1)
+              where user_id = ?2 and reason like 'blocked_email_domain:%' and ip_prefix_hash is null
+            `).bind(signupIpPrefix, signedUpAs)] : []),
+            ...(signupIpPrefix48 && signupIpPrefix48 !== signupIpPrefix ? [env.DB.prepare(`
+              insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at)
+              select ?1, ?2, null, ?3, ?4
+              where not exists (select 1 from cloud_blocks where user_id = ?1 and reason like 'blocked_email_domain_v6_48:%')
+            `).bind(signedUpAs, `blocked_email_domain_v6_48:${blockedDomain}`, signupIpPrefix48, now)] : []),
+          ]);
+          forgetNotBlocked(userId);
+          logCloud("cloud.blocked_email_domain_signup", { userId, domain: blockedDomain, ipBlocked: Boolean(signupIpPrefix) });
+          captureCloudSafety(env, waitUntil, userId, "blocked_email_domain", "signup", now, { operation: "signup" });
+        }
+      } catch (error) {
+        reportCloudFailure("cloud.blocked_email_domain_write_failed", { userId, message: error instanceof Error ? error.message : "unknown" }, "signup");
+        return json(502, { error: "blocked_domain_write_failed" });
+      }
+    }
+    if (!blockedDomain && Array.isArray(payload.data?.email_addresses)) {
+      const emails = payload.data.email_addresses
+        .map((entry) => (typeof entry?.email_address === "string" ? entry.email_address.trim() : ""))
+        .filter(Boolean);
+      // Record keyed canonical Gmail hash across ALL signup methods (including delayed webhooks
+      // arriving after deletion, under `signedUpAs` = `deleted:<hash>`) so any 2nd account sharing
+      // the same Gmail inbox automatically receives a soft GitHub-verification hold.
+      if (emails.length > 0) {
+        await recordCanonicalGmailSignup({ ...env, DB: env.DB }, signedUpAs, emails, createdAtMs, Date.now(), waitUntil);
+      }
+      if (!gone && !madeHere && signupMethod(payload.data) === "email") {
+        // Soft GitHub-verification hold for non-OAuth disposable-Gmail / `+`-alias sign-ups
+        // (Emailnator `googlemail.com`, 3+ dot Gmail, bulk `+` aliases). Legitimate users can still
+        // unlock cleanly by connecting a 30+ day GitHub account or a card.
+        const aliasReason = emails
+          .map((email) => suspiciousUnverifiedEmailAliasReason(email))
+          .find((reason): reason is NonNullable<typeof reason> => reason !== null);
+        if (aliasReason) {
+          await holdSuspiciousEmailAliasAccount({ ...env, DB: env.DB }, userId, aliasReason, Date.now(), waitUntil);
+        }
+      }
+    }
+    if (!gone && !blockedDomain) {
       const account = parseClerkUserData(payload.data);
       if (account) await upsertClerkAccountCache(env.DB, userId, account, eventAt);
       // The day-2 getting-started email (`welcomeEmail.ts`). Nothing else makes
@@ -495,15 +659,40 @@ export async function handleSignupAnalyticsRequest(
     // One-step sign-in made this account from here (Clerk's Backend API), so the request Clerk saw was this
     // Worker's own: its address and user agent are not the person's. That sign-in records the person's own
     // address itself (`githubApp/accountAuthRoutes.ts`): recorded here, every such account would share one.
-    const madeHere = trustedSignupMethod(payload.data?.private_metadata) !== null;
-    const signedUpAs = gone ? await deletedAccountKey(userId) : userId;
-    const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, signedUpAs, signupClientIp(payload), createdAtMs);
-    // The owner hears of a burst from one address at once (alert only, nobody is held).
-    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, signedUpAs, ipHash, Date.now());
+    const ipHash = madeHere ? null : await recordSignupIp({ DB: env.DB, CLOUD_CHAT_MASTER_KEY: env.CLOUD_CHAT_MASTER_KEY }, signedUpAs, rawSignupIp, createdAtMs);
+    // Always evaluate burst holds and deduplicated hourly owner alerts against the recorded signup time.
+    // Skip inserting a `blockedDomain` user itself into `cloud_signup_burst_holds` (it is already blocked
+    // and about to be purged from Clerk) while still holding other unverified accounts on the same IP.
+    if (ipHash) await alertSignupBurst({ ...env, DB: env.DB }, signedUpAs, ipHash, Date.now(), createdAtMs, { skipSelfHold: Boolean(blockedDomain) });
+    // Best-effort purge of a blocked-domain spam user from Clerk after `cloud_signup_ips` is recorded
+    // so spam signups do not inflate Clerk user counts (Clerk's native Blocklist requires a higher plan).
+    // Never fail the webhook on Clerk API errors: the D1 block is already committed above.
+    const clerkSecret = env.CLERK_SECRET_KEY?.trim();
+    if (blockedDomain && !gone && clerkSecret) {
+      let delRes: Response | null = null;
+      try {
+        delRes = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(userId)}`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${clerkSecret}` },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!delRes.ok && delRes.status !== 404) {
+          logCloud("cloud.blocked_email_domain_clerk_delete_failed", { userId, domain: blockedDomain, status: delRes.status });
+        }
+      } catch (error) {
+        logCloud("cloud.blocked_email_domain_clerk_delete_failed", {
+          userId,
+          domain: blockedDomain,
+          message: error instanceof Error ? error.message : "unknown",
+        });
+      } finally {
+        await delRes?.body?.cancel().catch(() => {});
+      }
+    }
     // The promo code an ad's link carried through this sign-up (`cloud/promoCodes.ts`). A refusal is an answer; only a
     // failed write asks Clerk to deliver again, after which every step above repeats safely.
     const signupCode = signupMetadata(payload.data).daex_signup_code;
-    if (signupCode !== undefined && !gone) {
+    if (signupCode !== undefined && !gone && !blockedDomain) {
       try {
         await redeemCodeAtSignUp({ ...env, DB: env.DB } as CloudEnv, userId, signupCode, {
           now: Date.now(),
@@ -517,16 +706,31 @@ export async function handleSignupAnalyticsRequest(
     }
     // After the promo step. A failed write asks Clerk to deliver again, like the steps above; the outbox key keeps
     // the report to one.
-    if (!gone) {
+    if (!gone && !blockedDomain) {
       try {
-        await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, madeHere ? null : signupClientIp(payload), madeHere ? null : signupUserAgent(payload), createdAtMs);
+        await reportGravitySignup({ ...env, DB: env.DB }, waitUntil, userId, payload.data, rawSignupIp, madeHere ? null : signupUserAgent(payload), createdAtMs);
       } catch (error) {
         reportCloudFailure("cloud.gravity_advertiser.signup_failed", { message: error instanceof Error ? error.message : "unknown" }, "signup");
         return json(502, { error: "gravity_report_failed" });
       }
     }
   }
+  // Keep blocked-domain spam signups and deletions of blocked accounts out of PostHog product funnels.
+  if (payload.type === "user.created" && blockedDomain) return json(200, { blocked: true });
   if (!analyticsToken) return payload.type === "user.deleted" ? json(200, { deleted: true }) : json(503, { error: "not_configured" });
+  if (payload.type === "user.deleted") {
+    if (deletedBlockedAtBirth) return json(200, { deleted: true, blocked: true });
+    if (env.DB) {
+      try {
+        if (await isCloudBlocked({ DB: env.DB }, userId)) return json(200, { deleted: true, blocked: true });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "unknown";
+        if (!/no such table/i.test(msg)) {
+          reportCloudFailure("signup.deleted_block_check_failed", { userId, message: msg });
+        }
+      }
+    }
+  }
 
   const distinctId = await accountDistinctId(userId);
   let capture: Record<string, unknown>;

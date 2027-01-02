@@ -72,7 +72,7 @@ extension HubInlineComposer {
       errorMessage = cloudRoute.issue ?? "Switch to CLI or pick another model to use Chat on \(Brand.cloudName)."
       return false
     }
-    let availabilityMode: WorkCursorAvailabilityMode = sessionMode == .cli ? .cli : .chat
+    let availabilityMode: WorkLaunchAvailabilityMode = sessionMode == .cli ? .cli : .chat
     guard draftPayer?.isApi == true || workModelAllowedForAvailabilityMode(modelId: modelId, provider: provider, mode: availabilityMode) else {
       errorMessage = sessionMode == .cli
         ? "This model is available for chat only. Choose a CLI-capable model."
@@ -172,7 +172,6 @@ extension HubInlineComposer {
       originClientId: syncService.pairingDeviceId,
       isAutoCreateLane: isAutoCreateLane,
       isChatSession: sessionMode == .chat,
-      cursorCloudMode: false,
       // Issue links need a call after the create; the machine's start has none.
       hostCanStartLaunch: cloudLane == nil && syncService.canStartChatLaunch && issues.isEmpty,
       instanceId: request.accountId,
@@ -408,10 +407,24 @@ extension HubInlineComposer {
       let change = error as? AccountProjectsClient.ChangeError
       // Clear pending state on any definitive rejection so retries never carry over stale state.
       if change?.unconfirmed != true { HubNewProjectRequest.clearAll() }
-      errorMessage = change?.message ?? SyncUserFacingError.message(for: error)
-      // The account must connect GitHub or add a card first: the server's
-      // sentence shows with the control that connects GitHub.
-      if change?.code == "verification_required" { errorIsGitHubHold = true }
+      if change?.code == "verification_required" || change?.code == "unverified_ip_rate_limited" {
+        let account = AccountCloudStore.shared.account
+        let mentionsGitHub = change?.message.localizedCaseInsensitiveContains("github") == true
+        let isDeviceCreditRefusal = change?.code == "verification_required" && (
+          change?.message.localizedCaseInsensitiveContains("already used another account") == true
+          || (!mentionsGitHub && account?.freePlan?.state == "refused")
+        )
+        errorIsGitHubHold = !isDeviceCreditRefusal
+        errorMessage = isDeviceCreditRefusal
+          ? (cloudPhoneWords(change?.message) ?? "This computer already used another account's free plan.")
+          : (cloudPhoneWords(change?.message)
+            ?? account.flatMap(cloudFreeGithubHoldLine)
+            ?? "Connect a GitHub account (at least 30 days old) before creating a project.")
+      } else {
+        errorIsGitHubHold = false
+        errorMessage = change.map { cloudPhoneWords($0.message) ?? "\(Brand.name) couldn't create the project right now." }
+          ?? SyncUserFacingError.message(for: error)
+      }
       // The answer was lost: the project may exist. The fresh list then moves
       // the destination to it, so the next send does not make a second one.
       holdsDestination = false

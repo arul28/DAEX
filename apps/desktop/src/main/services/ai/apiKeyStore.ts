@@ -16,6 +16,7 @@ import {
 import {
   DEFAULT_API_CREDENTIAL_ID,
   isAntigravityKeyProvider,
+  isNativeKeyProvider,
   providerKeyErrorName, providerKeyMetadataKey, readProviderKeySettings, type ProviderKeySettings,
   type ApiCredentialStoreArgs,
   type ApiCredentialSummary,
@@ -121,7 +122,6 @@ const ENV_KEY_PROVIDERS: Record<string, string> = {
   groq: "GROQ_API_KEY",
   together: "TOGETHER_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
-  cursor: "CURSOR_API_KEY",
   moonshotai: "MOONSHOT_API_KEY",
   // The keys ADE Cloud's sign-ins save, so one store holds each of them
   // (`CLOUD_KEY_API_PROVIDER`, shared/cloudSignIns.ts).
@@ -249,9 +249,6 @@ onSecureStorageAnswered(() => {
   projectScope.missingCredentialProviders = new Set<string>();
   projectScope.legacyKeychainMigrationTried = false;
 });
-/** How the current ADE-stored Cursor key was written. Lost on process restart;
- *  cursorSdkAuth reconstructs from Cursor.auth.status() + the SDK auth file. */
-let cursorKeyOrigin: "oauth" | "pasted" | null = null;
 
 export function __setSafeStorageForTests(next: SafeStorage | null): void {
   safeStorage = next;
@@ -435,7 +432,7 @@ function legacyCredentialSummary(provider: string, key?: string): ApiCredentialS
 // the stored one. It must never stand in for the chosen credential, either
 // in the picker or in the final lookup that builds a launch environment.
 function fallbackKeyVariable(provider: string): string | undefined {
-  if ((provider === "anthropic" || provider === "openai") && isAdeCloudComputer()) return undefined;
+  if ((provider === "anthropic" || provider === "openai" || provider === "xai") && isAdeCloudComputer()) return undefined;
   return ENV_KEY_PROVIDERS[provider];
 }
 
@@ -496,7 +493,7 @@ function buildCredentialSummary(
     createdAt: previous?.createdAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     maskedTail: maskCredentialKey(key),
-    ...(["anthropic", "openai", "antigravity-gemini", "copilot"].includes(provider)
+    ...(isNativeKeyProvider(provider)
       ? { keyVersion: randomBytes(16).toString("hex"), useWhenSignedOut: previous?.useWhenSignedOut !== false,
           rejectedAt: null, rejectedReason: null } : {}),
   };
@@ -1254,7 +1251,6 @@ export function initApiKeyStore(projectRoot: string, options: InitApiKeyStoreOpt
   getAccountUserId = options.getAccountUserId ?? null;
   vaultLogger = options.logger ?? null;
   productAnalytics = options.analytics ?? null;
-  cursorKeyOrigin = null;
   configureOpenCodeApiConnections({
     isKeptSeparate: isLocalMachineKeptSeparate,
     getAccountVault: options.getAccountVault ?? null,
@@ -1368,7 +1364,7 @@ function storeApiCredentialIn(
 
   const currentUserId = getAccountUserId?.()?.trim() || null;
   const mirroredNativeKey = scope === projectScope && !args.deviceOnly && currentUserId
-    && (storageKey === "anthropic" || storageKey === "openai" || storageKey === "antigravity-gemini" || storageKey === "copilot")
+    && isNativeKeyProvider(storageKey)
     && resolveAccountVault("set", storageKey);
   // A legacy save stays device-owned until its destination has been checked.
   const source = options.source === "account" ? "account" : "device";
@@ -1401,9 +1397,6 @@ function storeApiCredentialIn(
       scope.missingMacosKeychainProviders.add(storageKey);
     }
     if (normalizedProvenance.source !== "account") setProvenance(scope, storageKey, normalizedProvenance);
-  }
-  if (normalizedCredentialId === DEFAULT_CREDENTIAL_ID && normalizedProvider === "cursor") {
-    cursorKeyOrigin = "pasted";
   }
   keyGeneration++;
   if (!args.deviceOnly) {
@@ -1625,7 +1618,6 @@ function removeApiCredentialIn(
   // idempotent, so only this tells a real removal from a no-op.
   const existed = Object.prototype.hasOwnProperty.call(store, storageKey)
     || (scope.summaries ?? []).some((summary) => summaryStorageKey(summary) === storageKey);
-  if (normalizedCredentialId === DEFAULT_CREDENTIAL_ID && normalizedProvider === "cursor") cursorKeyOrigin = null;
   scope.summaries = (scope.summaries ?? []).filter((summary) => summaryStorageKey(summary) !== storageKey);
   if (scope.credentialStore) {
     deleteCredentialSecret(scope, credentialProviderKey(storageKey));
@@ -1749,7 +1741,7 @@ export function currentProviderKeyAccount() {
  * fences both copies. Keep the secret, opt-in and test result on the same slot.
  */
 export function cloudNativeKeySlot(rows: readonly AccountVaultItem[], provider: string) {
-  if (provider !== "openai" && provider !== "antigravity-gemini" && provider !== "copilot") return null;
+  if (!isNativeKeyProvider(provider) || provider === "anthropic") return null;
   const live = (kind: string, key: string) => rows.find(row =>
     row.scope === "all" && row.kind === kind && row.key === key && !row.deleted);
   const dedicated = live("provider_api_key", provider + "#ade-cloud");
@@ -1799,7 +1791,7 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
     if (desktopVault && item.key !== managed) continue;
     let parsed = parseCredentialStorageKey(item.key);
     if (onCloud && parsed && (parsed.credentialId === "ade-cloud" || parsed.credentialId === "default")
-      && (parsed.provider === "openai" || parsed.provider === "antigravity-gemini" || parsed.provider === "copilot")) {
+      && isNativeKeyProvider(parsed.provider) && parsed.provider !== "anthropic") {
       const slot = cloudNativeKeySlot(listed.value, parsed.provider);
       // A tombstone must revoke an old Cloud-only copy, but never erase a
       // live unified replacement that was hydrated earlier in the same pass.
@@ -1852,7 +1844,7 @@ export async function hydrateApiKeysFromVault(options: { replacing?: string; man
 
     try {
       let settings: ProviderKeySettings | null = null;
-      if (["anthropic", "openai", "antigravity-gemini", "copilot"].includes(storageKey)) {
+      if (isNativeKeyProvider(storageKey)) {
         const companion = slot?.readMetadata ?? providerKeyMetadataKey(storageKey);
         const meta = await vault.get("all", "integration", companion);
         if (getAccountUserId?.()?.trim() !== accountUserId) return { collisions };
@@ -2045,31 +2037,6 @@ export function saveOfferedApiKey(provider: string, key: string): void {
     return;
   }
   throw new Error(`The API key for '${normalizeProvider(provider) || "?"}' could not be saved in ${BRAND.NAME}'s key store.`);
-}
-
-/**
- * Mark the current ADE-stored Cursor key as minted by Cursor.auth.login().
- * Call after storeApiKey("cursor", mintedKey) — storeApiKey itself records a
- * paste so a later Sign out can keep a key the user typed in afterwards.
- */
-export function markCursorApiKeyOAuthMinted(): void {
-  try {
-    const stored = ensureStore(projectScope).cursor?.trim();
-    cursorKeyOrigin = stored ? "oauth" : null;
-  } catch {
-    cursorKeyOrigin = null;
-  }
-}
-
-/** Origin of the ADE-stored Cursor key, or null when none is stored. */
-export function getCursorApiKeyOrigin(): "oauth" | "pasted" | null {
-  try {
-    const stored = ensureStore(projectScope).cursor?.trim();
-    if (!stored) return null;
-    return cursorKeyOrigin;
-  } catch {
-    return null;
-  }
 }
 
 export function getAllApiKeys(): Record<string, string> {

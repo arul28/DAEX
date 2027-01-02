@@ -27,7 +27,6 @@ import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 
 function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () => "delivered") {
   const chats = {
-    isUnattendedCaller: vi.fn(() => false),
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
     noteForwardUndelivered: vi.fn(),
@@ -131,9 +130,8 @@ describe("cross-scope chat wakes", () => {
     expect(service.router.route(wake("deleted-parent"))).toBe(false);
     expect(scopeGet).not.toHaveBeenCalled();
 
-    personal.chats.isUnattendedCaller.mockReturnValue(true);
     await service.rememberLocalCaller("personal-parent", { kind: "project", projectId: "project-b" });
-    expect(externalChatContext("personal-parent")).toMatchObject({ inheritedUnattended: true, permissionLevel: "full-auto" });
+    expect(externalChatContext("personal-parent")).toMatchObject({ permissionLevel: "full-auto" });
     expect(service.router.route(wake("personal-parent"))).toBe(true);
     await service.pump();
 

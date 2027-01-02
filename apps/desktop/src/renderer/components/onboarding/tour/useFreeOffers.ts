@@ -79,6 +79,7 @@ function freeOffersOf(
         cardBusy: unlock.busy,
         // GitHub opens in place, so the tour stays where it is.
         connectGithub: () => connectGithubForCloud("onboarding"),
+        switchGithub: () => connectGithubForCloud("onboarding", { pickAccount: true }),
         seePlans: openCloudPlans,
         checkAgain: refreshCloudAccount,
       }),

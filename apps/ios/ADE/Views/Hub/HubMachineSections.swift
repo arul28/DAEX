@@ -991,7 +991,11 @@ func hubProjectFolderKey(_ rootPath: String?, displayName: String?) -> String? {
 
 /// Pure: a machine roster with the phone's local cache of the active project
 /// laid over it (its lanes and chats added or merged), recounted.
-func hubMergedRoster(remote: RemoteRosterProject, local: RemoteRosterProject) -> RemoteRosterProject {
+func hubMergedRoster(
+  remote: RemoteRosterProject,
+  local: RemoteRosterProject,
+  preserveRemoteTurnLiveness: Bool = true
+) -> RemoteRosterProject {
   var merged = remote
 
   var laneIds = Set<String>()
@@ -1006,7 +1010,10 @@ func hubMergedRoster(remote: RemoteRosterProject, local: RemoteRosterProject) ->
   for index in merged.chats.indices { chatIndexById[merged.chats[index].id] = index }
   for localChat in local.chats {
     if let index = chatIndexById[localChat.id] {
-      merged.chats[index] = merged.chats[index].merging(local: localChat)
+      merged.chats[index] = merged.chats[index].merging(
+        local: localChat,
+        preserveRemoteTurnLiveness: preserveRemoteTurnLiveness
+      )
     } else {
       chatIndexById[localChat.id] = merged.chats.count
       merged.chats.append(localChat)

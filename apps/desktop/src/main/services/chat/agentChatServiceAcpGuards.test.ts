@@ -938,6 +938,7 @@ describe("Antigravity chats", () => {
     readList.mockResolvedValue(false);
     const session = await create("gemini-9-unknown");
     expect((await turn(session.id, "hello")).status).toBe("failed");
+    expect(ofType("error").at(-1)?.errorInfo?.modelUnavailable).toBe(true);
     expect(prompts()).toEqual([]);
     await service.updateSession({ sessionId: session.id, modelId: "antigravity/gemini-4-argon" });
     expect((await turn(session.id, "hello again")).status).toBe("completed");

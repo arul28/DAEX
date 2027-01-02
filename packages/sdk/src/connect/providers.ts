@@ -18,15 +18,6 @@ export const CONNECT_PROVIDERS: readonly ConnectProviderInfo[] = [
     manageUrl: "https://chatgpt.com/settings/usage",
     lifetime: "Renews itself; ends after 30 days without use",
   },
-  {
-    id: "cursor",
-    name: "Cursor",
-    buttonLabel: "Sign in with Cursor",
-    signIn: "browser-poll",
-    billing: "The user's Cursor plan",
-    manageUrl: "https://cursor.com/dashboard",
-    lifetime: "90 days, then sign in again",
-  },
 ];
 
 export const CONNECT_PROVIDER_IDS: readonly ConnectProviderId[] = CONNECT_PROVIDERS.map((provider) => provider.id);

@@ -108,10 +108,9 @@ function modelsCacheKey(
   projectRoot: string | null | undefined,
   provider: AgentChatProvider,
   activateRuntime: boolean,
-  cursorSource?: "sdk" | "cli" | "all",
   pin?: OpenProjectBinding | null,
 ): string {
-  return `${normalizeProjectRoot(projectRoot)}${bindingCacheSuffix(pin)}::${provider}::${activateRuntime ? "active" : "passive"}::${cursorSource ?? "all"}`;
+  return `${normalizeProjectRoot(projectRoot)}${bindingCacheSuffix(pin)}::${provider}::${activateRuntime ? "active" : "passive"}`;
 }
 
 /**
@@ -273,7 +272,6 @@ export async function getAgentChatModelsCached(args: {
   projectRoot: string | null | undefined;
   provider: AgentChatProvider;
   activateRuntime?: boolean;
-  cursorSource?: "sdk" | "cli" | "all";
   force?: boolean;
   ttlMs?: number;
   /** The machine whose models to list. Null: none is online, so the list is empty. */
@@ -282,7 +280,7 @@ export async function getAgentChatModelsCached(args: {
   const pin = args.pin;
   if (!pin) return [];
   const activateRuntime = args.activateRuntime === true;
-  const key = modelsCacheKey(args.projectRoot, args.provider, activateRuntime, args.cursorSource, args.pin);
+  const key = modelsCacheKey(args.projectRoot, args.provider, activateRuntime, args.pin);
   const ttlMs = args.ttlMs ?? DEFAULT_MODELS_TTL_MS;
   const now = Date.now();
   const existing = providerModelsCache.get(key);
@@ -298,7 +296,6 @@ export async function getAgentChatModelsCached(args: {
   request = window.ade.agentChat.models({
     provider: args.provider,
     ...(activateRuntime ? { activateRuntime: true } : {}),
-    ...(args.cursorSource ? { cursorSource: args.cursorSource } : {}),
   }, pin).then((models) => {
     const current = providerModelsCache.get(key);
     if (current?.inFlight === request) {

@@ -198,6 +198,7 @@ export function createPersonalAgentChatApi(bridge: PersonalChatsBridge): Machine
     editSteer: (args: unknown) => call<void>("editSteer", args),
     moveSteer: (args: unknown) => call<void>("moveSteer", args),
     dispatchSteer: (args: unknown) => call("dispatchSteer", args),
+    refreshIntegrations: (args: unknown) => call("refreshIntegrations", args),
     cancelDispatchedSteer: (args: unknown) => call("cancelDispatchedSteer", args),
     interrupt: (args: unknown) => call("interrupt", args),
     stopTask: (args: unknown) => call("stopTask", args),

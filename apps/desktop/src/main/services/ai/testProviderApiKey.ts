@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isRecord } from "../../../shared/guards";
-import type { NativeKeyProvider, ProviderKeyTestResult } from "../../../shared/types/apiCredentials";
+import { isNativeKeyProvider, type NativeKeyProvider, type ProviderKeyTestResult } from "../../../shared/types/apiCredentials";
 import { getApiCredentialKey, getApiCredentialSummary, updateLocalKeySettings, warnProviderKeyFailure } from "./apiKeyStore";
 import { clearProviderApiKeyRejection, markProviderApiKeyRejected } from "./accountProviderKeys";
 
@@ -9,6 +9,7 @@ const endpoints = {
   openai: "https://api.openai.com/v1/models",
   "antigravity-gemini": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
   copilot: "https://api.github.com/copilot_internal/user",
+  xai: "https://api.x.ai/v1/models",
 };
 
 function failure(message: string): ProviderKeyTestResult {
@@ -28,7 +29,9 @@ async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "
             "X-Github-Api-Version": "2025-04-01",
             "User-Agent": "DAEX",
           }
-        : { "x-goog-api-key": key };
+        : provider === "xai"
+          ? { Authorization: "Bearer " + key }
+          : { "x-goog-api-key": key };
   try {
     const response = await fetch(endpoints[provider], { headers, signal: AbortSignal.timeout(8000), redirect: "error" });
     if (response.ok || response.status === 429) {
@@ -67,7 +70,7 @@ async function probe(provider: NativeKeyProvider, key: string): Promise<"ok" | "
 
 /** Only stored native keys, only fixed first-party endpoints, no prompt or generation. */
 export async function testProviderApiKey(input: unknown): Promise<ProviderKeyTestResult> {
-  if (!isRecord(input) || typeof input.provider !== "string" || !["anthropic", "openai", "antigravity-gemini", "copilot"].includes(input.provider)
+  if (!isRecord(input) || !isNativeKeyProvider(input.provider)
     || (input.credentialId !== undefined && typeof input.credentialId !== "string")) {
     return failure("Choose a native provider key.");
   }

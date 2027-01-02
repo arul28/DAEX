@@ -67,14 +67,24 @@ describe("workspace barriers across two real filesystems", () => {
     const session = open(true);
     const marker = path.join(metadata, "index.lock");
     fs.writeFileSync(marker, "");
-    await expect(session.sync()).rejects.toMatchObject({ code: "workspace_git_busy" });
+    await expect(session.sync()).rejects.toMatchObject({
+      code: "workspace_git_busy",
+      gitMarker: "index.lock",
+      message: expect.stringMatching(/index\.lock on .+/),
+    });
     fs.unlinkSync(marker);
+    // A leftover REBASE_HEAD without rebase-merge or rebase-apply must not pause sync.
+    fs.writeFileSync(path.join(metadata, "REBASE_HEAD"), "0000000000000000000000000000000000000000\n");
     await session.sync();
     session.close();
     fs.writeFileSync(path.join(right, "runner.txt"), "after rebase");
     const resumed = open();
     fs.mkdirSync(path.join(metadata, "rebase-merge"));
-    await expect(resumed.sync()).rejects.toMatchObject({ code: "workspace_git_busy" });
+    await expect(resumed.sync()).rejects.toMatchObject({
+      code: "workspace_git_busy",
+      gitMarker: "rebase-merge",
+      message: expect.stringMatching(/rebase-merge on .+/),
+    });
     expect(fs.existsSync(path.join(left, "runner.txt"))).toBe(false);
     fs.rmdirSync(path.join(metadata, "rebase-merge"));
     expect((await resumed.sync()).received).toBe(1);

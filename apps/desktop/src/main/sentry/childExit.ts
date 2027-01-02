@@ -6,7 +6,7 @@ type ExitKind =
   | "capture_crash_loop"
   | "transcribe_unsupported_cpu"
   | "transcribe_crash_loop"
-  | `${"simulator" | "cursor" | "droid" | "pi"}_${"nonzero" | "signal"}`;
+  | `${"simulator" | "droid" | "pi"}_${"nonzero" | "signal"}`;
 
 const limiter = createEventLimiter({ perFingerprintPerHour: 1, totalPerHour: 9 });
 

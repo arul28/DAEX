@@ -108,10 +108,6 @@ export async function prewarmCommandExists(commands: readonly string[]): Promise
   await Promise.all(commands.filter((command) => !commandExistsCache.has(command)).map(refreshCommandExists));
 }
 
-export function isCursorAdminApiKey(value: string | null | undefined): boolean {
-  return Boolean(value?.trim().startsWith("key_"));
-}
-
 export function extractFirstJsonObject(text: string): string | null {
   const raw = String(text ?? "").trim();
   if (!raw) return null;

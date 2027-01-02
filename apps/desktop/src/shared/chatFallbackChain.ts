@@ -363,7 +363,6 @@ export type AgentChatGetFallbackChainArgs = {
  * from it:
  * - Claude: `rate_limit_event` and result-frame usage errors.
  * - Codex: the app server's usage-limit error and `account/rateLimits`.
- * - Cursor: the SDK's rate-limit / out-of-usage errors (`cursorSdkErrors.ts`).
  * - OpenCode: typed usage limits (`openCodeUsageLimit`) and 429s.
  * - Copilot: the SDK's `rate_limit` error category.
  * - Droid: a thrown 429 / rate-limit error from its SDK (no reset time).
@@ -373,12 +372,12 @@ export type AgentChatGetFallbackChainArgs = {
  *
  * `needsOwnCli`: it runs only through its own CLI, so a machine without that
  * CLI signed in cannot take a step on it. Claude and Codex are checked by
- * account; Cursor, OpenCode and Pi can run on keys, and Devin can run in its
+ * account; OpenCode and Pi can run on keys, and Devin can run in its
  * cloud, so only a failed sign-in rules them out.
  *
  * `hasOwnCli`: a program of the provider's own runs the chat, so "CLI
- * missing" is a failure DAEX can see for it. Cursor and Pi run inside
- * DAEX's SDK workers, so they have none to be missing.
+ * missing" is a failure DAEX can see for it. Pi runs inside DAEX's SDK worker,
+ * so it has none to be missing.
  */
 export const FALLBACK_PROVIDER_TRAITS: Readonly<Record<ChatProviderId, {
   reportsUsageLimit: boolean;
@@ -387,7 +386,6 @@ export const FALLBACK_PROVIDER_TRAITS: Readonly<Record<ChatProviderId, {
 }>> = {
   claude: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: true },
   codex: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: true },
-  cursor: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: false },
   droid: { reportsUsageLimit: true, needsOwnCli: true, hasOwnCli: true },
   opencode: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: true },
   pi: { reportsUsageLimit: false, needsOwnCli: false, hasOwnCli: false },
@@ -460,7 +458,7 @@ export function fallbackStepModelRefusal(
   return `a ${BRAND.NAME} Free Model runs only in a chat of its own, so a chat that reports back cannot fall to one`;
 }
 
-/** "Claude, Codex, Cursor, OpenCode or Copilot". */
+/** "Claude, Codex, OpenCode or Copilot". */
 export function fallbackProviderListText(providers: readonly string[]): string {
   const labels = providers.map((id) => usageLimitResumeProviderLabel(id));
   return labels.length > 1 ? `${labels.slice(0, -1).join(", ")} or ${labels.at(-1)}` : labels[0] ?? "";

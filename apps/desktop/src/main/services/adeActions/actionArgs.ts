@@ -175,7 +175,7 @@ export function readStringActionArg(value: unknown, field: string): string {
   return requireNonEmptyString(asActionRecord(value)[field], field);
 }
 
-export function requireCloudAgentProvider(value: unknown): "devin" | "cursor" {
-  if (value === "devin" || value === "cursor") return value;
+export function requireCloudAgentProvider(value: unknown): "devin" {
+  if (value === "devin") return value;
   throw new Error("provider must be 'devin' or 'cursor'.");
 }

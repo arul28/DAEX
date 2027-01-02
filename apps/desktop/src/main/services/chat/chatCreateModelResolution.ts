@@ -1,3 +1,4 @@
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { unknownModelHint } from "../../../shared/launchModelRule";
 import type { AgentChatCreateArgs, AgentChatModelInfo, AgentChatProvider } from "../../../shared/types";
 

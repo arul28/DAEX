@@ -223,7 +223,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // `museSettings`
   // opens a Muse host on the user's credential to read or change Muse's own
   // settings, the same tier.
-  ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "loadProviderModels", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout", "cursorAuthCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
+  ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "loadProviderModels", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
   budget: { only: USER_SETTING_WRITES.budget.actions },
   // `applyAccountRollups` writes another machine's history into a
   // CRR-replicated table, and `applyPeerLiveQuota` other machines' live quota
@@ -517,10 +517,8 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
     // A person's composer only. An agent makes a chat with `createSession`,
     // whose actor cap and message provenance the runtime applies per action.
     "createSessionAndSend",
-    // Starting the person's CTO thread runs its opening turn on the person's
-    // sign-in. An agent, an automation step or a hosted MCP connection would
-    // otherwise make a chat with no unattended lineage, which the local-Scout
-    // sign-in exemption (`chatSpendCapGate.ts`) would let spend a subscription.
+    // Starting the person's CTO thread is theirs: an agent, an automation step
+    // or a hosted MCP connection would open it with words the person never wrote.
     "ensureCtoSession",
     // Letting agents run with Full access as root covers the whole machine;
     // an agent must not grant it to itself.
@@ -1311,6 +1309,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "messageSubagent",
     "controlSubagent",
     "restartSession",
+    "refreshIntegrations",
     "waitFor",
     "createEventWait", "listEventWaits", "cancelEventWait",
     "armWait",
@@ -1536,31 +1535,6 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "piLoginStart",
     "piLoginSubmit",
     "piLoginCancel",
-    "cursorAuthStatus",
-    "cursorAuthLogin",
-    "cursorAuthLogout",
-    "cursorAuthCancel",
-    "listCursorCloudRepositories",
-    "listCursorCloudAgents",
-    "listCursorCloudRuns",
-    "createCursorCloudRun",
-    "getCursorCloudLaneSecretNames",
-    "archiveCursorCloudAgent",
-    "unarchiveCursorCloudAgent",
-    "deleteCursorCloudAgent",
-    "getCursorCloudAgent",
-    "listCursorCloudArtifacts",
-    "downloadCursorCloudArtifact",
-    "cursorCloudStreamRun",
-    "cancelCursorCloudRun",
-    "cursorCloudFollowUp",
-    "openCursorCloudChat",
-    "watchCursorCloudMirror",
-    "getCursorCloudFleet",
-    "getCursorAgentUsage",
-    "resolveCursorCloudAgentLane",
-    "pullCursorCloudAgentIntoLane",
-    "stopCursorCloudAgentRun",
     "listCloudAgents",
     "openCloudAgent",
     "stopCloudAgent",
@@ -2269,10 +2243,6 @@ export function isAutomationAllowedAdeAction(
     // The co-pilot acts on the screen of a person who sits there. An
     // automation step has no person, and could name any chat.
     && domain !== "copilot"
-    // A side chat can continue a person's existing fork. A durable wait
-    // can send another prompt or wake a chat after the rule has finished.
-    // Neither carries the rule's identity into that turn's billing check.
-    && !(domain === "chat" && (action === "startSideChat" || action === "armWait"))
     // A config save writes the whole file, owner-only keys included. The RPC
     // server checks an agent's save key by key; an automation step skips that
     // check, so it may not save the config at all.

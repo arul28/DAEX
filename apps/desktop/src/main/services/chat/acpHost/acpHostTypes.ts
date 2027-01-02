@@ -212,7 +212,7 @@ export type AcpReasoningEffortOption = {
    * Turn an effort the user picked into the agent's value. `null` out means
    * the agent has no such level, and ADE sends nothing.
    */
-  readonly toAgentValue: (effort: string) => string | null;
+  readonly toAgentValue: (effort: string, option?: AcpSessionConfigOption) => string | null;
   /**
    * The agent's own value that clears a session-scoped effort (Qwen's
    * `default`). ADE sends it for every clear, also when the session does not
@@ -1123,12 +1123,12 @@ export type AcpDialectBase = {
    */
   readonly rewind?: AcpRewind;
 
-  /**
-   * Read the goal's status back from the agent (`AcpGoalStatus`). Absent: the
-   * goal card shows what DAEX sent. The profile's `goals.status` row says
-   * `reported` exactly when this is present.
-   */
+  /** Read the goal on demand, or consume its state directly from a session notification. */
   readonly goalStatus?: AcpGoalStatus;
+  readonly goalNotification?: {
+    readonly method: string;
+    readonly read: (params: unknown) => AcpGoalReading | undefined;
+  };
 
   /**
    * Pause, resume and clear the goal at once, during a turn too

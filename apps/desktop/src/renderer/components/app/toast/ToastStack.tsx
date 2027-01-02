@@ -1,4 +1,5 @@
-import { useEffect, type CSSProperties } from "react";
+import { lazy, Suspense, useEffect, type CSSProperties } from "react";
+import { SilentErrorBoundary } from "../SilentErrorBoundary";
 import { useNoticeCornerHeld } from "./cornerNoticeDock";
 import { AnimatePresence, motion, type HTMLMotionProps } from "motion/react";
 
@@ -15,6 +16,9 @@ import {
   useToasts,
   type Toast,
 } from "./toastStore";
+
+// Its avatars bring the drawing engine: loaded with the first delete, not with the shell.
+const DeleteCard = lazy(() => import("./DeleteCard").then((m) => ({ default: m.DeleteCard })));
 
 /**
  * Enter/exit motion for every card in the bottom-right corner — store toasts
@@ -53,14 +57,19 @@ const CARD_SCROLLER_STYLE = {
  * each card re-enables pointer events itself. Oldest first, so the newest toast
  * sits closest to the corner. "Clear all" sits above the oldest card while
  * there is more than one to clear. When the cards are taller than the host,
- * they scroll under it, so it never leaves the window.
+ * they scroll under it, so it never leaves the window. Every delete is a row of
+ * one card, closest to the corner, so it stays put while toasts come and go.
  */
 export function ToastStack() {
   const toasts = useToasts();
+  const deletes = toasts.filter((toast) => toast.deletion);
+  const cards = toasts.filter((toast) => !toast.deletion);
+  // The delete card counts once, however many rows it has.
+  const clearable = clearableToasts(cards).length + (clearableToasts(deletes).length ? 1 : 0);
   return (
     <>
       <AnimatePresence initial={false}>
-        {clearableToasts(toasts).length > 1 ? (
+        {clearable > 1 ? (
           <motion.div
             key="clear-all"
             {...TOAST_MOTION_PROPS}
@@ -75,15 +84,33 @@ export function ToastStack() {
       <motion.div layoutScroll style={CARD_SCROLLER_STYLE}>
         <div style={{ display: "flex", flexDirection: "column", gap: 8, flexShrink: 0 }}>
           <AnimatePresence initial={false}>
-            {toasts.map((toast) => (
+            {cards.map((toast) => (
               <motion.div key={toast.id} {...TOAST_MOTION_PROPS}>
                 <ToastStackCard toast={toast} />
               </motion.div>
             ))}
+            {deletes.length ? (
+              <motion.div key="deletes" {...TOAST_MOTION_PROPS}>
+                <SilentErrorBoundary name="delete_card" fallback={<PlainDeleteCards toasts={deletes} />}>
+                  <Suspense fallback={null}>
+                    <DeleteCard toasts={deletes} />
+                  </Suspense>
+                </SilentErrorBoundary>
+              </motion.div>
+            ) : null}
           </AnimatePresence>
         </div>
       </motion.div>
     </>
+  );
+}
+
+/** The delete card's code can't load (offline, or a tab older than a deploy): each delete still says how it goes. */
+function PlainDeleteCards({ toasts }: { toasts: readonly Toast[] }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {toasts.map((toast) => <ToastStackCard key={toast.id} toast={toast} />)}
+    </div>
   );
 }
 

@@ -15,6 +15,7 @@ function bucketLabels(table: BucketTable, ...extra: string[]): Set<string> {
 }
 import { isMeaningfulUsageAction } from "../usage/usageStatsStore";
 import { ACCOUNT_MACHINE_REFUSAL_CODES } from "../../../shared/accountMachineRefusal";
+import { accountDeleteAnalyticsProperties } from "../../../shared/accountDelete";
 import { UPDATE_BLOCK_CAUSES } from "../../../shared/updateBlock";
 import { ACCOUNT_PUBLISH_FAILURE_CAUSES, AUTO_UPDATE_INSTALL_ABORT_REASONS, PENDING_INSTALL_HANDOFF_STEPS } from "../../../shared/types";
 import {
@@ -442,6 +443,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "machine_unforgotten",
   "this_computer_removed",
   "signed_out_removed",
+  "delete_account",
   // The person shares this computer's gh sign-in with the account, or takes it
   // off, from Settings › GitHub (feature "connections"), once the vault accepts
   // it: outcome completed only. The background sync never records these. Never
@@ -1079,7 +1081,7 @@ export type CloudSnapshotAnalyticsValue = (typeof CLOUD_SNAPSHOT_ANALYTICS_VALUE
 
 /** The closed provider family list every event's `provider` is checked against. */
 export const PROVIDER_VALUES: ReadonlySet<string> = new Set([
-  "codex", "openai", "claude", "cursor", "droid", "opencode", "pi", "muse", "gemini", "lmstudio", "local", "other",
+  "codex", "openai", "claude", "droid", "opencode", "pi", "muse", "gemini", "lmstudio", "local", "other",
   // The ACP and SDK chat providers (`AgentChatProvider`). Without them a
   // failed Kimi, Copilot or Qwen turn read as `other` in `$ai_generation`
   // and lost its `provider` on `ade_work_session_completed`.
@@ -1125,7 +1127,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "keyboard",
     // The ADE account sign-in funnel (action "sign_in").
     "account_sign_in",
-    // The account's own lifecycle on this computer (action "signed_out_removed").
+    // The account's own lifecycle on this computer (signed_out_removed, delete_account).
     "account",
     // The desktop "Star ADE on GitHub" pill.
     "star_prompt",
@@ -1257,7 +1259,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "size_small", "size_medium", "size_large", "size_xlarge",
     "size_c-4x16", "size_c-4x32", "size_vm-2x8", "size_vm-8x32",
     // The provider of a sign-in saved for cloud machines (`CLOUD_SIGN_INS`).
-    "signin_claude", "signin_codex", "signin_cursor", "signin_droid", "signin_grok",
+    "signin_claude", "signin_codex", "signin_droid", "signin_grok",
     "signin_copilot", "signin_devin", "signin_muse", "signin_openrouter", "signin_qwen",
     // The two iOS live-view backends, prefixed for the same reason the tool ids
     // are. `backend_window` captures the Simulator window on this Mac;
@@ -1370,7 +1372,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   ]),
   provider: PROVIDER_VALUES,
   model_family: new Set([
-    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku", "cursor", "gemini",
+    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku", "gemini",
     "grok", "muse", "local", "other",
   ]),
   duration_bucket: new Set(["under_10s", "under_1m", "under_5m", "under_30m", "under_2h", "over_2h"]),
@@ -1631,6 +1633,11 @@ export function sanitizeProductAnalyticsProperties(
 ): Record<string, string | number | boolean> {
   const sanitized: Record<string, string | number | boolean> = {};
   if (!properties || typeof properties !== "object" || Array.isArray(properties)) return sanitized;
+  if (event === "ade_feature_used" && typeof properties.action === "string" && properties.action.trim() === "delete_account") {
+    const deletion = accountDeleteAnalyticsProperties(properties);
+    if (deletion && properties.source === "renderer_route") deletion.source = properties.source;
+    return deletion ?? {};
+  }
   let visited = 0;
   for (const key in properties) {
     if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;

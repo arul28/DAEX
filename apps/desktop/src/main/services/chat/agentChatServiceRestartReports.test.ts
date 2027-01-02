@@ -459,8 +459,9 @@ describe("a restart that cuts off a managed subagent", () => {
           locked = false;
         }
         const rows = await restarted.service.listSessions(undefined, { sessionIds: [named.id] });
-        expect(rows).toMatchObject([{ sessionId: named.id, spawnKind: "peer" }]);
-        expect(readPersistedChatState(other.id).spawnKind).toBe("peer");
+        expect(rows).toMatchObject([{ sessionId: named.id }]);
+        expect(rows[0]?.orchestrationParentSessionId).toBeUndefined();
+        expect(readPersistedChatState(other.id).orchestrationParentSessionId).toBeUndefined();
         expect(opened).toBe(scenario === "foreground open");
         expect(observed.blockingReads()).toBe(0);
         expect(vi.mocked(transcript.readTranscriptFileSync).mock.calls.some(([, id]) => id === other.id)).toBe(false);

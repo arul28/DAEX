@@ -500,11 +500,11 @@ struct AccountProjectsClient {
     )
   }
 
-  func remove(baseURL: URL, token: String, projectId: String,
+  func remove(baseURL: URL, token: String, projectId: String, confirmHostedDeletion: Bool = false,
               refreshToken: (() async -> String?)? = nil) async throws -> AccountProjectRemoveResponse {
     try await change(
       url: baseURL.appendingPathComponent("account/projects").appendingPathComponent(projectId).appendingPathComponent("remove"),
-      body: Data("{}".utf8),
+      body: confirmHostedDeletion ? Data(#"{"confirmHostedDeletion":true}"#.utf8) : Data("{}".utf8),
       token: token,
       refreshToken: refreshToken
     )
@@ -1124,9 +1124,10 @@ final class AccountProjectStore: ObservableObject {
 
   /// Removes a project from the account. The Hub hides it at once; the
   /// folders on the computers stay.
-  func remove(projectId: String) async throws {
+  func remove(projectId: String, confirmHostedDeletion: Bool) async throws {
     let response = try await performChange { client, baseURL, token, refresh in
-      try await client.remove(baseURL: baseURL, token: token, projectId: projectId, refreshToken: refresh)
+      try await client.remove(baseURL: baseURL, token: token, projectId: projectId,
+                              confirmHostedDeletion: confirmHostedDeletion, refreshToken: refresh)
     }
     applyChanged(response.project, cursor: response.cursor)
     accountProjectsLog.info("account_projects.removed")

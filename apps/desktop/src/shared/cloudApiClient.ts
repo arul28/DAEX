@@ -284,6 +284,8 @@ type RequestOptions = {
   anonymous?: boolean;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  /** Absolute deadline shared by the first attempt and any stale-token retry. */
+  deadlineAtMs?: number;
   /** Answer the raw response (a file's bytes). */
   rawResponse?: boolean;
   /** The retry after a `401 account_token_stale`: asks for a renewed token. */
@@ -338,11 +340,15 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       bumpSharedCloudWriteEpoch();
       coalescer.invalidateWrites();
     }
-    // One limit for the whole call: the sign-in token's wait counts against it, and the fetch gets what is left.
-    const limitMs = init.timeoutMs ?? timeoutMs;
+    // Each attempt spends its remaining budget on the token first, then the fetch.
     const startedAt = Date.now();
     // The connection or the server's time, not a defect: marked so Sentry keeps it as a log, not an issue.
     const outOfTime = () => markExpected(new CloudApiError(`${BRAND.CLOUD_NAME} did not answer in time. Try again.`, "timeout", 0), "network");
+    let limitMs = init.timeoutMs ?? timeoutMs;
+    if (init.deadlineAtMs != null) {
+      limitMs = Math.min(limitMs, init.deadlineAtMs - startedAt);
+      if (limitMs <= 0) throw outOfTime();
+    }
     // Only Cloud routes negotiate pricing. Account routes have separate CORS policies.
     const headers: Record<string, string> = {
       accept: "application/json",
@@ -704,8 +710,19 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     backup: (instanceId: string) =>
       request<{ id?: string | null; created?: number | null; sizeBytes?: number | null }>("POST", `${instancePath(instanceId)}/backups`, { body: {}, timeoutMs: BACKUP_TIMEOUT_MS }),
     /** Every wake is use: it bills hours, and none is allowed at 0 hours. `origin: "mcp"`: an outside agent asked (refused on the free plan). */
-    wake: (instanceId: string, origin?: "mcp") =>
-      request<{ status: string }>("POST", `${instancePath(instanceId)}/start`, { body: origin ? { origin } : {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
+    wake: (
+      instanceId: string,
+      originOrOptions?: "mcp" | { origin?: "mcp"; wakeReason?: string; wakeAction?: string; clientSurface?: "desktop" | "web" | "cli" },
+    ) => {
+      const opts = typeof originOrOptions === "string" ? { origin: originOrOptions } : (originOrOptions ?? {});
+      const body = {
+        ...(opts.origin ? { origin: opts.origin } : {}),
+        ...(opts.wakeReason ? { wakeReason: opts.wakeReason } : {}),
+        ...(opts.wakeAction ? { wakeAction: opts.wakeAction } : {}),
+        ...(opts.clientSurface ? { clientSurface: opts.clientSurface } : {}),
+      };
+      return request<{ status: string }>("POST", `${instancePath(instanceId)}/start`, { body, timeoutMs: LIFECYCLE_TIMEOUT_MS });
+    },
     /** One step of signing a computer that lost its DAEX sign-in in again: ask again until `done` (`signInCloudComputer`). */
     signInComputer: (instanceId: string, ask: CloudSignInAsk) =>
       request<CloudComputerSignInAnswer>("POST", `${instancePath(instanceId)}/sign-in`, { body: ask, timeoutMs: LIFECYCLE_TIMEOUT_MS }),
@@ -791,7 +808,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
           throw new Error("Unknown API connection request.");
       }
     },
-    accountSignIns: () => request<CloudAccountSignInsWithCarried>("GET", CLOUD_PATHS.signIns),
+    accountSignIns: (options?: { deadlineAtMs: number }) =>
+      request<CloudAccountSignInsWithCarried>("GET", CLOUD_PATHS.signIns, { deadlineAtMs: options?.deadlineAtMs }),
     /** An API key saved to the account vault. */
     saveAccountSignIn: (signInId: string, key: string) =>
       request<CloudAccountSignIns>("PUT", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`, { body: { key } }),

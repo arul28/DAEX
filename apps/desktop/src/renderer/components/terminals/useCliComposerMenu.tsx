@@ -18,9 +18,10 @@ import {
   type ComposerPrSuggestion,
 } from "../chat/ChatCommandMenu";
 import { composerModelSuggestionsFor, initialModelMention, modelMentionPreview, type ComposerModelSuggestion } from "../chat/composerModelChip";
-import { isMentionConnection } from "../../../shared/mentionConnection";
+import { isBoundMentionConnection } from "../../../shared/mentionConnection";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { useLaunchConnections } from "../../hooks/useLaunchConnections";
+import { useCrossMachineModelAvailability } from "../../hooks/useCrossMachineModelAvailability";
 import { useAccountScope } from "../../state/accountScopedStorage";
 import { useThisMachineKeyRead } from "../../state/accountProjectListStore";
 import { useRemoteTargetMachineKey, useRemoteTargetState } from "../../state/projectMachines";
@@ -39,6 +40,7 @@ import type { ChatMentionSuggestion } from "../../../shared/types/chatMentions";
 import { deriveConfiguredModelIds } from "../../lib/modelOptions";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
+import { useStreamerMode } from "../../lib/streamerMode";
 
 type CommandMenuAnchor = { top: number; left: number; bottom: number };
 
@@ -195,6 +197,12 @@ export function useCliComposerMenu({
     enabled: Boolean(owner && needsModels && pin), pin, machineKey, mode: "chat", active: null,
     readsMachine: cloud ? remoteState === "online" : remoteState !== "offline",
   });
+  const crossMachine = useCrossMachineModelAvailability({
+    enabled: Boolean(owner && needsModels),
+    currentMachineKey: machineKey,
+    localProviderLoginsPin: pin,
+    canReadLocalProviderLogins: !cloud && ((pin?.kind === "local" && !isWebClientMode()) || remoteState === "online"),
+  });
   const modelScope = JSON.stringify([owner, pinKey, machineKey]);
   useEffect(() => {
     const currentPin = pinRef.current;
@@ -235,10 +243,11 @@ export function useCliComposerMenu({
   }, [machineKey, modelScope, needsModels, owner, remoteState]);
   const modelOptions = useMemo(() => {
     if (!needsModels || !pinKey || loadedModels?.key !== modelScope || (owner && !picker)) return NO_MODELS;
-    return composerModelSuggestionsFor(loadedModels.ids, pinKey, false, picker, loadedModels.auth, loadedModels.missing);
-  }, [loadedModels, modelScope, needsModels, owner, picker, pinKey]);
+    return composerModelSuggestionsFor(loadedModels.ids, pinKey, false, picker, loadedModels.auth, loadedModels.missing, crossMachine);
+  }, [crossMachine, loadedModels, modelScope, needsModels, owner, picker, pinKey]);
+  const privateMode = useStreamerMode();
   const choices = useMemo(() => new Map(modelOptions.map(row => [row.modelId, row])), [modelOptions]);
-  const preview = useMemo(() => modelMentionPreview(draft, choices), [draft, choices]);
+  const preview = useMemo(() => modelMentionPreview(draft, choices, privateMode), [draft, choices, privateMode]);
   const previewRef = useRef(preview);
   previewRef.current = preview;
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents({ hydrate: false });
@@ -266,7 +275,7 @@ export function useCliComposerMenu({
   const updateDraft = useCallback((next: string, element: HTMLTextAreaElement | null) => {
     const edit = editModelPreview(draft, preview, next, element?.selectionStart ?? next.length);
     setDraft(edit.text);
-    if (modelMentionPreview(edit.text, choices).text !== next) placeCaret(edit.caret);
+    if (modelMentionPreview(edit.text, choices, privateMode).text !== next) placeCaret(edit.caret);
     const trigger = detectComposerTrigger(edit.text, edit.caret);
     if (trigger && (trigger.type === "slash" || (trigger.type === "at" && !trigger.query.startsWith("model:pick.")))) {
       setCommandMenuTrigger(trigger);
@@ -275,7 +284,7 @@ export function useCliComposerMenu({
       return;
     }
     setCommandMenuTrigger(null);
-  }, [choices, draft, placeCaret, preview, setDraft]);
+  }, [choices, draft, placeCaret, preview, privateMode, setDraft]);
 
   const copySelection = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const { selectionStart, selectionEnd } = event.currentTarget;
@@ -314,10 +323,10 @@ export function useCliComposerMenu({
     } else if (item.type === "pr") {
       insertion = `${item.pr.url} `;
     } else if (item.type === "model") {
-      if (isMentionConnection(item.model.modelId)) {
+      if (isBoundMentionConnection(item.model.modelId)) {
         if (!choices.has(item.model.modelId)) return;
       } else {
-        recordModelRecent(item.model.modelId);
+        recordModelRecent(item.model.searchModelId ?? item.model.modelId);
       }
       prefetchAgentTool(item.model.provider);
       insertion = `${formatModelMentionToken(initialModelMention(item.model))} `;

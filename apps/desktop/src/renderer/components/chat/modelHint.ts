@@ -99,7 +99,6 @@ function modelTail(modelId: string): string {
 
 function harnessOfModelId(modelId: string): UserCatalogModel["harness"] | null {
   if (modelId.startsWith("opencode/")) return "opencode";
-  if (modelId.startsWith("cursor/")) return "cursor";
   if (modelId.startsWith("anthropic/")) return "claude";
   if (modelId.startsWith("openai/")) return "codex";
   return null;

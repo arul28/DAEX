@@ -4,6 +4,7 @@ import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCal
 import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
 import { IPC } from "../../../shared/ipc";
+import { ACCOUNT_DELETE_TIMEOUT_MS } from "../../../shared/accountDelete";
 import { ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS } from "../../../shared/accountProjectPublish";
 import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import {
@@ -16,7 +17,6 @@ import {
   LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS,
   LOCAL_RUNTIME_SYNC_STATUS_IPC_TIMEOUT_MS,
   PI_LOGIN_IPC_TIMEOUT_MS,
-  CURSOR_LOGIN_IPC_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS,
   USAGE_REFRESH_HISTORY_TIMEOUT_MS,
   IOS_SIMULATOR_LAUNCH_TIMEOUT_MS,
@@ -93,7 +93,6 @@ const BUILT_IN_BROWSER_SAVED_LOGINS_CALL_BUDGET_MS = 60_000;
 const RUNTIME_ACTION_CHANNEL: Record<string, Record<string, string>> = {
   ai: {
     piLoginStart: IPC.aiPiLoginStart,
-    cursorAuthLogin: IPC.aiCursorAuthLogin,
   },
   lane: {
     create: IPC.lanesCreate,
@@ -294,6 +293,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
   // queries the account directory (with 401 retry), which after sleep/wake can
   // exceed the 30 s default IPC timer (`ADE-DESKTOP-7F`).
   if (channel === IPC.accountListMachines) return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+  // The directory timer starts after token acquisition. Leave it time to
+  // report its own timeout, or to finish signing out after a successful delete.
+  if (channel === IPC.accountDelete) return ACCOUNT_DELETE_TIMEOUT_MS + 30_000;
   // Scout (`bots.call` / `bots.adoptChat`) routes directly to the scout's home
   // without registering a project: never pad it with the 4.5-minute project
   // setup budget. Size each IPC timer monotonically above connect + inner RPC
@@ -358,8 +360,6 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // Awaits the user finishing Pi's own sign-in in a browser.
     case IPC.aiPiLoginStart:
       return PI_LOGIN_IPC_TIMEOUT_MS;
-    case IPC.aiCursorAuthLogin:
-      return CURSOR_LOGIN_IPC_TIMEOUT_MS;
     // A forced refresh on a remote ADE older than the disk-only status read
     // still waits on its ACP auth probes; see AI_STATUS_TIMEOUT_MS. A plain
     // read keeps the default.

@@ -26,7 +26,7 @@ brain event is declared but never captured, or a dashboard in
 | iOS | `ade_mobile_*` | `ADEAnalyticsEventName`, `apps/ios/ADE/Services/ProductAnalytics.swift` |
 | Marketing site | `ade_marketing_*` | `MARKETING_ANALYTICS_EVENTS`, `apps/web/src/lib/marketingAnalytics.ts` |
 | Account directory (server) | `ade_signed_up`, `ade_account_deleted` | `apps/account-directory/src/signupAnalytics.ts` (Clerk webhook) |
-| DAEX Cloud & Artifacts (account server) | `ade_cloud_*`, `cloud_build_allowance_hit`, `ade_artifacts`, `ade_free_models_*`, `ade_jev_bonus`, `ade_daex_voice`, `ade_update_control` | `apps/account-directory/src/cloud/analytics.ts` |
+| DAEX Cloud & Artifacts (account server) | `ade_cloud_*`, `cloud_build_allowance_hit`, `ade_artifacts`, `ade_free_models_*`, `ade_owner_day`, `ade_jev_bonus`, `ade_daex_voice`, `ade_update_control` | `apps/account-directory/src/cloud/analytics.ts` |
 | Texting a scout (account server) | `ade_scout_texts` | `apps/account-directory/src/cloud/analytics.ts` |
 | DAEX Upstream tasks (account server) | `ade_upstream_task` | `apps/account-directory/src/cloud/analytics.ts` |
 | PostHog identify | `$identify` | desktop `productAnalyticsService.ts`, iOS `ProductAnalytics.swift`, hosted web `preConnectAnalytics.ts`, account directory `signupAnalytics.ts` |
@@ -54,6 +54,17 @@ profile, signed in under the account hash. It is production-only
 deploy-web.yml). Signed-out `web_client_boot` / `web_pre_connect` landings stay
 in the web onboarding funnel and are excluded from product active-user
 MAU/WAU/DAU charts. `app.daex.dev` / `app.ade-app.dev` also runs privacy-masked Session Replay (`sessionReplay.ts`) through its `/_t/*` proxy (`/_t/array/<token>/config`, `/_t/flags/`, `/_t/s/`) with the same masking rules as desktop, honoring opt-out, Do Not Track, internal markers (`?ade_internal=1` / `?ade_no_replay=1`), and the human-interaction gate. While replay is active, Desktop (`analytics.setReplaySessionId` IPC → `productAnalyticsService.ts`), hosted web (`preConnectAnalytics.ts` and connected `adapter/analytics.ts`), and `daex.dev` (`marketingReplay.ts` → `marketingAnalyticsBrowser.ts`) attach PostHog's active replay `$session_id` to custom events so PostHog links events to recordings, omitting and clearing it whenever replay is off, opted out, or reset on sign-out. Signed-out events stay personless (`$process_person_profile: false`) across desktop, iOS, hosted web, and the marketing site; once signed in (`ade_user_<hash>`), clients omit `$process_person_profile: false` so PostHog processes person profiles and cohorts. The marketing site hands its anonymous distinct id to the web app via `?daex_aid=` (stripped immediately from the URL, validated as a random token, never PII) so `$identify` on web sign-in and `user.created` can stitch pre-sign-up visits to the account.
+
+For account deletion, filter both `ade_feature_used` (desktop and web) and
+`ade_mobile_feature_used` (iOS) to `feature = account` and
+`action = delete_account`. Each confirmed attempt reports one `outcome`,
+`completed` or `failed`, subject to consent and budgets. A failure carries
+only a closed `reason` of `signed_out`, `unauthorized`, `refused`, `network`,
+`timeout`, `unknown`, or `unavailable` (desktop and web only). The web client
+can send the event through `/_t/batch/` with no connected computer. The
+event excludes the confirmation text, account details and error messages.
+The **Retention & churn** dashboard separates these attempts from
+`ade_account_deleted`, which Clerk confirms even if the client timed out.
 
 `ade_signed_up` carries `signup_surface` (`desktop`, `ios`, `web_client`,
 `site`, `cli`, `unknown`) and `signup_source` (the first touch: `google`,
@@ -215,6 +226,8 @@ requires `outcome = completed`. Timestamps measure when the turn settled.
 | Do samples help? | ADE - Zero-GitHub onboarding & Artifacts health | Compare full-day rows for the first assigned empty Home per person in the window. The 24-hour funnel requires an attempt after exposure and a run after the attempt. Sample selections measure inserts, not sends. Home blocks show reasons. |
 | Who returns and pays? | ADE · Retention & churn | Compare days 1–7 with exact day 7. The Cloud table counts each account once by its last observed plan and counts changes by destination. Stripe is authoritative for current subscribers. |
 | Which traffic drives failures? | ADE · Agent turns (LLM analytics) and ADE · Triage | Compare user and scheduled turns by OpenCode source, then check affected people by error kind. Triage also shows Free Models usage, refusals, daily milestones, Cloud saves, restores, cleanup and resource pressure. |
+| Where are abuse, bans, or rate-limit hotspots? | ADE · Abuse, Bans & Guardrails | Tracks daily `ade_cloud_safety` signals, GitHub holds/claims/unlocks, signup bursts and burst holds, blocked email domains and blocked-route attempts, scripted ad scrapers, synthetic chat caps, per-bucket rate-limit crossings, and standalone build allowance hits. |
+| How are Free Models ad fill, zero-fill pauses, and fallback spend trending? | ADE · Free Models, Ad Fill & Cost Hotspots | Tracks Free Models refusal breakdowns by code/scope/country/upstream, daily allowance bar pressure by model, authoritative daily D1 ad-fill rates and paid-fallback USD (`ade_free_models_day`), plus zero-fill cooldown/pause/recovery and spend-cap alerts. |
 
 ### Reading the cohorts
 
@@ -512,6 +525,41 @@ them in PostHog and update this list in the same branch.
   `session_lost`) reads as the person's failure there. The same release reads
   Copilot's typed `context_limit` and `policy` errors as `context_too_long`
   and `plan`, so Copilot's `other` steps down at it.
+
+## Shared financial, Free Models, and growth definitions
+
+Every bot, dashboard, and agent reading PostHog must use these canonical definitions so `ADE · Money`, `ADE · Free Models, Ad Fill & Cost Hotspots`, `ADE · Growth`, and the daily owner email agree.
+
+- **UTC days.** Every daily rollup (`ade_owner_day`, `ade_free_models_day`, `ade_cloud_day`) and the daily owner email cover completed UTC calendar days (`YYYY-MM-DD`, `00:00:00Z` to `23:59:59.999Z`).
+- **One record per day across reconciliations and late corrections.** `ade_owner_day` is emitted by the nightly UTC job (`apps/account-directory/src/cloud/costReport.ts`, after provider reconciliations) on `distinct_id: "ade-cloud-server"` with `timestamp: "<activity_day>T12:00:00.000Z"`, `computed_at_ms` (epoch ms when computed), and deterministic `uuid` from `ade-owner-day-v1:<activity_day>`. Re-running the nightly job for the same day reproduces the same `uuid` so retries never create duplicates. When a late correction or optional backfill re-emits a reconciled day (e.g., settled Revyl builds or delayed OpenRouter stopped-call costs), pass a revision suffix (`ade-owner-day-v1:<activity_day>:r<n>`) with a newer `computed_at_ms`; every dashboard query deduplicates by `activity_day` using `argMax(prop, tuple(toInt64OrZero(toString(properties.computed_at_ms)), timestamp))` so dashboards always show exactly one authoritative record per UTC day.
+- **Missing or unreadable sources (`null`, never silent zero).** Money properties are USD. When a source is unconfigured, lacks an API endpoint, or fails to read, `ade_owner_day` emits `null` (never `0`) and lists the gap slug in `source_gaps`.
+- **Non-overlapping `spend_total_usd` definition.** Provider spend and usage-type spend overlap (`spend_compute_usd`, `spend_disk_usd`, `spend_snapshots_usd`, `spend_phone_usd`, `spend_free_models_usd` partition DAEX Cloud usage across Agent37 + NoMac + Revyl + OpenRouter, and `spend_disk_estimate_usd` overlaps `spend_disk_usd`). To prevent double counting, `spend_total_usd` sums only non-overlapping provider, fixed, and ad-spend components:
+  `spend_agent37_usd` (Agent37 Linux compute + Agent37 disk + Agent37 repo snapshots)
+  `+ spend_nomac_usd` (NoMac Mac compute + Mac drive saves/upkeep + NoMac iPhones)
+  `+ spend_revyl_usd` (Revyl iPhones + Revyl builds/other meters)
+  `+ spend_openrouter_usd` (DAEX Free Models own-key fallback)
+  `+ coalesce(spend_cloudflare_usd, 0)` (daily proration of latest Cloudflare monthly invoice)
+  `+ coalesce(spend_composio_usd, 0)` (tier-rate estimated Composio usage)
+  `+ coalesce(spend_voice_usd, 0)` (estimated Gemini Live voice usage)
+  `+ coalesce(spend_typesafe_usd, 0)` (`null` today until TypeSafe pricing/billing API exists)
+  `+ coalesce(fixed_costs_day_usd, 0)` (daily proration of `owner_fixed_costs_usd`, excluding Cloudflare)
+  `+ coalesce(gravity_advertise_spend_usd, 0)` (`null` today; separate expense from Gravity publisher income).
+- **Stripe income.** Real settled Stripe charges on the UTC day minus Stripe processing fees (`balance_transaction.fee`) minus settled refunds on the UTC day, excluding owner and test accounts (`stripe_excluded_owner_and_test_usd` reports excluded charges separately). Today's legacy daily email "prorated plan estimate" is plan price spread over the month plus extra hours before Stripe fees and excludes Gravity; it is labeled explicitly as a prorated plan estimate alongside the new real-income line.
+- **Gravity publisher income vs. Gravity Advertise spend.** Gravity publisher income is `gravity_publisher_ads_usd` (Gravity publisher dashboard `totalRevenue`, matching the daily email) plus `gravity_publisher_index_usd` (Gravity Index `revenue_cents / 100`). Gravity Advertise spend (`gravity_advertise_spend_usd`) is a separate marketing expense counted in `spend_total_usd`, never netted against publisher income.
+- **Total income and net.** `income_total_usd = stripe_net_usd + gravity_publisher_ads_usd + gravity_publisher_index_usd` (sum of readable components when at least one is available, with `income_total_partial` in `source_gaps` if any component is unreadable; `null` if none can be read). `net_usd = income_total_usd - spend_total_usd` (`null` when `income_total_usd` is `null`).
+- **Mutually exclusive account categories.** Every account falls into exactly one category in priority order:
+  1. **Owner (`owner_cost_usd`):** Arul's own accounts (identified via `owner_user_ids` setting, `comp_note` containing `owner`, or Clerk email matching `CLOUD_ALERT_EMAIL`).
+  2. **Test (`test_cost_usd`):** Non-owner test/internal accounts (`test_user_ids` setting, `test_plan`/`test_computers`/`test_hours_milli`/`test_note`, Clerk `ade_internal: true`, or RFC 2606 `@example.{com,net,org}`).
+  3. **Gifted (`gifted_cost_usd`):** Non-owner, non-test accounts on an owner-gifted `comp_plan`. (Never includes Owner accounts.)
+  4. **Paid (`paid_stripe_cost_usd`):** Active Stripe-paying accounts (not owner/test/gifted).
+  5. **Free (`free_cost_usd`):** All other accounts (including hashed deleted accounts).
+- **Fixed costs.** Read from `cloud_settings.owner_fixed_costs_usd` (JSON map of monthly USD items, excluding Cloudflare which is read via `CLOUDFLARE_BILLING_TOKEN`) and prorated by the UTC month's day count (`fixed_costs_day_usd`, `fixed_costs_to_date_usd`). When unset or unreadable, all three fields are `null` and `fixed_costs_unset` / `fixed_costs_unreadable` is recorded in `source_gaps`.
+- **Free Models error rates.** Computed on `$ai_generation` over **user turns only** (`properties.trigger = 'user'`), excluding cancelled turns (`properties.outcome != 'cancelled'`) and scheduled wakes/automations/restarts.
+  - **Real failures:** `outcome = 'failure'` with unexpected `error_kind` (`timeout`, `network`, `server_overloaded`, `process_exited`, `cli_missing`, `model_unavailable`, `context_too_long`, `busy`, `session_lost`, `other`, or missing).
+  - **Intentional gates:** `outcome = 'failure'` with gate/policy `error_kind` (`plan`, `permission`, `rate_limit`, `budget` — covering plan, permission, consent, country, limit, and ad-related refusals).
+  - Both rates divide by the exact same non-cancelled user-turn count so they can be compared directly per model and over time.
+- **Partner balances are snapshots, not daily flows.** `balance_agent37_usd`, `balance_nomac_usd`, `balance_openrouter_usd`, and `balance_revyl_credits_usd` record remaining credit at the time of the nightly run. **Never sum balances across days** — always read the latest value (`argMax`) or plot a daily time series.
+- **MAU ownership.** **DAEX CMO owns MAU.** Do not define a second MAU metric. `ADE · Growth` references the canonical MAU tile `"App DAU / WAU / MAU (rolling) vs 1,000 goal"` (insight `13445242` on `ADE Growth: 1,000 MAU goal`), and other bots/agents should read MAU from DAEX CMO.
 
 ## Sources of truth
 

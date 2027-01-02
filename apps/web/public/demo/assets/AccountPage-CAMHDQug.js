@@ -1,0 +1,1 @@
+import{Jnt as e}from"./demo-shared-PU9a0WRH.js";export{e as AccountPage,e as default};

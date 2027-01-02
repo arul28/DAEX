@@ -1,3 +1,4 @@
+import { installSdkWorkerShutdownGuards } from "./sdkWorkerGuards";
 import fs from "node:fs";
 import path from "node:path";
 import type * as DroidSdkTypes from "@factory/droid-sdk";
@@ -28,7 +29,6 @@ import {
   resolveDroidReasoningEffortUpdate,
   type DroidSdkReasoningEffortUpdate,
 } from "./droidSdkProtocol";
-import { installSdkWorkerShutdownGuards } from "./cursorSdkWorkerGuards";
 import { loadDroidSdk } from "../ai/droidSdkLoader";
 import { consumeDroidSdkTurnStream } from "./droidSdkTurnStream";
 import { droidProjectSlugForCwd } from "../externalSessions/discoverDroid";

@@ -12,8 +12,9 @@ import path from "node:path";
 import type { AgentChatUsageAccount } from "../../../../../shared/types";
 import { loopbackOrigin } from "../../../../../shared/remoteLoopbackUrl";
 import { parseQwenUserSettings } from "../../../ai/qwenUserSettings";
+import { grokBuildLogins } from "../../../shared/grokAuthFile";
 import { resolveKimiCodeLogin } from "../../../shared/kimiCodeLogin";
-import { devinCredentialFiles, grokConfigHome, qwenConfigHome } from "../../../shared/providerConfigHomes";
+import { devinCredentialFiles, grokConfigHome, qwenConfigHome, readEnvCaseInsensitive } from "../../../shared/providerConfigHomes";
 import { asRecord, toOptionalString } from "../../../shared/utils";
 
 function readText(filePath: string): string | null {
@@ -42,18 +43,16 @@ function hasEnv(env: NodeJS.ProcessEnv, key: string): boolean {
  * Grok: a `grok login` session in `$GROK_HOME/auth.json` is the user's plan
  * login, and it outranks `XAI_API_KEY` the same way the CLI ranks them.
  */
-export function readGrokAccount({ env }: { env: NodeJS.ProcessEnv }): AgentChatUsageAccount {
-  const auth = readJsonObject(path.join(grokConfigHome({ env }), "auth.json"));
-  const modes = auth
-    ? Object.values(auth).flatMap((entry) => {
-      const mode = toOptionalString(asRecord(entry)?.auth_mode);
-      return mode ? [mode.toLowerCase()] : [];
-    })
-    : [];
-  if (modes.length) {
-    return { provider: "grok", kind: modes.every((mode) => mode.includes("key")) ? "api_key" : "subscription" };
+export function readGrokAccount({ env, platform }: { env: NodeJS.ProcessEnv; platform?: NodeJS.Platform }): AgentChatUsageAccount {
+  const auth = readJsonObject(path.join(grokConfigHome({ env, platform }), "auth.json"));
+  const logins = grokBuildLogins(auth);
+  if (logins.length) {
+    return { provider: "grok", kind: logins.some(({ scope }) => scope === "cursor::session") ? "subscription" : "api_key" };
   }
-  if (hasEnv(env, "XAI_API_KEY")) return { provider: "grok", kind: "api_key" };
+  if (
+    readEnvCaseInsensitive(env, "XAI_API_KEY", platform)?.trim().length
+    || readEnvCaseInsensitive(env, "GROK_CODE_XAI_API_KEY", platform)?.trim().length
+  ) return { provider: "grok", kind: "api_key" };
   return { provider: "grok", kind: "unknown" };
 }
 

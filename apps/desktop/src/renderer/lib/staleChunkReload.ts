@@ -32,7 +32,7 @@ const MAX_TRACKED_CHUNKS = 16;
 // it, the host sent the app's index.html (the SPA fallback), and Safari failed
 // on the MIME type, not the fetch (ADE-WEB-6); a browser can still hold that.
 const CHUNK_LOAD_FAILURE =
-  /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Unable to preload CSS for|is not a valid JavaScript MIME type|Expected a JavaScript(?:-or-Wasm)? module script/i;
+  /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Failed to load module script|Unable to preload CSS for|is not a valid JavaScript MIME type|Expected a JavaScript(?:-or-Wasm)? module script|Loading (?:CSS )?chunk [\w-]+ failed/i;
 
 const CSS_PRELOAD_FAILURE = /Unable to preload CSS for/i;
 
@@ -132,10 +132,37 @@ export async function withOptionalChunkImport<T>(load: () => Promise<T>): Promis
   return await load();
 }
 
+function extractErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (
+    error
+    && typeof error === "object"
+    && "message" in error
+    && typeof (error as { message?: unknown }).message === "string"
+  ) {
+    return (error as { message: string }).message;
+  }
+  return "";
+}
+
+function findChunkFailureMessage(error: unknown): string | null {
+  let current: unknown = error;
+  for (let depth = 0; depth <= 2 && current != null; depth++) {
+    const message = extractErrorMessage(current);
+    if (message && CHUNK_LOAD_FAILURE.test(message)) return message;
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return null;
+}
+
 /** A lazy screen's file failed to load: only a page reload fetches it again. */
 export function isChunkLoadFailure(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  return CHUNK_LOAD_FAILURE.test(message);
+  return findChunkFailureMessage(error) !== null;
 }
 
 /** True when a chunk failure is expected browser churn (reload underway or browser offline). */
@@ -145,9 +172,20 @@ export function isExpectedChunkReloadError(error: unknown): boolean {
   return typeof navigator !== "undefined" && navigator.onLine === false;
 }
 
+/**
+ * True for non-blocking/optional/degradable web dynamic imports (route warmups,
+ * syntax/diff workers, KaTeX, provider logos, background polls) where a stale
+ * deploy chunk intentionally does not trigger a page reload and should not
+ * flood Sentry. Foreground boundaries still use `isExpectedChunkReloadError`
+ * so genuinely broken assets after a guarded reload still report.
+ */
+export function isExpectedWebChunkNoise(error: unknown): boolean {
+  return isWebClientMode() && isChunkLoadFailure(error);
+}
+
 /** Stable key identifying the failing chunk URL (or normalized message) for per-chunk loop guards. */
 export function chunkFailureKey(error: unknown): string {
-  const message = (error instanceof Error ? error.message : typeof error === "string" ? error : "").trim();
+  const message = (findChunkFailureMessage(error) ?? extractErrorMessage(error)).trim();
   const urlMatch = CHUNK_URL_RE.exec(message);
   if (urlMatch) return urlMatch[0]!.slice(0, 200);
   return message.slice(0, 160) || "unknown-chunk";

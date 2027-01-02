@@ -1,27 +1,17 @@
 import { AUTOMATION_AGENT_LAUNCHES } from "../adeActions/actionPolicy";
 import { isRecord } from "../shared/utils";
+import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isHarnessPresetBody } from "../../../shared/harnessPresets";
 import { decodeRoutePresetId, launchModelIdFor } from "../../../shared/harnessRoutes";
 import { getDefaultModelDescriptor, getModelById, resolveModelAlias, resolveProviderGroupForModel, type ModelDescriptor } from "../../../shared/modelRegistry";
 import type { ModelConfig } from "../../../shared/types";
 import { createCredentialModelDescriptorBase } from "../chat/harnessPresetCredentialCatalog";
-import { harnessPreflightEnv, resolveLaunchBrain } from "../chat/harnessPresetLaunch";
-import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE, usesClaudeCode, usesCodex } from "../../../shared/unattendedModel";
-import { unattendedSubscriptionTurnRefusal } from "../bots/unattendedClaude";
-
-/** Drafts and handoffs identify their target by model before a session exists. */
-export async function unattendedSubscriptionModelRefusal(modelId: string | undefined, projectRoot?: string): Promise<string | null> {
-  if (!modelId) return null;
-  if (usesClaudeCode(modelId)) return unattendedSubscriptionTurnRefusal("claude", process.env, projectRoot);
-  if (usesCodex(modelId)) return unattendedSubscriptionTurnRefusal("codex", harnessPreflightEnv("codex"), projectRoot);
-  return null;
-}
+import { resolveLaunchBrain } from "../chat/harnessPresetLaunch";
 
 /**
- * Resolve only the route the author selected. An unrelated key in the store
- * must never authorize a native subscription. The environment is for the
- * preflight only. Chat receives the ids and resolves them again at turn start.
+ * Resolve only the route the author selected: null is the computer's own
+ * sign-in. Chat receives the ids and resolves them again at turn start.
  */
 export function resolveAutomationModelRoute(config: ModelConfig | undefined, cliProvider?: string) {
   if (!config) return null;
@@ -48,13 +38,13 @@ export function resolveAutomationModelRoute(config: ModelConfig | undefined, cli
   const descriptor: ModelDescriptor = base && resolveProviderGroupForModel(base) === plan.provider
     ? base
     : { ...createCredentialModelDescriptorBase(model, plan.provider), id: model };
-  return { selection, descriptor, env: plan.env, codexConfigToml: plan.codexConfigToml };
+  return { selection, descriptor };
 }
 
 /** The scheduler cannot resolve a Cloud key from its own machine's store.
  * Carry only explicit, portable references. A Cloud home has a narrower
  * registration format than a computer launching a Cloud lane. */
-export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined, destination: "home" | "lane", launchProvider?: string) {
+export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined, destination: "home" | "lane", launchProvider?: string, cli = false) {
   if (!config) return null;
   const modelId = config.modelId.trim();
   const presetId = config.presetId?.trim();
@@ -68,8 +58,8 @@ export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined
     const model = launchModelIdFor(spec.harness, spec.source, spec.model);
     const descriptor = { ...createCredentialModelDescriptorBase(model, spec.harness), id: model };
     const key = spec.source.kind === "key" ? spec.source.provider : null;
-    const keyProvider = key === "anthropic" ? "claude" : key === "openai" ? "codex" : key === "antigravity-gemini" ? "antigravity" : null;
-    return { selection: { presetId }, descriptor, keyProvider, env: {}, codexConfigToml: undefined };
+    const keyProvider = key === "anthropic" ? "claude" : key === "openai" ? "codex" : key === "antigravity-gemini" ? "antigravity" : key === "xai" ? "grok" : null;
+    return { selection: { presetId }, descriptor, keyProvider };
   }
   // A legacy catalog row without a separate choice never authorizes billing.
   const row = /^(claude|codex):([^:]+):(.+)$/.exec(modelId);
@@ -79,15 +69,15 @@ export function resolveCloudAutomationModelRoute(config: ModelConfig | undefined
   const provider: string | undefined = launchProvider || (base ? resolveProviderGroupForModel(base) : config.provider);
   if (row && row[1] !== provider) throw unsupported();
   if (!credentialId) {
-    if (provider === "claude") throw new AdeExpectedError(UNATTENDED_CLAUDE_NOTICE, "user");
-    if (provider === "codex") throw new AdeExpectedError(UNATTENDED_CODEX_NOTICE, "user");
+    // A CLI launch runs on the plan there. A chat needs a key.
+    if (!cli && (provider === "claude" || provider === "codex")) throw new AdeExpectedError(`${provider === "claude" ? "Claude" : "ChatGPT"} plans only work in CLI sessions on ${BRAND.CLOUD_NAME}. Choose Use key for this automation or pick another model.`, "user");
     return null;
   }
-  if (credentialId !== "default" || (provider !== "claude" && provider !== "codex" && provider !== "antigravity")) throw unsupported();
+  if (credentialId !== "default" || (provider !== "claude" && provider !== "codex" && provider !== "antigravity" && provider !== "grok")) throw unsupported();
   // A nested launch can specify the harness alone and let it choose its model.
   const descriptor = base ?? (launchProvider ? getDefaultModelDescriptor(provider) : undefined);
   if (!descriptor) throw unsupported();
-  return { selection: { credentialId }, descriptor, keyProvider: provider, env: {}, codexConfigToml: undefined };
+  return { selection: { credentialId }, descriptor, keyProvider: provider };
 }
 
 /** A Cloud key reference must never become the scheduler's own default

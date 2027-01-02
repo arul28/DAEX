@@ -23,7 +23,7 @@ import {
   canonicalInputFromSummary,
   sessionNeedsYou,
 } from "../../lib/terminalAttention";
-import { CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE, cursorOwnsSessionName, isChatToolType } from "../../lib/sessions";
+import { isChatToolType } from "../../lib/sessions";
 import {
   snoozeConfirmationLabel,
   snoozeDeadlineIso,
@@ -385,13 +385,10 @@ export const SESSION_PINNED_TOOLTIP = "Pinned: stays at the top of its lane and 
 
 /** Rename either a chat or a terminal through its owning runtime binding. */
 export async function renameSession(
-  session: Pick<TerminalSessionSummary, "id" | "toolType" | "cursorCloudAgentId">,
+  session: Pick<TerminalSessionSummary, "id" | "toolType">,
   title: string,
   pin?: OpenProjectBinding | null,
 ): Promise<void> {
-  if (cursorOwnsSessionName(session)) {
-    throw new Error(CURSOR_CLOUD_RENAME_BLOCKED_MESSAGE);
-  }
   const input = { sessionId: session.id, title, manuallyNamed: true };
   await withChatPin(pin, async (target) => {
     if (await writeAtRest(target, session.id, { title }) !== null) return;
@@ -955,7 +952,7 @@ function subscriptionCli(row: TerminalSessionSummary): boolean {
     : row.toolType === "codex" || row.toolType === "codex-orchestrated" ? "codex" : null;
   if (!provider || (row.resumeMetadata && row.resumeMetadata.provider !== provider)) return false;
   const route = cliSessionRoute(row);
-  return !route.inheritedUnattended && !route.credentialId && !route.presetId && !route.requiresLocalKey
+  return !route.credentialId && !route.presetId && !route.requiresLocalKey
     && !route.openCodeSelection && !route.connectionKeyVersion && row.resumeMetadata?.openCodeSelection === undefined;
 }
 

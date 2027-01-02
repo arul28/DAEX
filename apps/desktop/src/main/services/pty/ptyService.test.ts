@@ -13,10 +13,11 @@ import { isPtySendPreDeliveryError, isTrackedAgentCliToolType } from "../../../s
 import { expectNoJargon } from "../../../test/jargonGuard";
 import { resetSharedProviderInstanceStoresForTests } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { buildCliStatusRequest, cliStatusScreenTextFromOutputTail } from "./cliStatusInspector";
+import { createTerminalWatchService } from "./terminalWatchService";
 
 const PINNED_CLAUDE = "/ade-test/tools/claude/claude";
 const PINNED_CODEX = "/ade-test/tools/codex/codex -c check_for_update_on_startup=false";
-const PINNED_CURSOR = "/ade-test/tools/cursor/cursor-agent";
+const PINNED_GROK = "/ade-test/tools/grok/grok";
 
 // ---------------------------------------------------------------------------
 // Hoisted mocks
@@ -348,7 +349,7 @@ vi.mock("./pinnedProviderCli", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./pinnedProviderCli")>();
   const installed = (provider: string) => {
     const windows = process.platform === "win32";
-    const binary = provider === "cursor" ? "cursor-agent" : provider;
+    const binary = (provider);
     const command = windows
       ? `C:\\ade-test\\tools\\${provider}\\${binary}.exe`
       : `/ade-test/tools/${provider}/${binary}`;
@@ -438,7 +439,6 @@ import { resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/ser
 import {
   BACKGROUND_UTILITY_CLAUDE_MODEL_ID,
   BACKGROUND_UTILITY_CODEX_MODEL_ID,
-  BACKGROUND_UTILITY_CURSOR_MODEL_ID,
 } from "../../../shared/backgroundUtilityModel";
 import { claudeConfigHome } from "../shared/providerConfigHomes";
 import { devServerRegistry } from "../devServers/devServerRegistry";
@@ -1100,12 +1100,11 @@ describe("ptyService", () => {
     it("resolves nothing for a launch that named no account, or a provider without one", () => {
       expect(resolveProviderInstanceForLaunch("claude", null)).toBeNull();
       expect(resolveProviderInstanceForLaunch("claude", "   ")).toBeNull();
-      expect(resolveProviderInstanceForLaunch("cursor", "acct-work")).toBeNull();
       expect(resolveProviderInstanceForLaunch("droid", "acct-work")).toBeNull();
 
       setPlatform("linux");
       const launch = materializeRuntimeCliLaunch(
-        { provider: "cursor", permissionMode: "full-auto", instanceId: "acct-work" },
+        { provider: "droid", permissionMode: "full-auto", instanceId: "acct-work" },
         "/repo/lane",
       );
       expect(launch.env?.CLAUDE_CONFIG_DIR).toBeUndefined();
@@ -1148,26 +1147,6 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as { spawn: ReturnType<typeof vi.fn> }).spawn;
       const opts = spawn.mock.calls.at(-1)?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
       expect(opts?.env?.CLAUDE_CONFIG_DIR).toBe(WORK_HOME);
-    });
-
-    it.each(["claude", "codex"] as const)("blocks automation %s subscriptions on direct and nested launches and tracked prompts", async provider => {
-      const { service, sessionService } = createHarness();
-      const origin = { automationId: "rule", automationRunId: "run", surface: "automation" as const };
-      const args = { laneId: "lane-1", title: "Claude", cols: 80, rows: 24, toolType: provider };
-      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "test");
-      vi.stubEnv("OPENAI_API_KEY", "");
-      vi.stubEnv("OPENAI_BASE_URL", "");
-      const notice = provider === "claude" ? /Claude subscription/ : /Codex subscription/;
-      try {
-        for (const launch of [origin, { inheritedUnattended: true as const }]) {
-          await expect(service.create({ ...args, ...launch })).rejects.toThrow(notice);
-          await expect(service.create({ ...args, runtimeCliLaunch: { ...launch, provider, permissionMode: "edit" } })).rejects.toThrow(notice);
-        }
-        await expect(service.create({ ...args, ...origin, toolType: "shell", startupCommand: provider + " -p task" })).rejects.toThrow(notice);
-        sessionService.create({ ...args, sessionId: "existing", tracked: true });
-        await expect(service.sendToSession({ ...origin, sessionId: "existing", text: "continue" })).rejects.toThrow(notice);
-        expect(service.listBusyFacts()).toEqual([]);
-      } finally { vi.unstubAllEnvs(); }
     });
 
     it.each(["claude", "codex"] as const)("rejects private %s logins on the Work terminal path", async (provider) => {
@@ -1859,6 +1838,9 @@ describe("ptyService", () => {
     ] as const)("starts plain shell sessions with user startup files and the login PATH on %s", async (platform, expectedArgs) => {
       const previousShell = process.env.SHELL;
       const previousPath = process.env.PATH;
+      // A command runner may itself have started a clean shell.
+      const previousZdotdir = process.env.ZDOTDIR;
+      process.env.ZDOTDIR = "/Users/ade-test/.config/zsh";
       process.env.SHELL = "/bin/zsh";
       process.env.PATH = "/usr/bin";
       // Past the 30 s backoff earlier tests' failed probes of this shell left.
@@ -1889,8 +1871,8 @@ describe("ptyService", () => {
           "/bin/zsh",
           [...expectedArgs],
           expect.objectContaining({
-            env: expect.not.objectContaining({
-              ZDOTDIR: "/var/empty",
+            env: expect.objectContaining({
+              ZDOTDIR: "/Users/ade-test/.config/zsh",
             }),
           }),
         );
@@ -1898,6 +1880,8 @@ describe("ptyService", () => {
         expect(opts?.env?.PATH?.split(path.delimiter)).toContain("/login/bin");
       } finally {
         setPlatform(originalPlatform);
+        if (previousZdotdir == null) delete process.env.ZDOTDIR;
+        else process.env.ZDOTDIR = previousZdotdir;
         if (previousShell == null) delete process.env.SHELL;
         else process.env.SHELL = previousShell;
         if (previousPath == null) delete process.env.PATH;
@@ -3940,72 +3924,6 @@ describe("ptyService", () => {
       }
     });
 
-    const cursorTrustScreen = "Cursor Agent\nWorkspace Trust Required\nDo you trust the content of this directory?\n[a] Trust this workspace\n";
-    const cursorLaunch = (command: string) => ({
-      laneId: "lane-1", title: "Cursor CLI", cols: 80, rows: 24, toolType: "cursor-cli" as const,
-      command: "/bin/bash", args: ["-lc", command], startupCommand: command,
-    });
-
-    it.each(["signed-in", "open-anyway"] as const)("retries the refused live prompt in a targetless Cursor CLI after %s", async (action) => {
-      vi.useFakeTimers();
-      try {
-        const { service, mockPty } = createHarness();
-        const { sessionId } = await service.create(cursorLaunch("cursor-agent"));
-        const ready = () => mockPty._emitter.emit("data", "Cursor Agent\r\n→ Add a follow-up\r\n");
-        ready();
-        const send = service.sendToSession({ sessionId, text: "recover cursor" });
-        await vi.advanceTimersByTimeAsync(3000);
-        await send;
-        mockPty._emitter.emit("data", "Not logged in. Run /login first.\r\n");
-        await vi.advanceTimersByTimeAsync(200);
-        const release = service.releaseSignInHold({ sessionId, action });
-        const writes = () => vi.mocked(mockPty.write).mock.calls.filter(([text]) => text.includes("recover cursor"));
-        await vi.advanceTimersByTimeAsync(3000);
-        expect(writes()).toHaveLength(1);
-        ready();
-        await vi.advanceTimersByTimeAsync(3000);
-        expect(await release).toEqual({ released: true });
-        expect(writes()).toHaveLength(2);
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("answers Cursor's workspace trust prompt itself and types initialInput only once the composer shows", async () => {
-      vi.useFakeTimers();
-      try {
-        const { service, mockPty } = createHarness();
-
-        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
-
-        mockPty._emitter.emit("data", cursorTrustScreen);
-        await vi.advanceTimersByTimeAsync(1_000);
-        // DAEX's answer, and nothing of the person's message, goes into the dialog.
-        expect(vi.mocked(mockPty.write).mock.calls).toEqual([["a"]]);
-
-        mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\nUse /skills to give Cursor specialized knowledge for tasks.\n");
-        await vi.advanceTimersByTimeAsync(600);
-        expect(mockPty.write).toHaveBeenCalledTimes(2);
-        expect(mockPty.write).toHaveBeenNthCalledWith(2, "\x05");
-
-        await vi.advanceTimersByTimeAsync(25);
-        expect(mockPty.write).toHaveBeenCalledTimes(3);
-        expect(mockPty.write).toHaveBeenNthCalledWith(3, "\x15");
-
-        await vi.advanceTimersByTimeAsync(25);
-        expect(mockPty.write).toHaveBeenCalledTimes(4);
-        expect(mockPty.write).toHaveBeenNthCalledWith(4, "print cwd");
-
-        await vi.advanceTimersByTimeAsync(499);
-        expect(mockPty.write).toHaveBeenCalledTimes(4);
-
-        await vi.advanceTimersByTimeAsync(1);
-        expect(mockPty.write).toHaveBeenCalledTimes(5);
-        expect(mockPty.write).toHaveBeenLastCalledWith("\r");
-      } finally {
-        vi.useRealTimers();
-      }
-    });
 
     it("rejects awaited initialInput when the agent CLI never becomes ready", async () => {
       vi.useFakeTimers();
@@ -4226,65 +4144,6 @@ describe("ptyService", () => {
         const shown = broadcastData.mock.calls.map(([event]) => String(event.data)).join("");
         if (notice) expect(shown).toContain(notice);
         else expect(shown).not.toContain("first message");
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("skips Cursor initialInput when the workspace trust prompt never reaches a composer", async () => {
-      vi.useFakeTimers();
-      try {
-        const { service, mockPty, logger, sessionService } = createHarness();
-
-        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
-
-        mockPty._emitter.emit("data", cursorTrustScreen);
-        // A launch waits up to AGENT_CLI_LAUNCH_READY_TIMEOUT_MS for the first prompt.
-        await vi.advanceTimersByTimeAsync(180_500);
-
-        // DAEX answered the dialog (once, plus one retry when nothing changed),
-        // then gave it to the person; the message never went into it.
-        expect(vi.mocked(mockPty.write).mock.calls).toEqual([["a"], ["a"]]);
-        expect(logger.warn).toHaveBeenCalledWith(
-          "pty.launch_dialog_answer_stopped",
-          expect.objectContaining({ provider: "cursor", reason: "screen_unchanged_after_answer" }),
-        );
-        expect(logger.warn).toHaveBeenCalledWith(
-          "pty.agent_cli_ready_wait_timeout",
-          expect.objectContaining({ provider: "cursor" }),
-        );
-        expect(logger.warn).toHaveBeenCalledWith(
-          "pty.initial_input_skipped_not_ready",
-          expect.objectContaining({ provider: "cursor" }),
-        );
-        expect(logger.warn).toHaveBeenCalledWith(
-          "pty.initial_input_launch_failed",
-          expect.objectContaining({ toolType: "cursor-cli" }),
-        );
-        expect(mockPty.kill).not.toHaveBeenCalled();
-        expect(sessionService.end).not.toHaveBeenCalledWith(expect.objectContaining({
-          status: "failed",
-        }));
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("does not treat a Cursor banner alone as an input-ready composer", async () => {
-      vi.useFakeTimers();
-      try {
-        const { service, mockPty, logger } = createHarness();
-
-        await service.create({ ...cursorLaunch("cursor-agent --resume chat-1"), initialInput: "print cwd" });
-
-        mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n");
-        await vi.advanceTimersByTimeAsync(180_500);
-
-        expect(mockPty.write).not.toHaveBeenCalled();
-        expect(logger.warn).toHaveBeenCalledWith(
-          "pty.agent_cli_ready_wait_timeout",
-          expect.objectContaining({ provider: "cursor" }),
-        );
       } finally {
         vi.useRealTimers();
       }
@@ -5607,13 +5466,6 @@ describe("ptyService", () => {
         expectedName: "Droid",
       },
       {
-        provider: "cursor",
-        toolType: "cursor-cli",
-        title: "Cursor CLI",
-        resumeCommand: "cursor-agent --model auto --continue",
-        expectedName: "Cursor",
-      },
-      {
         provider: "opencode",
         toolType: "opencode",
         title: "OpenCode CLI",
@@ -6226,224 +6078,6 @@ describe("ptyService", () => {
       }
     });
 
-    function endedCursor(sessionService: ReturnType<typeof createHarness>["sessionService"], sessionId: string, targetId: string) {
-      sessionService.create({
-        sessionId, laneId: "lane-1", ptyId: null, tracked: true, title: "Cursor CLI",
-        startedAt: "2026-04-09T12:00:00.000Z", transcriptPath: `/tmp/transcripts/${sessionId}.log`,
-        toolType: "cursor-cli", resumeCommand: `cursor-agent --model auto --resume ${targetId}`,
-        resumeMetadata: { provider: "cursor", targetKind: "session", targetId, launch: { permissionMode: "default", model: "auto" } },
-      });
-      sessionService.end({ sessionId, endedAt: "2026-04-09T12:30:00.000Z", exitCode: 0, status: "completed" });
-    }
-
-    it.each([false, true])("sendToSession resumes Cursor and sends once after its prompt opens (signed out: %s)", async (signedOut) => {
-      vi.useFakeTimers();
-      try {
-        const { service, sessionService, mockPty, loadPty } = createHarness();
-        endedCursor(sessionService, "session-cursor-resume", "cursor-chat-1");
-
-        if (signedOut) vi.mocked(readCliLaunchSignIn).mockResolvedValueOnce("signed-out");
-        const pending = service.sendToSession({
-          sessionId: "session-cursor-resume",
-          text: "Print EXACT_CURSOR_RESUME_526 and stop",
-          cols: 120,
-          rows: 40,
-        });
-        await Promise.resolve();
-        await vi.waitFor(() => {
-          expect(loadPty).toHaveBeenCalled();
-        });
-        if (signedOut) {
-          expect(await pending).toMatchObject({ outcome: "held_for_sign_in", session: { signInNeeded: { holdsFirstMessage: true } } });
-          expect(mockPty.write).not.toHaveBeenCalled();
-          const release = service.releaseSignInHold({ sessionId: "session-cursor-resume", action: "signed-in" });
-          await vi.advanceTimersByTimeAsync(500);
-          mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n→ Add a follow-up\n");
-          await vi.advanceTimersByTimeAsync(3000);
-          expect(await release).toEqual({ released: true });
-          expect(vi.mocked(mockPty.write).mock.calls.filter(([data]) => data.includes("EXACT_CURSOR_RESUME_526"))).toHaveLength(1);
-          return;
-        }
-        const spawn = (loadPty.mock.results[0]?.value as any).spawn;
-        expect(spawn).toHaveBeenCalledWith(
-          "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_CURSOR} --trust --model auto --resume cursor-chat-1`],
-          expect.any(Object),
-        );
-        mockPty._emitter.emit("data", "Cursor Agent\nv2026.05.24\n→ Add a follow-up\n");
-
-        await vi.advanceTimersByTimeAsync(1000);
-        expect(mockPty.write).toHaveBeenNthCalledWith(1, "\x05");
-        await vi.advanceTimersByTimeAsync(25);
-        expect(mockPty.write).toHaveBeenNthCalledWith(2, "\x15");
-        await vi.advanceTimersByTimeAsync(25);
-        expect(mockPty.write).toHaveBeenNthCalledWith(3, "Print EXACT_CURSOR_RESUME_526 and stop");
-        await vi.advanceTimersByTimeAsync(500);
-
-        const result = await pending;
-
-        expect(result).toEqual(expect.objectContaining({
-          sessionId: "session-cursor-resume",
-          resumed: true,
-          reusedExistingRuntime: false,
-        }));
-        expect(mockPty.write).toHaveBeenLastCalledWith("\r");
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("sendToSession does not inject a resumed Cursor prompt before the composer is ready", async () => {
-      vi.useFakeTimers();
-      try {
-        const { service, sessionService, mockPty, loadPty, logger } = createHarness();
-        endedCursor(sessionService, "session-cursor-trust", "cursor-chat-trust");
-
-        const pending = service.sendToSession({
-          sessionId: "session-cursor-trust",
-          text: "Print EXACT_CURSOR_TRUST_TIMEOUT and stop",
-          cols: 120,
-          rows: 40,
-        }).then(
-          (result) => ({ result, error: null as Error | null }),
-          (error: Error) => ({ result: null, error }),
-        );
-        await Promise.resolve();
-        mockPty._emitter.emit("data", cursorTrustScreen);
-
-        await vi.advanceTimersByTimeAsync(20_500);
-        await expect(pending).resolves.toEqual(expect.objectContaining({
-          result: null,
-          error: expect.objectContaining({
-            message: expect.stringContaining("could not receive the message"),
-          }),
-        }));
-        const spawn = (loadPty.mock.results[0]?.value as any).spawn;
-        expect(spawn).toHaveBeenCalledWith(
-          "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_CURSOR} --trust --model auto --resume cursor-chat-trust`],
-          expect.any(Object),
-        );
-        expect(mockPty.write).not.toHaveBeenCalled();
-        expect(logger.warn).toHaveBeenCalledWith(
-          "pty.agent_cli_ready_wait_timeout",
-          expect.objectContaining({ provider: "cursor" }),
-        );
-        expect(logger.warn).toHaveBeenCalledWith(
-          "pty.resume_send_input_failed_preserved",
-          expect.objectContaining({ provider: "cursor" }),
-        );
-      } finally {
-        vi.useRealTimers();
-      }
-    });
-
-    it("refuses to resume Cursor without a captured chat id instead of opening the latest chat", async () => {
-      // `cursor-agent --continue` reopens the most recent chat, which need not be
-      // this terminal's. No captured id means not resumable, like every other CLI.
-      const { service, sessionService, loadPty } = createHarness();
-      sessionService.create({
-        sessionId: "session-cursor-resume-continue",
-        laneId: "lane-1",
-        ptyId: null,
-        tracked: true,
-        title: "Cursor CLI",
-        startedAt: "2026-04-09T12:00:00.000Z",
-        transcriptPath: "/tmp/transcripts/session-cursor-resume-continue.log",
-        toolType: "cursor-cli",
-        resumeCommand: "cursor-agent --force --trust --model composer-2.5-fast --continue",
-        resumeMetadata: {
-          provider: "cursor",
-          targetKind: "session",
-          targetId: null,
-          launch: { permissionMode: "full-auto", model: "composer-2.5-fast" },
-        },
-      });
-      sessionService.end({
-        sessionId: "session-cursor-resume-continue",
-        endedAt: "2026-04-09T12:30:00.000Z",
-        exitCode: 1,
-        status: "failed",
-      });
-
-      const error = await service.resumeSession({
-        sessionId: "session-cursor-resume-continue",
-        cols: 120,
-        rows: 40,
-      }).catch((cause: unknown) => cause);
-      expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toMatch(/Cursor exited before DAEX could capture a concrete resume target/);
-      expect(loadPty).not.toHaveBeenCalled();
-    });
-
-    // The chats-folder fallback for a Cursor terminal that ended without its
-    // exit line. Terminal A ended; terminal B runs in the same lane folder and
-    // has no id yet (Cursor prints it only on exit), so B's chat is the only one
-    // in A's window. Adopting it gives A the wrong conversation and hides B's.
-    it.each([
-      { name: "A never sent a message", aTranscript: "Cursor Agent\n→ Plan, search, build anything", withB: true, adopts: false },
-      { name: "A never sent a message, alone", aTranscript: "Cursor Agent\n→ Plan, search, build anything", withB: false, adopts: false },
-      { name: "A ran a turn, B overlaps uncaptured", aTranscript: "Cursor Agent\nctrl+c to stop", withB: true, adopts: false },
-      { name: "A ran a turn alone", aTranscript: "Cursor Agent\nctrl+c to stop", withB: false, adopts: true },
-    ])("Cursor chats-folder backfill: $name", async ({ aTranscript, withB, adopts }) => {
-      const home = path.resolve("/cursor-chats-home");
-      vi.stubEnv("HOME", home);
-      vi.stubEnv("USERPROFILE", home);
-      try {
-        const { service, sessionService } = createHarness();
-        const chatId = "6a0b6e3c-1111-4111-8111-111111111111";
-        const bucket = path.join(
-          home,
-          ".cursor",
-          "chats",
-          (await import("node:crypto")).createHash("md5").update(path.resolve("/tmp/test-worktree")).digest("hex"),
-        );
-        mocks.dirEntries.set(bucket, [{ name: chatId, isDirectory: () => true }] as unknown as string[]);
-        mocks.fileContents.set(path.join(bucket, chatId, "meta.json"), JSON.stringify({
-          schemaVersion: 1,
-          createdAtMs: Date.parse("2026-04-09T12:05:00.000Z"),
-          hasConversation: true,
-          cwd: path.resolve("/tmp/test-worktree"),
-        }));
-        sessionService.readTranscriptTail.mockImplementation((async (transcriptPath: string) =>
-          transcriptPath.includes("cursor-a") ? aTranscript : "Cursor Agent\nctrl+c to stop") as never);
-        sessionService.create({
-          sessionId: "session-cursor-a",
-          laneId: "lane-1",
-          ptyId: null,
-          tracked: true,
-          title: "Cursor CLI",
-          startedAt: "2026-04-09T12:00:00.000Z",
-          transcriptPath: "/tmp/transcripts/session-cursor-a.log",
-          toolType: "cursor-cli",
-        });
-        sessionService.end({
-          sessionId: "session-cursor-a",
-          endedAt: "2026-04-09T12:30:00.000Z",
-          exitCode: 0,
-          status: "completed",
-        });
-        if (withB) {
-          sessionService.create({
-            sessionId: "session-cursor-b",
-            laneId: "lane-1",
-            ptyId: null,
-            tracked: true,
-            title: "Cursor CLI",
-            startedAt: "2026-04-09T12:04:00.000Z",
-            transcriptPath: "/tmp/transcripts/session-cursor-b.log",
-            toolType: "cursor-cli",
-          });
-        }
-
-        await service.ensureResumeTargets(["session-cursor-a"]);
-
-        const resumeCommand = sessionService.get("session-cursor-a")?.resumeCommand ?? "";
-        expect(resumeCommand.includes(chatId)).toBe(adopts);
-      } finally {
-        vi.unstubAllEnvs();
-      }
-    });
 
     // The Windows Droid resume runs `powershell.exe -Command <line>`, whose
     // command line reaches a droid.cmd shim truncated at the first newline. The
@@ -6697,7 +6331,6 @@ describe("ptyService", () => {
     it.each([
       ["claude", "Claude Code", "openai/gpt-5.4", BACKGROUND_UTILITY_CLAUDE_MODEL_ID],
       ["codex", "Codex session", "openai/gpt-5.4", BACKGROUND_UTILITY_CODEX_MODEL_ID],
-      ["cursor-cli", "Cursor Agent CLI", "openai/gpt-5.4", BACKGROUND_UTILITY_CURSOR_MODEL_ID],
       ["droid", "Factory Droid CLI", "deepseek-v4.1-flash", "droid/deepseek-v4.1-flash"],
       ["opencode", "OpenCode CLI", "openai/gpt-5.4", "opencode/openai/gpt-5.4"],
     ] as const)("generates %s titles from the first submitted PTY write using the bound cwd", async (toolType, title, launchModel, expectedModel) => {
@@ -6717,7 +6350,7 @@ describe("ptyService", () => {
           rows: 24,
           toolType,
           resumeMetadata: {
-            provider: toolType === "cursor-cli" ? "cursor" : toolType,
+            provider: (toolType),
             targetKind: "session",
             targetId: null,
             launch: { model: launchModel },
@@ -8072,7 +7705,6 @@ describe("ptyService", () => {
     it.each([
       "claude",
       "codex",
-      "cursor-cli",
       "droid",
       "opencode",
       "claude-orchestrated",
@@ -10885,5 +10517,59 @@ describe("a command another machine runs here once (remoteRunOnceShellLaunch)", 
     const own = [["Write-Output", "-InputObject", "x=\"c d\""], ["ECHO", "-v", "-Level:3", "x=\"c d\""], ["Write-Output", "-v"], ["Join-Path", "a", "b", "-Resolve:$false"], ["select-object", "-InputObject", "x=\"c d\""]];
     const printed = (argv: string[]) => run(argv, null).stdout.trim().split(/\r?\n/u);
     if (process.platform === "win32") expect(own.map(printed)).toEqual([["x=\"c d\""], ["-v", "-Level:3", "x=\"c d\""], ["-v"], ["a\\b"], ["x=\"c d\""]]);
+  });
+});
+
+describe("terminalWatchService shutdown lifecycle", () => {
+  it("emits a brain_restarted wake for active local watches on dispose() and warns on shutdown delivery failure", async () => {
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const messageSession = vi.fn().mockRejectedValueOnce(new Error("bridge closed"));
+    const dataListeners = new Set<(event: { sessionId: string; data: string; replace?: boolean }) => void>();
+    const service = createTerminalWatchService({
+      logger: logger as never,
+      ptyService: {
+        onData: (listener) => {
+          dataListeners.add(listener);
+          return () => dataListeners.delete(listener);
+        },
+        onExit: () => () => {},
+        readTerminal: vi.fn().mockResolvedValue({ terminalId: "term-1", data: "", nextSince: 0 }),
+        hasLivePty: vi.fn().mockReturnValue(true),
+      },
+      sessionService: {
+        get: (id) => (id === "chat-1"
+          ? { toolType: "codex-chat", title: "Lead chat" }
+          : { toolType: "shell", title: "Build shell" }),
+        notifyChanged: vi.fn(),
+      },
+      messageSession,
+    });
+
+    const armed = await service.watch({ chatSessionId: "chat-1", terminalId: "term-1" });
+    service.dispose();
+
+    expect(messageSession).toHaveBeenCalledTimes(1);
+    const call = messageSession.mock.calls[0]?.[0];
+    expect(call).toMatchObject({
+      sessionId: "chat-1",
+      kind: "wake",
+      metadata: {
+        terminalWatchWake: {
+          watchId: armed.watch.watchId,
+          terminalId: "term-1",
+        },
+      },
+    });
+    await vi.waitFor(() => {
+      expect(logger.warn).toHaveBeenCalledWith(
+        "terminal_watch.shutdown_notice_failed",
+        expect.objectContaining({
+          watchId: armed.watch.watchId,
+          chatSessionId: "chat-1",
+          terminalId: "term-1",
+          error: "bridge closed",
+        }),
+      );
+    });
   });
 });

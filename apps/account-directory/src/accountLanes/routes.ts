@@ -8,6 +8,7 @@ import {
   type AccountLaneIndexPutResult,
   type AccountLaneIndexRow,
 } from "../cloud/contract";
+import { accountBlocked, isCloudBlocked } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, tooManyRequests } from "../cloud/http";
 import { inList, projectKeysOf } from "../cloud/repositoryAddresses";
 import { logCloud, takeRequest } from "../cloud/store";
@@ -126,6 +127,7 @@ export async function handleAccountLanesRequest(request: Request, env: AccountLa
 }
 
 async function handlePut(request: Request, env: AccountLaneEnv, userId: string, now: number): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   if (!await takeRequest(env, userId, "settings", now)) return tooManyRequests();
   let read: Awaited<ReturnType<typeof readBoundedBody>>;
   try {

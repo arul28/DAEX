@@ -175,14 +175,7 @@ export function wholePercent(value: unknown): number | null {
   return value;
 }
 
-function ratioPercent(used: unknown, limit: unknown): number | null {
-  const usedValue = finiteNumberOrNull(used);
-  const limitValue = finiteNumberOrNull(limit);
-  if (usedValue == null || limitValue == null || limitValue <= 0) return null;
-  return wholePercent((usedValue / limitValue) * 100);
-}
-
-function isoField(record: Record<string, unknown> | null, ...keys: string[]): string | null {
+export function isoField(record: Record<string, unknown> | null, ...keys: string[]): string | null {
   if (!record) return null;
   for (const key of keys) {
     const value = record[key];
@@ -191,7 +184,7 @@ function isoField(record: Record<string, unknown> | null, ...keys: string[]): st
   return null;
 }
 
-function quotaWindow(input: {
+export function quotaWindow(input: {
   provider: UsageProvider;
   windowType: UsageWindowType;
   percentUsed: number;
@@ -237,35 +230,6 @@ function windowFromUsageNode(
   return quotaWindow({ provider, windowType, percentUsed: percent, resetsAt, nowMs, windowDurationMs, email });
 }
 
-export function parseCursorUsageSummary(payload: unknown, nowMs: number): {
-  windows: UsageWindow[];
-  plan: string | null;
-  email: string | null;
-} {
-  const root = asRecord(payload);
-  const individual = asRecord(root?.individualUsage) ?? asRecord(root?.individual_usage);
-  const planNode = asRecord(individual?.plan) ?? asRecord(root?.plan);
-  const percent = wholePercent(planNode?.totalPercentUsed)
-    ?? wholePercent(planNode?.total_percent_used)
-    ?? ratioPercent(planNode?.used, planNode?.limit);
-  if (!root || percent == null) return { windows: [], plan: null, email: null };
-  const email = stringField(root, "email");
-  const plan = stringField(root, "membershipType", "membership_type");
-  const resetsAt = isoField(root, "billingCycleEnd", "billing_cycle_end");
-  return {
-    windows: [quotaWindow({
-      provider: "cursor",
-      windowType: "monthly",
-      percentUsed: percent,
-      resetsAt,
-      nowMs,
-      email,
-    })],
-    plan,
-    email,
-  };
-}
-
 export function parseCopilotQuota(payload: unknown, nowMs: number, email?: string | null): {
   windows: UsageWindow[];
   plan: string | null;
@@ -307,51 +271,6 @@ export function parseCopilotQuota(payload: unknown, nowMs: number, email?: strin
       nowMs,
       email,
     }), ...(usedCount != null ? { usedCount } : {}), ...(entitlementCount != null ? { entitlementCount } : {}), ...(unlimited ? { unlimited: true } : {}) }],
-    plan,
-  };
-}
-
-function grokWindowType(startIso: string | null, endIso: string | null): {
-  windowType: UsageWindowType;
-  windowDurationMs?: number;
-} {
-  if (!startIso || !endIso) return { windowType: "monthly" };
-  const duration = Date.parse(endIso) - Date.parse(startIso);
-  if (!Number.isFinite(duration) || duration <= 0) return { windowType: "monthly" };
-  const days = duration / 86_400_000;
-  if (days >= 5 && days <= 9) return { windowType: "weekly", windowDurationMs: duration };
-  return { windowType: "monthly", windowDurationMs: duration };
-}
-
-export function parseGrokCredits(payload: unknown, nowMs: number, email?: string | null): {
-  windows: UsageWindow[];
-  plan: string | null;
-} {
-  const root = asRecord(payload);
-  const config = asRecord(root?.config) ?? root;
-  if (!config) return { windows: [], plan: null };
-  const onDemandUsed = asRecord(config.onDemandUsed) ?? asRecord(config.on_demand_used);
-  const onDemandCap = asRecord(config.onDemandCap) ?? asRecord(config.on_demand_cap);
-  const percent = wholePercent(config.creditUsagePercent)
-    ?? wholePercent(config.credit_usage_percent)
-    ?? ratioPercent(onDemandUsed?.val, onDemandCap?.val);
-  if (percent == null) return { windows: [], plan: null };
-  const period = asRecord(config.currentPeriod) ?? asRecord(config.current_period);
-  const start = isoField(period, "start") ?? isoField(config, "billingPeriodStart", "billing_period_start");
-  const end = isoField(period, "end")
-    ?? isoField(config, "billingPeriodEnd", "billing_period_end");
-  const cycle = grokWindowType(start, end);
-  const plan = stringField(config, "subscriptionTier", "subscription_tier_display", "subscription_tier");
-  return {
-    windows: [quotaWindow({
-      provider: "grok",
-      windowType: cycle.windowType,
-      percentUsed: percent,
-      resetsAt: end,
-      nowMs,
-      email,
-      ...(cycle.windowDurationMs ? { windowDurationMs: cycle.windowDurationMs } : {}),
-    })],
     plan,
   };
 }

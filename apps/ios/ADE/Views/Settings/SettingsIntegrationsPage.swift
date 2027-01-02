@@ -446,11 +446,40 @@ struct SettingsIntegrationsPage: View {
           symbol: "checkmark.circle",
           tint: .green
         ) {
-          Button(githubDisconnecting ? "Disconnecting…" : "Disconnect") {
-            confirmGitHubDisconnect = true
+          HStack(spacing: 8) {
+            Button(accountGitHub.connecting ? "Switching…" : "Switch") {
+              Task {
+                await accountGitHub.switchAccount()
+                if connected { await loadGitHub() }
+                await loadRepoDiagnostics(force: true)
+              }
+            }
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(accountGitHub.connecting || githubDisconnecting)
+            Button(githubDisconnecting ? "Disconnecting…" : "Disconnect") {
+              confirmGitHubDisconnect = true
+            }
+            .buttonStyle(ADEKitButtonStyle())
+            .disabled(githubDisconnecting || accountGitHub.connecting)
           }
-          .buttonStyle(ADEKitButtonStyle())
-          .disabled(githubDisconnecting)
+        }
+        if let cloudAccount = cloudStore.account,
+           cloudAccount.hasSwitchableGitHubHold,
+           let holdLine = cloudFreeGithubHoldLine(cloudAccount) {
+          ADESettingsNotice(
+            message: holdLine,
+            tone: .warn,
+            actionTitle: accountGitHub.connecting ? "Switching…" : "Switch GitHub account",
+            action: {
+              Task {
+                await accountGitHub.switchAccount()
+                if connected { await loadGitHub() }
+                await loadRepoDiagnostics(force: true)
+              }
+            }
+          )
+          .padding(.horizontal, ADEKit.inset)
+          .padding(.vertical, 8)
         }
         if accountGitHub.cloudLaunchReadyAfterConnect,
            let cloudAccount = cloudStore.account,

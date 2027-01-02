@@ -79,7 +79,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { getApiCredentialKey, getApiCredentialSummary } from "../ai/apiKeyStore";
 import { noteLentLoginUse } from "../tools/agentToolDemand";
-import { getMachineProviderInstanceStore, providerInstanceEnvPatch, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
+import { getMachineProviderInstanceStore, resolveProviderInstanceForLaunch } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { isBaseProviderInstance, type ProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import { resolveMachineAdeDir } from "../../../shared/adeDirNames";
 import {
@@ -254,16 +254,6 @@ export { buildKeySourceLaunch, stripTrailingV1 };
 /** Preserve the fallback signal so admission can reject a missing account. */
 export function resolveHarnessAccount(provider: ProviderInstanceProvider, instanceId?: string | null) {
   return getMachineProviderInstanceStore().resolve(provider, instanceId);
-}
-
-/** Before a session exists, an unqualified Codex launch uses the machine's
- * selected default. An explicit route (including the base account) wins. */
-export function harnessPreflightEnv(provider: string, routeEnv?: NodeJS.ProcessEnv, instanceId?: string): NodeJS.ProcessEnv {
-  if (!routeEnv && (provider === "codex" || (provider === "claude" && instanceId))) {
-    const { instance } = resolveHarnessAccount(provider, instanceId);
-    return { ...process.env, ...providerInstanceEnvPatch(instance) };
-  }
-  return { ...process.env, ...routeEnv };
 }
 
 /**
@@ -1075,7 +1065,7 @@ export type TrackedCliPresetResolution = {
 
 /** A missing Cloud route must not become a native subscription on restart. */
 export function cloudCliNeedsOriginalRoute(provider: string): boolean {
-  return (provider === "claude" || provider === "codex") && isAdeCloudComputer();
+  return (provider === "claude" || provider === "codex" || provider === "grok") && isAdeCloudComputer();
 }
 
 /** Resolve the preset handshake once for every tracked-CLI launch surface. */

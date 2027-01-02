@@ -4,7 +4,6 @@ import { useSearchParams } from "react-router-dom";
 import { ClockCounterClockwise, CloudArrowDown, PencilSimple, Play, Trash } from "@phosphor-icons/react";
 import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
-import { defaultUnattendedModelId as defaultModelId } from "../../../shared/unattendedModel";
 import type {
   AiSettingsStatus,
   AutomationDraftConfirmationRequirement,
@@ -82,7 +81,6 @@ type AutomationsWarmSnapshot = {
   suites: TestSuiteDefinition[];
   lanes: LaneSummary[];
   ingressStatus: AutomationIngressStatus | null;
-  cursorCloudConnected: boolean;
 };
 
 const AUTOMATIONS_WARM_CACHE_DISABLED = import.meta.env.MODE === "test";
@@ -105,6 +103,7 @@ const CHOOSE_MACHINE_HINT = "Choose the machine this automation runs on.";
 /** Zero machines: no computer with this project is online, so nothing is read or sent. */
 const NO_COMPUTER_ONLINE = "No computer with this project is online.";
 
+/** No model: where the rule runs decides the default, and DAEX Cloud has its own. */
 function createBlankDraft(): AutomationRuleDraft {
   return {
     name: "",
@@ -115,7 +114,6 @@ function createBlankDraft(): AutomationRuleDraft {
     trigger: { type: "manual" },
     execution: { kind: "agent-session", session: {} },
     executor: { mode: "automation-bot" },
-    modelConfig: { modelId: defaultModelId(), thinkingLevel: "medium" },
     prompt: "",
     reviewProfile: "quick",
     toolPalette: ["repo", "git"],
@@ -172,19 +170,6 @@ type DetailView = "builder" | "history";
 
 /** Saved rules, the chats' one-time waits that are still open, and the recent waits. */
 type WorkspaceView = "saved" | "waits" | "activity";
-
-export async function readCursorCloudConnectionForAutomation(
-  getStatus: () => Promise<AiSettingsStatus>,
-): Promise<boolean> {
-  try {
-    const status = await getStatus();
-    return status?.providerConnections?.cursor?.authAvailable === true;
-  } catch {
-    // A stale or unavailable AI bridge must not prevent unrelated automation
-    // data from loading; it only means the Cursor trigger is unavailable.
-    return false;
-  }
-}
 
 /** "3:42 PM" today, else "Oct 7, 3:42 PM". */
 function formatRestoredDraftTime(iso: string): string {
@@ -271,7 +256,6 @@ export function AutomationsWorkspace({
   const [running, setRunning] = useState(false);
   /** The open Test dialog's kind; null when it is closed. */
   const [testKind, setTestKind] = useState<TestKind | null>(null);
-  const [cursorCloudConnected, setCursorCloudConnected] = useState(() => initialWarm?.cursorCloudConnected ?? false);
   const loadRef = useRef<(() => Promise<void>) | null>(null);
   const savedSnapshotRef = useRef<string | null>(null);
   const projectRoot = useAppStore(selectActiveProjectRoot);
@@ -419,7 +403,6 @@ export function AutomationsWorkspace({
       setSuites([]);
       setLanes([]);
       setIngressStatus(null);
-      setCursorCloudConnected(false);
       setError(null);
       setLoading(false);
       setRulesLoadedOnce(true);
@@ -430,14 +413,12 @@ export function AutomationsWorkspace({
     setError(null);
     const readStamp = accountReadStamp();
     try {
-      const [nextRules, nextSuites, nextLanes, nextIngress, _projectConfig, aiStatus] = await Promise.all([
+      const [nextRules, nextSuites, nextLanes, nextIngress, _projectConfig] = await Promise.all([
         window.ade.automations.list(pin),
         window.ade.tests.listSuites(pin),
         window.ade.lanes.list({ includeArchived: false, includeStatus: false }, pin),
         window.ade.automations.getIngressStatus(pin),
         window.ade.projectConfig.get(pin),
-        Promise.resolve()
-          .then(() => readCursorCloudConnectionForAutomation(() => window.ade.ai.getStatus(undefined, pin))),
       ]);
       if (refreshSeqRef.current !== seq || tabPinRef.current?.key !== pin.key || !isReadStillOwned(pin.key, readStamp)) {
         return;
@@ -447,13 +428,11 @@ export function AutomationsWorkspace({
         suites: nextSuites,
         lanes: nextLanes,
         ingressStatus: nextIngress,
-        cursorCloudConnected: aiStatus,
       });
       setRules((prev) => reuseStructurallyEqualArray(nextRules, prev));
       setSuites((prev) => reuseStructurallyEqualArray(nextSuites, prev));
       setLanes((prev) => reuseStructurallyEqualArray(nextLanes, prev));
       setIngressStatus((prev) => reuseStructurallyEqualValue(nextIngress, prev));
-      setCursorCloudConnected((prev) => (prev === aiStatus ? prev : aiStatus));
       setRulesLoadedOnce(true);
       setSelectedRuleId((current) => {
         // A rule on another machine stays selected while that machine can still
@@ -468,7 +447,6 @@ export function AutomationsWorkspace({
       if (refreshSeqRef.current !== seq || tabPinRef.current?.key !== pin.key || !isReadStillOwned(pin.key, readStamp)) {
         return;
       }
-      setCursorCloudConnected(false);
       setError(explainError(err));
     } finally {
       if (refreshSeqRef.current === seq) {
@@ -512,7 +490,6 @@ export function AutomationsWorkspace({
     setSuites([]);
     setLanes([]);
     setIngressStatus(null);
-    setCursorCloudConnected(false);
     setRulesLoadedOnce(false);
     setSelectedRuleId(null);
     setDraft(null);
@@ -540,7 +517,6 @@ export function AutomationsWorkspace({
     setSuites(warm?.suites ?? []);
     setLanes(warm?.lanes ?? []);
     setIngressStatus(warm?.ingressStatus ?? null);
-    setCursorCloudConnected(warm?.cursorCloudConnected ?? false);
     setRulesLoadedOnce(false);
     setError(null);
   }, [tabPinKey]);
@@ -1517,7 +1493,6 @@ export function AutomationsWorkspace({
                       ? null
                       : CHOOSE_MACHINE_HINT
                 }
-                cursorCloudConnected={cursorCloudConnected}
                 saving={saving}
                 running={running}
                 dirty={isDirty}

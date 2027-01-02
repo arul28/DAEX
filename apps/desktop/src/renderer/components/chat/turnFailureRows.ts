@@ -7,9 +7,10 @@ import { isFreeModelErrorDetail } from "./freeModelFailure";
 type ErrorEvent = Extract<AgentChatEvent, { type: "error" }>;
 type GroupedRow = ChatTranscriptGroupedEnvelope;
 
-export type ProviderFailureRecovery = { kind: "capacity" | "rate_limit" };
+export type ProviderFailureRecovery = { kind: "capacity" | "rate_limit" | "model_unavailable" };
 
 export function classifyProviderFailure(event: ErrorEvent): ProviderFailureRecovery | null {
+  if (typeof event.errorInfo === "object" && event.errorInfo?.modelUnavailable) return { kind: "model_unavailable" };
   const identity = `${
     typeof event.errorInfo === "string" ? event.errorInfo : event.errorInfo?.category ?? ""
   } ${event.message}`.toLowerCase().replace(/[^a-z0-9]+/g, "");

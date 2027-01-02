@@ -821,12 +821,17 @@ export function createAccountAppTokenClient(options: AccountAppTokenClientOption
     return { ok: false, error: "unavailable" };
   };
 
-  const startSignIn = async (args: { mode?: GithubAppSignInStartRequest["mode"] } = {}): Promise<
+  const startSignIn = async (args: { mode?: GithubAppSignInStartRequest["mode"]; pickAccount?: boolean } = {}): Promise<
     | { ok: true; signIn: GithubAppSignInStartResponse }
     | { ok: false; error: string; message: string | null }
   > => {
     const mode = args.mode === "auto" || args.mode === "install" || args.mode === "authorize" ? args.mode : undefined;
-    const answer = await directoryRequest("POST", GITHUB_APP_PATHS.signIn, { client: options.clientKind, ...(mode ? { mode } : {}) });
+    const pickAccount = args.pickAccount === true ? true : undefined;
+    const answer = await directoryRequest("POST", GITHUB_APP_PATHS.signIn, {
+      client: options.clientKind,
+      ...(mode ? { mode } : {}),
+      ...(pickAccount ? { pickAccount } : {}),
+    });
     if ("error" in answer) return { ok: false, error: answer.error === "no_directory" ? "unsupported" : answer.error, message: null };
     if (answer.status === 200 || answer.status === 201) {
       const body = isRecord(answer.body) ? answer.body : {};

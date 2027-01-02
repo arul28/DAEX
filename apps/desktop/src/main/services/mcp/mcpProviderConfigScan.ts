@@ -401,7 +401,6 @@ function rawSources(args: Required<Pick<ProviderMcpScanArgs, "env" | "homeDir">>
   // `copilot mcp add` and Copilot's `/mcp add` write here.
   sources.push({ provider: "copilot", table: readJson(path.join(copilotConfigHome(homes), "mcp-config.json"))?.mcpServers });
 
-  sources.push({ provider: "cursor", table: readJson(path.join(homeDir, ".cursor", "mcp.json"))?.mcpServers });
 
   for (const file of ["opencode.json", "opencode.jsonc"]) {
     sources.push({ provider: "opencode", table: readJson(path.join(openCodeConfigDir(homes), file))?.mcp });
@@ -780,10 +779,6 @@ export function providerLoadedMcpServers(provider: string, args: ProviderLoadedM
         tables.push(jsonServerTable(path.join(dir, ".mcp.json"), null));
         tables.push(jsonServerTable(path.join(dir, ".github", "mcp.json"), null));
       }
-      break;
-    case "cursor":
-      tables.push(jsonServerTable(path.join(homeDir, ".cursor", "mcp.json"), "mcpServers"));
-      tables.push(jsonServerTable(path.join(args.cwd, ".cursor", "mcp.json"), "mcpServers"));
       break;
     case "opencode":
       for (const file of ["opencode.json", "opencode.jsonc"]) {

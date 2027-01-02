@@ -6,7 +6,6 @@
  *
  *   const connect = createConnectClient({ baseUrl: "/connect" });
  *   const { providers } = await connect.providers();
- *   await connect.signIn("cursor");
  *   await connect.signIn("codex", { askForRedirectUrl: () => prompt("Paste the address you ended on") });
  *   for await (const event of connect.respond({ provider: "codex", prompt: "Hi" })) …
  */
@@ -70,8 +69,6 @@ export type SignInOptions = {
    * (it shows "can't connect", which is expected).
    */
   askForRedirectUrl?: () => Promise<string | null | undefined> | string | null | undefined;
-  /** Cursor only: how often to check whether the user finished. Default 2 s. */
-  pollMs?: number;
   signal?: AbortSignal;
 };
 
@@ -153,21 +150,6 @@ export function createConnectClient(options: ConnectClientOptions = {}) {
     }
   };
 
-  const sleepForSignIn = async (ms: number, provider: ConnectProviderId, signal: AbortSignal | undefined): Promise<void> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await awaitSignIn(
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, ms);
-        }),
-        provider,
-        signal,
-      );
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-  };
-
   const signInWithCodex = async (signInOptions: SignInOptions | undefined): Promise<void> => {
     if (!signInOptions?.askForRedirectUrl) {
       throw new ConnectClientFailure({ code: "invalid_request", message: "ChatGPT sign-in on the web needs askForRedirectUrl." });
@@ -204,59 +186,8 @@ export function createConnectClient(options: ConnectClientOptions = {}) {
     );
   };
 
-  const signInWithCursor = async (signInOptions: SignInOptions | undefined): Promise<void> => {
-    const reserved = reservePage(signInOptions);
-    const signal = signInOptions?.signal;
-    let started: { signInId: string; url: string };
-    try {
-      started = await awaitSignIn(
-        call<{ signInId: string; url: string }>("/cursor/start", { method: "POST", body: {}, ...(signal ? { signal } : {}) }),
-        "cursor",
-        signal,
-      );
-    } catch (error) {
-      reserved.discard();
-      throw error;
-    }
-    const page = reserved.show(started.url);
-    const pollMs = signInOptions?.pollMs ?? 2000;
-    let failedPolls = 0;
-    try {
-      while (true) {
-        if (signal?.aborted) throw cancelledFailure("cursor");
-        await sleepForSignIn(pollMs, "cursor", signal);
-        let status: { state: string; error?: ConnectClientError };
-        try {
-          status = await awaitSignIn(
-            call<{ state: string; error?: ConnectClientError }>(
-              `/cursor/status?signInId=${encodeURIComponent(started.signInId)}`,
-              { ...(signal ? { signal } : {}) },
-            ),
-            "cursor",
-            signal,
-          );
-          failedPolls = 0;
-        } catch (error) {
-          // A dropped connection or a server blip: the attempt's state is still
-          // there, so ask again a few times before giving up.
-          // A server error (5xx) or no response at all; a 4xx (unknown attempt, signed out) is final.
-          const transient = !(error instanceof ConnectClientFailure) || (error.status ?? 0) >= 500;
-          if (!transient || ++failedPolls > 5) throw error;
-          continue;
-        }
-        if (status.state === "done") return;
-        if (status.state === "failed") {
-          throw new ConnectClientFailure(status.error ?? { code: "sign_in_failed", message: "Cursor's sign-in did not finish.", provider: "cursor" });
-        }
-      }
-    } finally {
-      closePage(page);
-    }
-  };
-
   const signInFlows: Record<ConnectProviderId, (signInOptions: SignInOptions | undefined) => Promise<void>> = {
     codex: signInWithCodex,
-    cursor: signInWithCursor,
   };
 
   return {

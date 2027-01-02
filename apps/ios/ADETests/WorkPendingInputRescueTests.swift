@@ -110,7 +110,7 @@ final class WorkPendingInputRescueTests: XCTestCase {
           "providerMetadata":{"agentCard":{"v":1,"headline":"Open site","body":{"kind":"approve","choiceQuestionId":"copilot-permission",
           "choices":[{"label":"Whole site","value":"approve-parent-domain","decision":"accept_for_session"}]}}}}
         """#),
-      ("refuse", #"{"kind":"permissions","source":"cursor","options":[{"label":"Deny","value":"reject_once"}]}"#),
+      ("refuse", #"{"kind":"approval","source":"acp","options":[{"label":"Deny","value":"reject-once"}],"providerMetadata":{"optionKinds":[{"optionId":"reject-once","kind":"reject_once","kindFromWire":true}]}}"#),
       ("absent", #"{"kind":"approval","source":"acp","options":[{"label":"Save","value":"save"}],"providerMetadata":{"optionKinds":[{"optionId":"other","kind":"allow_once","kindFromWire":true}]}}"#),
       ("unknown", #"{"kind":"permissions","options":[{"label":"Yes","value":"yes"}]}"#),
       ("expired", #"{"kind":"approval","providerMetadata":{"timeLimit":{"askedAtMs":1000,"waitsMs":60000}}}"#),
@@ -131,7 +131,7 @@ final class WorkPendingInputRescueTests: XCTestCase {
 
   @MainActor
   func testBulkFreezesContentAndOccurrenceAcrossAnswers() async throws {
-    let read = #"{"request":{"kind":"permissions","source":"cursor","options":[{"label":"Allow","value":"allow_once"}],"providerMetadata":{"toolInput":{"op":"read"}}}}"#
+    let read = #"{"request":{"kind":"permissions","source":"droid","options":[{"label":"Proceed","value":"proceed_once"}],"providerMetadata":{"toolInput":{"op":"read"}}}}"#
     let write = read.replacingOccurrences(of: "read", with: "write")
     let initial = ["first", "again", "edited", "hidden", "closed", "last"].enumerated().map { index, id in
       approvalRequest(itemId: id, detail: id == "edited" || id == "last" ? read : nil,
@@ -867,7 +867,7 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
   }
 
   @MainActor
-  func testModelPickerRemotePersonalConnectionCursorSourceAndCloudRefusalSanitizer() async throws {
+  func testModelPickerRemotePersonalConnectionAndCloudRefusalSanitizer() async throws {
     // Remote `.personal` chats read connectivity from their target fleet machine, not the workspace owner.
     XCTAssertTrue(
       workModelPickerCatalogHostConnected(
@@ -903,18 +903,15 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
       )
     )
 
-    // Per-machine `workReadModelCatalog` forwards `cursorSource` to `personalChats.modelCatalog`.
     let host = StubProviderAccountsCatalogHost()
     _ = try await workReadModelCatalog(
       on: host,
       mode: "force",
-      refreshProvider: "cursor",
-      cursorSource: "auto"
+      refreshProvider: "droid"
     )
     XCTAssertEqual(host.lastAction, "personalChats.modelCatalog")
     XCTAssertEqual(host.lastArgs?["mode"] as? String, "force")
-    XCTAssertEqual(host.lastArgs?["refreshProvider"] as? String, "cursor")
-    XCTAssertEqual(host.lastArgs?["cursorSource"] as? String, "auto")
+    XCTAssertEqual(host.lastArgs?["refreshProvider"] as? String, "droid")
 
     // App Store Guideline 3.1.1: strip paid-plan/billing upsell sentences while keeping factual refusal text and GitHub remedies.
     XCTAssertEqual(
@@ -931,7 +928,7 @@ final class WorkEmptyThreadBackfillAndModelPickerTests: XCTestCase {
     )
     XCTAssertEqual(
       cloudPhoneWords("Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings."),
-      "Cloud builds aren’t available here right now. Try again later or build on a Mac."
+      "Connect GitHub in Settings."
     )
     XCTAssertEqual(
       cloudPhoneWords("You've reached this month's free build limit. It resets on January 1. You can build on a Mac until then. You can also switch to Pro or Max."),

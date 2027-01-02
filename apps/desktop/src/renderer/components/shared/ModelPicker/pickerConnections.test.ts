@@ -7,6 +7,8 @@ import { getModelById, MODEL_REGISTRY } from "../../../../shared/modelRegistry";
 import {
   apiConnectionModelRows,
   buildPickerConnections,
+  connectionHarnessForFamily,
+  connectionSelectorModelTarget,
   consoleModelRows,
   initialSourceConnection,
   listedConsoleModels,
@@ -21,6 +23,13 @@ import {
   withPickerConnection,
   type PickerConnectionInputs,
 } from "./pickerConnections";
+import {
+  EMPTY_PAYER,
+  pickedPayer,
+  pickerActiveConnectionForMachine,
+  reconcileDraftPayerForMachine,
+  workPayerProblem,
+} from "../../chat/workDraftConnections";
 
 const WORK = "11111111-1111-4111-8111-111111111111";
 const HOME = "22222222-2222-4222-8222-222222222222";
@@ -131,6 +140,13 @@ describe("picker connections", () => {
     expect(apiConnectionModelRows(unlisted).map(pickerModelId)).toEqual(["a/one", "b/two"]);
   });
 
+  it("keeps the xAI fallback inside one Grok Build provider without a second payer picker", () => {
+    const { harnesses } = build({ nativeKeys: { xai: { status: "saved", keyVersion: "k-xai", maskedTail: "wxyz" } } });
+    expect(connectionHarnessForFamily("xai")).toBeNull();
+    expect(Object.values(harnesses).flatMap((view) => view.sources.flatMap((source) =>
+      source.connections.map((connection) => connection.id)))).not.toContain("key:xai:default");
+  });
+
   it("offers a saved connection only to the agents and computers it names", () => {
     const old = openRouter(WORK, { harnesses: undefined });
     const { harnesses } = build({ connections: [old, openRouter(HOME, { where: { mode: "only", machines: ["pc"] } })] });
@@ -219,5 +235,178 @@ describe("picker connections", () => {
 
     const tab = (id: string) => openCodeServiceGroup(getModelById(id)!)?.label;
     expect([tab("opencode/opencode/big-pickle"), tab(zen), tab(go)]).toEqual(["Zen Free", "Zen pay-as-you-go", "Go"]);
+  });
+
+  it("rematches or clears a machine-local account when switching computers, while still blocking local API keys on DAEX Cloud", () => {
+    const pickerA = build({
+      machineKey: "mac-a",
+      accounts: {
+        claude: [
+          { id: "a-1", label: "arulsharma90@gmail.com", isDefault: true, signedIn: true },
+          { id: "a-2", label: "other@example.com", signedIn: true },
+        ],
+      },
+    });
+    const pickerBSameEmail = build({
+      machineKey: "mac-b",
+      accounts: {
+        claude: [{ id: "b-9", label: "ArulSharma90@gmail.com", isDefault: true, signedIn: true }],
+      },
+    });
+    const pickerBDifferent = build({
+      machineKey: "mac-b",
+      accounts: {
+        claude: [{ id: "b-2", label: "different@example.com", isDefault: true, signedIn: true }],
+      },
+    });
+    const claudeModel = MODEL_REGISTRY.find((entry) => entry.family === "anthropic" && !entry.deprecated)!;
+
+    // 1. Account picked on Computer A -> Computer B with same email rematches cleanly and never passes A's id into B's active.
+    const pickedOnA = pickedPayer(
+      { connection: { harness: "claude", source: "claude", id: "account:a-1" } },
+      "mac-a",
+      pickerA,
+    );
+    expect(pickerActiveConnectionForMachine(pickedOnA, "mac-b")).toBeNull();
+    const rematched = reconcileDraftPayerForMachine(pickedOnA, pickerBSameEmail);
+    expect(rematched?.chosen).toMatchObject({
+      machineKey: "mac-b",
+      by: "person",
+      connection: { harness: "claude", source: "claude", id: "account:b-9" },
+    });
+    expect(workPayerProblem(rematched!, claudeModel.id, "claude", pickerBSameEmail, false)).toBeNull();
+
+    // 1b. A cached previousEmailEntry applies ONLY when its (machineKey, connectionId) matches `payer.chosen`.
+    const pickedOnANoEmail = pickedPayer(
+      { connection: { harness: "claude", source: "claude", id: "account:a-2" } },
+      "mac-a",
+    );
+    expect(reconcileDraftPayerForMachine(pickedOnANoEmail, pickerBSameEmail, {
+      previousEmailEntry: { machineKey: "mac-a", connectionId: "account:a-1", email: "arulsharma90@gmail.com" },
+    })).toEqual(EMPTY_PAYER);
+    expect(reconcileDraftPayerForMachine(pickedOnANoEmail, pickerBSameEmail, {
+      previousEmailEntry: { machineKey: "mac-a", connectionId: "account:a-2", email: "arulsharma90@gmail.com" },
+    })?.chosen?.connection).toEqual({ harness: "claude", source: "claude", id: "account:b-9" });
+
+    // 2. Account picked on Computer A -> Computer B without that email clears back to EMPTY_PAYER (never stuck on "Removed account").
+    const cleared = reconcileDraftPayerForMachine(pickedOnA, pickerBDifferent);
+    expect(cleared).toEqual(EMPTY_PAYER);
+    expect(workPayerProblem(cleared!, claudeModel.id, "claude", pickerBDifferent, false)).toBeNull();
+
+    // 3. Subscription account moving from Computer A -> DAEX Cloud Chat (with a Cloud API key present)
+    // NEVER clears into EMPTY_PAYER / automatic Cloud API billing.
+    const cloudWithAnthropicKey = build({
+      machineKey: CLOUD,
+      mode: "chat",
+      accounts: { claude: [{ id: "a-1", label: "arulsharma90@gmail.com", isDefault: true, signedIn: true }] },
+      nativeKeys: { anthropic: { status: "saved", keyVersion: "k1" } },
+    });
+    expect(reconcileDraftPayerForMachine(pickedOnA, cloudWithAnthropicKey)).toBeNull();
+    expect(workPayerProblem(pickedOnA, claudeModel.id, "claude", cloudWithAnthropicKey, false)).toContain("another computer");
+
+    // 4. Subscription account moving from Computer A -> Computer B whose Settings default is a paid API key
+    // stays on a valid Computer B subscription account (or blocks if none exist) — never auto-adopts the paid key.
+    const paidKeyDefaultPrefs = applyConnectionChange(emptyConnectionPreferences(), {
+      machineKey: "mac-b",
+      harness: "claude",
+      kind: "default",
+      selection: { source: "anthropic", id: "key:anthropic:default", keyVersion: "k1" },
+      forNewChats: true,
+    });
+    const pickerBPaidDefaultWithSub = build({
+      machineKey: "mac-b",
+      preferences: paidKeyDefaultPrefs,
+      accounts: { claude: [{ id: "b-sub", label: "other@example.com", isDefault: true, signedIn: true }] },
+      nativeKeys: { anthropic: { status: "manual", keyVersion: "k1" } },
+    });
+    const keptOnSub = reconcileDraftPayerForMachine(pickedOnA, pickerBPaidDefaultWithSub);
+    expect(keptOnSub?.chosen?.connection).toEqual({ harness: "claude", source: "claude", id: "account:b-sub" });
+    const pickerBPaidDefaultNoSub = build({
+      machineKey: "mac-b",
+      preferences: paidKeyDefaultPrefs,
+      accounts: { claude: [] },
+      nativeKeys: { anthropic: { status: "manual", keyVersion: "k1" } },
+    });
+    expect(reconcileDraftPayerForMachine(pickedOnA, pickerBPaidDefaultNoSub)).toBeNull();
+
+    // 5. Local native API key moving to DAEX Cloud is NEVER auto-cleared or auto-billed.
+    const localKey = pickedPayer(
+      { connection: { harness: "codex", source: "openai", id: "key:openai:default", keyVersion: "k1" }, credentialId: "default" },
+      "mac-a",
+      pickerA,
+    );
+    const cloudPicker = build({ machineKey: CLOUD, nativeKeys: { openai: { status: "manual", keyVersion: "k1" } } });
+    expect(reconcileDraftPayerForMachine(localKey, cloudPicker)).toBeNull();
+    expect(workPayerProblem(localKey, model.id, "codex", cloudPicker, false)).toContain("DAEX Cloud");
+  });
+
+  it("commits a valid account immediately when chosen in ConnectionSelector for the active model", () => {
+    const picker = build({
+      machineKey: "mac-b",
+      accounts: {
+        codex: [
+          { id: "b-1", label: "one@example.com", isDefault: true, signedIn: true },
+          { id: "b-2", label: "two@example.com", signedIn: true },
+          { id: "b-out", label: "signedout@example.com", signedIn: false },
+        ],
+      },
+    });
+    const chatgptSource = picker.harnesses.codex!.sources.find((s) => s.id === "chatgpt")!;
+    const secondAccount = chatgptSource.connections.find((c) => c.id === "account:b-2")!;
+    const signedOutAccount = chatgptSource.connections.find((c) => c.id === "account:b-out")!;
+    const activeDescriptor = getModelById(model.id)!;
+
+    // Picking a valid account while the active model is on that tab yields an immediate commit route.
+    const commit = connectionSelectorModelTarget({
+      connection: secondAccount,
+      value: model.id,
+      harnessLaunchMode: "chat",
+      rowsForConnection: [withPickerConnection(activeDescriptor, secondAccount)],
+    });
+    expect(commit?.route).toEqual({
+      connection: { harness: "codex", source: "chatgpt", id: "account:b-2" },
+    });
+
+    // Picking a signed-out/blocked account or switching while active model is on a different harness does not commit.
+    expect(connectionSelectorModelTarget({
+      connection: signedOutAccount,
+      value: model.id,
+      harnessLaunchMode: "chat",
+      rowsForConnection: [withPickerConnection(activeDescriptor, signedOutAccount)],
+    })).toBeNull();
+    expect(connectionSelectorModelTarget({
+      connection: secondAccount,
+      value: "anthropic/claude-opus-5",
+      harnessLaunchMode: "chat",
+      rowsForConnection: [withPickerConnection(activeDescriptor, secondAccount)],
+    })).toBeNull();
+
+    // Never overwrite an active harness preset, direct-API route, or mismatched provider family even on raw model-ID collision.
+    expect(connectionSelectorModelTarget({
+      connection: secondAccount,
+      value: model.id,
+      harnessLaunchMode: "chat",
+      rowsForConnection: [withPickerConnection(activeDescriptor, secondAccount)],
+      activePresetId: "preset-custom-codex",
+      activeModelFamily: "openai",
+      targetFamily: "openai",
+    })).toBeNull();
+    expect(connectionSelectorModelTarget({
+      connection: secondAccount,
+      value: model.id,
+      harnessLaunchMode: "chat",
+      rowsForConnection: [withPickerConnection(activeDescriptor, secondAccount)],
+      activeConnectionId: "api:custom-openrouter",
+      activeModelFamily: "openai",
+      targetFamily: "openai",
+    })).toBeNull();
+    expect(connectionSelectorModelTarget({
+      connection: secondAccount,
+      value: model.id,
+      harnessLaunchMode: "chat",
+      rowsForConnection: [withPickerConnection(activeDescriptor, secondAccount)],
+      activeModelFamily: "anthropic",
+      targetFamily: "openai",
+    })).toBeNull();
   });
 });

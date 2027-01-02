@@ -1136,7 +1136,7 @@ A provider's page (`ProviderDetailPage.tsx`) has three parts, top to bottom:
    - Antigravity uses `agy login` with a local browser callback on Desktop.
      Another computer, hosted Web, iOS and DAEX Cloud use a Google link and a
      code pasted into the sign-in sheet. Gemini Enterprise needs a local browser.
-   - Cursor and Qwen open the provider's form under the box's header
+   - Qwen opens the provider's form under the box's header
      (`part="signin"`), even when signed in (`FreshSignInContext`).
    With one computer, the button signs in here, and the header has **Sign out**.
 3. **Details on [computer]**: version, models, troubleshooting, the
@@ -1180,9 +1180,8 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   account sheet (on remote computers, DAEX Cloud, and hosted web, through the
   private sign-in terminal running `claude auth login` or
   `codex login --device-auth`; on DAEX Cloud, subscription SDK chats are refused
-  for both while Codex can also use a saved `OPENAI_API_KEY`), Cursor through its
-  browser sign-in, [Antigravity](../chat/antigravity-provider.md#sign-in)
-  through a local browser callback or a pasted code as above, Grok,
+  for both while Codex can also use a saved `OPENAI_API_KEY`), [Antigravity](../chat/antigravity-provider.md#sign-in)
+  through a local browser callback or a pasted code as above, Grok Build,
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
   `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt).
   For third-party accounts inside OpenCode, desktop listens for
@@ -1246,7 +1245,7 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   (`ai.customProviders`, `ai.customModelSlugs`).
 - **Background helpers** (names, idle status lines) use one cheap model per
   provider (`shared/backgroundUtilityModel.ts`): Haiku 5.5 low for Claude,
-  GPT-6 Luna low for Codex, Composer 2.5 for Cursor, else the session's own
+  GPT-6 Luna low for Codex, else the session's own
   model. There is no picker.
 - **Scheduled work** (`AiFeaturesSection.tsx`): **Pause all scheduled work**
   (`ai.chat.scheduledWorkPaused`) pauses Claude wakeups, cron and `/loop`

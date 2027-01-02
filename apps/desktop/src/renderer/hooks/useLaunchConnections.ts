@@ -10,6 +10,7 @@ import {
   type NativeKeyProvider,
 } from "../../shared/types/apiCredentials";
 import { providerAccountDisplayName, type ProviderInstance, type ProviderInstanceProvider } from "../../shared/types/providerInstances";
+import { isUnsupportedAdeActionError } from "../../shared/codedError";
 import { DAEX_CLOUD_WHERE_KEY } from "../../shared/whereScope";
 import {
   buildPickerConnections,
@@ -28,6 +29,7 @@ import {
   onAccountMachinesInvalidated,
   onAccountMachinesRead,
 } from "../lib/account";
+import { signedOutOfAccount } from "../components/settings/providers/keys/useAccountProviderKeys";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import type { CloudKeyStatus } from "../lib/readCloudKeys";
 import { useStreamerMode } from "../lib/streamerMode";
@@ -39,9 +41,17 @@ import { useConnectionPreferences } from "./useConnectionPreferences";
 
 const ACCOUNT_PROVIDERS = ["claude", "codex"] as const satisfies readonly ProviderInstanceProvider[];
 const KEY_HARNESSES = ["claude", "codex", "antigravity"] as const;
+const LOCAL_KEY_HARNESSES = ["claude", "codex", "antigravity", "grok"] as const;
 type KeyHarness = typeof KEY_HARNESSES[number];
 /** Several tiles on one computer share a read this fresh. */
 const FRESH_MS = 10_000;
+/**
+ * Max grace window to keep an already-verified `keptSeparate` read while
+ * revalidating in the background after the 15s `accountMachines` TTL expires.
+ * Past this age (e.g. a window left open for hours), fall back to `"loading"`
+ * so a stale read cannot bypass a `keptSeparate` change made on another device.
+ */
+const MAX_KEPT_SEPARATE_STALE_MS = 120_000;
 
 type MachineRead = {
   openCode?: OpenCodeAccount[];
@@ -89,7 +99,7 @@ async function readMachine(pin: OpenProjectBinding | null, personal: boolean): P
       if (!Array.isArray(rows)) throw new Error("Account list unavailable");
       result.accounts[provider] = rows;
     })) : []),
-    ...(isAdeAvailable(credentials) && isAdeAvailable(credentials?.list) ? KEY_HARNESSES.map((harness) => attempt(async () => {
+    ...(isAdeAvailable(credentials) && isAdeAvailable(credentials?.list) ? LOCAL_KEY_HARNESSES.map((harness) => attempt(async () => {
       const provider = nativeKeyProvider(harness)!;
       const rows = await credentials!.list({ provider }, keyPin);
       result.keys[provider] = rows.find((row) => row.provider === provider && row.credentialId === DEFAULT_API_CREDENTIAL_ID) ?? null;
@@ -106,9 +116,12 @@ async function readMachine(pin: OpenProjectBinding | null, personal: boolean): P
       const rows = await credentials!.listAccount(keyPin);
       result.accountKeys = Array.isArray(rows) ? rows : null;
       if (result.accountKeys === null) result.failed = true;
-    } catch {
-      result.accountKeys = null;
-      result.failed = true;
+    } catch (error) {
+      // Signed out, or a computer too old to share keys: its own store is all there is.
+      if (!isUnsupportedAdeActionError(error) && !signedOutOfAccount(error)) {
+        result.accountKeys = null;
+        result.failed = true;
+      }
     }
   }
   return result;
@@ -184,17 +197,29 @@ type AccountMachinesRead = {
   status: "loading" | "ok" | "failed";
   machineKey: string;
   machines: readonly AdeAccountMachine[];
+  fetchedAtMs: number | null;
+  revalidating?: boolean;
 };
+
+function isWithinKeptSeparateStaleGrace(read: AccountMachinesRead | null, nowMs = Date.now()): boolean {
+  return read?.status === "ok"
+    && read.fetchedAtMs !== null
+    && nowMs - read.fetchedAtMs <= MAX_KEPT_SEPARATE_STALE_MS;
+}
 
 export type LaunchConnections = {
   /** `ModelPicker`'s `connections`. Undefined where the picker keeps its old form. */
   picker: ModelPickerConnections | undefined;
   /** This place's accounts or keys are not all read yet. */
   reading: boolean;
+  /** Verified xAI key version for Grok Build (kept independent of multi-account preferences). */
+  grokKeyVersion: string | null;
+  /** Summary of the xAI API key on this target for single-provider Grok Build billing control. */
+  grokKey: { status: "available" | "rejected" | "unavailable"; version: string | null; tail: string | null };
   refresh: () => void;
 };
 
-export type CloudLaunchKeys = Record<KeyHarness, CloudKeyStatus> & { versions?: Partial<Record<KeyHarness, string>> };
+export type CloudLaunchKeys = Record<KeyHarness, CloudKeyStatus> & { grok?: CloudKeyStatus; versions?: Partial<Record<KeyHarness | "grok", string>> };
 
 /**
  * Every account and key that a draft or chat can pay with in one place, for
@@ -245,22 +270,41 @@ export function useLaunchConnections({
     const request = ++machineMetaRequest.current;
     const cached = freshAccountMachinesNow();
     if (!force && cached?.some(entry => entry.machineKey.trim() === machineKey)) {
+      const nowMs = Date.now();
       setAccountMachines((current) => (
         current?.generation === startedFor && current.machineKey === machineKey
         && current.status === "ok" && current.machines === cached
           ? current
-          : { generation: startedFor, machineKey, status: "ok", machines: cached }
+          : { generation: startedFor, machineKey, status: "ok", machines: cached, fetchedAtMs: nowMs }
       ));
       return;
     }
     // A warm list can predate a newly added computer. A failed fetch must not
     // reuse cached metadata to authorize a key after a forced retry or expiry.
-    setAccountMachines({ generation: startedFor, machineKey, status: "loading", machines: [] });
+    // On background revalidation after the 15s cache expires (`!force`), keep
+    // a recently verified `"ok"` read for the same generation + machineKey
+    // stale-while-revalidate up to `MAX_KEPT_SEPARATE_STALE_MS` so sends don't
+    // flash "Checking whether this computer is kept separate…" mid-send, while
+    // falling back to `"loading"` past the grace cap.
+    const nowMs = Date.now();
+    setAccountMachines((current) => (
+      !force
+      && current?.generation === startedFor
+      && current.machineKey === machineKey
+      && isWithinKeptSeparateStaleGrace(current, nowMs)
+      && current.machines.some((entry) => entry.machineKey.trim() === machineKey)
+        ? (current.revalidating ? current : { ...current, revalidating: true })
+        : { generation: startedFor, machineKey, status: "loading", machines: [], fetchedAtMs: null }
+    ));
     void fetchAccountMachines({ force: force || cached !== null, noStaleFallback: true }).catch(() => null).then(result => {
       if (request !== machineMetaRequest.current || !isAccountReadCurrent(stamp) || startedFor !== accountMachinesGeneration()) return;
       const current = result?.state === "ok" ? freshAccountMachinesNow() : null;
       setAccountMachines({
-        generation: startedFor, machineKey, status: current ? "ok" : "failed", machines: current ?? [],
+        generation: startedFor,
+        machineKey,
+        status: current ? "ok" : "failed",
+        machines: current ?? [],
+        fetchedAtMs: current ? Date.now() : null,
       });
     });
   }, [generation, machineKey, needsKeptSeparate]);
@@ -268,7 +312,13 @@ export function useLaunchConnections({
     if (!needsKeptSeparate || !machineKey) return undefined;
     const unsubMachines = onAccountMachinesRead((machines) => {
       cancelMachineMeta();
-      setAccountMachines({ generation: accountMachinesGeneration(), machineKey, status: "ok", machines });
+      setAccountMachines({
+        generation: accountMachinesGeneration(),
+        machineKey,
+        status: "ok",
+        machines,
+        fetchedAtMs: Date.now(),
+      });
     });
     const unsubInvalidated = onAccountMachinesInvalidated(() => {
       cancelMachineMeta();
@@ -288,16 +338,20 @@ export function useLaunchConnections({
   const currentAccountMachines = accountMachines?.generation === machinesGen && accountMachines.machineKey === machineKey
     ? accountMachines : null;
   const freshMachines = needsKeptSeparate ? freshAccountMachinesNow() : null;
+  const staleGraceOk = isWithinKeptSeparateStaleGrace(currentAccountMachines);
   const expiredOk = needsKeptSeparate && currentAccountMachines?.status === "ok" && freshMachines === null;
   useEffect(() => {
-    if (expiredOk) loadAccountMachines(false);
-  }, [expiredOk, loadAccountMachines]);
-  // Never trust an expired React snapshot or a <15s cache after a failed forced retry.
+    if (expiredOk && !currentAccountMachines?.revalidating) loadAccountMachines(false);
+  }, [currentAccountMachines?.revalidating, expiredOk, loadAccountMachines]);
+  // Never trust a failed forced retry, a different account/machine generation,
+  // or an `"ok"` read past `MAX_KEPT_SEPARATE_STALE_MS`. Keep a recently
+  // verified `"ok"` read for this generation + machineKey while revalidating
+  // in the background after the 15s cache expires.
   const knownMachines = !needsKeptSeparate
     ? null
     : currentAccountMachines?.status === "loading" || currentAccountMachines?.status === "failed"
       ? null
-      : freshMachines;
+      : freshMachines ?? (staleGraceOk ? currentAccountMachines!.machines : null);
   const matchedMachine = needsKeptSeparate && machineKey && knownMachines
     ? knownMachines.find((entry) => entry.machineKey.trim() === machineKey)
     : undefined;
@@ -421,5 +475,23 @@ export function useLaunchConnections({
     if (needsKeptSeparate) loadAccountMachines(true);
     if (hasConsoleKey && (listingError || !catalog)) retryConsoleCatalog();
   }, [catalog, hasConsoleKey, listingError, load, loadAccountMachines, needsKeptSeparate, refreshPreferences, retryConsoleCatalog]);
-  return { picker, reading: (enabled && waiting) || (Boolean(readKey) && !machine), refresh };
+  const grokKey = useMemo<LaunchConnections["grokKey"]>(() => {
+    if (!enabled) return { status: "unavailable", version: null, tail: null };
+    if (cloud) {
+      const status = cloudKeys?.grok;
+      if (status === "rejected") return { status: "rejected", version: null, tail: null };
+      if ((status === "saved" || status === "manual") && cloudKeys?.versions?.grok) {
+        return { status: "available", version: cloudKeys.versions.grok, tail: null };
+      }
+      return { status: "unavailable", version: null, tail: null };
+    }
+    const row = machine?.keys.xai;
+    if (!row || row.source !== "store" || row.baseUrl) return { status: "unavailable", version: null, tail: null };
+    if (row.rejectedAt) return { status: "rejected", version: null, tail: row.maskedTail ?? null };
+    if (row.keyVersion) return { status: "available", version: row.keyVersion, tail: row.maskedTail ?? null };
+    return { status: "unavailable", version: null, tail: row.maskedTail ?? null };
+  }, [cloud, cloudKeys?.grok, cloudKeys?.versions?.grok, enabled, machine]);
+  const grokKeyVersion = grokKey.status === "available" ? grokKey.version : null;
+
+  return { picker, reading: (enabled && waiting) || (Boolean(readKey) && !machine), grokKeyVersion, grokKey, refresh };
 }

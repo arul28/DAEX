@@ -6,7 +6,6 @@ import {
   modelSupportsFastMode,
   modelSupportsUltrafast,
   type FastTier,
-  modelSupportsServiceTier,
   type AuthType,
   type ModelDescriptor,
   type ProviderFamily,
@@ -20,17 +19,17 @@ import { BRAND } from "../../../../shared/brand";
 import { cn } from "../../ui/cn";
 import { usePortalContainer } from "../../ui/portalContainer";
 import { Z_LAYERS } from "../../ui/zLayers";
-import { ModelPickerContent, type ModelPickerSelection } from "./ModelPickerContent";
+import { ModelPickerContent, type GrokBillingControl, type ModelPickerSelection } from "./ModelPickerContent";
+import { grokBillingTriggerLabel } from "../../chat/workDraftConnections";
 import type { UnsupportedProviderNotice } from "./ModelPickerEmptyState";
 import type { AuthStatus, ModelPickerOpenTarget } from "./ModelPickerRail";
-import type { UnattendedKeyPolicy } from "../UnattendedSignIn";
+import type { AutomationKeyPolicy } from "../HomeApiKey";
 export type { ModelPickerOpenTarget };
 import {
   createUnknownModelPlaceholder,
   descriptorsFromAgentChatModelCatalog,
   filterFallbackModelsToRuntimeCatalog,
   mergeSelectorModels,
-  requestModelCatalog,
   resolveModelDescriptorWithRuntimeCatalog,
 } from "./modelCatalog";
 import { useModelRecents } from "./useModelRecents";
@@ -40,7 +39,6 @@ import type {
   OpenProjectBinding,
 } from "../../../../shared/types";
 import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
-import type { CursorCloudServiceTier } from "../../../../shared/types/config";
 import {
   getSharedRuntimeCatalog,
   runtimeCatalogProviderIsFresh,
@@ -109,6 +107,14 @@ export type ModelPickerProps = {
    * a launchable selection.
    */
   onChange: (modelId: string, options?: ModelPickerSelection) => void;
+  /**
+   * When provided (e.g. from the chat composer), adds `Switch` / `Tag @` mode
+   * and per-row `@` / `Shift+Enter` tagging so users can insert a `@model:`
+   * chip into the prompt without switching the chat's active model.
+   */
+  onTagModel?: (modelId: string, options?: ModelPickerSelection) => void;
+  /** Optional notification when the Model Picker popover opens or closes. */
+  onOpenChange?: (open: boolean) => void;
   compact?: boolean;
   disabled?: boolean;
   availableModelIds?: string[];
@@ -132,7 +138,7 @@ export type ModelPickerProps = {
   ) => void;
   /**
    * The machine whose catalog this picker describes. A runtime catalog is a
-   * machine fact (local ollama/LM Studio endpoints, installed cursor-agent,
+   * machine fact (local ollama/LM Studio endpoints, installed Grok Build version,
    * opencode inventory). Work composers pass the prompt-box / chat machine even
    * when it equals the global project tab — collapsing that to `null` shared
    * every same-tab catalog in one bucket and let tab switches show the wrong
@@ -148,8 +154,7 @@ export type ModelPickerProps = {
   runtimePin?: OpenProjectBinding | null;
   constrainToAvailableModelIds?: boolean;
   /**
-   * The constrained allow-list belongs to a cloud catalog (DAEX Cloud, Cursor
-   * Cloud), not `runtimePin`'s machine, so `runtimePin`'s local runtime catalog
+   * The constrained allow-list belongs to a cloud catalog (DAEX Cloud), not `runtimePin`'s machine, so `runtimePin`'s local runtime catalog
    * must not filter rows out of it.
    */
   skipRuntimeCatalogFilter?: boolean;
@@ -202,10 +207,6 @@ export type ModelPickerProps = {
    * allow it. The popover closes first; the caller asks to open Settings.
    */
   onFastModeLocked?: () => void;
-  /** Cursor Cloud's nullable three-state service-tier control. */
-  serviceTierMode?: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
-  onServiceTierChange?: (next: CursorCloudServiceTier | null) => void;
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
   /** A DAEX Cloud chat: one line per provider above the models says how Chat can run Claude and Codex there. */
@@ -217,6 +218,7 @@ export type ModelPickerProps = {
   /** A new chat starts on the key without a pick. Never set for a chat that already runs. */
   cloudClaudeKeyDefault?: boolean;
   cloudCodexKeyDefault?: boolean;
+  grokBilling?: GrokBillingControl | null;
   allowCliOnlyModels?: boolean;
   /**
    * Whether the Custom rail entry is offered at all. It shows in chat and CLI
@@ -232,7 +234,6 @@ export type ModelPickerProps = {
   harnessLaunchMode?: "chat" | "cli";
   /** The saved preset or ad-hoc route id the surface runs on (highlights it in Custom). */
   activePresetId?: string | null;
-  cursorAvailabilityMode?: "chat" | "cli" | "all";
   /**
    * Hide permission-related rail/picker rows when the caller already pins the
    * permission tier, so the user only chooses model + fast-mode + reasoning.
@@ -263,13 +264,12 @@ export type ModelPickerProps = {
    * picker shows `availableModelIds` and asks that machine nothing: no
    * catalog, no status, no OpenCode check, no refresh. It is also on by
    * itself for a pin that the account answers (`isAccountAnsweredPin`).
-   * Cursor Cloud's picker does not use it: its rows come from the catalog.
    */
   modelsFromAccount?: boolean;
   /** Where those models come from, for a resting computer (`useRestingChatModels`). */
   accountModels?: AccountModelsSource | null;
-  /** Automations only: holds back models that would run on a subscription, with one key control for each provider. */
-  unattendedKeys?: UnattendedKeyPolicy | null;
+  /** Automations on DAEX Cloud only: Claude and Codex models wait for an API key there, with one control for each provider. */
+  automationKeys?: AutomationKeyPolicy | null;
   /**
    * The accounts and API keys that Claude Code, Codex, Antigravity, Copilot and
    * OpenCode can use on this picker's computer (`buildPickerConnections`). Each
@@ -308,6 +308,8 @@ export const ModelPicker = memo(function ModelPicker({
   value,
   emptyLabel = "Select model",
   onChange,
+  onTagModel,
+  onOpenChange,
   activePreset = null,
   compact = false,
   disabled = false,
@@ -334,9 +336,6 @@ export const ModelPicker = memo(function ModelPicker({
   fastModeUnavailableReason = null,
   fastModeAllowed = true,
   onFastModeLocked,
-  serviceTierMode = false,
-  serviceTier = null,
-  onServiceTierChange,
   copilotContextTier = "default",
   onCopilotContextTierChange,
   cloudChatMode = false,
@@ -345,11 +344,11 @@ export const ModelPicker = memo(function ModelPicker({
   cloudCodexKeyStatus = "unknown",
   cloudClaudeKeyDefault = false,
   cloudCodexKeyDefault = false,
+  grokBilling = null,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
   activePresetId = null,
-  cursorAvailabilityMode = allowCliOnlyModels ? "cli" : "chat",
   hidePermissionRail = false,
   onOpenHarnessSettings,
   offersAdeFreeModels = false,
@@ -357,7 +356,7 @@ export const ModelPicker = memo(function ModelPicker({
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
-  unattendedKeys = null,
+  automationKeys = null,
   connections = null,
   className,
   triggerClassName,
@@ -443,8 +442,10 @@ export const ModelPicker = memo(function ModelPicker({
     const line = reason === "checking"
       ? "Checking your GitHub account..."
       : reason === "no_github"
-        ? (locked?.canUnlockWithCard ? "Add GitHub or a card to unlock" : "Connect GitHub to unlock")
-        : "Add a card to unlock";
+        ? (locked?.canUnlockWithCard ? "Connect GitHub or add a card to unlock" : "Connect GitHub to unlock")
+        : locked?.canUnlockWithCard
+          ? "Switch GitHub or add a card to unlock"
+          : "Switch GitHub account to unlock";
     return { line, dimmed: false };
   }, [adeFreeBlocked, adeFreeLocked, adeFreeState?.locked]);
   /**
@@ -485,31 +486,29 @@ export const ModelPicker = memo(function ModelPicker({
   const [refreshErrorProvider, setRefreshErrorProvider] = useState<AgentChatModelCatalogRefreshProvider | null>(null);
   const { recents } = useModelRecents({ hydrate: open });
 
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const lastReportedOpenRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (lastReportedOpenRef.current === open) return;
+    lastReportedOpenRef.current = open;
+    onOpenChangeRef.current?.(open);
+  }, [open]);
+
   useEffect(() => {
     if (openRequestKey == null) return;
-    if (!disabled) {
+    if (!disabled || (openRequestTarget?.kind === "tag" && Boolean(onTagModel))) {
       setPendingOpenTarget(openRequestTarget ?? null);
       setOpen(true);
     }
     onOpenRequestHandled?.();
-  }, [disabled, onOpenRequestHandled, openRequestKey, openRequestTarget]);
-
-  // Which cursor discovery source this picker surface needs synchronously:
-  // chat surfaces run models through the SDK, CLI lane drafts through the
-  // cursor-agent CLI. The host probes only this source and lets the other
-  // revalidate in the background, so a chat refresh never waits on a CLI spawn.
-  const cursorSource = cursorAvailabilityMode === "cli"
-    ? "cli" as const
-    : cursorAvailabilityMode === "all"
-      ? undefined
-      : "sdk" as const;
+  }, [disabled, onOpenRequestHandled, onTagModel, openRequestKey, openRequestTarget]);
 
   const loadRuntimeCatalog = useCallback(async (args: {
     mode: "cached" | "refresh-stale" | "force";
     refreshProvider?: AgentChatModelCatalogRefreshProvider;
     userRefresh?: boolean;
   }): Promise<AgentChatModelCatalog | null> => {
-    const cursorFlavor = args.refreshProvider === "cursor" ? cursorSource : undefined;
     const shared = getSharedRuntimeCatalog(catalogScopeKey);
     if (args.mode === "cached" && shared) {
       setRuntimeCatalog(shared);
@@ -517,7 +516,7 @@ export const ModelPicker = memo(function ModelPicker({
     }
     if (args.mode === "refresh-stale" && args.refreshProvider && shared) {
       setRuntimeCatalog(shared);
-      if (runtimeCatalogProviderIsFresh(args.refreshProvider, cursorFlavor, catalogScopeKey)) {
+      if (runtimeCatalogProviderIsFresh(args.refreshProvider, catalogScopeKey)) {
         setRefreshErrorProvider((current) => current === args.refreshProvider ? null : current);
         return { ...shared, stale: false };
       }
@@ -531,7 +530,6 @@ export const ModelPicker = memo(function ModelPicker({
       scopeKey: catalogScopeKey,
       mode: args.mode,
       ...(args.refreshProvider ? { refreshProvider: args.refreshProvider } : {}),
-      ...(cursorFlavor ? { cursorSource: cursorFlavor } : {}),
       ...(args.userRefresh ? { userRefresh: true } : {}),
       pin: runtimePinRef.current,
     });
@@ -550,7 +548,7 @@ export const ModelPicker = memo(function ModelPicker({
       setRefreshErrorProvider((current) => current === args.refreshProvider ? null : current);
     }
     return result.catalog;
-  }, [catalogScopeKey, cursorSource, setRuntimeCatalog]);
+  }, [catalogScopeKey, setRuntimeCatalog]);
 
   useEffect(() => {
     providerRefreshTokenRef.current += 1;
@@ -578,11 +576,10 @@ export const ModelPicker = memo(function ModelPicker({
       void (async () => {
         const scopeAtRefresh = catalogScopeKey;
         const refreshToken = ++providerRefreshTokenRef.current;
-        const cursorFlavor = refreshProvider === "cursor" ? cursorSource : undefined;
         const shared = getSharedRuntimeCatalog(catalogScopeKey);
         if (shared) {
           setRuntimeCatalog(shared);
-          if (!force && runtimeCatalogProviderIsFresh(refreshProvider, cursorFlavor, catalogScopeKey)) {
+          if (!force && runtimeCatalogProviderIsFresh(refreshProvider, catalogScopeKey)) {
             setRefreshErrorProvider((current) => current === refreshProvider ? null : current);
             setRefreshingProvider((current) => (
               providerRefreshTokenRef.current === refreshToken ? null : current
@@ -621,7 +618,7 @@ export const ModelPicker = memo(function ModelPicker({
         }
       })();
     }
-  }, [catalogScopeKey, cursorSource, loadRuntimeCatalog, onRuntimeCatalogRefreshed, setRuntimeCatalog]);
+  }, [catalogScopeKey, loadRuntimeCatalog, onRuntimeCatalogRefreshed, setRuntimeCatalog]);
 
   const catalogModels = useMemo(
     () => descriptorsFromAgentChatModelCatalog(runtimeCatalog, filter, catalogScopeKey),
@@ -734,12 +731,11 @@ export const ModelPicker = memo(function ModelPicker({
       const isAdeFree = !isConnectionRoute(options?.presetId) && isAdeFreeModelId(modelId);
       // The permission, not the callback, is the lock: a selection that asks
       // for Fast on a locked account goes through at Standard.
-      const asksForFast = options != null && (options.fastMode || options.serviceTier === "fast");
+      const asksForFast = options?.fastMode;
       const selection = !fastModeAllowed && asksForFast
         ? {
           ...options,
           fastMode: false,
-          ...(options.serviceTier === "fast" ? { serviceTier: "standard" as const } : {}),
         }
         : options;
       // A chat that reports to its parent never runs one: say why, pick nothing.
@@ -805,14 +801,31 @@ export const ModelPicker = memo(function ModelPicker({
         void commitAfterConsent();
         return;
       }
-      if (selection) {
-        onChange(modelId, selection);
+      const keepOpen = selection?.keepOpen === true;
+      const committedSelection = selection && "keepOpen" in selection
+        ? (() => {
+            const { keepOpen: _keepOpen, ...rest } = selection;
+            return rest;
+          })()
+        : selection;
+      if (committedSelection) {
+        onChange(modelId, committedSelection);
       } else {
         onChange(modelId);
       }
-      setOpen(false);
+      if (!keepOpen) setOpen(false);
     },
     [fastModeAllowed, onChange],
+  );
+
+  const handleTagModel = useMemo(
+    () => (onTagModel
+      ? (modelId: string, options?: ModelPickerSelection) => {
+          onTagModel(modelId, options);
+          setOpen(false);
+        }
+      : undefined),
+    [onTagModel],
   );
 
   const handleRequestClose = useCallback(() => {
@@ -849,25 +862,24 @@ export const ModelPicker = memo(function ModelPicker({
   const legacyFastChip = fastModeAllowed && !onFastModeChange && typeof onFastModeToggle === "function";
   const legacyFastSupported = legacyFastChip
     && (fastModeSupported ?? modelSupportsFastMode(selectedModel));
-  const serviceTierSupported = serviceTierMode
-    && (modelSupportsServiceTier(selectedModel, "fast") || modelSupportsServiceTier(selectedModel, "standard"));
-  // A locked account shows Standard even if the chat's stored cloud tier is
-  // fast, and the callback below cannot send fast either.
-  const serviceTierForDisplay = fastModeAllowed
-    ? serviceTier
-    : serviceTier === "fast" ? "standard" : serviceTier;
+
+  const grokTriggerKeyLabel = !activeRoute?.keyLabel && selectedModel?.family === "xai"
+    ? grokBillingTriggerLabel(grokBilling)
+    : null;
 
   return (
     <div className={cn("inline-flex items-center gap-1.5", className)}>
       <Popover.Root
         open={open}
         onOpenChange={(next) => {
-          if (disabled) {
-            setOpen(false);
-            setPendingOpenTarget(null);
+          if (disabled && !(next && pendingOpenTarget?.kind === "tag" && Boolean(onTagModel))) {
+            if (!next) {
+              setOpen(false);
+              setPendingOpenTarget(null);
+            }
             return;
           }
-          setPendingOpenTarget(null);
+          if (!next) setPendingOpenTarget(null);
           const shared = getSharedRuntimeCatalog(catalogScopeKey);
           if (next && shared) {
             setRuntimeCatalog(shared);
@@ -882,14 +894,13 @@ export const ModelPicker = memo(function ModelPicker({
               value={value}
               emptyLabel={emptyLabel}
               {...(activePreset ? { activePreset } : {})}
-              keyLabel={activeRoute?.keyLabel ?? null}
+              keyLabel={activeRoute?.keyLabel ?? grokTriggerKeyLabel}
               compact={compact}
               disabled={disabled}
               open={open}
               fastMode={fastModeOn && !legacyFastChip}
               fastTier={fastTier ?? null}
               {...(typeof fastModeSupported === "boolean" ? { fastModeSupported } : {})}
-              {...(serviceTierMode ? { serviceTier: serviceTierForDisplay, serviceTierSupported } : {})}
               className={triggerClassName}
             />
           )}
@@ -924,6 +935,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(providerAuthStatus ? { providerAuthStatus } : {})}
                 {...(providerRuntimeMissing ? { providerRuntimeMissing } : {})}
                 onSelect={handleSelect}
+                {...(handleTagModel ? { onTagModel: handleTagModel, tagOnly: disabled } : {})}
                 onRequestClose={handleRequestClose}
                 {...(onOpenHarnessSettings ? { onOpenHarnessSettings: handleOpenHarnessSettings } : {})}
                 {...(accountOnly ? {} : { onProviderRailSelect: handleProviderRailSelect })}
@@ -936,36 +948,21 @@ export const ModelPicker = memo(function ModelPicker({
                 cloudCodexKeyStatus={cloudCodexKeyStatus}
                 cloudClaudeKeyDefault={cloudClaudeKeyDefault}
                 cloudCodexKeyDefault={cloudCodexKeyDefault}
+                grokBilling={grokBilling}
                 allowCliOnlyModels={allowCliOnlyModels}
                 listsHarnessPresets={listsHarnessPresets}
                 harnessLaunchMode={harnessLaunchMode}
                 {...(switchToChat ? { onSwitchToChat: switchToChat } : {})}
                 activePresetId={activePresetId}
-                cursorAvailabilityMode={cursorAvailabilityMode}
                 allowRegistryExpansion={!constrainToAvailableModelIds}
                 fastMode={fastModeOn}
                 fastTier={fastTier ?? null}
                 ultrafastEnabled={fastTier !== undefined}
                 effectiveFastTier={effectiveFastTier}
                 {...(typeof fastModeSupported === "boolean" ? { fastModeSupported } : {})}
-                {...(!serviceTierMode && onFastModeChange && fastModeAllowed ? { onFastModeChange } : {})}
+                {...(onFastModeChange && fastModeAllowed ? { onFastModeChange } : {})}
                 {...(fastModeLocked ? { onFastModeLocked: handleFastModeLocked } : {})}
                 {...(fastModeUnavailableReason ? { fastModeUnavailableReason } : {})}
-                {...(serviceTierMode ? {
-                  serviceTierMode: true,
-                  serviceTier: serviceTierForDisplay,
-                  onServiceTierChange: (modelId: string, next: CursorCloudServiceTier | null) => {
-                    const nextTier = fastModeAllowed ? next : "standard";
-                    const model = modelList.find((entry) => entry.id === modelId);
-                    if (!model) return;
-                    if (modelId === value) {
-                      onServiceTierChange?.(nextTier);
-                      return;
-                    }
-                    onChange(modelId, { fastMode: nextTier === "fast", serviceTier: nextTier });
-                    setOpen(false);
-                  },
-                } : {})}
                 {...(onCopilotContextTierChange ? { copilotContextTier, onCopilotContextTierChange } : {})}
                 {...(filter ? { registryFilter: filter } : {})}
                 {...(unsupportedProviderReason ? { unsupportedProviderReason } : {})}
@@ -978,7 +975,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(adeFreeLock ? { adeFreeLock } : {})}
                 {...(adeFreeState?.usage && (switchToChat || (adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked)) ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}
-                {...(unattendedKeys ? { unattendedKeys } : {})}
+                {...(automationKeys ? { automationKeys } : {})}
                 {...(connections ? { connections } : {})}
               />
             ) : null}
@@ -1062,8 +1059,6 @@ export function composeModelPickerTriggerLabel({
   fastMode = false,
   fastTier = null,
   fastModeSupported,
-  serviceTier,
-  serviceTierSupported,
   presetName,
   emptyLabel = "Select model",
 }: {
@@ -1073,8 +1068,6 @@ export function composeModelPickerTriggerLabel({
   /** Ultrafast names itself on the trigger; it applies only where the model offers it. */
   fastTier?: FastTier | null;
   fastModeSupported?: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
-  serviceTierSupported?: boolean;
   /** A chat launched from a saved preset is named by the preset, not the model. */
   presetName?: string | null;
   /** The label while `value` is empty; see `ModelPickerProps.emptyLabel`. */
@@ -1087,9 +1080,6 @@ export function composeModelPickerTriggerLabel({
   const preset = presetName?.trim();
   if (preset) return preset;
   const base = model?.displayName ?? (value.trim() || emptyLabel);
-  if (serviceTier && (serviceTierSupported ?? modelSupportsServiceTier(model, serviceTier))) {
-    return `${base} ${serviceTier === "fast" ? "Fast" : "Standard"}`;
-  }
   const fast = modelPickerTriggerIsFast({
     model,
     fastMode,
@@ -1112,15 +1102,13 @@ type TriggerProps = {
   fastMode: boolean;
   fastTier?: FastTier | null;
   fastModeSupported?: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
-  serviceTierSupported?: boolean;
   className?: string;
 };
 
 const ModelPickerTrigger = memo(
   forwardRef<HTMLButtonElement, TriggerProps & React.ButtonHTMLAttributes<HTMLButtonElement>>(
     function ModelPickerTrigger(
-      { model, value, emptyLabel, activePreset, keyLabel, compact, disabled, open, fastMode, fastTier, fastModeSupported, serviceTier, serviceTierSupported, className, ...rest },
+      { model, value, emptyLabel, activePreset, keyLabel, compact, disabled, open, fastMode, fastTier, fastModeSupported, className, ...rest },
       ref,
     ) {
       const label = composeModelPickerTriggerLabel({
@@ -1131,7 +1119,6 @@ const ModelPickerTrigger = memo(
         fastMode,
         fastTier: fastTier ?? null,
         ...(typeof fastModeSupported === "boolean" ? { fastModeSupported } : {}),
-        ...(serviceTierSupported !== undefined ? { serviceTier, serviceTierSupported } : {}),
       });
       const showFastGlyph = modelPickerTriggerIsFast({
         model,
@@ -1154,7 +1141,7 @@ const ModelPickerTrigger = memo(
           aria-haspopup="dialog"
           aria-expanded={open}
           className={cn(
-            "inline-flex min-w-0 items-center gap-1.5 rounded-md border font-sans transition-colors duration-150",
+            "inline-flex min-w-0 items-center gap-1.5 overflow-hidden rounded-md border font-sans transition-colors duration-150",
             compact
               ? "h-6 px-1 text-[9px]"
               : "h-8 px-2 text-[11px] sm:text-[12px]",
@@ -1196,8 +1183,17 @@ const ModelPickerTrigger = memo(
           ) : null}
           <span className={cn("min-w-0 truncate font-medium leading-none", compact && "ade-chat-composer-model-label")}>{label}</span>
           {keyLabel && !activePreset ? (
-            // The aria-label above already says it.
-            <span aria-hidden data-model-picker-trigger-key="true" className="min-w-0 max-w-[45%] shrink-[2] truncate leading-none text-muted-fg/70">
+            // The aria-label above already says it. Keep shrink-0 with a bounded
+            // max-width so the route/key badge truncates cleanly and is never
+            // squeezed down to a single sliced character beside the caret.
+            <span
+              aria-hidden
+              data-model-picker-trigger-key="true"
+              className={cn(
+                "shrink-0 truncate leading-none text-muted-fg/70",
+                compact ? "ade-chat-composer-model-key max-w-[4rem]" : "max-w-[8rem]",
+              )}
+            >
               {keyLabel}
             </span>
           ) : null}

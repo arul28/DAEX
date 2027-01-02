@@ -164,7 +164,7 @@ beforeEach(() => {
   previousCodexHome = process.env.CODEX_HOME;
 });
 
-afterEach(() => {
+afterEach(async () => {
   if (previousHome === undefined) {
     delete process.env.HOME;
   } else {
@@ -186,7 +186,7 @@ afterEach(() => {
     process.env.CODEX_HOME = previousCodexHome;
   }
   clearOpenCodeBinaryCache();
-  fs.rmSync(root, { recursive: true, force: true });
+  await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 describe("external session provider discovery", () => {
@@ -355,6 +355,33 @@ describe("external session provider discovery", () => {
     ]);
   });
 
+  it("retries unreadable Antigravity logs and discovers a conversation once its steps appear", async () => {
+    const id = "77777777-1111-4111-8111-111111111111";
+    const dir = path.join(root, ".gemini", "antigravity-cli", "conversations");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${id}.db`);
+    const scan = async () => {
+      const scanStats = { filesRead: 0, unreadable: 0, longestBlockMs: 0 };
+      const records = await discoverAntigravitySessions({ homeDir: root, env: {}, scopeRoots: [root], scanStats });
+      return { ids: records.map((row) => row.id), filesRead: scanStats.filesRead, unreadable: scanStats.unreadable };
+    };
+
+    fs.writeFileSync(file, "not a SQLite database");
+    expect(await scan()).toMatchObject({ ids: [], unreadable: 1 });
+    expect(await scan()).toMatchObject({ ids: [], unreadable: 1 });
+    fs.truncateSync(file);
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("CREATE TABLE setup (id INTEGER)");
+    } finally {
+      db.close();
+    }
+    expect(await scan()).toEqual({ ids: [], filesRead: 1, unreadable: 0 });
+    expect(await scan()).toEqual({ ids: [], filesRead: 0, unreadable: 0 });
+    writeAgyConversation(root, root, id, [], [agyUserStep("first prompt")]);
+    expect(await scan()).toEqual({ ids: [id], filesRead: 1, unreadable: 0 });
+  });
+
   it("recovers an Antigravity subagent only when its recorded parent is a DAEX conversation", async () => {
     const homeDir = path.join(root, "home");
     const cwd = path.join(root, "repo");
@@ -370,13 +397,18 @@ describe("external session provider discovery", () => {
     writeAgyConversation(homeDir, cwd, child, [], [messageFrom(lead)]);
     writeAgyConversation(homeDir, cwd, terminal, [], [agyUserStep("a person's own terminal")]);
     writeAgyConversation(homeDir, cwd, terminalChild, [], [messageFrom(terminal)]);
-    const recover = (parentSessionId: string | null) => discoverAntigravitySessions({ homeDir, env: {}, scopeRoots: [cwd], recovery: { parentSessionId } });
+    const scanStats = { filesRead: 0, unreadable: 0, longestBlockMs: 0 };
+    const recover = (parentSessionId: string | null) => discoverAntigravitySessions({ homeDir, env: {}, scopeRoots: [cwd], recovery: { parentSessionId }, scanStats });
 
     expect((await recover(null)).map((session) => session.id)).toEqual([lead]);
+    expect(scanStats.filesRead).toBe(4); // Each conversation opened once, including the matching lead.
     await expect(recover(lead)).resolves.toEqual([
       expect.objectContaining({ id: child, recoveryOrigin: { startedBy: "daex", parentSessionId: lead } }),
     ]);
     await expect(recover(terminal)).resolves.toEqual([]);
+    await expect(discoverAntigravitySessions({
+      homeDir, env: {}, scopeRoots: [path.join(root, "elsewhere")], recovery: { parentSessionId: null },
+    })).resolves.toEqual([]);
   });
 
   it("repairs only a verified clipped message and retains later turns and sequence numbers", async () => {
@@ -607,7 +639,9 @@ describe("external session provider discovery", () => {
       writer.exec("PRAGMA journal_mode = WAL; CREATE TABLE items(v INT); INSERT INTO items VALUES (1);");
       writer.close();
     }
-    for (const suffix of ["-wal", "-shm"]) fs.rmSync(`${cleanDbPath}${suffix}`, { force: true });
+    for (const suffix of ["-wal", "-shm"]) {
+      await fs.promises.rm(`${cleanDbPath}${suffix}`, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
     const cleanRead = openExternalSessionDb(cleanDbPath);
     try {
       expect(cleanRead?.prepare("SELECT v FROM items").all()).toEqual([{ v: 1 }]);

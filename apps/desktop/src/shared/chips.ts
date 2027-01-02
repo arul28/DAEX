@@ -39,7 +39,11 @@ import { looksLikeAdeDeeplink, parseDeeplink, type DeeplinkTarget } from "./deep
 import { openPlaceById } from "./openPlaces";
 import { resolveSettingsLink, settingsLinkLabelPath } from "./settingsManifest";
 import { getModelById, resolveProviderGroupForModel } from "./modelRegistry";
-import { decodeMentionConnection, isMentionConnection } from "./mentionConnection";
+import {
+  decodeMentionConnection,
+  decodeMentionModelRef,
+  isMentionConnection,
+} from "./mentionConnection";
 import { decodeOpenCodeRegistryId } from "./opencodeProviders";
 import { modelMentionChipLabel, parseModelMentions, type ModelMention } from "./modelMentions";
 import { cloudMentionChipLabel, parseCloudMentions, type CloudMention } from "./cloudMentions";
@@ -227,18 +231,40 @@ export function chipFromMention(mentionKind: ChatMentionKind, id: string, label?
  */
 export function chipFromModelMention(mention: ModelMention, token: string): Chip {
   const pick = decodeMentionConnection(mention.modelId);
+  const ref = pick ? null : decodeMentionModelRef(mention.modelId);
+  if (ref) {
+    const descriptor = getModelById(ref.modelId);
+    const displayName = descriptor?.displayName ?? ref.modelId.split("/").pop() ?? ref.modelId;
+    let detail: string | null = null;
+    if (ref.reason === "not-signed-in") {
+      detail = "Sign in";
+    } else if (ref.machines?.length) {
+      const primary = ref.machines.find((machine) => machine.online) ?? ref.machines[0]!;
+      const extra = ref.machines.length > 1 ? ` +${ref.machines.length - 1}` : "";
+      detail = primary.online ? `on ${primary.name}${extra}` : `last seen on ${primary.name}${extra}`;
+    }
+    return {
+      kind: "model",
+      token,
+      label: modelMentionChipLabel(mention, displayName, ref.harness),
+      ...(detail ? { detail } : {}),
+      source: { origin: "model", mention },
+    };
+  }
   const id = pick?.modelId ?? mention.modelId;
   // A direct key can share a raw id with an unrelated registry model.
   // Never display the encoded machine, account or revision as a label.
   const direct = pick?.id.startsWith("api:");
   const descriptor = direct ? undefined : getModelById(id);
-  const displayName = !pick && isMentionConnection(id) ? "Model unavailable"
+  const unavailablePick = !pick && isMentionConnection(id);
+  const displayName = unavailablePick ? "Model unavailable"
     : direct ? (pick?.harness === "opencode" ? decodeOpenCodeRegistryId(id)?.openCodeModelId ?? id : id)
     : descriptor?.displayName ?? id.split("/").pop() ?? id;
+  const harness = pick?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : null);
   return {
     kind: "model",
     token,
-    label: modelMentionChipLabel(mention, displayName, pick?.harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : null)),
+    label: modelMentionChipLabel(mention, displayName, harness),
     source: { origin: "model", mention },
   };
 }

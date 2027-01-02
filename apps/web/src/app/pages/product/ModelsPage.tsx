@@ -122,7 +122,7 @@ function FreeFacts() {
 function Ways() {
   const mounted = useMounted();
   const ways: Array<{ title: string; line: string; Icon: typeof Bot; tint: string; marks: string[] }> = [
-    { title: "Sign in with your plan", line: "Claude, ChatGPT, Cursor, Copilot and more.", Icon: UserRound, tint: "dxp-tint-violet", marks: ["claude", "codex", "cursor", "copilot", "grok", "opencode"] },
+    { title: "Sign in with your plan", line: "Claude, ChatGPT, Grok Build, Copilot and more.", Icon: UserRound, tint: "dxp-tint-violet", marks: ["claude", "codex", "copilot", "grok", "opencode"] },
     { title: "Add any API key", line: "Cerebras, Groq, Together and 200+ more.", Icon: KeyRound, tint: "dxp-tint-blue", marks: ["x-cerebras-color", "x-groq", "x-together-color", "x-mistral-color", "x-gemini-color", "ollama"] },
     { title: "Or use the Free Models", line: "No AI account and no key. Supported by ads.", Icon: Gift, tint: "dxp-tint-rose", marks: FREE_MODEL_LOGOS.slice(0, 2) },
   ];
@@ -189,7 +189,7 @@ export function ModelsPage() {
     <div className="overflow-x-clip pb-[clamp(6px,0.9vw,14px)]">
       <RiseHero
         title={["Every agent.", "200+ model providers."]}
-        lead={<span>Claude Code, Codex, Cursor and 10 more agents, on the plans you already pay for.</span>}
+        lead={<span>Claude Code, Codex, Grok Build and 9 more agents, on the plans you already pay for.</span>}
         ctas={<DownloadCtas />}
         media={<LogoWall />}
         mediaClass="w-full"

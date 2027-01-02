@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { adeCloudRunnersNow, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { ipcErrorMessage } from "../../lib/format";
+import { showDeleteRow } from "../app/toast/deleteRow";
 import { dismissToast, showToast } from "../app/toast/toastStore";
 import { openLaneDelete } from "../lanes/laneDelete/LaneDeleteDialog";
 import { readLaneDeleteWork } from "../lanes/laneDelete/laneDeletePlan";
@@ -79,23 +80,19 @@ export async function deleteCloudLaneWithCheck(input: {
   }
 
   if (!input.askFirst) {
-    const toastId = `cloud-lane-delete:${instanceId}`;
-    showToast({
-      id: toastId,
-      tone: "info",
-      busy: true,
+    const row = showDeleteRow({
+      id: `cloud-lane-delete:${instanceId}`,
       title: `Deleting ${laneName}`,
-      message: "Checking for work that isn't on GitHub…",
-      durationMs: 0,
-      dismissible: false,
-      replayMask: { title: true },
+      row: { kind: "lane", name: laneName },
+      parts: [{ key: target.key, name: laneName, kind: "lane" }],
+      step: "Checking for work that isn't on GitHub",
     });
     const work = await readLaneDeleteWork(target);
     if (!work.unchecked && work.lines.length === 0) {
-      const { outcomes } = await runLaneDeletes(laneDeleteStoreInFront(), [{ target, choices, work, takeWork: false, repositoryPin: null }]);
+      const { outcomes } = await runLaneDeletes(laneDeleteStoreInFront(), [{ target, choices, work, takeWork: false, repositoryPin: null }], undefined, { row });
       return finish(outcomes[0]?.deleted === true);
     }
-    dismissToast(toastId);
+    dismissToast(row.id);
   }
   const outcomes = await openLaneDelete({ targets: [target], initial: { keepChats: choices.keepChats } });
   return finish(outcomes?.[0]?.deleted === true);

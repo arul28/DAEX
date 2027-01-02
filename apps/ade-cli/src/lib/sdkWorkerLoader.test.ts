@@ -57,7 +57,7 @@ describe("loadSdkWorkerModule", () => {
         writable: true,
       });
 
-      await expect(loadSdkWorkerModule("cursor")).resolves.toBe(42);
+      await expect(loadSdkWorkerModule("droid")).resolves.toBe(42);
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(root, { recursive: true, force: true });

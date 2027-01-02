@@ -373,7 +373,9 @@ func workSponsoredAsk(
     // In a throttled ADE Free Models chat this ask is the card event that
     // lifts the throttle on the server: read the account again (once per
     // turn, only while throttled) so the chat's notice goes.
-    if freeModels != nil, AccountCloudStore.shared.account?.freeModels?.throttle != nil,
+    if freeModels != nil,
+       let accountFree = AccountCloudStore.shared.account?.freeModels,
+       accountFree.throttle != nil || accountFree.hold != nil,
        workSponsoredThrottleReads.insert(key).inserted {
       SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
     }

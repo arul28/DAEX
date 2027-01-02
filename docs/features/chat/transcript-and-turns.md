@@ -133,7 +133,7 @@ Read `AgentChatEvent` in `shared/types/chat.ts` for fields. Notes per type:
 
 | Type | Notes |
 |---|---|
-| `user_message` | Text, attachments, `turnId`, optional `steerId` and `deliveryState`: `queued`, `delivered` (sent as its own turn after a queue, or a mid-turn command carrying the open turn's id), `inline` (folded into the live turn), `accepted` ("Steering…", written first by Cursor/OpenCode/Pi before the provider takes it), `failed`. A refused steer never stays `accepted`. `sentAt` shows a held send's real send time. `metadata.boardMove` renders as a divider. Messages a person did not type (`agentRelay`, `automationRun`, `scheduledWake`) fold into one compact row (`resolveUserMessageBody`). |
+| `user_message` | Text, attachments, `turnId`, optional `steerId` and `deliveryState`: `queued`, `delivered` (sent as its own turn after a queue, or a mid-turn command carrying the open turn's id), `inline` (folded into the live turn), `accepted` ("Steering…", written first by OpenCode/Pi before the provider takes it), `failed`. A refused steer never stays `accepted`. `sentAt` shows a held send's real send time. `metadata.boardMove` renders as a divider. Messages a person did not type (`agentRelay`, `automationRun`, `scheduledWake`) fold into one compact row (`resolveUserMessageBody`). |
 | `text` | Streaming assistant text; optional Codex `phase` (below). |
 | `transcript_retraction` | Removes earlier text rows by provider `messageId` (a Copilot reply retried after a dropped stream; Claude's refusal fallback and `supersedes` name SDK uuids, which match no stored text yet). Every reader skips them (`retractedMessageIds`). JSONL stays append-only. |
 | `reasoning` | Thought rows. |
@@ -174,7 +174,7 @@ Read `AgentChatEvent` in `shared/types/chat.ts` for fields. Notes per type:
   (`claudeWorkflowProgress.ts`) diff into per-agent rows keyed
   `<taskId>::a<index>`.
 - **Codex** parallel agents (`subAgentActivity`, labels `Agent #N`), OpenCode
-  child sessions, Cursor, Droid, Grok.
+  child sessions, Droid, Grok.
 - **Child chats** (`orchestrationParentSessionId` outside a run): synthetic
   rows keyed `chat:<childSessionId>`.
 - **CLI children** (`daex new chat --mode cli --parent …`):
@@ -233,7 +233,6 @@ old pairs collapse on read (`collapseLegacySubagentEndEvents`; iOS
   in the working line and on the tool's row (`runningToolProgress`), and drops
   it when the tool ends. Command rows show their output instead. The iPhone
   shows it inside the opened tool row only.
-- Cursor `updateTodos` folds into `todo_update` + `plan`.
 - Every event uses the provider item id (plus turn id) as its lifecycle key, so
   updates change one row.
 
@@ -246,7 +245,6 @@ task list per chat. Desktop reads it; iOS still draws a plan card per turn.
 |---|---|---|
 | Claude | `TodoWrite`; `TaskCreate` / `TaskUpdate` | `todo_update` (with `activeForm`) |
 | Codex | `turn/plan/updated`; `update_plan`; legacy `planningItem` | `plan`; `todo_update` for `planningItem` |
-| Cursor | `updateTodos`; the `ade_update_plan` fence | `todo_update` + `plan` |
 | ACP | `plan` / `plan_update` entries; `plan_removed` | `plan` (with `priority`) |
 | Droid | `TodoWrite` text or JSON list | tool row + `todo_update` |
 | OpenCode 2.0 | none (no `todowrite`) | — |
@@ -297,7 +295,7 @@ cap). Renderer: `useSourceFavicon` requests only on-screen domains, batched.
 ### Provider retry and reconnect presentation
 
 Claude `api_retry`, Codex `willRetry`, OpenCode retry status, Pi
-`auto_retry_start` and Cursor thread recovery normalize to live `activity` with
+`auto_retry_start` normalizes to live `activity` with
 one replaceable detail ("Reconnecting to Claude · attempt 6 of 10 · retrying in
 8s"). A success leaves no row; exhaustion becomes one `error`. Adapters never
 invent counts (ACP has no retry event).

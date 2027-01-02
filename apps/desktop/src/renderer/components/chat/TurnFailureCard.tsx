@@ -77,7 +77,9 @@ export function TurnFailureCard({
   const [detailsOpen, setDetailsOpen] = useState(false);
   // What the card already says isn't repeated under Details.
   const details = formatChatErrorDetails(
-    body && presentation.body === body ? { ...presentation, body: "" } : presentation,
+    body && body === [presentation.body, presentation.nextAction].filter(Boolean).join(" ")
+      ? { ...presentation, body: "", nextAction: "" }
+      : body && presentation.body === body ? { ...presentation, body: "" } : presentation,
     { includeTitle: detailsIncludeTitle },
   );
   const heading = title ?? presentation.title;

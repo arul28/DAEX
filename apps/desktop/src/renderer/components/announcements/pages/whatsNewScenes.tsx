@@ -144,7 +144,7 @@ export function NotchScene() {
         <div className="wns-notch-away">
           <span className="wns-notch-away-logos" aria-hidden>
             <ProviderLogo family="openai" size={14} />
-            <ProviderLogo family="cursor" size={14} />
+            <ProviderLogo family="grok" size={14} />
           </span>
           While you were away: 2 need you
         </div>

@@ -9,8 +9,6 @@ import {
   MODEL_REGISTRY_SCHEMA_VERSION,
   type ModelRegistryAgentRow,
   type ModelRegistryListing,
-  type ModelRegistryMediaKind,
-  type ModelRegistryMediaRow,
   type ModelRegistryModality,
   type ModelRegistryModel,
   type ModelRegistryPrice,
@@ -29,16 +27,11 @@ import { sha256Hex } from "../../worker-common/src/crypto";
  * growing backoff (ten minutes, doubling up to the daily interval), so a
  * persistent source failure is bounded rather than re-fetching every minute.
  *
- * - Artificial Analysis. `/leaderboards/models` embeds a row for every
- *   current model variant (273 on 2026-10-20) and an index of every variant
- *   with its family; a `/models/<slug>` page embeds the full record of each
- *   featured model (27); `/agents/coding-agents` embeds the Coding Agent Index
- *   rows; and three speech leaderboards embed their rows. Six page fetches per
- *   refresh, never more. There is no API for this data; the parser reads each
- *   page's own payload, so a redesign of the site can break it. A broken parse
- *   is caught by the count checks below, never stored.
- * - models.dev `api.json`: per-token prices for each channel ADE bills
- *   through, and the models OpenCode Go and OpenCode Zen sell now.
+ * - Artificial Analysis supplies the current variants and family index from
+ *   the leaderboard, detailed profiles from one model page, and scores from
+ *   the Coding Agent Index. The parser reads each page's embedded payload.
+ * - models.dev supplies channel prices and the OpenCode and GitHub Copilot
+ *   listings for the Cloud picker.
  *
  * Failure isolation: a source that fails (HTTP error, too few records, a shape
  * the parser does not know) keeps the previous snapshot's data for that
@@ -71,12 +64,6 @@ export const AA_MODELS_URL = "https://artificialanalysis.ai/models/gpt-6-luna";
 /** One row per current model variant, plus the variant → family index. */
 export const AA_LEADERBOARD_URL = "https://artificialanalysis.ai/leaderboards/models";
 export const AA_CODING_AGENTS_URL = "https://artificialanalysis.ai/agents/coding-agents";
-/** The speech leaderboards. Image and video arenas render in the browser and carry no data. */
-export const AA_MEDIA_URLS: Record<ModelRegistryMediaKind, string> = {
-  "text-to-speech": "https://artificialanalysis.ai/text-to-speech/models",
-  "speech-to-text": "https://artificialanalysis.ai/speech-to-text/non-streaming",
-  "speech-to-speech": "https://artificialanalysis.ai/speech-to-speech",
-};
 export const MODELS_DEV_URL = "https://models.dev/api.json";
 export const MODEL_REGISTRY_USER_AGENT = "DAEX model registry (+https://daex.dev)";
 
@@ -98,9 +85,8 @@ export const MODEL_REGISTRY_RETRY_AFTER_MS = 10 * 60_000;
  */
 export const MODEL_REGISTRY_CLAIM_TTL_MS = 15 * 60_000;
 /**
- * D1 caps a row (and a single string value) at 2 MB. The real snapshot is
- * about 0.52 MB (2026-09-29). A body past this is refused, so a runaway source
- * can never make the insert fail, and the previous snapshot keeps serving.
+ * D1 caps a row (and a single string value) at 2 MB. The serialized snapshot is
+ * checked before insertion so an oversized source leaves the previous snapshot in place.
  */
 export const MAX_MODEL_REGISTRY_BODY_BYTES = 1_900_000;
 
@@ -535,88 +521,6 @@ export function mergeArtificialAnalysisModels(
 }
 
 // ---------------------------------------------------------------------------
-// Speech leaderboards
-// ---------------------------------------------------------------------------
-
-const AA_MEDIA_ROW_START = /\{"id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","name":"/;
-/** A key only a row of that leaderboard has as its own. */
-const AA_MEDIA_ROW_KEY: Record<ModelRegistryMediaKind, string> = {
-  "text-to-speech": "pricePer1mCharacters",
-  "speech-to-text": "aaWerIndex",
-  "speech-to-speech": "bbaScore",
-};
-
-function mediaScores(kind: ModelRegistryMediaKind, row: JsonObject): Record<string, unknown> {
-  const performance = row.performance;
-  switch (kind) {
-    case "text-to-speech":
-      return {
-        qualityElo: field(row.model, "qualityElo"),
-        pricePer1mCharacters: row.pricePer1mCharacters,
-        charactersPerSecond: field(performance, "medianCharactersPerSecond"),
-        generationSeconds: field(performance, "medianGenerationTimeSeconds"),
-      };
-    case "speech-to-text":
-      return {
-        werIndex: row.aaWerIndex,
-        aaSttWer: row.aaSttDatasetWer,
-        voxPopuliWer: row.voxpopuliCleanedWer,
-        earnings22Wer: row.earnings22CleanedWer,
-        pricePer1kMinutes: row.pricePer1kMinutes,
-        speedFactor: field(performance, "medianSpeedFactor"),
-      };
-    case "speech-to-speech":
-      return {
-        qualityIndex: row.stsQualityIndex,
-        bigBenchAudio: row.bbaScore,
-        fullDuplexBench: row.fdbScore,
-        tauVoice: row.tauVoiceAggScore,
-        timeToFirstAudioSeconds: row.timeToFirstAudioSeconds,
-        costPerHourInputAudio: row.costPerHourOfInputAudio,
-        pricePerHourInput: row.pricePerHourInput,
-        pricePerHourOutput: row.pricePerHourOutput,
-      };
-  }
-}
-
-/** Every row of one speech leaderboard page, sorted by model then id. `modelSlug` is set by `linkMediaRows`. */
-export function parseArtificialAnalysisMedia(kind: ModelRegistryMediaKind, html: string): ModelRegistryMediaRow[] {
-  return extractObjects(readRscPayload(html), AA_MEDIA_ROW_START, AA_MEDIA_ROW_KEY[kind])
-    .map((row): ModelRegistryMediaRow | null => {
-      const id = str(row.id);
-      const model = str(field(row.model, "name"));
-      if (!id || !model) return null;
-      const openWeights = field(row.model, kind === "speech-to-speech" ? "openSource" : kind === "speech-to-text" ? "openWeights" : "isOpenWeights");
-      return {
-        kind,
-        id,
-        model,
-        host: str(field(row.host, "name")),
-        releaseDate: str(field(row.model, "releaseDate")),
-        openWeights: typeof openWeights === "boolean" ? openWeights : null,
-        modelSlug: null,
-        scores: numbers(mediaScores(kind, row)) ?? {},
-      };
-    })
-    .filter((row): row is ModelRegistryMediaRow => row !== null)
-    .sort((left, right) => left.model.localeCompare(right.model) || (left.id < right.id ? -1 : 1));
-}
-
-/**
- * Links each speech row to the LLM variant whose name or short name is exactly
- * the row's model name. A name two variants share links to none: never a guess.
- */
-export function linkMediaRows(rows: readonly ModelRegistryMediaRow[], models: readonly ModelRegistryModel[]): ModelRegistryMediaRow[] {
-  const byName = new Map<string, string | null>();
-  for (const model of models) {
-    for (const label of new Set([model.name, model.shortName])) {
-      if (!label) continue;
-      const existing = byName.get(label);
-      byName.set(label, existing === undefined || existing === model.slug ? model.slug : null);
-    }
-  }
-  return rows.map((row) => ({ ...row, modelSlug: byName.get(row.model) ?? null }));
-}// ---------------------------------------------------------------------------
 // Coding Agent Index
 // ---------------------------------------------------------------------------
 
@@ -780,7 +684,7 @@ export function parseModelsDevPrices(apiJson: unknown): Record<string, Record<st
 }
 
 /** The channels whose live models the snapshot lists: `GET /cloud/models` offers them before a computer exists. */
-const LISTING_CHANNELS = ["opencode", "opencode-go"] as const;
+const LISTING_CHANNELS = ["opencode", "opencode-go", "github-copilot"] as const;
 /** Models that a live OpenCode does not list either. A `beta` model it does. */
 const UNLISTED_STATUSES: ReadonlySet<string | null> = new Set(["deprecated", "alpha"]);
 
@@ -794,10 +698,10 @@ function modelsDevEfforts(model: JsonObject): string[] {
 }
 
 /**
- * The models OpenCode Go and OpenCode Zen sell now, by channel, then by the
- * channel's own model id. A channel models.dev dropped is absent from the
- * result; the caller keeps its previous list. A channel that sells no live
- * model is there and empty, so its previous models go.
+ * The live models offered by OpenCode Go, OpenCode Zen, and GitHub Copilot, by
+ * channel, then by the channel's own model id. A channel models.dev dropped is
+ * absent from the result; the caller keeps its previous list. A channel that
+ * offers no live model is there and empty, so its previous models go.
  */
 export function parseModelsDevListings(apiJson: unknown): Record<string, Record<string, ModelRegistryListing>> {
   const listings: Record<string, Record<string, ModelRegistryListing>> = {};
@@ -827,7 +731,7 @@ export type ModelRegistryRefreshOptions = {
 };
 
 export type ModelRegistryRefreshResult =
-  | { stored: true; bytes: number; models: number; agents: number; media: number; sources: ModelRegistrySnapshot["sources"] }
+  | { stored: true; bytes: number; models: number; agents: number; sources: ModelRegistrySnapshot["sources"] }
   | { stored: false; reason: string; sources?: ModelRegistrySnapshot["sources"] };
 
 class SourceError extends Error {}
@@ -939,31 +843,6 @@ export async function refreshModelRegistry(
     );
   }
 
-  // The speech leaderboards, only while the site answers at all. Each kind
-  // that fails keeps its previous rows.
-  let media = previous?.media ?? [];
-  let mediaStatus: ModelRegistrySourceStatus;
-  if (leaderboardHtml || recordsHtml) {
-    const mediaProblems: string[] = [];
-    for (const kind of Object.keys(AA_MEDIA_URLS) as ModelRegistryMediaKind[]) {
-      try {
-        const rows = parseArtificialAnalysisMedia(kind, await fetchText(fetchImpl, AA_MEDIA_URLS[kind], "text/html"));
-        if (!rows.length) throw new SourceError("rows_none");
-        media = [...media.filter((row) => row.kind !== kind), ...rows];
-      } catch (error) {
-        mediaProblems.push(`${kind}: ${errorText(error)}`);
-      }
-    }
-    const fetchedAt = mediaProblems.length === Object.keys(AA_MEDIA_URLS).length
-      ? previous?.sources.media?.fetchedAt ?? null
-      : new Date(now()).toISOString();
-    mediaStatus = mediaProblems.length ? { fetchedAt, ok: false, error: mediaProblems.join("; ").slice(0, 200) } : { fetchedAt, ok: true };
-  } else {
-    mediaStatus = failedStatus(previous?.sources.media, "skipped: the model pages failed");
-  }
-  // Relinked on every refresh: the model list may have changed.
-  media = linkMediaRows(media, models);
-
   let prices = previous?.prices ?? {};
   let listings = previous?.listings;
   let modelsDev: ModelRegistrySourceStatus;
@@ -979,7 +858,7 @@ export async function refreshModelRegistry(
     modelsDev = failedStatus(previous?.sources.modelsDev, error);
   }
 
-  const sources = { artificialAnalysis, modelsDev, media: mediaStatus };
+  const sources = { artificialAnalysis, modelsDev };
   if (!models.length) return { stored: false, reason: "no_models", sources };
   if (!aaFresh && !modelsDev.ok) return { stored: false, reason: "all_sources_failed", sources };
 
@@ -991,7 +870,7 @@ export async function refreshModelRegistry(
     sources,
     models,
     agents,
-    media,
+    media: [], // Keep the v1 array without carrying old speech scores forward.
     prices,
     listings,
   };
@@ -1007,7 +886,7 @@ export async function refreshModelRegistry(
       "delete from model_registry_snapshots where id not in (select id from model_registry_snapshots order by id desc limit ?)",
     ).bind(MODEL_REGISTRY_KEEP_SNAPSHOTS),
   ]);
-  return { stored: true, bytes, models: models.length, agents: agents.length, media: media.length, sources };
+  return { stored: true, bytes, models: models.length, agents: agents.length, sources };
 }
 
 export type ModelRegistryCronResult =
@@ -1087,9 +966,7 @@ export async function runModelRegistryCron(
     bytes: result.stored ? result.bytes : 0,
     models: result.stored ? result.models : 0,
     agents: result.stored ? result.agents : 0,
-    media: result.stored ? result.media : 0,
     artificialAnalysisError: result.sources?.artificialAnalysis.error,
-    mediaError: result.sources?.media?.error,
     modelsDevError: result.sources?.modelsDev.error,
     durationMs: Date.now() - startedAt,
   });

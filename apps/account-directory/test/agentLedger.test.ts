@@ -426,5 +426,22 @@ describe("agent feedback ledger Worker routes", () => {
     expect(sqlite.rows("select * from agent_feedback_ledger where user_id = ?", userId)).toHaveLength(0);
     expect(sqlite.rows("select * from agent_feedback_ledger_days where user_id = ?", userId)).toHaveLength(0);
     expect(sqlite.rows("select * from account_ledger_access where user_id = ?", userId)).toHaveLength(0);
+
+    // Pre-removal token from an account with a removed local machine is refused with account_token_stale.
+    const staleUser = "user_stale_ledger";
+    await handleOwnerLedger(env, { action: "set_account", userId: staleUser, enabled: true }, NOW);
+    sqlite.exec(
+      "insert into revoked_machines (user_id, machine_key, revoked_at, reason, sign_out) values (?, ?, ?, 'removed', 1)",
+      staleUser,
+      "mk-removed-ledger",
+      Date.now() + 60_000,
+    );
+    const staleRes = await handleAccountLedgerRequest(
+      await authedRequest("/account/ledger/status", staleUser),
+      env,
+      NOW,
+    );
+    expect(staleRes.status).toBe(401);
+    expect(await staleRes.json()).toMatchObject({ code: "account_token_stale" });
   });
 });

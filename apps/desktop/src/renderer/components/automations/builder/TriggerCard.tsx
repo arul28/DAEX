@@ -199,8 +199,8 @@ function sessionTriggerHint(type: string): string {
   return "Runs after an agent session ends.";
 }
 
-export function triggerSourcesForConnection(cursorCloudConnected: boolean): readonly TriggerSourceDef[] {
-  return TRIGGER_SOURCES.filter((source) => source.value !== "cursor" || cursorCloudConnected);
+export function triggerSourcesForConnection(): readonly TriggerSourceDef[] {
+  return TRIGGER_SOURCES.filter((source) => true);
 }
 
 export function TriggerCard({
@@ -208,7 +208,6 @@ export function TriggerCard({
   ingressStatus,
   onChange,
   onIngressChanged,
-  cursorCloudConnected = false,
   runtimePin = null,
   agentPrompt = null,
   onUsePrompt,
@@ -222,8 +221,6 @@ export function TriggerCard({
   onUsePrompt?: (prompt: string) => void;
   /** The machine the rule runs on; null = the tab's machine. */
   runtimePin?: OpenProjectBinding | null;
-  /** The Cursor source is an integration surface, so hide it until auth is confirmed. */
-  cursorCloudConnected?: boolean;
 }) {
   const gate = useAutomationFeatureGate();
   const source = sourceForTriggerType(trigger.type);
@@ -240,7 +237,7 @@ export function TriggerCard({
     <div className="space-y-3">
       {/* Source picker */}
       <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-5">
-        {triggerSourcesForConnection(cursorCloudConnected).map((s) => {
+        {triggerSourcesForConnection().map((s) => {
           const Icon = s.icon;
           const active = s.value === source;
           const iconWeight = s.value === "github" || active ? "fill" : "regular";

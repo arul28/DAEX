@@ -48,7 +48,6 @@ import type {
   BuiltInBrowserConsoleLogResult,
   BuiltInBrowserHoverArgs,
   BuiltInBrowserNetworkLogArgs,
-  BuiltInBrowserNetworkLogEntry,
   BuiltInBrowserNetworkLogResult,
   BuiltInBrowserNetworkLoggingResult,
   BuiltInBrowserPreviewStreamResult,
@@ -94,9 +93,8 @@ import {
 } from "./builtInBrowserConstants";
 import {
   DIAGNOSTIC_FLOOD_WINDOW_MS,
-  MAX_NETWORK_LOG_PENDING,
-  setBoundedMapEntry,
 } from "./builtInBrowserDiagnosticsGuard";
+import { readTextSource, recordBrowserNetworkEvent } from "./builtInBrowserCdpPage";
 import { urlForBrowserLog } from "./builtInBrowserNavigation";
 import {
   BUILT_IN_BROWSER_DEFAULT_ZOOM_FACTOR,
@@ -109,7 +107,6 @@ import {
   clampBuiltInBrowserZoomFactor,
   filterBuiltInBrowserConsoleLog,
   filterBuiltInBrowserNetworkLog,
-  normalizeBuiltInBrowserHeaders,
   normalizeBuiltInBrowserRecordingFps,
   normalizeConsoleLogLimit,
   normalizeNetworkLogLimit,
@@ -161,106 +158,6 @@ const MAX_READ_TEXT_CHARS = 100_000;
 /** Its own isolated world, so a page's scripts can neither see nor patch the read. */
 const READ_TEXT_ISOLATED_WORLD_ID = 1_071_131;
 
-/**
- * Runs in the page. A region counts as the main content only when it holds a
- * real share of the text; a stub `<main>` around a cookie banner does not.
- */
-const readTextSource = (selector: string | null): string => `(() => {
-  const selector = ${JSON.stringify(selector)};
-  const clean = (value) => String(value || "").replace(/[ \\t]+\\n/g, "\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
-  const shadowVisibleText = (root, win) => {
-    const parts = [];
-    const visit = (node, depth) => {
-      if (!node || depth > 24) return;
-      if (node.nodeType === 3) { parts.push(node.textContent || ""); return; }
-      if (node.nodeType === 1) {
-        const tag = (node.tagName || "").toUpperCase();
-        if (tag === "STYLE" || tag === "SCRIPT" || tag === "NOSCRIPT" || tag === "TEMPLATE") return;
-        try {
-          const st = (win || window).getComputedStyle(node);
-          if (st && (st.display === "none" || st.visibility === "hidden")) return;
-        } catch {}
-        if (tag === "BR") { parts.push("\\n"); return; }
-      }
-      for (let c = node.firstChild; c; c = c.nextSibling) visit(c, depth + 1);
-    };
-    visit(root, 0);
-    return clean(parts.join(" "));
-  };
-  const collectSupplementalText = (root, win, depth) => {
-    if (!root || depth > 5 || typeof root.querySelectorAll !== "function") return [];
-    const chunks = [];
-    for (const el of Array.from(root.querySelectorAll("*"))) {
-      if (el.shadowRoot) {
-        const srText = shadowVisibleText(el.shadowRoot, win);
-        if (srText) chunks.push(srText);
-        chunks.push(...collectSupplementalText(el.shadowRoot, win, depth + 1));
-      }
-      const tag = el.tagName;
-      if (tag === "IFRAME" || tag === "FRAME") {
-        try {
-          const doc = el.contentDocument;
-          const body = doc && (doc.body || doc.documentElement);
-          if (body) {
-            const frameText = clean(body.innerText ?? body.textContent);
-            if (frameText) chunks.push(frameText);
-            chunks.push(...collectSupplementalText(doc, doc.defaultView || win, depth + 1));
-          }
-        } catch {}
-      } else if (!el.childElementCount && !String(el.textContent || "").trim()) {
-        try {
-          for (const pseudo of ["::before", "::after"]) {
-            const raw = (win || window).getComputedStyle(el, pseudo)?.content;
-            if (!raw || raw === "none" || raw === "normal" || raw === '""' || raw === "''") continue;
-            const text = raw.replace(/^["']|["']$/g, "").trim();
-            if (text) chunks.push(text);
-          }
-        } catch {}
-      }
-    }
-    return chunks;
-  };
-  const findSelectorDeep = (root, depth) => {
-    if (!root || depth > 5 || typeof root.querySelector !== "function") return null;
-    try {
-      const direct = root.querySelector(selector);
-      if (direct) return direct;
-    } catch { return null; }
-    for (const el of Array.from(root.querySelectorAll("*"))) {
-      if (el.shadowRoot) {
-        const found = findSelectorDeep(el.shadowRoot, depth + 1);
-        if (found) return found;
-      }
-      if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
-        try {
-          if (el.contentDocument) {
-            const found = findSelectorDeep(el.contentDocument, depth + 1);
-            if (found) return found;
-          }
-        } catch {}
-      }
-    }
-    return null;
-  };
-  const readNodeText = (node, win) => {
-    const base = clean(node && (node.innerText ?? node.textContent));
-    const extra = collectSupplementalText(node, win, 0);
-    return clean([base, ...extra.filter((c) => !base.includes(c))].join("\\n"));
-  };
-  if (selector) {
-    const node = findSelectorDeep(document, 0);
-    if (!node) return { error: "No element matches " + selector + "." };
-    return { source: "selector", text: readNodeText(node, node.ownerDocument?.defaultView || window) };
-  }
-  const body = document.body || document.documentElement;
-  const bodyText = readNodeText(body, window);
-  const main = document.querySelector("main, [role=main], article");
-  const mainText = main ? readNodeText(main, window) : "";
-  if (mainText.length >= 500 || (mainText && mainText.length >= bodyText.length * 0.5)) {
-    return { source: "main", text: mainText };
-  }
-  return { source: "body", text: bodyText };
-})()`;
 const MAX_DRAG_STEPS = 50;
 const DEFAULT_DRAG_STEPS = 8;
 /**
@@ -715,6 +612,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
    * into the pane, or out of it, by a tab switch that changed no pane size.
    */
   const syncEmulationScale = (tab: BrowserTabState): void => {
+    if (tab.recording || tab.recordingStarting) return;
     if (tab.emulation && !emulationChains.has(tab) && emulationScaleIsStale(tab)) reapplyTabEmulation(tab);
   };
 
@@ -1025,116 +923,16 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     method: string,
     params: unknown,
   ): void => {
-    if (!tab.networkLoggingEnabled || !isRecord(params)) return;
-    const requestId = stringOrNull(params.requestId);
-    if (!requestId) return;
-    const isTerminalEvent = method === "Network.loadingFinished" || method === "Network.loadingFailed";
-    if (
-      method !== "Network.requestWillBeSent"
-      && method !== "Network.responseReceived"
-      && !isTerminalEvent
-    ) {
-      return;
-    }
-    const nowMs = Date.now();
-    if (method === "Network.requestWillBeSent") {
-      // Rate-limit per request (not per lifecycle event) so a normal asset-heavy
-      // page load keeps every admitted request's response + finish events intact,
-      // while a request storm is dropped O(1) at request start.
-      const admission = tab.cdpNetworkFloodGate.admit(nowMs);
-      if (!admission.allowed) {
-        tab.networkLog.recordDropped(1);
-        if (admission.shouldLog) {
-          logger()?.warn("built_in_browser.diagnostic_flood_suppressed", {
-            tabId: tab.id,
-            channel: "cdp_network",
-            windowLimit: tab.cdpNetworkFloodGate.limit,
-            windowMs: DIAGNOSTIC_FLOOD_WINDOW_MS,
-            suppressedTotal: admission.suppressedTotal,
-            urlOrigin: tab.webContents.isDestroyed() ? null : urlForBrowserLog(tab.webContents.getURL()),
-          });
-        }
-        return;
-      }
-      const request = isRecord(params.request) ? params.request : {};
-      const entry: BuiltInBrowserNetworkLogEntry = {
-        id: requestId,
-        method: stringOrNull(request.method),
-        // Redacted at the point of capture, not at read time: the log is read
-        // back through `getNetworkLog`, `exportHar`, and any observation the
-        // proof drawer promotes, and a miss on one of those leaks the token.
-        url: redactBuiltInBrowserUrl(stringOrNull(request.url) ?? "about:blank"),
-        status: null,
-        statusText: null,
-        mimeType: null,
-        resourceType: stringOrNull(params.type),
-        protocol: null,
-        fromCache: false,
-        requestHeaders: normalizeBuiltInBrowserHeaders(request.headers),
-        responseHeaders: [],
-        requestBodySize: typeof request.postData === "string" ? request.postData.length : null,
-        responseBodySize: null,
-        responseHeaderSize: null,
-        timings: {
-          startedAt: new Date(nowMs).toISOString(),
-          endedAt: null,
-          durationMs: null,
-          waitMs: null,
-          receiveMs: null,
-        },
-        error: null,
-      };
-      setBoundedMapEntry(tab.networkLogPending, requestId, entry, MAX_NETWORK_LOG_PENDING);
-      tab.networkLog.upsert(entry);
-      return;
-    }
-    // Follow-up events for dropped requests miss both O(1) maps and return with zero allocations.
-    const existing = tab.networkLogPending.get(requestId) ?? tab.networkLog.find(requestId);
-    if (!existing) return;
-    if (method === "Network.responseReceived") {
-      const response = isRecord(params.response) ? params.response : {};
-      const startedAtMs = Date.parse(existing.timings.startedAt);
-      const next: BuiltInBrowserNetworkLogEntry = {
-        ...existing,
-        status: optionalFiniteNumber(response.status),
-        statusText: stringOrNull(response.statusText),
-        mimeType: stringOrNull(response.mimeType),
-        protocol: stringOrNull(response.protocol),
-        fromCache: response.fromDiskCache === true || response.fromPrefetchCache === true,
-        responseHeaders: normalizeBuiltInBrowserHeaders(response.headers),
-        responseHeaderSize: optionalFiniteNumber(response.encodedDataLength),
-        resourceType: stringOrNull(params.type) ?? existing.resourceType,
-        timings: {
-          ...existing.timings,
-          waitMs: Number.isFinite(startedAtMs) ? Math.max(0, nowMs - startedAtMs) : null,
-        },
-      };
-      setBoundedMapEntry(tab.networkLogPending, requestId, next, MAX_NETWORK_LOG_PENDING);
-      tab.networkLog.upsert(next);
-      return;
-    }
-    if (isTerminalEvent) {
-      const startedAtMs = Date.parse(existing.timings.startedAt);
-      const durationMs = Number.isFinite(startedAtMs) ? Math.max(0, nowMs - startedAtMs) : null;
-      const waitMs = existing.timings.waitMs;
-      const next: BuiltInBrowserNetworkLogEntry = {
-        ...existing,
-        responseBodySize: method === "Network.loadingFinished"
-          ? optionalFiniteNumber(params.encodedDataLength) ?? existing.responseBodySize
-          : existing.responseBodySize,
-        error: method === "Network.loadingFailed"
-          ? stringOrNull(params.errorText) ?? "request failed"
-          : existing.error,
-        timings: {
-          ...existing.timings,
-          endedAt: new Date(nowMs).toISOString(),
-          durationMs,
-          receiveMs: durationMs != null && waitMs != null ? Math.max(0, durationMs - waitMs) : null,
-        },
-      };
-      tab.networkLogPending.delete(requestId);
-      tab.networkLog.upsert(next);
-    }
+    recordBrowserNetworkEvent(tab, method, params, (suppressedTotal) => {
+      logger()?.warn("built_in_browser.diagnostic_flood_suppressed", {
+        tabId: tab.id,
+        channel: "cdp_network",
+        windowLimit: tab.cdpNetworkFloodGate.limit,
+        windowMs: DIAGNOSTIC_FLOOD_WINDOW_MS,
+        suppressedTotal: suppressedTotal,
+        urlOrigin: tab.webContents.isDestroyed() ? null : urlForBrowserLog(tab.webContents.getURL()),
+      });
+    });
   };
 
   async function setNetworkLogging(
@@ -1495,8 +1293,17 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       const allowedDownloads = deps.listCompletedDownloadFiles?.(input) ?? [];
       const paths = await resolveReadableBrowserFiles(input.paths as readonly unknown[], "upload", roots, allowedDownloads);
       const triggerSelector = stringOrNull(input.triggerSelector);
+      const directSelector = !triggerSelector
+        && !stringOrNull(input.handle)
+        && !stringOrNull(input.text)
+        && !stringOrNull(input.testId)
+        && optionalFiniteNumber(input.elementIndex) == null
+        ? stringOrNull(input.selector)
+        : null;
       if (triggerSelector) {
         await attachFilesThroughOpenedChooser(tab, triggerSelector, paths);
+      } else if (directSelector) {
+        await attachFilesToSelectorInput(tab, directSelector, paths);
       } else {
         await focusElementTarget(tab, input, { select: false });
         const wc = tab.webContents;
@@ -1541,6 +1348,80 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   };
 
   /**
+   * Resolve `<input type="file">` by CSS selector directly via CDP without
+   * requiring visibility or focus hit-testing, so visually hidden file inputs
+   * (`display:none`, `opacity:0`, `sr-only`) work with `upload --selector`.
+   */
+  const attachFilesToSelectorInput = async (
+    tab: BrowserTabState,
+    selector: string,
+    paths: readonly string[],
+  ): Promise<void> => {
+    const wc = tab.webContents;
+    await withTemporaryDebugger(wc, async () => {
+      await waitForDocumentInteractive(wc);
+      await sendDebuggerCommand(wc, "DOM.enable");
+      await sendDebuggerCommand(wc, "Runtime.enable");
+      const expression = `(() => {
+        const sel = ${JSON.stringify(selector)};
+        let first = null;
+        let invalid = false;
+        const visit = (root, depth) => {
+          if (!root || depth > 5 || typeof root.querySelectorAll !== "function") return null;
+          try {
+            for (const el of root.querySelectorAll(sel)) {
+              if (!first) first = el;
+              if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") return el;
+            }
+          } catch {
+            invalid = true;
+            return null;
+          }
+          for (const el of Array.from(root.querySelectorAll("*"))) {
+            if (el.shadowRoot) {
+              const found = visit(el.shadowRoot, depth + 1);
+              if (found) return found;
+            }
+            if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+              try {
+                if (el.contentDocument) {
+                  const found = visit(el.contentDocument, depth + 1);
+                  if (found) return found;
+                }
+              } catch {}
+            }
+          }
+          return null;
+        };
+        const found = visit(document, 0) || first;
+        if (found) return found;
+        if (invalid) throw new SyntaxError("Invalid element selector: " + sel);
+        return null;
+      })()`;
+      const response = await sendDebuggerCommand<CdpRuntimeEvaluateObjectResponse & {
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>(wc, "Runtime.evaluate", {
+        expression,
+        returnByValue: false,
+        silent: true,
+      });
+      if (response.exceptionDetails) {
+        const detail = response.exceptionDetails.exception?.description || response.exceptionDetails.text;
+        throw new Error(detail || `Invalid element selector: ${selector}`);
+      }
+      const objectId = response.result?.objectId;
+      if (!objectId) {
+        throw new Error(`No browser element matches selector ${selector}.`);
+      }
+      try {
+        await sendDebuggerCommand(wc, "DOM.setFileInputFiles", { files: paths, objectId });
+      } finally {
+        await sendDebuggerCommand(wc, "Runtime.releaseObject", { objectId }).catch(() => {});
+      }
+    });
+  };
+
+  /**
    * Hand files to a chooser the page opens from a click.
    *
    * X's composer is the shape that made this necessary: the media button never
@@ -1564,7 +1445,24 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       // Not a loaded page: a button whose handler is attached at the end of
       // the body exists before it works.
       await waitForDocumentInteractive(wc);
-      const { x, y } = await resolveClickTarget(tab, { selector: triggerSelector });
+      const resolveTriggerClickTarget = async (): Promise<{ x: number; y: number }> => {
+        try {
+          return await resolveClickTarget(tab, { selector: triggerSelector });
+        } catch (selectorError) {
+          const message = errorMessage(selectorError);
+          if (!/Invalid element selector|No matching browser element/i.test(message)) {
+            throw selectorError;
+          }
+          try {
+            return await resolveClickTarget(tab, { text: triggerSelector });
+          } catch (textError) {
+            const textMessage = errorMessage(textError);
+            if (/Ambiguous|disabled|covered|blocked/i.test(textMessage)) throw textError;
+            throw new Error(`No trigger element matches CSS selector or text ${JSON.stringify(triggerSelector)}.`);
+          }
+        }
+      };
+      const { x, y } = await resolveTriggerClickTarget();
       await sendDebuggerCommand(wc, "Page.enable");
       await sendDebuggerCommand(wc, "Page.setInterceptFileChooserDialog", { enabled: true });
       let settle: (chooser: { backendNodeId: number | null }) => void = () => {};

@@ -1072,6 +1072,30 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
 
   // ── A scout asks before it buys (`shared/purchaseGuard.ts`) ──────────────
 
+  const CHECKOUT_CONTEXT_RE = /\b(?:check[\s-]?out|purchase|shopping\s*cart|your\s*cart|cart|billing|payment|pay\s+now|place\s+(?:your\s+)?order|order\s+(?:summary|review|confirmation|total)|buy\s+now|subscribe|subscription\s+checkout|checkout\.stripe\.com)\b|\/(?:checkout|cart|billing|payment)(?:[/?#]|$)/iu;
+
+  const windowAtPoint = (
+    windows: readonly MacDesktopWindow[],
+    point: { x: number; y: number } | null,
+    explicitWindowId?: number | null,
+  ): MacDesktopWindow | null => {
+    if (explicitWindowId != null) {
+      const exact = windows.find((window) => window.id === explicitWindowId);
+      if (exact) return exact;
+    }
+    if (!point) return null;
+    const containing = windows.filter(
+      (window) => !window.minimized
+        && point.x >= window.frame.x
+        && point.y >= window.frame.y
+        && point.x < window.frame.x + window.frame.width
+        && point.y < window.frame.y + window.frame.height,
+    );
+    if (!containing.length) return null;
+    // Prefer higher layer (modals/sheets) and otherwise the frontmost match in observation order.
+    return containing.sort((a, b) => (b.layer ?? 0) - (a.layer ?? 0))[0] ?? null;
+  };
+
   const namesOf = (element: MacDesktopElement): string[] =>
     [element.title, element.label, element.value, element.help].filter((name): name is string => Boolean(name?.trim()));
   const pressable = (element: MacDesktopElement): boolean =>
@@ -1097,8 +1121,10 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     laneId: string,
     target: { payload: Record<string, unknown>; element: MacDesktopElement | null },
     text: string | null | undefined,
+    explicitWindowId?: number | null,
   ): PurchaseStep | null => {
-    const all = observations.latest(laneId)?.elements ?? [];
+    const seen = observations.latest(laneId);
+    const all = seen?.elements ?? [];
     const point = pointOf(target.payload);
     const wanted = text?.trim().toLowerCase();
     const hits = target.element
@@ -1111,8 +1137,62 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
             .sort((a, b) => a.frame.width * a.frame.height - b.frame.width * b.frame.height)
             .slice(0, 4)
           : [];
-    const page = windowText(laneId, hits[0]?.windowId ?? null);
-    return purchaseStepFor({ labels: [...hits.flatMap(namesOf), text], where: page.where, text: page.text });
+    const targetWindow = (hits[0]?.windowId != null
+      ? seen?.windows.find((window) => window.id === hits[0]!.windowId) ?? null
+      : null) ?? windowAtPoint(seen?.windows ?? [], point, explicitWindowId);
+    const page = windowText(laneId, targetWindow?.id ?? hits[0]?.windowId ?? explicitWindowId ?? null);
+    const hitLabels = hits.flatMap(namesOf);
+    const directContext = [targetWindow?.title, page.where, page.text].filter(Boolean).join(" ");
+    const directPaymentContext = takesPayment(directContext) || CHECKOUT_CONTEXT_RE.test(directContext);
+    const direct = purchaseStepFor({
+      labels: [...hitLabels, text],
+      where: page.where ?? targetWindow?.title ?? null,
+      text: page.text,
+      ...(directPaymentContext ? { paymentFields: true } : {}),
+    });
+    if (direct) return direct;
+    // Fail closed for coordinate clicks (browsers, Electron apps, or native
+    // checkout windows with no AX tree or only coarse container AX nodes like
+    // AXWebArea/AXGroup at the clicked point) when the window title, URL, or
+    // observed page text signals a checkout/purchase/cart/billing context.
+    // Check BOTH the geometric window at `point` and any caller-supplied
+    // `explicitWindowId` so a spoofed non-checkout `windowId` cannot bypass
+    // the guard.
+    if (!target.element && !wanted && point) {
+      const windows = seen?.windows ?? [];
+      const pointWindow = windowAtPoint(windows, point, null);
+      const explicitWindow = explicitWindowId != null
+        ? windows.find((window) => window.id === explicitWindowId) ?? null
+        : null;
+      const seenWindowIds = new Set<number>();
+      for (const candidateWindow of [pointWindow, targetWindow, explicitWindow]) {
+        if (!candidateWindow || seenWindowIds.has(candidateWindow.id)) continue;
+        seenWindowIds.add(candidateWindow.id);
+        const candidatePage = candidateWindow.id === targetWindow?.id ? page : windowText(laneId, candidateWindow.id);
+        const contextText = [candidateWindow.title, candidatePage.where, candidatePage.text].filter(Boolean).join(" ");
+        const isCheckoutContext = takesPayment(contextText) || CHECKOUT_CONTEXT_RE.test(contextText);
+        if (!isCheckoutContext) continue;
+        const windowHits = hits.filter((element) => element.windowId == null || element.windowId === candidateWindow.id);
+        const namedPressables = windowHits.filter((element) => pressable(element) && namesOf(element).length > 0);
+        if (namedPressables.length > 0) {
+          const namedCheck = purchaseStepFor({
+            labels: namedPressables.flatMap(namesOf),
+            where: candidateWindow.title ?? candidatePage.where ?? candidateWindow.appName ?? null,
+            text: contextText,
+            paymentFields: true,
+          });
+          if (namedCheck) return namedCheck;
+          continue;
+        }
+        return purchaseStepFor({
+          labels: [`Purchase click (${Math.round(point.x)}, ${Math.round(point.y)})`],
+          where: candidateWindow.title ?? candidatePage.where ?? candidateWindow.appName ?? null,
+          text: contextText,
+          paymentFields: true,
+        });
+      }
+    }
+    return null;
   };
 
   /**
@@ -1138,7 +1218,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     async click(args: MacDesktopClickArgs, checkPurchase: PurchaseCheck): Promise<MacDesktopInputResult> {
       const laneId = args.laneId.trim();
       const target = resolveTarget(laneId, args);
-      await checkPurchase(() => purchaseOfClick(laneId, target, args.text));
+      await checkPurchase(() => purchaseOfClick(laneId, target, args.text, args.windowId ?? null));
       const mode = resolveMode(laneId, args.mode, target.needsPointer);
       if (args.guardedPress && (!target.element || mode !== "accessibility" || !observations.latest(laneId)?.guardedPress
           || args.button || args.count)) throw new Error("Guarded press requires an observed Mac button.");

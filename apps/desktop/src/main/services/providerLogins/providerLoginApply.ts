@@ -40,6 +40,7 @@ import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, inspectAntigravityCredentials, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
 import { pathsEqual } from "../shared/pathCompare";
+import { splitGrokAuth } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import {
   accessOnlyFile,
@@ -72,7 +73,15 @@ export type AppliedEntry = {
   kimiConfig?: { path: string };
   /** Only auth.type is ours. Restore the prior OAuth selector on removal. */
   antigravity?: { path: string; previousType?: "oauth-personal" | "oauth-business"; createdAuth: boolean };
-  qwen?: { path: string; partHash: string; envKeys: string[]; wroteProviders: boolean };
+  qwen?: {
+    path: string;
+    partHash: string;
+    /** An interrupted replacement owns exactly the before and after settings blocks. */
+    pendingPartHash?: string;
+    envKeys: string[];
+    wroteProviders: boolean;
+    keyModelsVersion?: number;
+  };
   /** Old row identifiers only. Never open, update or remove the OpenCode store from sync. */
   openCode?: OpenCodeAppliedRow;
   openCodeLeft?: OpenCodeAppliedRow[];
@@ -135,7 +144,13 @@ export function readAppliedState(adeDir: string): AppliedStateFile | null {
 export function writeAppliedState(adeDir: string, state: AppliedStateFile): void {
   const filePath = appliedStatePath(adeDir);
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  writeFileAtomic(filePath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  // A failed replacement must leave the prior ownership record intact.
+  const qwen = state.applied.qwen;
+  writeFileAtomic(filePath, `${JSON.stringify(state)}\n`, {
+    mode: 0o600,
+    renameOnly: qwen?.source === "key:qwen",
+    fsync: qwen?.qwen?.pendingPartHash != null,
+  });
 }
 
 // ── writing ───────────────────────────────────────────────────────────
@@ -201,11 +216,50 @@ function readBytes(file: string): Buffer | null {
   return Buffer.isBuffer(result) ? result : null;
 }
 
-/** Remove a file only while it is still the one ADE wrote. */
-function removeIfOurs(file: AppliedFile, current = readBytes(file.abs)): "removed" | "changed" | "gone" {
+/** A Grok `auth.json` in its two parts (`splitGrokAuth`); null for any other content. */
+function grokAuthParts(bytes: Buffer): ReturnType<typeof splitGrokAuth> | null {
+  try {
+    const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
+    return isRecord(parsed) ? splitGrokAuth(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The hash of the Grok Build part, as capture reads it; null when the file holds none. */
+function grokBuildHash(bytes: Buffer): string | null {
+  const build = grokAuthParts(bytes)?.build;
+  return build && Object.keys(build).length ? shortHash(encodeJson(build)) : null;
+}
+
+/** `bytes` (a Grok Build login) plus the other logins the file here holds; null when either can't be read. */
+function withLocalGrokLogins(abs: string, bytes: Buffer): Buffer | null {
+  const incoming = grokAuthParts(bytes);
+  const current = readBytesChecked(abs);
+  if (!incoming || current === "unreadable") return null;
+  const rest = current === "missing" ? {} : grokAuthParts(current)?.rest;
+  if (!rest) return null;
+  // A copy an older DAEX made can hold the other computer's 1.x login: that part is never written.
+  return Object.keys({ ...rest, ...incoming.rest }).length ? encodeJson({ ...rest, ...incoming.build }) : bytes;
+}
+
+/** What `current` is to an applied file: what DAEX wrote, something else, or (Grok) a file whose Grok Build part is gone. */
+function compareApplied(provider: ProviderLoginProvider, file: AppliedFile, current: Buffer): "same" | "changed" | "missing" {
+  if (shortHash(current) === file.hash) return "same";
+  if (provider !== "grok") return "changed";
+  const parts = grokAuthParts(current);
+  if (parts && !Object.keys(parts.build).length) return "missing";
+  return grokBuildHash(current) === file.hash ? "same" : "changed";
+}
+
+/** Remove a file only while it is still the one ADE wrote. From a Grok file, only the Grok Build part goes. */
+function removeIfOurs(provider: ProviderLoginProvider, file: AppliedFile, current = readBytes(file.abs)): "removed" | "changed" | "gone" {
   if (!current) return "gone";
-  if (shortHash(current) !== file.hash) return "changed";
-  fs.rmSync(file.abs, { force: true });
+  const state = compareApplied(provider, file, current);
+  if (state !== "same") return state === "missing" ? "gone" : "changed";
+  const rest = provider === "grok" ? grokAuthParts(current)?.rest : null;
+  if (rest && Object.keys(rest).length) writePrivateFileAtomic(file.abs, encodeJson(rest));
+  else fs.rmSync(file.abs, { force: true });
   return "removed";
 }
 
@@ -230,7 +284,11 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
     const current = readBytesChecked(file.abs);
     if (current === "unreadable") return "unreadable";
     if (current === "missing") missing = true;
-    else if (shortHash(current) !== file.hash) return "changed";
+    else {
+      const state = compareApplied(entry.provider, file, current);
+      if (state === "changed") return "changed";
+      if (state === "missing") missing = true;
+    }
   }
   if (entry.pi) {
     const current = readJsonObject(entry.pi.authPath);
@@ -248,7 +306,7 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
     const current = readJsonObject(entry.qwen.path);
     if (current === "unreadable") return "unreadable";
     if (current === "missing") missing = true;
-    else if (qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) return "changed";
+    else if (!ownsQwenPart(entry.qwen, qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)))) return "changed";
   }
   return missing ? "missing" : "present";
 }
@@ -370,6 +428,10 @@ function qwenPartOf(settings: Record<string, unknown>, envKeys?: readonly string
 
 const qwenPartHash = (part: QwenPart): string => shortHash(JSON.stringify(part));
 
+function ownsQwenPart(qwen: NonNullable<AppliedEntry["qwen"]>, hash: string): boolean {
+  return hash === qwen.partHash || hash === qwen.pendingPartHash;
+}
+
 // ── the readback that tells capture "this file is the account's" ──────
 
 /** Hash what capture would read back from this provider's files now (one slot for Pi). */
@@ -425,7 +487,8 @@ export function entryOfLocalLogin(provider: ProviderLoginProvider, key: string, 
     if (file.rel === "device_id") continue;
     const dir = carryRootDir(file.root, ctx);
     if (!dir) return null;
-    entry.files.push({ abs: path.join(dir, ...file.rel.split("/")), hash: shortHash(carriedFileBytes(file)) });
+    const abs = path.join(dir, ...file.rel.split("/"));
+    entry.files.push({ abs, hash: shortHash(carriedFileBytes(file)) });
   }
   if (provider === "pi" && isRecord(login.parts?.piEntry)) {
     entry.pi = { authPath: path.join(carryRootDir("piAgent", ctx)!, "auth.json"), slot: login.slot, entryHash: shortHash(JSON.stringify(login.parts.piEntry)) };
@@ -590,8 +653,16 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
         bytes = cut.data;
         renewalSafe &&= cut.renewalSafe;
       }
+      let hash = shortHash(bytes);
+      if (want.provider === "grok") {
+        if (!grokBuildHash(bytes)) return { ok: false, reason: "nothing_to_write" };
+        const merged = withLocalGrokLogins(abs, bytes);
+        if (!merged) return { ok: false, reason: "unreadable_target" };
+        bytes = merged;
+        hash = grokBuildHash(bytes) ?? hash;
+      }
       writePrivateFileAtomic(abs, bytes);
-      if (!entry.qwen || entry.qwen.path !== abs) files.push({ abs, hash: shortHash(bytes) });
+      if (!entry.qwen || entry.qwen.path !== abs) files.push({ abs, hash });
     }
 
     const piEntry = want.provider === "pi" && isRecord(want.parts?.piEntry) ? want.parts!.piEntry as Record<string, unknown> : null;
@@ -629,7 +700,7 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
 
   // A file the previous copy wrote that this one does not (a Kimi slot that moved) goes, if still ADE's.
   for (const old of previous?.files ?? []) {
-    if (!files.some((file) => file.abs === old.abs)) removeIfOurs(old);
+    if (!files.some((file) => file.abs === old.abs)) removeIfOurs(want.provider, old);
   }
   entry.renewalSafe = renewalSafe;
   entry.loginHashes = readBackLoginHashes(want.provider, want.provider === "pi" ? want.slot : null, ctx);
@@ -656,7 +727,7 @@ export type WriteBack = {
 
 export type WriteBackResult =
   | { ok: true; loginHashes: string[] }
-  | { ok: false; reason: "local_changed" | "refused_path" | "unreadable_target" | "nothing_to_write" | "write_failed"; code?: string | null };
+  | { ok: false; reason: "local_changed" | "refused_path" | "unreadable_target" | "unreadable_copy" | "nothing_to_write" | "write_failed"; code?: string | null };
 
 function modeOf(abs: string): number {
   try {
@@ -714,7 +785,9 @@ export async function writeBackSignIn(back: WriteBack, ctx: CarryContext): Promi
       // Only over the login file that is there: a sign-out here is never undone.
       if (!fs.existsSync(target.abs)) return { ok: false, reason: "local_changed" };
       if (!stillOurs()) return { ok: false, reason: "local_changed" };
-      writePrivateFileAtomic(target.abs, target.bytes, modeOf(target.abs));
+      const bytes = back.provider === "grok" ? withLocalGrokLogins(target.abs, target.bytes) : target.bytes;
+      if (!bytes) return { ok: false, reason: "unreadable_copy" };
+      writePrivateFileAtomic(target.abs, bytes, modeOf(target.abs));
     }
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
@@ -749,13 +822,20 @@ export async function prepareAntigravityNewChat(explicit = false): Promise<boole
     && (current.auth === undefined || (isRecord(current.auth) && current.auth.type == null)));
 }
 
-/** The model a saved Qwen key (a DashScope key) signs in to, as Qwen's own docs set it up. */
+/** Default for a DAEX-managed DashScope key. Keep it first on upgrades. */
 export const QWEN_KEY_MODEL = {
   id: "qwen3.5-plus",
   name: "Qwen 3.5 Plus",
   baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   envKey: "DASHSCOPE_API_KEY",
 } as const;
+
+export const QWEN_KEY_MODELS_VERSION = 2;
+const QWEN_KEY_MODELS = [
+  QWEN_KEY_MODEL,
+  { ...QWEN_KEY_MODEL, id: "qwen4-max", name: "Qwen4 Max" },
+  { ...QWEN_KEY_MODEL, id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B" },
+];
 
 /**
  * A saved ADE Cloud Qwen key in Qwen's `settings.json`: the DashScope model
@@ -766,7 +846,14 @@ export const QWEN_KEY_MODEL = {
  * person's later edit stays and a removed key leaves only ADE's part. A
  * default model is set only where the file names none.
  */
-export function applyQwenKey(source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number): ApplyResult {
+export function applyQwenKey(
+  source: string,
+  token: string,
+  ctx: CarryContext,
+  previous: AppliedEntry | null,
+  now: number,
+  savePending: (entry: AppliedEntry) => boolean,
+): ApplyResult {
   const dir = carryRootDir("qwenHome", ctx);
   if (!dir) return { ok: false, reason: "refused_path" };
   const abs = path.join(dir, "settings.json");
@@ -777,16 +864,28 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
   security.auth = { selectedType: "openai" };
   target.security = security;
   target.env = { ...(isRecord(target.env) ? target.env : {}), [QWEN_KEY_MODEL.envKey]: token };
-  target.modelProviders = { openai: [{ ...QWEN_KEY_MODEL }] };
+  target.modelProviders = { openai: QWEN_KEY_MODELS };
   const model = isRecord(target.model) ? target.model : null;
   if (typeof model?.name !== "string" || !model.name.trim()) target.model = { ...(model ?? {}), name: QWEN_KEY_MODEL.id };
   const envKeys = [QWEN_KEY_MODEL.envKey];
+  const partHash = qwenPartHash(qwenPartOf(target, envKeys));
+  const prior = previous?.qwen;
+  if (previous?.source === source && prior?.wroteProviders && current !== "missing") {
+    // Persist both possibilities before replacing managed settings. On a retry the
+    // actual file may already match the pending hash from an interrupted write.
+    const currentHash = qwenPartHash(qwenPartOf(current, prior.envKeys));
+    if (prior.path !== abs || !ownsQwenPart(prior, currentHash)) return { ok: false, reason: "refused_path" };
+    if (currentHash !== partHash && !savePending({
+      ...previous,
+      qwen: { ...prior, partHash: currentHash, pendingPartHash: partHash },
+    })) return { ok: false, reason: "write_failed" };
+  }
   try {
     writePrivateFileAtomic(abs, encodeJson(target));
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
   }
-  for (const old of previous?.files ?? []) removeIfOurs(old);
+  for (const old of previous?.files ?? []) removeIfOurs("qwen", old);
   return {
     ok: true,
     entry: {
@@ -797,7 +896,7 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
       renewalSafe: true,
       files: [],
       loginHashes: readBackLoginHashes("qwen", null, ctx),
-      qwen: { path: abs, partHash: qwenPartHash(qwenPartOf(target, envKeys)), envKeys, wroteProviders: true },
+      qwen: { path: abs, partHash, envKeys, wroteProviders: true, keyModelsVersion: QWEN_KEY_MODELS_VERSION },
       appliedAt: now,
     },
   };
@@ -866,7 +965,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
         const bytes = readBytesChecked(target);
         if (bytes === "missing") continue;
         if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
-        const result = removeIfOurs({ abs: target, hash: file.hash }, bytes);
+        const result = removeIfOurs(entry.provider, { abs: target, hash: file.hash }, bytes);
         if (result === "changed") kept += 1;
         if (result === "removed") taken.push({ abs: target, bytes });
       }
@@ -905,7 +1004,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
     }
     const bytes = readBytesChecked(token);
     if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
-    return { kept: bytes !== "missing" && removeIfOurs(file, bytes) === "changed" ? 1 : 0 };
+    return { kept: bytes !== "missing" && removeIfOurs(entry.provider, file, bytes) === "changed" ? 1 : 0 };
   }
   let kept = 0;
   const taken: Array<{ abs: string; bytes: Buffer }> = [];
@@ -915,7 +1014,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
       const bytes = readBytesChecked(file.abs);
       if (bytes === "missing") continue;
       if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
-      const result = removeIfOurs(file, bytes);
+      const result = removeIfOurs(entry.provider, file, bytes);
       if (result === "changed") kept += 1;
       if (result === "removed") taken.push({ abs: file.abs, bytes });
     }
@@ -948,7 +1047,7 @@ export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDi
   if (entry.qwen) {
     const current = readJsonObject(entry.qwen.path);
     if (isRecord(current)) {
-      if (qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) {
+      if (!ownsQwenPart(entry.qwen, qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)))) {
         kept += 1;
       } else {
         const next = { ...current };

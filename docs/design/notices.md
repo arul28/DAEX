@@ -257,6 +257,12 @@ progress. At most 5 toasts show at once. When a sixth arrives, the oldest
 timed toast is dropped. A sticky toast (`durationMs: 0`) is dropped only when
 every toast on screen is sticky.
 
+Deletes share one card (`DeleteCard`), a row per Lead or lane batch. Each row is
+still its own toast: `showDeleteRow` (`app/toast/deleteRow.ts`) opens it, moves
+it along and ends it with a result. A delete that is only a step of another one
+(a Lead's own lane) moves that row and never opens a second. The card counts
+once toward the 5, and no toast pushes a row out.
+
 When two or more toasts can be closed, a "Clear all" pill sits above the stack
 (`ToastStack`). It closes each of them as × would, so `onClose` runs; a toast
 with `dismissible: false` stays. Toasts taller than the window scroll under it.

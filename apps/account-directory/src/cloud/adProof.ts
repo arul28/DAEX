@@ -1,7 +1,9 @@
-import type { CloudWaitUntil } from "./analytics";
+import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { PERSON_START_PREFIX, UNSAVED_CHAT_WINDOW_MS, adContextFor, adCopyPlace, adsOnHere, cloudNetworkOf, computerRatesMilli, countAdProof, countStoredFirstProof, firstMessageRoom, messageTurnIds, noteCloudNetworkProof, noteUnverified, readFirstProof, repeatOfCountedMessage, type ProofAnswer } from "./adPrice";
 import type { CloudAdProofAnswer } from "./contract";
-import { blockedReason, freeModelAdGate, honorGpc, ownCloudComputer, ownLivePhone, type GravityEnv } from "./gravity";
+import { adPriceZeroFillReason, noteFreeNetwork } from "./freeNetworks";
+import { isFreeGithubHeld, settleIfFreeGithubHeld } from "./freePlanGithub";
+import { blockedReason, freeModelAdGate, honorGpc, isScriptedAdClient, ownCloudComputer, ownLivePhone, type GravityEnv } from "./gravity";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { isMeteredStatus, isRestingStatus, type CloudSize, type V3Rate } from "./plans";
 import { borrowedComputerAdPlace, chatHasOwnCloudComputer } from "./runnerComputers";
@@ -9,7 +11,7 @@ import { resolveVerifiedRunnerTarget } from "./runnerMembership";
 import { readCloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { adTerms, pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
-import { loadAccount, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
+import { loadAccount, logCloud, reportCloudFailure, type AccountRow, type ComputerRow } from "./store";
 
 export { UNSAVED_CHAT_PROOFS_A_DAY } from "./adPrice";
 
@@ -80,6 +82,8 @@ async function proveSent(
     ...(input.wake ? { requireRequested: true } : {}),
   });
   const laneCli = laneTarget?.kind === "cli";
+  await settleIfFreeGithubHeld(env, account, { now, waitUntil });
+  if (isFreeGithubHeld(account)) return refused("ads_off");
   const free = copy.cli || laneCli ? null : await freeModelAdGate(env, userId, input.chatId, who, now);
   const freeModel = free != null && !("reason" in free) && free.verifiedChat;
   if (!freeModel) {
@@ -113,6 +117,13 @@ async function proveSent(
     return refused("unverified");
   }
   if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
+  await noteFreeNetwork(env, request, account, now);
+  const zeroFill = await adPriceZeroFillReason(env, request, account, now);
+  if (zeroFill) {
+    logCloud("cloud.ad_price.zero_fill_refused", { userId, route: "sent", reason: zeroFill });
+    captureCloudSafety(env, waitUntil, userId, "ad_price_zero_fill_refused", zeroFill, now, { operation: "ad_proof" });
+    return refused("no_ads_here");
+  }
   const saved = instanceId ? place === "here" : (await adCopyPlace(env, userId, input.chatId, null)).place === "here";
   // The new computer's own first message, sent by the app before the tick counted it: counted now as the
   // create priced it (its whole window from the create, `countStoredFirstProof`), so this is its repeat.
@@ -146,6 +157,12 @@ async function proveSent(
  */
 export async function handleSent(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   if (!(await v3ForSent(env, userId, now))) return notFound();
+  const scripted = isScriptedAdClient(request);
+  if (scripted) {
+    logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_sent", reason: scripted });
+    captureCloudSafety(env, waitUntil, userId, "scripted_ad_scraper", "sponsored_sent", now, { operation: "ad_proof" });
+    return json({ counted: false, reason: "not_cloud" } satisfies CloudAdProofAnswer);
+  }
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const ids = proofIds(body.chatId, body.messageId);
@@ -177,6 +194,12 @@ export const PERSON_START_GRACE_MS = 2 * 60_000;
 export async function handleStarted(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   // A press is rare (never one per message): the setting is read fresh, not from `/sent`'s isolate copy.
   if (!(await pricingV3Reaches(env, userId, await pricingV3Mode(env)))) return notFound();
+  const scripted = isScriptedAdClient(request);
+  if (scripted) {
+    logCloud("cloud.scripted_ad_request_refused", { userId, route: "sponsored_started", reason: scripted });
+    captureCloudSafety(env, waitUntil, userId, "scripted_ad_scraper", "sponsored_started", now, { operation: "ad_proof" });
+    return json({ counted: false, reason: "not_cloud" } satisfies CloudAdProofAnswer);
+  }
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const startId = shortString(body.startId, 120);
@@ -184,6 +207,8 @@ export async function handleStarted(request: Request, env: GravityEnv, userId: s
   const startChatId = shortString(body.chatId, 160);
   const account = await loadAccount(env, userId, now);
   const answer = (value: CloudAdProofAnswer) => json(value satisfies CloudAdProofAnswer);
+  await settleIfFreeGithubHeld(env, account, { now, waitUntil });
+  if (isFreeGithubHeld(account)) return answer({ counted: false, reason: "ads_off" });
   const off = await adsOffHere(env, request, account, now);
   if (off) return answer({ counted: false, reason: off });
   const computer = await ownCloudComputer(env, userId, body.instanceId);
@@ -215,6 +240,13 @@ export async function handleStarted(request: Request, env: GravityEnv, userId: s
     return answer({ counted: false, reason: "unverified" });
   }
   if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
+  await noteFreeNetwork(env, request, account, now);
+  const zeroFill = await adPriceZeroFillReason(env, request, account, now);
+  if (zeroFill) {
+    logCloud("cloud.ad_price.zero_fill_refused", { userId, route: "started", reason: zeroFill });
+    captureCloudSafety(env, waitUntil, userId, "ad_price_zero_fill_refused", zeroFill, now, { operation: "ad_proof" });
+    return answer({ counted: false, reason: "no_ads_here" });
+  }
   const messageId = `${PERSON_START_PREFIX}${startId}`;
   const { noRoom: _noRoom, ...counted } = await countAdProof(env, account, {
     chatId: `start:${computer.instance_id}`, turnId: `msg:${messageId}`, kind: "sent", freeModel: false, messageId,
@@ -251,6 +283,8 @@ export type FirstMessageProof = { request: Request; chatId: string; messageId: s
 export async function firstMessageRate(env: GravityEnv, account: AccountRow, size: CloudSize, proof: FirstMessageProof, now: number, waitUntil?: CloudWaitUntil): Promise<{ rates: V3Rate | null; noRoom?: true; dayFull?: true }> {
   const none = { rates: null };
   try {
+    await settleIfFreeGithubHeld(env, account, { now, waitUntil });
+    if (isFreeGithubHeld(account)) return none;
     const settings = await readCloudSettings(env);
     if ((await pricingV3Mode(env, settings)) === "off") return none;
     const { ctx } = await adContextFor(env, account);
@@ -273,6 +307,13 @@ export async function firstMessageRate(env: GravityEnv, account: AccountRow, siz
       return none;
     }
     if (network === "cloud") await noteCloudNetworkProof(env, account, asn, now, waitUntil);
+    await noteFreeNetwork(env, proof.request, account, now);
+    const zeroFill = await adPriceZeroFillReason(env, proof.request, account, now);
+    if (zeroFill) {
+      logCloud("cloud.ad_price.zero_fill_refused", { userId: account.user_id, route: "first_message", reason: zeroFill });
+      captureCloudSafety(env, waitUntil, account.user_id, "ad_price_zero_fill_refused", zeroFill, now, { operation: "ad_proof" });
+      return none;
+    }
     return { rates: computerRatesMilli({ type: size.type, cpu: size.cpu, memory_gb: size.memoryGb, multiplier_milli: size.multiplierMilli, ad_full_milli: null }, ctx) };
   } catch (error) {
     reportCloudFailure("cloud.ad_price.first_message_failed", { message: error instanceof Error ? error.message : "unknown" });

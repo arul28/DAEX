@@ -217,7 +217,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "startCodexRealtime", "stopCodexRealtime",
       "startGeminiVoice", "executeGeminiVoiceTool", "syncGeminiVoiceState", "stopGeminiVoice",
       "resetCodexMemory", "terminateCodexBackgroundTerminal", "interrupt",
-      "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "armWait", "cancelWait", "createEventWait", "cancelEventWait", "armWebhook", "listWebhooks", "cancelWebhook",
+      "interruptWithQueueMode", "stopTask", "backgroundCommand", "messageSubagent", "controlSubagent", "restartSession", "refreshIntegrations", "armWait", "cancelWait", "createEventWait", "cancelEventWait", "armWebhook", "listWebhooks", "cancelWebhook",
       "holdBackgroundWork", "recoverTurn", "recoverCodexTurn", "resolveUnprocessedMessage", "reactToMessage",
       "recoverContinuity", "restoreCancelledQueue", "killDroidWorker", "launchCli",
       "launchHeadless", "startLaunch", "cancelLaunch", "retryLaunch", "resumeCloudCliSignIn", "startLaunchNow",
@@ -255,13 +255,11 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
     read: [
       "getStatus", "jevDecide", "jevStatus", "getContinueAfterRestart", "getProviderMachineSettings", "getMachineUpdateTrack", "getOpenCodeRuntimeDiagnostics", "isOpenCodeInstalled", "museBinaryStatus", "pinnedToolStatus", "getProviderContextInventory", "antigravitySignInStatus", "copilotAccountsList", "copilotAccountsSignInRead", "cliLoginStatus", "listAccountProviderApiKeys", "listApiCredentials",
       "getApiCredential", "listApiKeys", "opencodeAuthMethods", "opencodeAccounts", "listHarnessRoutes",
-      "piLoginProviders", "cursorAuthStatus", "listCursorCloudRepositories",
-      "listCursorCloudAgents", "listCursorCloudRuns", "getCursorCloudLaneSecretNames",
-      "getCursorCloudAgent", "listCursorCloudArtifacts", "getCursorCloudFleet",
+      "piLoginProviders",
       "listCloudAgents",
     ],
     write: [
-      "getCursorAgentUsage", "ensureMuseBinary", "pinnedToolDownload", "antigravitySignInStart", "antigravitySignInComplete",
+      "ensureMuseBinary", "pinnedToolDownload", "antigravitySignInStart", "antigravitySignInComplete",
       "antigravitySignInCancel", "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere", "copilotAccountsRemove", "copilotAccountsSetDefault", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
       "museSettings", "museSettingsClose",
       "acpProviderDiagnostics", "runAcpProviderDoctor", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential",
@@ -269,12 +267,8 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey",
       "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename",
       "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "testHarnessRoute", "harnessLaunchEnv",
-      "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout",
-      "cursorAuthCancel", "createCursorCloudRun", "archiveCursorCloudAgent",
-      "unarchiveCursorCloudAgent", "deleteCursorCloudAgent", "downloadCursorCloudArtifact",
-      "cursorCloudStreamRun", "cancelCursorCloudRun", "cursorCloudFollowUp",
-      "openCursorCloudChat", "watchCursorCloudMirror", "resolveCursorCloudAgentLane",
-      "pullCursorCloudAgentIntoLane", "stopCursorCloudAgentRun", "openCloudAgent",
+      "piLoginStart", "piLoginSubmit", "piLoginCancel",
+      "openCloudAgent",
       "stopCloudAgent", "archiveCloudAgent", "launchCloudAgent",
     ],
   },
@@ -1105,6 +1099,10 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.dismissSubagentTakeoverPrompt",
   "chat.endSideChat",
   "chat.acknowledgeCrossMachineHandoff",
+  "chat.cancelCrossMachineHandoff",
+  "chat.cancelWait",
+  "chat.cancelScheduledWork",
+  "chat.revokeMcpAppGrant",
   "chat.cancelLaunch",
   "chat.completeLaunchClient",
   "chat.setParallelLaunchState",
@@ -1119,8 +1117,6 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "chat.terminateCodexBackgroundTerminal",
   "chat.stopCodexRealtime",
   "chat.stopGeminiVoice",
-  // AI passive usage / refreshes / cancellations / stops
-  "ai.getCursorAgentUsage",
   "ai.refreshModelsDev",
   "ai.saveAccountProviderApiKey",
   "ai.removeApiCredential",
@@ -1136,11 +1132,8 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ai.cliLoginCancel",
   "ai.opencodeOAuthCancel",
   "ai.piLoginCancel",
-  "ai.cursorAuthCancel",
   "ai.museSettingsClose",
   "ai.stopCloudAgent",
-  "ai.stopCursorCloudAgentRun",
-  "ai.cancelCursorCloudRun",
   // CTO passive refreshes / onboarding
   "cto_state.refreshContext",
   "cto_state.runProjectScan",
@@ -1179,6 +1172,10 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   // Cloud iPhone stop / keepAlive must never wake a sleeping computer
   "cloud_phone.stop",
   "cloud_phone.keepAlive",
+  "cloud_phone.tunnelStop",
+  "cloud_phone.expoStop",
+  // Remote work cleanup must never wake a sleeping computer
+  "remote_work.delete",
   // Simulator / Desktop / Emulator / App Control / Browser passive UI, stops, releases
   "ios_simulator.deviceStop",
   "ios_simulator.shutdown",
@@ -1193,6 +1190,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "ios_simulator.expoPreviewStop",
   "ios_simulator.expoTunnelStop",
   "mac_desktop.stop",
+  "mac_desktop.stopRecording",
   "mac_desktop.unwatch",
   "mac_desktop.releaseWindow",
   "mac_desktop.returnControl",
@@ -1231,6 +1229,12 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "provider_instances.dismissReplaced",
   "provider_instances.loginCancel",
   "provider_logins.captureNow",
+  // Passive reconnect / continuity / lifecycle hooks that must never wake a sleeping cloud computer
+  "chat.armUpdateResume",
+  "terminal.reattachChatCli",
+  "proxy.ensureRunning",
+  "project_config.validate",
+  "cloud.runner_membership_register",
 ]);
 
 /** Actions that represent a person sending a message, answer, or input into a live chat/CLI/shell. */

@@ -34,21 +34,14 @@ import {
 } from "../shared/providerConfigHomes";
 import { kimiCodeLoginInKeyring, parseProviderConfigToml, resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
 import { parseQwenUserSettings } from "../ai/qwenUserSettings";
+import { grokBuildLogins, grokBuildSession, grokBuildUserId, splitGrokAuth } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
 import { OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { BRAND } from "../../../shared/brand";
 
 /** Symbolic roots. Apply resolves each one with the same locator on the target computer. */
 export type CarryRoot =
-  | "codexHome"
-  | "grokHome"
-  | "kimiHome"
-  | "factoryHome"
-  | "devinData"
-  | "cursorSdk"
-  | "copilotHome"
-  | "qwenHome"
-  | "piAgent";
+  "codexHome" | "grokHome" | "kimiHome" | "factoryHome" | "devinData" | "copilotHome" | "qwenHome" | "piAgent";
 
 export type CarryContext = {
   env: NodeJS.ProcessEnv;
@@ -287,23 +280,6 @@ const ROWS: CarryRow[] = [
     message: `${BRAND.NAME} never copies Codex's own login. ${BRAND.CLOUD_NAME} needs a separate sign-in on each computer.`,
   },
   {
-    provider: "cursor",
-    carry: "carried",
-    message: `${BRAND.NAME} copies the Cursor key the Cursor sign-in made. It ends after 90 days.`,
-    locate: (ctx) => [{ id: "cursor/base", files: [file("cursorSdk", path.join(ctx.homeDir, ".cursor", "sdk"), "auth.json")] }],
-    parse: (bundle, contents) => {
-      const data = json(contents, "auth.json");
-      const apiKey = str(data, "apiKey");
-      if (!apiKey) return { unreadable: true };
-      const expires = typeof data?.apiKeyExpiresAtMs === "number" ? data.apiKeyExpiresAtMs : null;
-      const email = str(data, "email");
-      return {
-        logins: [{ slot: "base", class: "fixed", familySecret: apiKey, account: email ? { email, id: null } : null, expiresAt: expires, files: carriedFiles(bundle, contents) }],
-        skipped: [],
-      };
-    },
-  },
-  {
     provider: "opencode",
     carry: "never",
     message: OPENCODE_LOGIN_CARRY_RETIRED,
@@ -324,31 +300,40 @@ const ROWS: CarryRow[] = [
   {
     provider: "grok",
     carry: "carried",
-    message: `${BRAND.NAME} copies this computer's Grok login.`,
+    message: `${BRAND.NAME} copies this computer's Grok Build login.`,
     locate: (ctx) => [{ id: "grok/base", files: [file("grokHome", grokConfigHome({ env: ctx.env, homeDir: ctx.homeDir }), "auth.json")] }],
     parse: (bundle, contents) => {
       const data = json(contents, "auth.json");
       if (!data) return { unreadable: true };
-      for (const value of Object.values(data)) {
-        const entry = isRecord(value) ? value : null;
+      // A 1.x login in the same file is the terminal Grok's: it stays on this computer.
+      const { build, rest } = splitGrokAuth(data);
+      const own = Object.keys(rest).length ? new Map([["auth.json", Buffer.from(`${JSON.stringify(build, null, 2)}\n`, "utf8")]]) : contents;
+      // The account first: a file can also hold a saved key.
+      const session = grokBuildSession(data);
+      for (const entry of [...(session ? [session] : []), ...grokBuildLogins(data).map((login) => login.entry)]) {
         const key = str(entry, "key");
-        if (!entry || !key) continue;
+        if (!key) continue;
         const refresh = Object.entries(entry).find(([name, field]) => /refresh/i.test(name) && typeof field === "string" && field.trim());
         const expires = Date.parse(str(entry, "expires_at") ?? "");
         const email = str(entry, "email");
+        // 2.x leaves `email` empty: the user id still tells two accounts apart.
+        const id = email ? null : grokBuildUserId(entry);
         return {
           logins: [{
             slot: "base",
             class: "renewing",
             familySecret: (refresh?.[1] as string | undefined) ?? key,
-            account: email ? { email, id: null } : null,
+            account: email || id ? { email, id } : null,
             expiresAt: Number.isNaN(expires) ? null : expires,
-            files: carriedFiles(bundle, contents),
+            files: carriedFiles(bundle, own),
           }],
           skipped: [],
         };
       }
-      return { unreadable: true };
+      // Only a Grok 1.x login, which Grok Build refuses, is not signed in.
+      return grokBuildLogins(data).length
+        ? { unreadable: true }
+        : { logins: [], skipped: [{ slot: "base", state: "not_signed_in" }] };
     },
   },
   {
@@ -505,7 +490,6 @@ export function carryRootDir(root: CarryRoot, ctx: CarryContext): string | null 
     case "factoryHome": return factoryConfigHome(args);
     case "qwenHome": return qwenConfigHome(args);
     case "piAgent": return piAgentDir(args);
-    case "cursorSdk": return path.join(ctx.homeDir, ".cursor", "sdk");
     case "devinData": {
       const credentials = devinCredentialFiles({ env: ctx.env, homeDir: ctx.homeDir, platform: ctx.platform });
       return path.dirname(credentials.find(exists) ?? credentials[0]!);
@@ -520,7 +504,6 @@ export function carryRootDir(root: CarryRoot, ctx: CarryContext): string | null 
  * list (a `..`, an absolute path, another provider's folder) is refused.
  */
 const APPLY_FILES: Partial<Record<ProviderLoginProvider, { root: CarryRoot; rel: RegExp }[]>> = {
-  cursor: [{ root: "cursorSdk", rel: /^auth\.json$/ }],
   grok: [{ root: "grokHome", rel: /^auth\.json$/ }],
   droid: [{ root: "factoryHome", rel: /^auth\.v2\.(file|key)$/ }],
   kimi: [{ root: "kimiHome", rel: /^credentials\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/ }, { root: "kimiHome", rel: /^device_id$/ }],

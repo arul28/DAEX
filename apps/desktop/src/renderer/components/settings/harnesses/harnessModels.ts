@@ -10,7 +10,7 @@
  * Two lists feed that mapping, in this order:
  *
  * 1. The LIVE runtime catalog — the same `chat.modelCatalog` the composer's
- *    ModelPicker reads. Cursor, OpenCode, Pi and the ACP CLIs enumerate their
+ *    ModelPicker reads. OpenCode, Pi and the ACP CLIs enumerate their
  *    models at run time and have no static rows, so the static registry alone
  *    reported "no models" for them and the wizard fell back to a text box.
  *    Reading the catalog the composer already warms is what closes that seam.
@@ -61,7 +61,6 @@ const KEY_PROVIDER_FAMILIES: Record<string, ProviderFamily> = {
   moonshot: "moonshot",
   "kimi-for-coding": "moonshot",
   qwen: "qwen",
-  cursor: "cursor",
   factory: "factory",
   droid: "factory",
   copilot: "github-copilot",

@@ -82,7 +82,9 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` - delete, free, keep, size
   change, move, the CLI's lane views.
 - `cloudAgentActions.ts`, `cloudRunnerActions.ts`, `cloudRunnerCards.ts` (their
-  approval card texts), `cloudRunnerRelease.ts` (borrowed computers go with their
+  approval card texts), `cloudRunnerMentionApproval.ts` (in-memory 24 h
+  pre-approvals from a person's own `@cloud:mac` or `@cloud:linux?size=<tier>`
+  mention), `cloudRunnerRelease.ts` (borrowed computers go with their
   chat), `cloudDesktopActions.ts`,
   `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
   `cloudActionArgs.ts` - CLI and agent verbs, approval cards (in-chat cards, plus
@@ -637,7 +639,7 @@ server with `ADE_ACCOUNT_DIRECTORY_URL`.
 - `settings` (model, preset, effort, fast) picked while resting travel sealed
   with the message and are applied with `updateSession` before the send.
   `settings.controls` carries the agent's controls (access level, approval
-  policy, sandbox, interaction mode, Cursor values), so a model or access pick
+  policy, sandbox, interaction mode), so a model or access pick
   never wakes the computer on its own. The client sets
   `controlsRequired` when the picks change the chat's access level
   (`picksChangeAccessLevel`). A model switch alone keeps the level, and so
@@ -821,10 +823,10 @@ chat to an API route by itself.
   model choice applies to a new composer chat.
 - **Launches that name their model** (an automation, an outside agent, the CLI,
   a queued message, a continued saved chat) run the model they name. The
-  automatic free default does not apply to them. A subscription there is refused
-  with a notice, and a standalone automation, its descendants and a Cloud Scout
-  need a route that does not use a subscription (see
-  [guardrails](../automations/guardrails.md#unattended-claude-and-codex-runs)).
+  automatic free default does not apply to them. A chat on a subscription there is
+  refused with a notice, whoever started it, a Cloud Scout and an automation's
+  chat included. A CLI session runs on the plan, whoever started it (see
+  [Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
 - **The sign-in step's "Start with … instead"** moves a launch to a free model
   only when the person clicks it (`POST /cloud/launches/:id/free-model`).
 - **Saved native keys (`useForCloudChats`).** A saved OpenAI, Anthropic or Gemini
@@ -859,11 +861,12 @@ chat to an API route by itself.
 
 **Agent limitations**
 
-- A subscription SDK chat, a subscription Scout or a standalone automation on a
-  cloud computer is refused. Use a CLI session for a chat, a non-subscription
-  route, or another model. A Scout is never a CLI session.
-- The unattended check reads the computer's environment and Codex config and
-  auth. A saved model name alone does not prove an API key is in use.
+- An SDK chat on a subscription is refused on a cloud computer, a Scout's and an
+  automation's included. Use a CLI session, a non-subscription route, or another
+  model. A Scout is never a CLI session.
+- That check (`ai/apiBilledRoute.ts`) reads the computer's environment and the
+  Claude and Codex config and auth. A saved model name alone does not prove an
+  API key is in use.
 - `invalid_api_key` means the provider refused a saved key. DAEX marks it
   rejected, and it stays unused until the person replaces or tests it. Signing
   in again (OAuth, a ChatGPT or Claude login) is not a retry for that key.
@@ -880,7 +883,7 @@ chat to an API route by itself.
 - A CLI for a provider without a capsule (OpenCode, and any other) starts fresh.
   It gets an info line, and the person's message is its first prompt.
 - Between computers, a fork moves provider-native data only for providers that
-  support it. Cursor and Droid hand off as a brief, not a fork
+  support it. Droid hand off as a brief, not a fork
   ([cross-machine session handoff](../sync-and-multi-device/cross-machine-session-handoff.md#fork-mode)).
 
 **Existing CLI commands**
@@ -1862,7 +1865,7 @@ settings (`scripts/cloud-owner.mjs set ...`). The shared contract is the
     computer awake but doesn't hold the full price. The computer's sleep
     clears it.
   - Not detected (a decision: that process list also decides what keeps a
-    computer awake): Pi, Qwen, Kimi, Grok, Copilot, Devin and Antigravity
+    computer awake): Pi, Qwen, Kimi, Grok Build, Copilot, Devin and Antigravity
     started by hand in a plain shell, and a hand-started CLI that runs under
     Node (its foreground process reads `node`, not its name). They send no
     proof, so the computer goes to the full price when its window ends, unless
@@ -2052,14 +2055,25 @@ the inference keys and handles consent and country checks
   `retry-after`, the seconds to the next minute, which OpenCode waits out; the
   desktop's retry row shows the server's sentence and the wait), the size and
   the model; for a call only DAEX's own key can take, the account's run of
-  turns with no ad and its network's limit without GitHub (both below, a 403);
+  turns with no ad (`noAdsHere`, a 403); for any Free Model, its network's
+  limit without GitHub (`unverifiedLimit`, a 403 `free_models_connect_github`),
+  and under sustained zero-fill (`no_fill_streak >= 25`) a 200-call daily cap
+  on Gravity-hosted models (`free_models_no_ads`);
   the account's daily bar (below, a 403); then the limits of the upstream that
   takes it: at Gravity 550 a minute for every account together (a 429 as
-  above), on DAEX's key the two limits on DAEX's money (below). The alias becomes Gravity's
-  model id, `n` and audio go, the output limit is held to 1-65,536, and the
-  server adds `session_id` (the chat's ad session, the same hash the ads
-  send), `email_hash`, `user_ip` (the viewer's address, never the chat
-  machine's) and `stream_options.include_usage`. The stream passes through;
+  above), on DAEX's key the two limits on DAEX's money (below). Empty or
+  missing `messages` return 400 locally; `gravityBody` forwards an explicit
+  OpenAI-compatible allowlist (dropping unknown fields, empty or non-function
+  `tools`, orphaned `tool_choice` and `parallel_tool_calls`, and deduplicating
+  `max_tokens` vs `max_completion_tokens`), holds the output limit to 1-65,536,
+  replaces the alias with Gravity's model id, adds `session_id` (the chat's ad
+  session, the same hash the ads send), `email_hash`, `user_ip` (the viewer's
+  address, never the chat machine's) and `stream_options.include_usage`, and
+  returns `context_length_exceeded` locally when estimated text input exceeds
+  twice the model's context window. Upstream 400/422 responses emit a
+  privacy-safe `cloud.free_models.upstream_invalid_request` structured log
+  (bucketed size/tokens, counts, model alias, closed reason class; never prompt
+  text). The stream passes through;
   its usage chunk is added to `cloud_free_model_chats`.
 - **Verification holds**. See [Free access without GitHub](#free-access-without-github)
   and `freeModelsHoldOf` in `freePlanGithub.ts`. While `free_github_gate` is
@@ -2146,10 +2160,21 @@ the inference keys and handles consent and country checks
   account, sets the count back to 0, so a person who gets ads now and then, on
   a VPN or not, never comes near the line. Gravity failing to answer, or a
   limit or rule of DAEX's, counts nothing. At 10 (`NO_FILL_PAUSE_STREAK`)
-  those calls answer 403 `free_models_no_ads` until a real ad comes; a day of
-  quiet doesn't end it. The models Gravity hosts, OpenCode Zen and the
-  person's own providers go on, and the app asks for an ad with the refused
-  turn too, so the first one served brings the models back.
+  own-key calls answer 403 `free_models_no_ads` until a real ad comes (a day of
+  quiet doesn't end it), further `no_fill` or daily-limit refusals stop
+  resetting the no-cards meter (only a real filled ad or Gravity outage resets
+  it; reaching the meter's 200/400-call thresholds under `noAdsHere` with a
+  prior `card_at` reports `free_models_no_ads` instead of the misleading
+  `free_models_no_cards`), background prefetches and `askFreeModelCoverage`
+  stop, and an atomic `free_models_no_fill_probe` 1/min burst gate activates.
+  Past 10, Gravity ad requests also enter a progressive per-account cooldown
+  (5 min at 11-19, 15 min at 20+, counted under `fm_ad_suppressed`; reply-end
+  asks after a sent `no_fill_send` still record Pricing v3 proofs without
+  resetting the meter), and unverified accounts on a network at its hard limit
+  (`isUnverifiedNetworkFull`) are also suppressed from calling Gravity Ads. At
+  25 (`GRAVITY_NO_FILL_PAUSE_STREAK`) even Gravity-hosted models move from
+  2,900/day to 200/day (`GRAVITY_ZERO_FILL_DAILY_CALLS`), returning 403
+  `free_models_no_ads` until a real ad arrives on a recovery probe.
 - **Refusal events**: every call refused with a 403, 424 or 429 is also one
   `ade_free_models_refused` PostHog event (`captureFreeModelsRefusal` in
   `cloud/analytics.ts`, after the answer) with the closed `code`
@@ -2598,9 +2623,15 @@ behind each new proof or meter reset.
 `free_github_gate` is the safety switch (`on` or `open`; default in code is
 `on`, production runs `open`). With `open`, a Free account needs only a DAEX
 account — no GitHub and no card — for cloud computers of every size, Cloud
-Macs, cloud iPhones, DAEX-hosted projects, automations, DAEX Free Models,
-no-Mac install links (cloud unsigned `.ipa` builds) and cloud TestFlight
-releases. Clients suppress the `no_github` prompt.
+Macs, live cloud iPhones, DAEX-hosted projects, automations, and DAEX Free
+Models. Zero-credit cloud device builds (no-Mac install links / `build.unsigned_ipa`
+and cloud TestFlight releases / `build.release`) require a verified 30+
+day GitHub account, a card on file, or a grandfathered `free_github_exempt`
+exemption on Free (`403 github_required`), even when
+`free_github_gate` is `open`. Clients suppress the `no_github` prompt while
+`freeGithubGate` is `open`, except for accounts individually burst-held with
+`free_github_hold = 'no_github'`, which receive `freeGithubGate: "on"` so
+shipped Desktop/Web/iOS clients immediately surface the Connect GitHub UI.
 
 - **Too-new GitHub = no GitHub.** While `free_github_gate` is `open`, a GitHub
   account younger than 30 days (App-grant or Clerk sign-in) and a Clerk GitHub
@@ -2643,15 +2674,19 @@ releases. Clients suppress the `no_github` prompt.
   (`node scripts/cloud-owner.mjs set free_github_gate open` writes the same
   switch.)
 
-The limiter groups requests by keyed hash of IPv4 address or IPv6 /64.
+The limiter groups requests by keyed hash of IPv4 address or IPv6 /64 (or IPv6
+/48 on pure VPS/datacenter ASNs so rotating across /64 subnets inside one VPS
+allocation shares one bucket; `cloud_free_ip_accounts` / `blockIp` restricts
+/48 grouping to routed-`/48` budget VPS ASNs so multi-tenant cloud regions stay
+/64 for verified/paid users).
 If more than three unverified accounts use a network in seven days, each
 can create only one Small computer, and each has the $0.50 daily bar below. A
 backstop trip does both to every such account for 24 hours. At 20 accounts in
-24 hours, the server refuses new hosted projects, new computers, cloud iPhones,
-automations, cloud device builds and calls on DAEX's own model key. A network
-also gets at most 10 cloud creation requests (computers, iPhones, automations
-and cloud device build starts), 15 hosted project creation requests and 1,500
-model calls per hour, all its unverified accounts together.
+24 hours (4 on datacenter ASNs), the server refuses new hosted projects, new
+computers, cloud iPhones, automations, and calls on DAEX's own model key. A
+network also gets at most 10 cloud creation requests (computers, iPhones,
+simulator builds, and automations), 15 hosted project creation requests and
+1,500 model calls per hour, all its unverified accounts together.
 
 On DAEX Free Models an unverified Free account may use $0.50 a UTC day of
 DAEX's own key (including Muse, MiniMax, Luna and Haiku), regardless of ads.
@@ -3099,7 +3134,7 @@ already in use or DAEX couldn't confirm that it stopped.
 A chat can keep its agent where it runs while offloading heavy tools (`app-control`, `screen`, `android`, `shell`, or `apple`/`expo --os mac`) to a DAEX Cloud runner. Each lane can share one Linux runner and one Mac runner across its Lead, subagents and tracked CLI sessions. Personal and other non-lane sessions retain chat ownership. A chat on a DAEX Cloud computer borrows only the other OS: Linux borrows a Mac, a Mac borrows Linux (`cloudComputerRules.ts`; the brain's check in `cloudRunnerActions.ts` decides, the CLI only answers sooner):
 
 - **Targeting & `@DAEX Cloud` chip:** In the chat composer's `@` menu, one `DAEX Cloud` row inserts a segmented inline chip (`@cloud:linux`, `@cloud:linux?size=<tier>`, `@cloud:mac`) that expands on send into `<ade-mention kind="cloud">`. Individual per-lane cloud computers are hidden from `@` mentions, `daex devices`, and cross-machine `--machine` targeting (enforced both in CLI and on the brain in `agentMachineBridge.ts`).
-- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
+- **CLI & approval gates:** `daex devices use app@cloud|screen@cloud|android@cloud [--os linux|mac] [--size small|medium|large|xlarge]` (or `ios@cloud --os mac`), per-command `--machine cloud [--os ...] [--size ...]`, and `daex cloud runner [status|stop|delete]`. Starting, waking, and permanently deleting a runner go through the same `approve()` gate, plan-mode checks, account limits, and saved always-allow rules as `lane_launch`, `wake`, and `delete`; default Linux size follows the saved default (else Small). A person's own typed `@cloud:mac` or `@cloud:linux?size=<tier>` pre-approves starting, waking, or using that runner for 24 hours in that chat and its lane, up to the named size. Plain `@cloud:linux`, relayed, automation, and MCP text never do. Deletes, resizes, plan mode, and credit limits still apply. Help, read-only verbs, stops, and `--no-wake` never boot or wake a runner.
 - **Server & D1:** `POST /cloud/launches` with `kind: "runner"` reserves a runner for an account, lane and OS in `cloud_chat_runners` (migrations 0144, 0167 and 0168). The brain resolves the lane from the caller. For shared runners the public computer record carries `runnerLaneId` and `runnerGeneration`. A move fences both ends until completion or rollback. It counts against the account's plan computer limit (no 1-per-account cap), boots from warm per-repo snapshots when available (`cloudBootLaunch.ts`), starts at the largest disk that a setup of its repository needed before (`cloud_repo_disks`), auto-clones on first call if warm-clone skipped, and connects over the normal remote-work relay.
 - **Settings › DAEX Cloud lists computers by what uses them.** One line says how many of the plan's places are in use, how many run and what that costs an hour; a strip draws one block for each place. Rows are grouped by Lead, then other lanes, then "Borrowed by a chat" (one a Lead's chat borrowed is under that Lead). A lane still in setup is there too, under the Lead in its launch's `parentChatId` when it has one. The facts come from what the window already holds (the account's newest 50 saved chats, the connected computers' lists, the front project's own chats): no poll, and nothing wakes a computer. A Lead those lists don't have can't head a group, so its lanes show under "Lanes". Links open a chat from its saved copy (`account-project` with `savedCopy`), else through the app's `work` route, which looks the copy up; a chat of the person's own computer goes through that computer. A chat or a pull request belongs to a row only when the computer's machine key (or the key of the computer a move replaced), the lane id and the repository all agree; a chat whose computer isn't known is looked up on the click, never assumed to be here. Stop now on a Mac asks first while a chat runs there, and while no connected computer can say.
 - **"Safe to delete" needs proof (`provenSafe`, `cloudDashboardModel.ts`).** The row and "Free up space" say it only for a computer that rests, whose own checks from this very rest (not older than its last save report, `backups.savedAt`) say that every lane is saved and on GitHub, that no file git ignores would be lost, that Docker holds no container or volume (`CloudLaneWork.dockerData`), and that the pull request of the lane's current branch is merged (`CloudLaneWork.prs`, one for each lane; the pull request of an earlier branch never counts). Anything unread, older or incomplete gives no advice: the button is then "Open". Older computers and servers leave these fields out, so they give none either. The checks don't read files outside the lanes' folders.
@@ -4155,7 +4190,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   stay until its own list is read (`noteLiveMachineRead`, at most a minute), and
   a lost connection's until the next saved read (`holdSliceUntilSavedRead`).
 - **While resting**, saved rows carry the chat's settings and lane color; model,
-  reasoning, fast-mode, Daybreak, Cursor tier, and auto-continue picks ride the
+  reasoning, fast-mode, Daybreak, and auto-continue picks ride the
   next queued send without waking; thread comments and pasted/attached files
   stay staged on the device (`heldChatAttachments.ts`) whenever a remote chat is
   resting or disconnected until a send carries them (avoiding both unintended
@@ -4213,7 +4248,7 @@ One list, `decideCloudBusy` (`cloudKeepAwake.ts`); unknown is busy.
   - `ModelPicker`'s `modelsFromAccount` turns off every read of the machine: the
     catalog, the provider status, the OpenCode check, the tool gate and the
     refresh. A pin that the account answers (`isAccountAnsweredPin`) turns it on
-    too. Cursor Cloud's picker does not use it.
+    too.
   - Pi's models, and OpenRouter's after a new key, appear after the computer
     starts, and the picker says so.
 - **The right-click menu at rest** (desktop, web and the phone's long-press)
@@ -4580,7 +4615,8 @@ migration `0106_cloud_repo_snapshots.sql`):
   origin's default branch (`setUpRepositoryOnThisMachine` -> `projectCopyService`
   `refresh` -> `syncSnapshotCheckout`). It holds for a new lane, the main folder and
   a runner, for lean (`daex.leanPrimary=true`) and full checkouts. It records the
-  cloud git credential helper (a snapshot has none) and keeps `node_modules/`.
+  cloud git credential helper (a snapshot has none). Verified installs stay outside
+  Node’s search path until the destination is checked.
 - **Once, before the folder is a project there:** after that, a chat or a person can
   work in it, so nothing moves it (`refresh` runs for a folder that is found, never
   for a registered one, and the outcome is kept in the launch's boot state). A
@@ -4595,8 +4631,22 @@ migration `0106_cloud_repo_snapshots.sql`):
   the code its chat sends with each command. The log line
   `cloud_boot_launch.clone_done` has `snapshotUsed` (the folder came from a
   snapshot) and `snapshotUpdated` (it got the newest code).
-- **Warm installs and refresh:** the lane worktree gets the snapshot's
-  `node_modules` and skips redundant JS installs when the lockfile SHA-256 matches.
+- **Warm installs and refresh:** the temporary fork checks root and nested npm
+  installs against the default branch, npm’s install record and locally cached
+  archives pinned by SHA-512 (enabled only for computers reporting the
+  `snapshot_deps` feature, so older images stay on root lockfile hashes without
+  refresh loops during rollout). It saves only complete verified groups, including
+  declared workspace links and non-hoisted packages. The snapshot fingerprint
+  binds the input files, npm record, links and tree digests. The fork reads
+  package contents and checks the digests again after the 12-second gate.
+  At startup the runtime trusts the sealed per-account snapshot for payload
+  bytes. It checks origin, both checkouts, workspace membership, npm records,
+  package directories, links and command eligibility before publishing a
+  group by rename or by copy-on-write clone for a managed copy. The verified
+  manifest covers npm overrides. Local spares keep their existing rules. Changed inputs, old snapshots without an inventory,
+  missing archives, unsupported workspace patterns, required build scripts
+  and unsupported clone operations leave the configured install in charge.
+  pnpm, Yarn and Bun also run normal setup because they lack equivalent proof.
   The computer asks for a new snapshot (`POST /cloud/snapshots/refresh`) when lockfiles
   changed or the snapshot is >=20 commits behind.
 - **First-launch notice & CLI:** Cold eligible first launches surface

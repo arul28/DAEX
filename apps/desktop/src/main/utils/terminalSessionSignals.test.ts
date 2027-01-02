@@ -96,7 +96,6 @@ describe("terminalSessionSignals", () => {
     expect(defaultResumeCommandForTool("codex")).toBe("codex resume");
     // Cursor, like Pi below, has no safe default: `--continue` opens the most
     // recent chat, which need not be this terminal's.
-    expect(defaultResumeCommandForTool("cursor-cli")).toBeNull();
     expect(defaultResumeCommandForTool("droid")).toBe("droid --resume");
     expect(defaultResumeCommandForTool("opencode")).toBe("opencode --continue");
     expect(defaultResumeCommandForTool("opencode-orchestrated")).toBe("opencode --continue");
@@ -130,16 +129,6 @@ describe("terminalSessionSignals", () => {
       codexApprovalPolicy: "untrusted",
       codexSandbox: "workspace-write",
       codexConfigSource: "flags",
-    });
-    expect(parseTrackedCliLaunchConfig("cursor-agent --mode plan", "cursor-cli")).toEqual({
-      permissionMode: "plan",
-    });
-    expect(parseTrackedCliLaunchConfig("cursor-agent --mode plan --model auto", "cursor-cli")).toEqual({
-      permissionMode: "plan",
-      model: "auto",
-    });
-    expect(parseTrackedCliLaunchConfig("cursor-agent --mode ask", "cursor-cli")).toEqual({
-      permissionMode: "edit",
     });
     expect(parseTrackedCliLaunchConfig("qwen -m qwen3-coder-plus --approval-mode auto-edit", "qwen")).toEqual({
       permissionMode: "edit",
@@ -290,20 +279,6 @@ describe("terminalSessionSignals", () => {
       launch: { permissionMode: "default" },
     })).toBe("grok --no-alt-screen --permission-mode default -r grok-session-1");
 
-    expect(buildTrackedCliResumeCommand({
-      provider: "cursor",
-      targetKind: "session",
-      targetId: "chat-1",
-      launch: { permissionMode: "edit" },
-    })).toBe("cursor-agent --mode ask --resume chat-1");
-
-    expect(buildTrackedCliResumeCommand({
-      provider: "cursor",
-      targetKind: "session",
-      targetId: "chat-2",
-      launch: { permissionMode: "full-auto", model: "cursor/composer-2.5" },
-    })).toBe("cursor-agent --force --sandbox disabled --approve-mcps --model composer-2.5 --resume chat-2");
-
   });
 
   it("applies resume-time model, reasoning, and permission overrides", () => {
@@ -449,10 +424,6 @@ describe("terminalSessionSignals", () => {
       provider: "codex",
       targetId: null,
     });
-    expect(parseTrackedCliResumeCommand("cursor-agent --force --resume chat-abc", "cursor-cli")).toEqual({
-      provider: "cursor",
-      targetId: "chat-abc",
-    });
     expect(parseTrackedCliResumeCommand("droid --resume 29f8d3bf-6620-4c89-a72e-5327670acc69", "droid")).toEqual({
       provider: "droid",
       targetId: "29f8d3bf-6620-4c89-a72e-5327670acc69",
@@ -510,22 +481,6 @@ describe("terminalSessionSignals", () => {
       provider: "codex",
       targetId: "thread_computer_use_123",
     });
-  });
-
-  it.each([
-    ["[ADE] Resume with cursor-agent --resume chat-abc", "cursor-agent --resume chat-abc"],
-    // The pinned CLI's own exit hint (2026.11.22 bytes from a DAEX terminal):
-    // named `agent`, `=`-joined, with the status bar drawn onto the same line.
-    [
-      "  Press Ctrl+C again to exit\r\n\r\n  \x1b[90mTo resume this session: \x1b[36m\x1b[1magent --resume=62369c27-9801-4788-a771-63a8a058017e\x1b[m\x1b[25;1H  \x1b[2mGrok 4.5 High Fast\x1b[22m \x1b[2m·\x1b[22m \x1b[2m17.4%\x1b[22m\x1b[K",
-      "cursor-agent --resume=62369c27-9801-4788-a771-63a8a058017e",
-    ],
-    [
-      "To resume this session: cursor-agent --resume=62369C27-9801-4788-A771-63A8A058017E",
-      "cursor-agent --resume=62369c27-9801-4788-a771-63a8a058017e",
-    ],
-  ])("extracts the Cursor resume command from %j", (chunk, expected) => {
-    expect(extractResumeCommandFromOutput(chunk, "cursor-cli")).toBe(expected);
   });
 
   // Devin's exit hint is the only place it names a terminal's session
@@ -588,7 +543,7 @@ describe("terminalSessionSignals", () => {
       .toEqual({ provider: "claude", targetId: "11111111-1111-4111-8111-111111111111" });
   });
 
-  it.each(["claude", "codex", "cursor", "droid", "opencode", "pi", "qwen", "kimi", "grok", "copilot"] as const)(
+  it.each(["claude", "codex", "droid", "opencode", "pi", "qwen", "kimi", "grok", "copilot"] as const)(
     "round-trips a captured %s id through the canonical resume builder",
     (provider) => {
       const targetId = provider === "kimi" ? "session_0f0e0d0c-0b0a-4908-8706-050403020100" : "0f0e0d0c-0b0a-4908-8706-050403020100";
@@ -598,7 +553,7 @@ describe("terminalSessionSignals", () => {
         targetId,
         launch: {},
       });
-      const toolType = provider === "cursor" ? "cursor-cli" : provider;
+      const toolType = (provider);
       expect(parseTrackedCliResumeCommand(command, toolType)).toEqual({ provider, targetId });
     },
   );

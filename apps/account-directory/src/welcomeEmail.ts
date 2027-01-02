@@ -56,6 +56,7 @@ import {
   type ResendRefusal,
 } from "./cloud/email";
 import { lowPriorityHold, type LowPriorityHold } from "./cloud/resendBudget";
+import { readEmailSuppression } from "./resendWebhook";
 import { logCloud, reportCloudFailure, warnCloud } from "./cloud/store";
 import { BAND_IMAGE_URL, COLORS, escapeHtml, FONT, LOGO_URL, renderEmailPage, SITE_URL, type EmailAction } from "./emailFrame";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
@@ -82,6 +83,8 @@ export type WelcomeEmailEnv = {
   POSTHOG_HOST?: string;
   /** `0` stops every send; rows wait, then end as stale. */
   WELCOME_EMAILS?: string;
+  RESEND_MONTHLY_QUOTA?: string;
+  CLOUD_ALERT_EMAIL?: string;
 };
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -111,7 +114,8 @@ type Outcome =
   | "skipped_active"
   | "skipped_no_account"
   | "skipped_internal"
-  | "skipped_no_address";
+  | "skipped_no_address"
+  | "skipped_suppressed";
 
 /** From Clerk's `user.created`: the account's one row, due a day later. Internal accounts get none. */
 export async function scheduleWelcomeEmail(
@@ -199,7 +203,7 @@ export async function runWelcomeEmails(env: WelcomeEmailEnv, scheduledMs: number
     }
     if (settings.kind !== "ready" || hold) continue;
     // Asked before each claim: the last email may have been the one that reached the cap.
-    hold = await lowPriorityHold(env.DB, Date.now());
+    hold = await lowPriorityHold(env.DB, Date.now(), env);
     if (!hold) await sendOne(env, env.DB, row, settings.sender);
   }
   if (settings.kind === "blocked") warnCloud("welcome_email.waiting", { reason: settings.reason, due: results.length });
@@ -271,6 +275,8 @@ async function sendOne(env: WelcomeEmailEnv, db: D1Database, row: DueRow, sender
   if (user.internal) return finish(db, row.user_id, "skipped_internal");
   // An example.com address is a test account's: Resend refuses it.
   if (!user.email || isExampleAddress(user.email)) return finish(db, row.user_id, "skipped_no_address");
+  // A permanently bounced or complained address must never receive marketing/welcome mail again.
+  if (await readEmailSuppression(env, user.email)) return finish(db, row.user_id, "skipped_suppressed");
 
   // Any computer counts: one of the person's own, or an ADE Cloud one.
   const machine = await db.prepare(`

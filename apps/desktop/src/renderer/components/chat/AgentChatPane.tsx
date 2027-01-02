@@ -1,3 +1,4 @@
+import { runtimeCatalogModelIds } from "./runtimeCatalogModelIds";
 import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
@@ -61,7 +62,6 @@ import {
   type AgentChatRecoverTurnArgs,
   type AgentChatRecoverTurnResult,
   type AgentChatRecoverContinuityArgs,
-  type AgentChatCursorConfigValue,
   type AgentChatDroidPermissionMode,
   type AgentChatMusePermissionMode,
   type AgentChatExecutionMode,
@@ -115,7 +115,6 @@ import {
   TerminalSessionSummary,
   ANDROID_CONTEXT_SURFACE,
 } from "../../../shared/types";
-import type { CursorCloudServiceTier } from "../../../shared/types/config";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { mergeReasoningFragment } from "../../../shared/chatActivityPhase";
 import {
@@ -125,7 +124,6 @@ import {
   CODEX_RECOVERY_ACTION_BY_TURN_ACTION,
   providerForkReplaysTranscript,
   supportsActiveTurnDispatchMode,
-  cursorSessionRunsInCloud,
   ctoRecoversContinuityInPlace,
   queuedSteersCanReorder,
   AGENT_CHAT_MUSE_PERMISSION_MODE_DETAILS,
@@ -195,6 +193,7 @@ import {
 } from "../../../shared/machineIdentity";
 import {
   LOCAL_PROVIDER_LABELS,
+  getDefaultModelDescriptor,
   MODEL_REGISTRY,
   decodeOpenCodeRegistryId,
   getLocalModelIdTail,
@@ -205,7 +204,6 @@ import {
   modelSupportsFastMode,
   modelSupportsUltrafast,
   parseLocalProviderFromModelId,
-  resolveCursorCliModelVariant,
   resolveCliProviderForModel,
   resolveProviderGroupForModel,
   resolveModelDescriptor,
@@ -216,12 +214,9 @@ import {
   type FastTier,
 } from "../../../shared/modelRegistry";
 import { filterChatModelIdsForSession } from "../../../shared/chatModelSwitching";
-import { CURSOR_AVAILABLE_MODE_IDS, foldLegacyCursorFastConfigValue } from "../../../shared/cursorModes";
 import { PermissionModePicker, type PermissionModeIconKind, type PermissionModeTone } from "../shared/PermissionModePicker";
 import { cn } from "../ui/cn";
 import {
-  CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE,
-  CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE,
   type ComposerCloudLaunch,
   type ComposerDraftEditIntent,
   type ComposerMachineChipAction,
@@ -288,7 +283,7 @@ import {
 import { ChatLifecyclePill } from "./ChatLifecyclePill";
 import { ChatReportingMenu, ReportingParentIcon } from "./ChatReportingMenu";
 import { ChatSubagentTakeoverCard } from "./ChatSubagentTakeoverCard";
-import { resolveModelDescriptorWithRuntimeCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
+import { NEW_CLOUD_CATALOG_SCOPE, resolveModelDescriptorWithRuntimeCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { latestContextUsageInput, toUsageViewModel, type ContextUsageViewModel } from "./usage/contextUsageModel";
 import { CompactFirstChip } from "./CompactFirstChip";
 import { McpRefreshChip } from "./McpRefreshChip";
@@ -297,7 +292,6 @@ import {
   DEFAULT_RUNTIME_CATALOG_SCOPE,
 } from "../shared/ModelPicker/runtimeCatalogCache";
 import { useRuntimeCatalogVersion } from "../shared/ModelPicker/useRuntimeCatalogVersion";
-import { runtimeCatalogModelIds, useCursorCloudModelEligibility } from "./useCursorCloudModelEligibility";
 import { reconcileDraftModelControls } from "./draftModelControls";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
 import { useLaneGitRemote } from "./useLaneGitRemote";
@@ -618,15 +612,16 @@ import { useLaunchConnections } from "../../hooks/useLaunchConnections";
 import { useThisMachineKeyRead } from "../../state/accountProjectListStore";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import {
-  assertConnectionApplied, chatConnection, connectionInstanceId, nativeKeyConnection, openCodeConnectionModel, openCodePayerFields,
-  sessionRunsOnConnection, type DraftConnection, type LaunchConnection,
+  assertConnectionApplied, chatConnection, connectionBillingLine, connectionInstanceId, grokAccountConnection, nativeKeyConnection, openCodeConnectionModel, openCodePayerFields,
+  sessionMatchesConnectionPick, sessionRunsOnConnection, type DraftConnection, type LaunchConnection, type SessionConnectionInfo,
 } from "../../lib/connectionLaunch";
 import {
-  EMPTY_PAYER, assertWorkChatPayer, homeLaunchPayer, implicitCloudKeyProblem, payerForChoice, pickedPayer, restoredPayer, sameConnection,
+  EMPTY_PAYER, assertWorkChatPayer, clearIncompatibleDraftPayer, findAccountEmailInPicker, homeLaunchPayer, implicitCloudKeyProblem, payerForChoice,
+  pickedPayer, pickerActiveConnectionForMachine, preserveGrokDraftPayer, reconcileDraftPayerForMachine, resolveCloudGrokDraftPayer, restoredPayer, sameConnection,
   workDraftDefault, workDraftMentionPick, workPayerFields, workPayerProblem,
   type WorkDraftPayer,
 } from "./workDraftConnections";
-import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { GrokBillingControl, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
 import { DevinLogo } from "../shared/ProviderLogos";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import {
@@ -677,7 +672,7 @@ import { isTransientSignInError } from "../settings/providers/signInTransport";
 import { BrowserHandBackBanner, browserHandBackPrompt, latestHandoffCards, useHandoffCardFeed } from "./ToolHandoffCard";
 import { useCloudChatRecovery, useCloudKeyStatus } from "./useCloudChatRecovery";
 import { ChatAccountRecovery } from "./ChatAccountRecovery";
-import { CloudChatRecovery, CloudDraftBilling, GeminiCloudKeyRecovery } from "./CloudChatRecovery";
+import { CloudChatRecovery, CloudDraftBilling, GeminiCloudKeyRecovery, GrokCloudKeyRecovery } from "./CloudChatRecovery";
 import { ONLY_CLOUD } from "../settings/providers/keys/useAccountProviderKeys";
 const CloudProviderKeySheet = lazy(() => import("../settings/providers/keys/ProviderApiKeySheet").then(m => ({ default: m.ProviderApiKeySheet })));
 import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } from "./ProviderSignInSlot";
@@ -781,8 +776,6 @@ import { AdeWordmark } from "../ui/AdeWordmark";
 import { composerCloudInfo } from "./composerCloudChip";
 import { DraftMachinePicker, type DraftMachineOption } from "./DraftMachinePicker";
 import { useNewLaneDraftConfig } from "./useNewLaneDraftConfig";
-import { CursorCloudAdvancedMenu } from "./CursorCloudAdvancedMenu";
-import { useCursorCloudDraftState } from "./useCursorCloudDraftState";
 import { releaseDeletedTerminalIds, rememberKnownTerminalId } from "./knownTerminalIds";
 import {
   collectDraftVisualAttachmentPaths,
@@ -866,7 +859,6 @@ import { LeadDraftAvatarPublisher } from "../leads/useLeadAvatarSuggestion";
 import { WorkActivityModule } from "../usage/ActivityModule";
 import { SceneFrost } from "../../scene/SceneFrost";
 import { branchNameFromRef } from "../prs/shared/laneBranchTargets";
-import { cursorCloudAgentWebUrl, cursorCloudErrorMessage, resolveCursorCloudPrCreateFields, pushAutoCreatedLaneOriginForCursorCloud, ensureExistingLaneOriginReadyForCursorCloud } from "../../lib/cursorCloudUtils";
 import { stripElectronErrorWrapper } from "../../../shared/codedError";
 import {
   crossMachineSendsElsewhere,
@@ -1057,6 +1049,18 @@ import { useIsUpstreamChat, useLaneCatalogMachines } from "../../state/upstreamL
 import { scoutParentRoute } from "../bots/useMainScout";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
+/**
+ * Expected payer/account block raised during launch or pre-send recheck (such
+ * as a transient "Checking…" state or an OpenCode selection change). Surfaced
+ * as a calm `"hint"` notice rather than a red failure banner + diagnostic upload.
+ */
+class PayerBlockHintError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PayerBlockHintError";
+  }
+}
+
 // Card answer timing breadcrumbs (click → closed → host accepted → first provider event) go to the debug log.
 setCardAnswerTimingLog(logRendererDebugEvent);
 
@@ -1088,10 +1092,6 @@ function devinCloudErrorMessage(error: unknown): string {
 }
 
 /**
- * Synthetic machine id for the launch shelf's Cursor Cloud row. It is never a real machine — it
- * only marks "run this off-machine", which the pane stores as cloud mode.
- */
-/**
  * One width for everything that hangs under the new-chat composer: the launch
  * shelf that pokes out beneath it and the activity card below that. Sharing the
  * class (rather than matching two numbers) keeps their edges aligned at every
@@ -1099,11 +1099,8 @@ function devinCloudErrorMessage(error: unknown): string {
  * heatmap (`WorkActivityModule`).
  */
 const DRAFT_SHELF_WIDTH_CLASS = "w-[calc(100%-6rem)]";
-
-const CURSOR_CLOUD_MACHINE_ID = "__ade_cursor_cloud__";
 /**
- * Synthetic machine id for the launch shelf's Devin Cloud row. Same role as the
- * Cursor one — a cloud target marker, never a paired computer.
+ * Synthetic machine id for the launch shelf's Devin Cloud row. A cloud target marker, never a paired computer.
  */
 const DEVIN_CLOUD_MACHINE_ID = "__ade_devin_cloud__";
 const LAST_MODEL_ID_KEY = "ade.chat.lastModelId";
@@ -1720,15 +1717,6 @@ function buildSubagentEventHistory(args: {
 }
 const CHAT_HISTORY_READ_MAX_BYTES = 2_000_000;
 
-function sameCursorConfigValues(
-  left: Record<string, AgentChatCursorConfigValue>,
-  right: Record<string, AgentChatCursorConfigValue>,
-): boolean {
-  const leftKeys = Object.keys(left);
-  if (leftKeys.length !== Object.keys(right).length) return false;
-  return leftKeys.every((key) => Object.is(left[key], right[key]));
-}
-
 /** Whether streamed text adds a link, including one split across two fragments. */
 function streamsLink(
   existing: readonly AgentChatEventEnvelope[],
@@ -2253,7 +2241,6 @@ function buildDraftChatMessageArgs(
   return {
     ...buildDraftChatOpeningMessage(prepared),
     interactionMode: provider === "claude" ? interactionMode ?? null : null,
-    ...(provider === "cursor" ? { runtime: "local" as const } : {}),
   };
 }
 
@@ -2287,13 +2274,8 @@ function draftLaunchPromptSnippet(job: DraftLaunchJob): string {
 function draftLaunchJobMessage(job: DraftLaunchJob): string {
   const laneSuffix = job.laneName ? ` in ${job.laneName}` : "";
   const warningSuffix = job.warning ? ` ${job.warning}` : "";
-  if (job.target === "cursor-cloud" || job.target === "devin-cloud") {
-    const cloudName = job.target === "devin-cloud" ? "Devin Cloud" : "Cursor Cloud";
-    const cursorCloudStatusLabels: Partial<Record<DraftLaunchJobStatus, string>> = {
-      "creating-lane": `Sending to ${cloudName}...`,
-      "starting-session": `Connecting to ${cloudName}...`,
-    };
-    const cloudLabel = cursorCloudStatusLabels[job.status];
+  if (job.target === "devin-cloud") {
+    const cloudLabel = job.status === "creating-lane" ? "Sending to Devin Cloud..." : job.status === "starting-session" ? "Connecting to Devin Cloud..." : null;
     if (cloudLabel) return `${cloudLabel}${warningSuffix}`;
   }
   if (job.status === "naming-lane") return `Naming lane with ${formatLocalModelLabel(job.namingModelId ?? job.snapshot.modelId)}...${warningSuffix}`;
@@ -3061,7 +3043,6 @@ type LastLaunchConfig = {
   fastMode: boolean;
   /** "ultrafast" when Fast is set to Codex Ultrafast; absent/null is plain Fast. */
   fastTier?: "ultrafast" | null;
-  cursorCloudServiceTier: CursorCloudServiceTier | null;
   executionMode: AgentChatExecutionMode;
   controls: NativeControlState;
   updatedAt: string;
@@ -3076,7 +3057,6 @@ type ComposerDraftStorageSnapshot = {
   fastMode: boolean;
   /** "ultrafast" when Fast is set to Codex Ultrafast; absent/null is plain Fast. */
   fastTier?: "ultrafast" | null;
-  cursorCloudServiceTier: CursorCloudServiceTier | null;
   executionMode: AgentChatExecutionMode;
   controls: NativeControlState;
   attachments: AgentChatFileRef[];
@@ -3089,6 +3069,7 @@ type ComposerDraftStorageSnapshot = {
   attachmentOrdinalIds?: AttachmentOrdinalIds;
   submittedDraftTextEdit: SubmittedDraftTextEdit | null;
   attachmentOwnerBinding: OpenProjectBinding | null;
+  attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
   contextAttachments: AgentChatContextAttachment[];
   iosContextItems: IosElementContextItem[];
   appControlContextItems: AppControlContextItem[];
@@ -3130,6 +3111,7 @@ type ComposerDraftMemory = { text: string } & Partial<Pick<
   | "builtInBrowserContextItems"
   | "mentionLabels"
   | "attachmentOwnerBinding"
+  | "attachmentOwnersByPath"
   /** When the draft last changed: the stamp of the save it made, written or not. */
   | "updatedAt"
 >>;
@@ -3284,6 +3266,7 @@ function composerDraftMemoryFromSnapshot(snapshot: ComposerDraftStorageSnapshot)
     builtInBrowserContextItems: snapshot.builtInBrowserContextItems,
     mentionLabels: snapshot.mentionLabels,
     attachmentOwnerBinding: snapshot.attachmentOwnerBinding,
+    ...(snapshot.attachmentOwnersByPath ? { attachmentOwnersByPath: snapshot.attachmentOwnersByPath } : {}),
     updatedAt: snapshot.updatedAt,
   };
 }
@@ -3317,13 +3300,15 @@ function draftMovedToProject(
     attachments: files.attachments,
     attachmentDraftIds: files.attachmentDraftIds,
     attachmentOwnerBinding: files.attachmentOwnerBinding,
+    ...(files.attachmentOwnersByPath ? { attachmentOwnersByPath: files.attachmentOwnersByPath } : {}),
     iosContextItems: files.iosContextItems,
     appControlContextItems: files.appControlContextItems,
     builtInBrowserContextItems: files.builtInBrowserContextItems,
     contextAttachments: mergeChatContextAttachments(own?.contextAttachments ?? [], moving.contextAttachments),
     submittedDraftTextEdit: null,
-    // A lane belongs to its project.
+    // A lane and any explicit paid connection belong to their project.
     draftLaunchTargetId: own?.draftLaunchTargetId ?? null,
+    draftConnection: own?.draftConnection,
     restoredFor: undefined,
     updatedAt: new Date().toISOString(),
   };
@@ -3349,6 +3334,7 @@ function emptiedDraft(draft: ComposerDraftStorageSnapshot): ComposerDraftStorage
     attachmentDraftIds: [],
     submittedDraftTextEdit: null,
     attachmentOwnerBinding: null,
+    attachmentOwnersByPath: undefined,
     contextAttachments: [],
     iosContextItems: [],
     appControlContextItems: [],
@@ -3470,6 +3456,65 @@ function normalizeComposerAttachmentOwnerBinding(value: unknown): OpenProjectBin
     displayName,
     gitOriginUrl,
   };
+}
+
+function normalizeComposerAttachmentOwnersByPath(
+  value: unknown,
+  attachments: readonly AgentChatFileRef[],
+): Record<string, OpenProjectBinding> | undefined {
+  if (!isRecord(value) || !attachments.length) return undefined;
+  const validPaths = new Set(
+    attachments.filter((file) => file.type !== "image-url").map((file) => file.path),
+  );
+  if (!validPaths.size) return undefined;
+  const owners: Record<string, OpenProjectBinding> = {};
+  let count = 0;
+  for (const [path, rawBinding] of Object.entries(value)) {
+    if (!validPaths.has(path) || path === "__proto__" || path === "constructor" || path === "prototype") continue;
+    const binding = normalizeComposerAttachmentOwnerBinding(rawBinding);
+    if (!binding) continue;
+    owners[path] = binding;
+    count += 1;
+  }
+  return count > 0 ? owners : undefined;
+}
+
+function recordFromAttachmentOwnerMap(
+  owners: ReadonlyMap<string, OpenProjectBinding> | undefined,
+  attachments: readonly AgentChatFileRef[],
+): Record<string, OpenProjectBinding> | undefined {
+  if (!owners?.size || !attachments.length) return undefined;
+  const record: Record<string, OpenProjectBinding> = {};
+  let count = 0;
+  for (const file of attachments) {
+    if (file.type === "image-url") continue;
+    if (file.path === "__proto__" || file.path === "constructor" || file.path === "prototype") continue;
+    const owner = owners.get(file.path);
+    if (!owner || Object.hasOwn(record, file.path)) continue;
+    record[file.path] = owner;
+    count += 1;
+  }
+  return count > 0 ? record : undefined;
+}
+
+function mergeAttachmentOwnersByPath(
+  kept: Record<string, OpenProjectBinding> | undefined,
+  incoming: Record<string, OpenProjectBinding> | undefined,
+  attachments: readonly AgentChatFileRef[],
+): Record<string, OpenProjectBinding> | undefined {
+  if ((!kept && !incoming) || !attachments.length) return undefined;
+  const merged: Record<string, OpenProjectBinding> = {};
+  let count = 0;
+  for (const file of attachments) {
+    if (file.type === "image-url") continue;
+    if (file.path === "__proto__" || file.path === "constructor" || file.path === "prototype") continue;
+    const owner = (kept && Object.hasOwn(kept, file.path) ? kept[file.path] : undefined)
+      ?? (incoming && Object.hasOwn(incoming, file.path) ? incoming[file.path] : undefined);
+    if (!owner || Object.hasOwn(merged, file.path)) continue;
+    merged[file.path] = owner;
+    count += 1;
+  }
+  return count > 0 ? merged : undefined;
 }
 
 type ParallelModelRowState = NativeControlState & {
@@ -3628,19 +3673,7 @@ function composerDraftStorageKeys(scope: {
 }
 
 type ChatRuntimeProviderKey =
-  | "claude"
-  | "codex"
-  | "muse"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "muse" | "droid" | "opencode" | "pi" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 function resolveChatRuntimeProvider(desc: ModelDescriptor | null | undefined): ChatRuntimeProviderKey {
   return desc ? resolveProviderGroupForModel(desc) : "opencode";
@@ -3664,7 +3697,7 @@ function isDeferredComposerModelSelection(
  * see it.
  */
 function isPendingSessionRoutePick(
-  pick: { sessionId: string; presetId: string | null; connection?: LaunchConnection; cloudApiKey?: string } | null,
+  pick: { sessionId: string; presetId: string | null; connection?: SessionConnectionInfo; cloudApiKey?: string } | null,
   sessionId: string | null | undefined,
   sessionPresetId: string | null | undefined,
 ): boolean {
@@ -3673,7 +3706,7 @@ function isPendingSessionRoutePick(
 
 function runtimeFacingModelId(desc: ModelDescriptor | null | undefined, registryModelId: string): string {
   if (!desc?.isCliWrapped) return registryModelId;
-  if (desc.family === "cursor" || desc.family === "openai" || desc.family === "factory" || desc.family === "muse") {
+  if (desc.family === "openai" || desc.family === "factory" || desc.family === "muse") {
     return desc.providerModelId || registryModelId;
   }
   return desc.shortId ?? registryModelId;
@@ -3696,7 +3729,6 @@ function cloneParallelSlotFromComposer(args: {
   return {
     ...args.native,
     payer: args.payer,
-    cursorConfigValues: { ...args.native.cursorConfigValues },
     modelId: args.modelId,
     reasoningEffort: args.reasoningEffort,
     fastMode: args.fastMode,
@@ -3706,17 +3738,10 @@ function cloneParallelSlotFromComposer(args: {
 }
 
 function summarizeNativeControls(
-  provider: AgentChatSessionSummary["provider"] | "claude" | "codex" | "opencode" | "cursor" | "droid",
+  provider: AgentChatSessionSummary["provider"] | "claude" | "codex" | "opencode" | "droid",
   controls: NativeControlState,
 ): ReturnType<typeof summarizeNativeLaunchControls> {
-  const summary = summarizeNativeLaunchControls(provider, controls);
-  if (provider !== "cursor") return summary;
-  // The pane has never persisted a derived `permissionMode` for cursor — the
-  // composer's cursor chip is driven by `cursorModeId` alone, and these
-  // summaries are spread straight into a session patch. Collapsing the two
-  // copies of this derivation is not licence to start writing that field.
-  const { permissionMode: _cursorDerived, ...rest } = summary;
-  return controls.cursorModeId != null ? rest : {};
+  return summarizeNativeLaunchControls(provider, controls);
 }
 
 /**
@@ -3792,18 +3817,6 @@ function createClaudeSessionIdForCliLaunch(): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * Build a fallback CursorModeSnapshot when the Cursor SDK runtime hasn't
- * reported its own snapshot yet.
- */
-function buildFallbackCursorModeSnapshot(modeId: string | null | undefined): NonNullable<AgentChatSessionSummary["cursorModeSnapshot"]> {
-  const normalized = typeof modeId === "string" && modeId.trim().length ? modeId.trim() : "agent";
-  return {
-    currentModeId: normalized,
-    availableModeIds: [...CURSOR_AVAILABLE_MODE_IDS],
-  };
 }
 
 function clampHandoffReasoningToModel(current: string | null, descriptor: ModelDescriptor | null): string | null {
@@ -4025,14 +4038,12 @@ function resolveAssistantLabel(
   model: ModelDescriptor | null | undefined,
   sessionProvider: string | null | undefined,
 ): string {
-  if (model?.family === "cursor" || model?.cliCommand === "cursor") return "Cursor";
   if (model?.family === "factory" || model?.cliCommand === "droid") return "Droid";
   if (model?.family === "muse" || model?.cliCommand === "muse") return PROVIDER_DISPLAY_NAME.muse;
   if (model?.family === "anthropic" || model?.cliCommand === "claude") return "Claude";
   if (model?.family === "openai" || model?.cliCommand === "codex") return "Codex";
   if (sessionProvider === "claude") return "Claude";
   if (sessionProvider === "codex") return "Codex";
-  if (sessionProvider === "cursor") return "Cursor";
   if (sessionProvider === "droid") return "Droid";
   if (sessionProvider === "muse") return PROVIDER_DISPLAY_NAME.muse;
   return "Assistant";
@@ -4470,78 +4481,13 @@ function legacyPermissionModeToClaudePermissionMode(
   return undefined;
 }
 
-/**
- * The Cursor config values the user actually set: no `null` and no empty
- * choice, which both mean Cursor's default. A key sent with a value rides the
- * next run as a model param, so an untouched option must not be sent at all.
- */
-export function userSetCursorConfigValues(
-  values: Readonly<Record<string, AgentChatCursorConfigValue | null | undefined>> | null | undefined,
-): Record<string, AgentChatCursorConfigValue> {
-  const out: Record<string, AgentChatCursorConfigValue> = {};
-  for (const [key, value] of Object.entries(values ?? {})) {
-    if (value == null || (typeof value === "string" && !value.trim())) continue;
-    out[key] = value;
-  }
-  return out;
-}
-
-export function cursorConfigValuesFromSnapshot(
-  snapshot: AgentChatSessionSummary["cursorModeSnapshot"] | AgentChatSession["cursorModeSnapshot"] | undefined,
-): Record<string, AgentChatCursorConfigValue> {
-  return userSetCursorConfigValues(Object.fromEntries(
-    (snapshot?.configOptions ?? [])
-      .filter((option) => option.id !== snapshot?.modeConfigId)
-      .map((option) => [option.id, option.currentValue]),
-  ));
-}
-
-function normalizeCursorConfigValues(value: unknown): Record<string, AgentChatCursorConfigValue> {
-  if (!isRecord(value)) return {};
-  return userSetCursorConfigValues(value as Record<string, AgentChatCursorConfigValue>);
-}
-
 function readStoredFastMode(value: Record<string, unknown>): boolean {
   return value.fastMode === true || value.codexFastMode === true;
 }
 
-function readStoredCursorCloudServiceTier(value: Record<string, unknown>): CursorCloudServiceTier | null {
-  return value.cursorCloudServiceTier === "fast" || value.cursorCloudServiceTier === "standard"
-    ? value.cursorCloudServiceTier
-    : null;
-}
-
-export function resolveCursorCloudServiceTierOnModelChange(
-  cursorCloudMode: boolean,
-  options?: { serviceTier?: CursorCloudServiceTier | null },
-): CursorCloudServiceTier | null {
-  return cursorCloudMode && options ? options.serviceTier ?? null : null;
-}
-
 type LaunchConfigSessionSource = Pick<
   AgentChatSessionSummary,
-  | "presetId"
-  | "provider"
-  | "model"
-  | "modelId"
-  | "reasoningEffort"
-  | "fastMode"
-  | "fastTier"
-  | "cursorCloudServiceTier"
-  | "executionMode"
-  | "permissionMode"
-  | "interactionMode"
-  | "claudePermissionMode"
-  | "codexApprovalPolicy"
-  | "codexSandbox"
-  | "codexConfigSource"
-  | "opencodePermissionMode"
-  | "droidPermissionMode"
-  | "musePermissionMode"
-  | "devinPermissionMode"
-  | "cursorModeSnapshot"
-  | "cursorModeId"
-  | "cursorConfigValues"
+  "presetId" | "provider" | "model" | "modelId" | "reasoningEffort" | "fastMode" | "fastTier" | "executionMode" | "permissionMode" | "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "musePermissionMode" | "devinPermissionMode"
 >;
 
 /** The permission ladder family a chat runtime provider belongs to; null for providers off the ladder. */
@@ -4552,7 +4498,6 @@ function permissionLadderFamilyForProvider(provider: string): PermissionLadderFa
     case "opencode": return "opencode";
     case "droid": return "droid";
     case "muse": return "muse";
-    case "cursor": return "cursor";
     // Every ACP provider shares one permission round-trip, grok included.
     case "qwen":
     case "kimi":
@@ -4567,10 +4512,6 @@ function nativeControlsFromLaunchSource(
   defaults: NativeControlState,
 ): NativeControlState {
   const codexFallbacks = codexPolicyForPreset(source.permissionMode ?? "default", defaults);
-  const cursorModeWasExplicitlyCleared = source.cursorModeId === null;
-  const cursorSnapshotValues = cursorModeWasExplicitlyCleared
-    ? {}
-    : cursorConfigValuesFromSnapshot(source.cursorModeSnapshot);
   return {
     interactionMode: pickStringEnum(
       source.interactionMode,
@@ -4620,34 +4561,16 @@ function nativeControlsFromLaunchSource(
     ...(isAgentChatDevinPermissionMode(source.devinPermissionMode)
       ? { devinPermissionMode: source.devinPermissionMode }
       : defaults.devinPermissionMode ? { devinPermissionMode: defaults.devinPermissionMode } : {}),
-    cursorModeId: source.cursorModeId !== undefined
-      ? source.cursorModeId
-      : source.cursorModeSnapshot?.currentModeId ?? defaults.cursorModeId,
-    cursorConfigValues: {
-      ...defaults.cursorConfigValues,
-      ...cursorSnapshotValues,
-      ...normalizeCursorConfigValues(source.cursorConfigValues),
-    },
   };
 }
 
-/**
- * Native controls plus Fast, with a Cursor Fast toggle that older builds saved
- * as a model option folded into Fast. Fast is Cursor's speed tier now, shown
- * as the model picker's Fast chip, so a saved launch keeps its choice.
- */
 function launchFastModeAndControls(
   fastMode: boolean,
   controlsSource: Partial<LaunchConfigSessionSource>,
   defaults: NativeControlState,
 ): { fastMode: boolean; controls: NativeControlState } {
   const controls = nativeControlsFromLaunchSource(controlsSource, defaults);
-  const folded = foldLegacyCursorFastConfigValue(fastMode, controls.cursorConfigValues);
-  if (!folded.folded) return { fastMode, controls };
-  return {
-    fastMode: folded.fastMode === true,
-    controls: { ...controls, cursorConfigValues: folded.configValues ?? {} },
-  };
+  return { fastMode, controls };
 }
 
 function buildLastLaunchConfig(
@@ -4657,19 +4580,12 @@ function buildLastLaunchConfig(
 ): LastLaunchConfig | null {
   const modelId = source.modelId ?? resolveRegistryModelId(source.model);
   if (!modelId || isConnectionRoute(source.presetId) || openCodeConnectionModel(modelId)) return null;
-  // Fold legacy Cursor fast config values into the Fast bit and then drop the
-  // bit: the fold removes the legacy option so it cannot ride along as a model
-  // param, but a launch config is never the place Fast is remembered.
   const { controls } = launchFastModeAndControls(source.fastMode === true, source, defaults);
   return {
     version: 1,
     modelId,
     reasoningEffort: source.reasoningEffort ?? null,
     fastMode: false,
-    // Fast is not remembered across chats, and neither is the cloud tier that
-    // rides with it: a Cursor Cloud create from remembered state must ask for
-    // Standard, or Cursor's own fast default would bill the tier.
-    cursorCloudServiceTier: null,
     executionMode: pickStringEnum(source.executionMode, EXECUTION_MODES, "focused"),
     controls,
     updatedAt,
@@ -4696,8 +4612,6 @@ function launchConfigFromMachineDefaults(
     droidPermissionMode: defaults.droidPermissionMode ?? undefined,
     musePermissionMode: defaults.musePermissionMode ?? undefined,
     devinPermissionMode: defaults.devinPermissionMode ?? undefined,
-    cursorModeId: defaults.cursorModeId ?? undefined,
-    cursorConfigValues: defaults.cursorConfigValues ?? undefined,
   }, controlDefaults, defaults.updatedAt);
 }
 
@@ -4708,9 +4622,7 @@ function normalizeStoredLaunchConfig(
   if (!isRecord(value)) return null;
   const modelId = typeof value.modelId === "string" ? value.modelId.trim() : "";
   if (!modelId) return null;
-  // Fold a legacy Cursor fast option out of the stored controls, then ignore
-  // the stored Fast bit: a config written by an older build must not carry
-  // Fast into this draft.
+  // A stored launch must not carry Fast into this draft.
   const { controls } = launchFastModeAndControls(
     readStoredFastMode(value),
     isRecord(value.controls) ? value.controls : {},
@@ -4723,9 +4635,6 @@ function normalizeStoredLaunchConfig(
       ? value.reasoningEffort.trim()
       : null,
     fastMode: false,
-    // The remembered launch memory no longer carries a cloud tier: a new chat
-    // asks for Standard and the per-chat choice is the only way to Fast.
-    cursorCloudServiceTier: null,
     executionMode: pickStringEnum(value.executionMode, EXECUTION_MODES, "focused"),
     controls,
     updatedAt: typeof value.updatedAt === "string" && value.updatedAt.trim().length
@@ -4838,8 +4747,6 @@ function rememberLaunchConfig(
     droidPermissionMode: controls.droidPermissionMode,
     musePermissionMode: controls.musePermissionMode,
     devinPermissionMode: controls.devinPermissionMode,
-    cursorModeId: controls.cursorModeId,
-    cursorConfigValues: controls.cursorConfigValues,
   }, defaults);
   if (launchConfig) writeLastLaunchConfig(storageKey, launchConfig, rememberGlobalModel);
 }
@@ -5001,6 +4908,7 @@ function normalizeStoredComposerDraft(
     isRecord(value.controls) ? value.controls : {},
     defaults,
   );
+  const attachmentOwnersByPath = normalizeComposerAttachmentOwnersByPath(value.attachmentOwnersByPath, attachments);
   const draft: ComposerDraftStorageSnapshot = {
     version: 1,
     text,
@@ -5009,9 +4917,6 @@ function normalizeStoredComposerDraft(
     reasoningEffort: nonEmptyString(value.reasoningEffort),
     fastMode,
     ...(fastMode && value.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
-    // A cloud fast tier only belongs to a draft whose Fast is on. A draft with
-    // Fast off must not carry a stored "fast" tier forward.
-    cursorCloudServiceTier: fastMode ? readStoredCursorCloudServiceTier(value) : null,
     executionMode: pickStringEnum(value.executionMode, EXECUTION_MODES, "focused"),
     controls,
     attachments,
@@ -5020,6 +4925,7 @@ function normalizeStoredComposerDraft(
     attachmentOwnerBinding: normalizeComposerAttachmentOwnerBinding(
       value.attachmentOwnerBinding,
     ),
+    ...(attachmentOwnersByPath ? { attachmentOwnersByPath } : {}),
     contextAttachments: normalizeComposerContextAttachments(value.contextAttachments),
     iosContextItems: normalizeComposerIosContextItems(value.iosContextItems),
     appControlContextItems: normalizeComposerAppControlContextItems(value.appControlContextItems),
@@ -5091,6 +4997,7 @@ type UnsentTextRestoredDetail = {
   appControlContextItems?: AppControlContextItem[];
   builtInBrowserContextItems?: BuiltInBrowserContextItem[];
   attachmentOwnerBinding?: OpenProjectBinding | null;
+  attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
 };
 /**
  * What a send put back in its chat's saved draft when the pane closed before
@@ -5105,6 +5012,7 @@ type UnsentSendRestore = {
   appControlContextItems: AppControlContextItem[];
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
   attachmentOwnerBinding?: OpenProjectBinding | null;
+  attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
 };
 
 // A personal first send can outlive its pane. Only the current send of this
@@ -5293,6 +5201,11 @@ function draftWithUnsent(saved: ComposerDraftStorageSnapshot, unsent: UnsentSend
   const attachments = unsent.attachments.length ? mergeAttachments(saved.attachments, unsent.attachments) : saved.attachments;
   const savedIdByPath = new Map(saved.attachments.map((attachment, index) => [attachment.path, saved.attachmentDraftIds[index]]));
   const unsentIdByPath = new Map(unsent.attachments.map((attachment, index) => [attachment.path, unsent.attachmentDraftIds[index]]));
+  const attachmentOwnersByPath = mergeAttachmentOwnersByPath(
+    saved.attachmentOwnersByPath,
+    unsent.attachmentOwnersByPath,
+    attachments,
+  );
   return {
     ...saved,
     text: draftTextWithUnsent(saved.text, renumberAttachmentTokens(unsent.text, unsent.attachments, attachments)),
@@ -5300,6 +5213,7 @@ function draftWithUnsent(saved: ComposerDraftStorageSnapshot, unsent: UnsentSend
     attachmentDraftIds: attachments.map((attachment) => (
       savedIdByPath.get(attachment.path) ?? unsentIdByPath.get(attachment.path) ?? createDraftAttachmentId()
     )),
+    attachmentOwnersByPath,
     contextAttachments: mergeChatContextAttachments(saved.contextAttachments, unsent.contextAttachments),
     iosContextItems: mergeComposerItemsById(saved.iosContextItems, unsent.iosContextItems),
     appControlContextItems: mergeComposerItemsById(saved.appControlContextItems, unsent.appControlContextItems),
@@ -5396,8 +5310,8 @@ function composerDraftContent(snapshot: ComposerDraftStorageSnapshot, defaults: 
 
 /** `draft` with the model and controls of `from`: what is left to compare is what the person wrote and attached. */
 function withLaunchChoicesOf(draft: ComposerDraftStorageSnapshot, from: ComposerDraftStorageSnapshot): ComposerDraftStorageSnapshot {
-  const { modelId, draftConnection, reasoningEffort, fastMode, fastTier, cursorCloudServiceTier, executionMode, controls, keepsMachineDefaults } = from;
-  return { ...draft, modelId, draftConnection, reasoningEffort, fastMode, fastTier, cursorCloudServiceTier, executionMode, controls, keepsMachineDefaults };
+  const { modelId, draftConnection, reasoningEffort, fastMode, fastTier, executionMode, controls, keepsMachineDefaults } = from;
+  return { ...draft, modelId, draftConnection, reasoningEffort, fastMode, fastTier, executionMode, controls, keepsMachineDefaults };
 }
 
 /** Whether the saved draft at `storageKey` was edited after `snapshot`. */
@@ -5433,20 +5347,12 @@ const sameOptionalKeyList = (previous: string[] | null, next: string[] | null): 
   previous === next || (previous != null && next != null && sameKeyList(previous, next));
 
 function resolveCliRegistryModelId(
-  provider: "codex" | "claude" | "cursor" | "droid" | "muse",
+  provider: "codex" | "claude" | "droid" | "muse",
   value: string | null | undefined,
   catalogScopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
 ): string | null {
   const normalized = (value ?? "").trim().toLowerCase();
   if (!normalized.length) return null;
-  if (provider === "cursor") {
-    const fullId = normalized.startsWith("cursor/") ? normalized : `cursor/${normalized}`;
-    const dynamic =
-      resolveScopedModelDescriptor(fullId, catalogScopeKey)
-      ?? resolveModelDescriptorForProvider(normalized.replace(/^cursor\//, ""), "cursor");
-    if (dynamic && dynamic.family === "cursor") return dynamic.id;
-    return null;
-  }
   if (provider === "droid") {
     const fullId = normalized.startsWith("droid/") ? normalized : `droid/${normalized}`;
     const dynamic = getModelById(fullId) ?? resolveModelDescriptorForProvider(normalized.replace(/^droid\//, ""), "droid");
@@ -5471,28 +5377,6 @@ function resolveCliRegistryModelId(
       )
   );
   return match?.id ?? null;
-}
-
-function cursorModelAllowedForDraftKind(
-  descriptor: ModelDescriptor | null | undefined,
-  workDraftKind: "chat" | "cli",
-): boolean {
-  if (descriptor?.family !== "cursor") return true;
-  const availability = descriptor.cursorAvailability;
-  if (!availability) return false;
-  if (workDraftKind === "cli") return availability.cli === true;
-  return availability.sdk === true;
-}
-
-function filterCursorModelIdsForDraftKind(
-  modelIds: string[],
-  workDraftKind: "chat" | "cli",
-  catalogScopeKey: string,
-): string[] {
-  return modelIds.filter((modelId) => {
-    const descriptor = resolveScopedModelDescriptor(modelId, catalogScopeKey);
-    return cursorModelAllowedForDraftKind(descriptor, workDraftKind);
-  });
 }
 
 function normalizeChatLabel(raw: string | null | undefined): string | null {
@@ -5553,7 +5437,6 @@ function parallelLaneProviderPrefix(descriptor: ModelDescriptor | null | undefin
   if (!descriptor) return "model";
   if (descriptor.cliCommand === "codex" || (descriptor.isCliWrapped && descriptor.family === "openai")) return "codex";
   if (descriptor.cliCommand === "claude" || (descriptor.isCliWrapped && descriptor.family === "anthropic")) return "claude";
-  if (descriptor.family === "cursor") return "cursor";
   return slugifyParallelLaneSegment(descriptor.family) || "model";
 }
 
@@ -6475,7 +6358,6 @@ function AgentChatPaneContent({
   /** Fast's tier while Fast is on; null is plain Fast. Mirrored in `fastTierRef`. */
   const [fastTier, setFastTier] = useState<FastTier | null>(null);
   const fastTierRef = useRef<FastTier | null>(null);
-  const [cursorCloudServiceTier, setCursorCloudServiceTier] = useState<CursorCloudServiceTier | null>(null);
   /**
    * Synchronous mirror of `fastMode`.
    *
@@ -6504,11 +6386,12 @@ function AgentChatPaneContent({
      so a pick shows at once instead of the chat's old preset, and Send reads
      it because leaving a preset is a change even when the model id is not. */
   const [sessionRoutePick, setSessionRoutePick] = useState<{
-    sessionId: string; presetId: string | null; connection?: LaunchConnection;
+    sessionId: string; presetId: string | null; connection?: SessionConnectionInfo;
     cloudApiKey?: "codex" | "claude"; cloudKeyVersion?: string;
     openCodePick?: { modelId: string; owner: AccountReadStamp; machineKey: string };
   } | null>(null);
-  const [cloudKeySheet, setCloudKeySheet] = useState<{ scope: string; provider: "codex" | "claude" | "antigravity" } | null>(null);
+  const [cloudKeySheet, setCloudKeySheet] = useState<{ scope: string; provider: "codex" | "claude" | "antigravity" | "grok" } | null>(null);
+  const [seenAutoGrokKey, setSeenAutoGrokKey] = useState<{ scope: string; version: string } | null>(null);
   const sessionRoutePickRef = useRef(sessionRoutePick);
   sessionRoutePickRef.current = sessionRoutePick;
   // Root store: the preset list is account-scoped (see `useHarnessPresets`).
@@ -6565,17 +6448,10 @@ function AgentChatPaneContent({
   const [musePermissionMode, setMusePermissionMode] = useState<AgentChatMusePermissionMode>(initialNativeControls.musePermissionMode);
   // Absent until a Devin mode is picked or read: the OpenCode word stands for it (`devinModeFromControls`).
   const [devinPermissionMode, setDevinPermissionMode] = useState<AgentChatDevinPermissionMode | undefined>(initialNativeControls.devinPermissionMode);
-  const [cursorModeId, setCursorModeId] = useState<string | null>(initialNativeControls.cursorModeId);
-  const [cursorConfigValues, setCursorConfigValuesState] = useState<Record<string, AgentChatCursorConfigValue>>(initialNativeControls.cursorConfigValues);
-  // Re-seeded on every chat switch; equal values keep the object (and the pane) as they are.
-  const setCursorConfigValues = useCallback((next: Record<string, AgentChatCursorConfigValue>) => {
-    setCursorConfigValuesState((previous) => (sameCursorConfigValues(previous, next) ? previous : next));
-  }, []);
   const [aiStatus, setAiStatus] = useState<AiStatusSnapshot | null>(seedAiStatus);
   const [providerConnections, setProviderConnections] = useState<{
     claude: AiProviderConnectionStatus | null;
     codex: AiProviderConnectionStatus | null;
-    cursor: AiProviderConnectionStatus | null;
     droid: AiProviderConnectionStatus | null;
     muse: AiProviderConnectionStatus | null;
   } | null>(() =>
@@ -6583,7 +6459,6 @@ function AgentChatPaneContent({
       ? {
           claude: seedAiStatus.providerConnections?.claude ?? null,
           codex: seedAiStatus.providerConnections?.codex ?? null,
-          cursor: seedAiStatus.providerConnections?.cursor ?? null,
           droid: seedAiStatus.providerConnections?.droid ?? null,
           muse: seedAiStatus.providerConnections?.muse ?? null,
         }
@@ -6610,6 +6485,49 @@ function AgentChatPaneContent({
       current.length === ids.length && current.every((id, index) => id === ids[index]) ? current : ids
     ));
   }, []);
+  const draftAttachmentOwnerBindingRef = useRef<OpenProjectBinding | null>(null);
+  const draftAttachmentOwnersByStorageKeyRef = useRef<Map<string, Map<string, OpenProjectBinding>>>(new Map());
+  const ownersMapForDraftKey = useCallback((storageKey: string): Map<string, OpenProjectBinding> => {
+    let map = draftAttachmentOwnersByStorageKeyRef.current.get(storageKey);
+    if (!map) {
+      map = new Map();
+      draftAttachmentOwnersByStorageKeyRef.current.set(storageKey, map);
+    }
+    return map;
+  }, []);
+  const pruneDraftAttachmentOwners = useCallback((storageKey: string, nextAttachments: readonly AgentChatFileRef[]) => {
+    const existing = draftAttachmentOwnersByStorageKeyRef.current.get(storageKey);
+    if (!existing) return;
+    if (!nextAttachments.length) {
+      draftAttachmentOwnersByStorageKeyRef.current.delete(storageKey);
+      return;
+    }
+    const kept = new Set(
+      nextAttachments.filter((file) => file.type !== "image-url").map((file) => file.path),
+    );
+    for (const path of [...existing.keys()]) {
+      if (!kept.has(path)) existing.delete(path);
+    }
+    if (existing.size === 0) draftAttachmentOwnersByStorageKeyRef.current.delete(storageKey);
+  }, []);
+  const reconcileDraftAttachmentOwners = useCallback((
+    storageKey: string,
+    nextAttachments: readonly AgentChatFileRef[],
+    savedOwnersByPath: Record<string, OpenProjectBinding> | undefined,
+    fallbackOwner: OpenProjectBinding | null,
+  ) => {
+    const next = new Map<string, OpenProjectBinding>();
+    for (const file of nextAttachments) {
+      if (file.type === "image-url") continue;
+      const savedOwner = savedOwnersByPath && Object.hasOwn(savedOwnersByPath, file.path)
+        ? savedOwnersByPath[file.path]
+        : undefined;
+      const owner = savedOwner ?? fallbackOwner;
+      if (owner) next.set(file.path, owner);
+    }
+    if (next.size) draftAttachmentOwnersByStorageKeyRef.current.set(storageKey, next);
+    else draftAttachmentOwnersByStorageKeyRef.current.delete(storageKey);
+  }, []);
   const setAttachments = useCallback((
     update: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[]),
   ) => {
@@ -6630,10 +6548,11 @@ function AgentChatPaneContent({
       attachmentDraftIdsRef.current,
       next,
     );
+    pruneDraftAttachmentOwners(composerDraftStorageKeyRef.current, next);
     attachmentsRef.current = next;
     setAttachmentsState(next);
     publishAttachmentDraftIds(attachmentDraftIdsRef.current);
-  }, [publishAttachmentDraftIds]);
+  }, [pruneDraftAttachmentOwners, publishAttachmentDraftIds]);
   const setAttachmentsWithIds = useCallback((
     next: AgentChatFileRef[],
     ids: readonly string[],
@@ -6641,6 +6560,7 @@ function AgentChatPaneContent({
   ) => {
     // Clearing what is already clear keeps the state (and the pane) as it is.
     if (next.length === 0 && attachmentsRef.current.length === 0) {
+      if (source !== "hydrate") pruneDraftAttachmentOwners(composerDraftStorageKeyRef.current, next);
       attachmentDraftIdsRef.current = [];
       publishAttachmentDraftIds([]);
       return;
@@ -6657,6 +6577,7 @@ function AgentChatPaneContent({
       clearPersonalFirstSendForDraft(composerDraftStorageKeyRef.current, personalDraftKeyRef.current);
       retiredPersonalDraftRef.current = null;
     }
+    if (source !== "hydrate") pruneDraftAttachmentOwners(composerDraftStorageKeyRef.current, next);
     attachmentsRef.current = next;
     const used = new Set<string>();
     attachmentDraftIdsRef.current = next.map((_, index) => {
@@ -6668,7 +6589,7 @@ function AgentChatPaneContent({
     });
     setAttachmentsState(next);
     publishAttachmentDraftIds(attachmentDraftIdsRef.current);
-  }, [publishAttachmentDraftIds]);
+  }, [pruneDraftAttachmentOwners, publishAttachmentDraftIds]);
   const chatPaneDropTargetRef = useRef<AgentChatAttachmentDropTarget | null>(null);
   const [chatPaneDropActive, setChatPaneDropActive] = useState(false);
   const clearChatPaneDropActive = useCallback(() => setChatPaneDropActive(false), []);
@@ -6696,7 +6617,6 @@ function AgentChatPaneContent({
     event.preventDefault();
     dropTarget.handle(event.dataTransfer);
   }, []);
-  const draftAttachmentOwnerBindingRef = useRef<OpenProjectBinding | null>(null);
   const [contextAttachments, setContextAttachments] = useState<AgentChatContextAttachment[]>([]);
   const [sdkSlashCommands, setSdkSlashCommandsState] = useState<import("../../../shared/types").AgentChatSlashCommand[]>([]);
   // Re-read after every turn; an unchanged list keeps its identity.
@@ -6793,8 +6713,14 @@ function AgentChatPaneContent({
         retired.files = new Set([currentFiles, personalDraftFiles(next, ids, target)]);
       }
     }
+    const draftOwners = ownersMapForDraftKey(composerDraftStorageKeyRef.current);
+    for (const [, replacement] of moved) {
+      if (replacement.type === "image-url") continue;
+      const movedOwner = target ?? attachmentMachine(replacement.path);
+      if (movedOwner) draftOwners.set(replacement.path, movedOwner);
+    }
     setAttachmentsWithIds(next, ids, "transfer");
-  }, [setAttachmentsWithIds]);
+  }, [ownersMapForDraftKey, setAttachmentsWithIds]);
   /**
    * Merges put-back words and their attachments into the composer in one
    * step. The words' tokens number `restored.attachments`; they are
@@ -6970,13 +6896,8 @@ function AgentChatPaneContent({
     teamMember?: { name: string } | null;
   } | null>(null);
   const [rewindConfirmDialog, setRewindConfirmDialog] = useState<RewindFilesConfirmDialogState | null>(null);
-  /** One cloud launch at a time: lane creation and the remote push are not idempotent. */
-  const cursorCloudLaunchInFlightRef = useRef(false);
   const devinCloudLaunchInFlightRef = useRef(false);
-  /** Reused when the user retries the same failed cloud draft so Cursor adopts instead of duplicating. */
-  const cursorCloudIdempotencyByDraftRef = useRef(new Map<string, string>());
   const pendingReportingChanges = useRef(new Set<string>());
-  const cursorCloudBackfillAttemptedRef = useRef(new Set<string>());
   const devinCloudBackfillAttemptedRef = useRef(new Set<string>());
   // Devin cloud composer state: armed by the "Devin Cloud" machine row. The
   // token gate is read once per pane mount — the same lazy cadence the
@@ -6986,7 +6907,7 @@ function AgentChatPaneContent({
    * "Run on ADE Cloud": the draft goes to a lane on ADE Cloud, a new one
    * (`adeCloudLaneId` null: Auto-create lane, or the "+" lane) or one this
    * project already has there. The machine routing keeps the tab's machine
-   * meanwhile; ADE Cloud is its own target, as Cursor and Devin Cloud are.
+   * meanwhile; ADE Cloud is its own target, as Devin Cloud are.
    *
    * This is the pick; it is in effect (`adeCloudMode`, below where the
    * account's access is known) only while ADE Cloud is available. Access
@@ -7018,6 +6939,7 @@ function AgentChatPaneContent({
    * draft's ADE Cloud state exists (the send callback is defined earlier).
    */
   const adeCloudSendRef = useRef<AdeCloudSend | null>(null);
+  const cloudDraftModelIdsRef = useRef<readonly string[] | null>(null);
   /** The last ADE Cloud launch this draft started, so a second press of Send in the same moment is the same launch. */
   const adeCloudLastStartRef = useRef<{ key: string; at: number } | null>(null);
   /** `useFreeModelsDraft`'s ask at Send, written where the hook runs (the send callback is defined earlier). */
@@ -7357,10 +7279,6 @@ function AgentChatPaneContent({
   );
   const [handoffMusePermissionMode, setHandoffMusePermissionMode] = useState<AgentChatMusePermissionMode>(
     initialNativeControls.musePermissionMode,
-  );
-  const [handoffCursorModeId, setHandoffCursorModeId] = useState<string | null>(initialNativeControls.cursorModeId);
-  const [handoffCursorConfigValues, setHandoffCursorConfigValues] = useState<Record<string, AgentChatCursorConfigValue>>(
-    () => ({ ...initialNativeControls.cursorConfigValues }),
   );
   const [handoffNote, setHandoffNote] = useState("");
   const [handoffNoteFocused, setHandoffNoteFocused] = useState(false);
@@ -7792,7 +7710,6 @@ function AgentChatPaneContent({
     timer: null,
   });
   const localTouchBySessionRef = useRef<Map<string, string>>(new Map());
-  const cursorWarmupKeyRef = useRef<string | null>(null);
   const claudeTypingWarmupKeyRef = useRef<string | null>(null);
   const draftLaunchConfigHydratedRef = useRef<string | null>(null);
   const draftLaunchConfigTouchedKeyRef = useRef<string | null>(null);
@@ -7925,7 +7842,7 @@ function AgentChatPaneContent({
   // there re-reads an older stored snapshot over pending edits.
   const fastModeAllowedForComposerRef = useRef(fastModeAllowedForComposer);
   fastModeAllowedForComposerRef.current = fastModeAllowedForComposer;
-  // Fast slots, a mounted Fast draft, and its Cursor Cloud tier are cleared
+  // Fast slots and a mounted Fast draft are cleared
   // when the permission goes away. Every create path gates again; this keeps
   // the visible state honest too.
   useEffect(() => {
@@ -7935,7 +7852,6 @@ function AgentChatPaneContent({
       return prev.map((slot) => ({ ...slot, fastMode: false, fastTier: null }));
     });
     setFastModeState(false, null);
-    setCursorCloudServiceTier(null);
   }, [fastModeAllowedForComposer, setFastModeState]);
   const goTo = useGoTo();
   const openFastModeSetting = useCallback(async () => {
@@ -7962,14 +7878,6 @@ function AgentChatPaneContent({
   // here.
   const activeTurnInterruptSupported =
     supportsActiveTurnDispatchMode(selectedSession?.provider, "interrupt");
-  // Whether sends go to the local agent or to a promoted Cursor Cloud agent.
-  // Derived purely from session state — the previous renderer-side override
-  // (split-send chevron) was removed when launches were funneled through the
-  // dedicated cloud composer surface.
-  const cursorRuntime: "local" | "cloud" = cursorSessionRunsInCloud(selectedSession) ? "cloud" : "local";
-  // Cursor Cloud runs steer too (SDK 1.5.2 `steerRun`). An account without
-  // cloud steering refuses in the service, which stages the message and says
-  // so, so the composer offers inline the same on both runtimes.
   const activeTurnInlineSupported =
     supportsActiveTurnDispatchMode(selectedSession?.provider, "inline");
   // Which machine is THIS chat on, and what does its lane look like there. One
@@ -10320,9 +10228,6 @@ function AgentChatPaneContent({
     case "codex":
       activeProviderConnection = providerConnections?.codex ?? null;
       break;
-    case "cursor":
-      activeProviderConnection = providerConnections?.cursor ?? null;
-      break;
     case "droid":
       activeProviderConnection = providerConnections?.droid ?? null;
       break;
@@ -10365,12 +10270,12 @@ function AgentChatPaneContent({
     () => resolveHarnessLaunchTarget(activeHarnessPresetId, harnessPresets, modelCatalogScopeKey),
     [activeHarnessPresetId, harnessPresets, modelCatalogScopeKey],
   );
-  const preferRestingAccountDescriptors = cursorRuntime !== "cloud"
-    && (selectedSessionId
+  const preferRestingAccountDescriptors = (selectedSessionId
       ? chatComputerAway != null
       : (adeCloudPicked || isAdeCloudBinding(projectBinding) || adeCloudModeRef.current));
+  const pickerScopeKey = !selectedSessionId && preferRestingAccountDescriptors ? NEW_CLOUD_CATALOG_SCOPE : modelCatalogScopeKey;
   const selectedModelDesc = isConnectionRoute(activeHarnessPresetId) ? undefined
-    : resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors);
+    : resolveScopedModelDescriptor(modelId, pickerScopeKey, preferRestingAccountDescriptors);
   const subagentViewCacheKey = subagentView
     ? `subagent:${renderedSessionId ?? "chat-draft"}:${subagentView.taskId}`
     : null;
@@ -10581,7 +10486,6 @@ function AgentChatPaneContent({
     )
     && (
       activeProviderConnection.blocker
-      || activeProviderConnection.provider === "cursor"
       || activeProviderConnection.provider === "droid"
       || activeProviderConnection.provider === "muse"
     ),
@@ -10599,9 +10503,7 @@ function AgentChatPaneContent({
       ? `Droid is not available. Let ${BRAND.NAME} finish downloading Droid for this machine, then sign in to Factory or set FACTORY_API_KEY.`
       : activeProviderConnection?.provider === "muse"
         ? `Muse Code is not available. Let ${BRAND.NAME} finish downloading its pinned Muse, then sign in with \`` + MUSE_LOGIN_COMMAND + "` or set META_API_KEY."
-      : activeProviderConnection?.provider === "cursor"
-        ? "Cursor agent is not available. Sign in with Cursor or add a Cursor API key in Settings > Providers."
-      : null);
+      : (null));
 
   // Dismissing hides this exact warning; a different reason shows again.
   const cliRuntimeNoticeKey = cliRuntimeBlocked
@@ -10780,40 +10682,6 @@ function AgentChatPaneContent({
   useEffect(() => () => {
     if (compactionPulseTimerRef.current) clearTimeout(compactionPulseTimerRef.current);
   }, []);
-  const effectiveCursorModeSnapshot = useMemo(() => {
-    if (sessionProvider !== "cursor") return null;
-    const cursorModeWasExplicitlyCleared = selectedSession?.cursorModeId === null
-      || selectedSession?.cursorModeIdWasCleared === true;
-    const base = cursorModeWasExplicitlyCleared
-      ? buildFallbackCursorModeSnapshot(null)
-      : selectedSession?.cursorModeSnapshot ?? buildFallbackCursorModeSnapshot(cursorModeId);
-    const effectiveModeId = cursorModeWasExplicitlyCleared
-      ? base.currentModeId
-      : cursorModeId ?? base.currentModeId;
-    return {
-      ...base,
-      currentModeId: effectiveModeId,
-      configOptions: base.configOptions?.map((option) => {
-        if (option.id === base.modeConfigId) {
-          return { ...option, currentValue: effectiveModeId ?? option.currentValue };
-        }
-        if (Object.prototype.hasOwnProperty.call(cursorConfigValues, option.id)) {
-          return { ...option, currentValue: cursorConfigValues[option.id] ?? option.currentValue };
-        }
-        // A model option the composer holds no value for is at Cursor's
-        // default, including right after the user chose Default again.
-        if (option.category === "model") return { ...option, currentValue: null };
-        return option;
-      }),
-    };
-  }, [
-    cursorConfigValues,
-    cursorModeId,
-    selectedSession?.cursorModeId,
-    selectedSession?.cursorModeIdWasCleared,
-    selectedSession?.cursorModeSnapshot,
-    sessionProvider,
-  ]);
 
   const patchParallelSlot = useCallback((index: number, patch: Partial<ParallelModelRowState>) => {
     setParallelModelSlots((prev) => {
@@ -10823,27 +10691,6 @@ function AgentChatPaneContent({
       return next;
     });
   }, []);
-
-  const parallelSlotCursorSnapshot = useMemo(() => {
-    if (parallelConfiguringIndex == null) return null;
-    const row = parallelModelSlots[parallelConfiguringIndex];
-    if (!row) return null;
-    if (row.payer.chosen?.connection || resolveChatRuntimeProvider(getModelById(row.modelId)) !== "cursor") return null;
-    const base = buildFallbackCursorModeSnapshot(row.cursorModeId);
-    return {
-      ...base,
-      currentModeId: row.cursorModeId ?? base.currentModeId,
-      configOptions: base.configOptions?.map((option) => {
-        if (option.id === base.modeConfigId) {
-          return { ...option, currentValue: row.cursorModeId ?? option.currentValue };
-        }
-        if (Object.prototype.hasOwnProperty.call(row.cursorConfigValues, option.id)) {
-          return { ...option, currentValue: row.cursorConfigValues[option.id] ?? option.currentValue };
-        }
-        return option;
-      }),
-    };
-  }, [parallelConfiguringIndex, parallelModelSlots]);
 
   const parallelComposerControlSlot = useMemo((): ParallelComposerControlSlot | null => {
     if (parallelConfiguringIndex == null) return null;
@@ -10861,7 +10708,6 @@ function AgentChatPaneContent({
       opencodePermissionMode: row.opencodePermissionMode,
       droidPermissionMode: row.droidPermissionMode,
       musePermissionMode: row.musePermissionMode,
-      cursorModeSnapshot: parallelSlotCursorSnapshot,
       onInteractionModeChange: (mode) => patchParallelSlot(idx, { interactionMode: mode }),
       onClaudeModeChange: (mode) => patchParallelSlot(idx, {
         claudePermissionMode: mode,
@@ -10879,9 +10725,8 @@ function AgentChatPaneContent({
       onOpenCodePermissionModeChange: (mode) => patchParallelSlot(idx, { opencodePermissionMode: mode }),
       onDroidPermissionModeChange: (mode) => patchParallelSlot(idx, { droidPermissionMode: mode }),
       onMusePermissionModeChange: (mode) => patchParallelSlot(idx, { musePermissionMode: mode }),
-      onCursorModeChange: (modeId) => patchParallelSlot(idx, { cursorModeId: modeId }),
     };
-  }, [parallelConfiguringIndex, parallelModelSlots, parallelSlotCursorSnapshot, patchParallelSlot]);
+  }, [parallelConfiguringIndex, parallelModelSlots, patchParallelSlot]);
 
   const parallelConfiguringRow = parallelConfiguringIndex != null ? parallelModelSlots[parallelConfiguringIndex] ?? null : null;
   const parallelSlotExecutionModeOptions = useMemo(
@@ -10929,9 +10774,6 @@ function AgentChatPaneContent({
       reconciledControls.fastMode,
       reconciledControls.fastMode ? config.fastTier ?? null : null,
     );
-    // The Cursor Cloud tier is part of the same Fast choice: a new chat, or a
-    // draft whose account has since forbidden Fast, asks for no fast tier.
-    setCursorCloudServiceTier(preserveFastChoice ? config.cursorCloudServiceTier ?? null : null);
     setExecutionMode(config.executionMode);
     setInteractionMode(config.controls.interactionMode);
     setClaudePermissionMode(config.controls.claudePermissionMode);
@@ -10945,9 +10787,6 @@ function AgentChatPaneContent({
     setCopilotAutoTier(config.controls.copilotAutoTier ?? null);
     setMusePermissionMode(config.controls.musePermissionMode);
     setDevinPermissionMode(config.controls.devinPermissionMode);
-    setCursorModeId(config.controls.cursorModeId);
-    const nextCursorConfigValues = config.controls.cursorConfigValues;
-    setCursorConfigValues({ ...nextCursorConfigValues });
   }, [setFastModeState]);
 
   /** The chat whose summary last set the composer's effort; null for a draft. */
@@ -11066,10 +10905,7 @@ function AgentChatPaneContent({
       setCopilotAutoTier(initialNativeControls.copilotAutoTier ?? null);
       setMusePermissionMode(initialNativeControls.musePermissionMode);
       setDevinPermissionMode(initialNativeControls.devinPermissionMode);
-      setCursorModeId(initialNativeControls.cursorModeId);
-      setCursorConfigValues(initialNativeControls.cursorConfigValues);
       setFastModeState(false);
-      setCursorCloudServiceTier(null);
       return;
     }
     lastLayoutSeededLaunchKeyRef.current = null;
@@ -11121,7 +10957,6 @@ function AgentChatPaneContent({
       session.fastMode === true && (session.fastModeAllowed ?? true),
       session.fastTier === "ultrafast" ? "ultrafast" : null,
     );
-    setCursorCloudServiceTier(session.cursorCloudServiceTier ?? null);
     setExecutionMode(session.executionMode ?? "focused");
     setInteractionMode(session.interactionMode ?? initialNativeControls.interactionMode);
     setClaudePermissionMode(session.claudePermissionMode ?? initialNativeControls.claudePermissionMode);
@@ -11151,21 +10986,6 @@ function AgentChatPaneContent({
         ?? devinPermissionModeFromAcpPermissionMode(session.acpPermissionMode)
         ?? devinPermissionModeFromLegacyPermissionMode(session.permissionMode, "chat")
       : undefined);
-    const cursorModeWasExplicitlyCleared = session.cursorModeId === null
-      || session.cursorModeIdWasCleared === true;
-    setCursorModeId(cursorModeWasExplicitlyCleared
-      ? null
-      : session.cursorModeId ?? session.cursorModeSnapshot?.currentModeId ?? initialNativeControls.cursorModeId);
-    // The chat's own values are the newest: the host makes the snapshot
-    // again only on a mode change, so the snapshot fills in the rest.
-    setCursorConfigValues(
-      cursorModeWasExplicitlyCleared
-        ? normalizeCursorConfigValues(session.cursorConfigValues)
-        : {
-            ...cursorConfigValuesFromSnapshot(session.cursorModeSnapshot),
-            ...normalizeCursorConfigValues(session.cursorConfigValues),
-          },
-    );
   }, [
     accountScopeValue,
     applyLaunchConfigToComposer,
@@ -11256,6 +11076,9 @@ function AgentChatPaneContent({
       || null;
     return { parentId, parentTitle };
   }, [effectiveSelectedSession?.orchestrationParentSessionId, effectiveSelectedSession?.sessionId, sessions, sessionTitleById]);
+  const parentRemoved = useMemo(() => !spawnLineage && selectedEventsForDisplay.some(({ sessionId, event }) =>
+    sessionId === renderedSessionId && event.type === "system_notice" && event.status === "spawn_parent_gone"
+  ), [spawnLineage, selectedEventsForDisplay, renderedSessionId]);
   const reportingParentBotId = effectiveSelectedSession?.parentBotId;
   const reportingParentBot = useBot(reportingParentBotId);
   const reportingTo = useMemo((): {
@@ -11406,13 +11229,13 @@ function AgentChatPaneContent({
       hasConversation: selectedEvents.length > 0,
       includeActiveSessionModel: !modelSelectionConstrained,
     });
-    if (modelSelectionConstrained) return filterCursorModelIdsForDraftKind(base, workDraftKind, modelCatalogScopeKey);
-    // Union in the runtime catalog's dynamic ids (ollama, LM Studio, opencode, cursor).
+    if (modelSelectionConstrained) return base;
+    // Union in the runtime catalog's dynamic ids (ollama, LM Studio, opencode).
     const runtimeIds = runtimeCatalogModelIds(modelCatalogScopeKey).filter((id) => !modelProviderLock || inLockedProvider(id));
-    if (!runtimeIds.length) return filterCursorModelIdsForDraftKind(base, workDraftKind, modelCatalogScopeKey);
+    if (!runtimeIds.length) return base;
     const merged = new Set(base);
     for (const id of runtimeIds) merged.add(id);
-    return filterCursorModelIdsForDraftKind([...merged], workDraftKind, modelCatalogScopeKey);
+    return [...merged];
   }, [availableModelIds, availableModelIdsOverride, modelCatalogScopeKey, modelProviderLock, modelSelectionConstrained, selectedSessionModelId, selectedEvents.length, runtimeCatalogVersion, workDraftKind]), sameKeyList);
   const modelPickerProviderAuthStatus = useMemo(
     () => (aiStatus
@@ -11424,17 +11247,7 @@ function AgentChatPaneContent({
     () => (aiStatus ? familiesWithoutRuntime(aiStatus) : undefined),
     [aiStatus],
   );
-  const draftCursorModelSelectionError = useMemo(() => {
-    if (!forceDraft || selectedSessionId || lockSessionId || initialSessionId || !modelId || isConnectionRoute(draftHarnessPresetId)) return null;
-    const descriptor = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey, preferRestingAccountDescriptors);
-    if (workDraftKind === "cli" && isAdeFreeModelId(modelId)) return ADE_FREE_MODELS_CHAT_ONLY_MESSAGE;
-    if (descriptor?.family !== "cursor" || cursorModelAllowedForDraftKind(descriptor, workDraftKind)) return null;
-    return workDraftKind === "cli"
-      ? "This Cursor model is available for chat only. Choose a Cursor CLI model."
-      : "This Cursor model is available for CLI only. Choose a Cursor chat model.";
-  }, [draftHarnessPresetId, forceDraft, initialSessionId, lockSessionId, modelCatalogScopeKey, modelId, preferRestingAccountDescriptors, selectedSessionId, workDraftKind]);
   const constrainedModelSelectionError = useMemo(() => {
-    if (draftCursorModelSelectionError) return draftCursorModelSelectionError;
     if (isConnectionRoute(activeHarnessPresetId) || openCodeConnectionModel(modelId) || (!selectedSessionId && draftOpenCode)) return null;
     if (!modelSelectionConstrained) return null;
     if (!effectiveAvailableModelIds.length) {
@@ -11444,23 +11257,7 @@ function AgentChatPaneContent({
       return "Select an available model for this chat surface before sending.";
     }
     return null;
-  }, [activeHarnessPresetId, draftCursorModelSelectionError, draftOpenCode, effectiveAvailableModelIds, modelId, modelSelectionConstrained, selectedSessionId]);
-  // Match Linear's entry-point gate: a verified Cursor connection is the only
-  // signal that may expose cloud controls. Runtime discovery alone can be true
-  // for an installed CLI with no Cursor API key.
-  const cursorCloudApiAvailable = providerConnections?.cursor?.authAvailable === true;
-  const cursorCloudPanelAvailable = Boolean(laneId)
-    && cursorCloudApiAvailable;
-  // Match Linear's entry-point gate: once Cursor is connected, the composer can
-  // offer the cloud machine even when the draft still has another provider's
-  // model selected. The eligibility hook switches to the first Cursor Cloud
-  // model when the user chooses that machine, so requiring a Cursor model here
-  // made the entry point impossible to discover from a fresh default draft.
-  // Launch-to-cloud is only allowed for a fresh chat: no events yet AND not already promoted to a
-  // cloud agent.
-  const cursorCloudCanLaunch = cursorCloudPanelAvailable
-    && selectedEvents.length === 0
-    && !selectedSession?.cursorCloudAgentId;
+  }, [activeHarnessPresetId, draftOpenCode, effectiveAvailableModelIds, modelId, modelSelectionConstrained, selectedSessionId]);
   // The lane's remote and branch feed ChatPrPane's branchName fallback as well as cloud launches.
   // One read per lane, no polling — but a tri-state one, so a pending or failed
   // read cannot be mistaken for "this lane has no remote".
@@ -11512,41 +11309,6 @@ function AgentChatPaneContent({
     error: laneGitRemoteError,
     refetch: refetchLaneGitRemote,
   } = useLaneGitRemote(cloudReadinessLaneId, chatRuntimePin);
-  const {
-    cursorCloudMode,
-    setCursorCloudMode,
-    cursorCloudAutoPr,
-    setCursorCloudAutoPr,
-    selectedSecretNames,
-    setSelectedSecretNames,
-    rememberSecretNames,
-    setRememberSecretNames,
-    availableSecretNames,
-    existingPr,
-    cursorCloudRepoUrl,
-    cursorCloudUnavailableReason,
-    refetchCursorCloudRepos,
-  } = useCursorCloudDraftState({
-    // Only a chat that can still launch to Cursor Cloud reads Cursor's repo
-    // list, the lane's remembered secrets and its open PR. Every other chat
-    // pane on screen skipped nothing before: a grid of six existing chats made
-    // six calls to Cursor's repositories endpoint on mount, which Cursor limits
-    // to five a minute. `lastOutputPreview` rules out an existing chat on the
-    // first render, before its history has loaded and `selectedEvents` fills.
-    cursorCloudAvailable: cursorCloudCanLaunch && !selectedSession?.lastOutputPreview,
-    cursorAccountKey: providerConnections?.cursor?.accountEmail ?? null,
-    laneId: cloudReadinessLaneId,
-    laneGitRemote,
-    laneGitBranch,
-    laneGitRemoteStatus,
-    laneGitRemoteError,
-    // Same machine as the lane reads above.
-    pin: chatRuntimePin,
-  });
-  // Opening the machine picker is the retry affordance for both probes the
-  // cloud row depends on: Cursor's repo list and this lane's git remote. Each
-  // re-runs only when it actually failed, so opening a healthy picker costs
-  // nothing.
   // Devin Cloud availability is the Devin CLI login state, read lazily once and
   // re-read when the machine picker opens so a fresh `devin auth login`
   // appears without a reload.
@@ -11574,13 +11336,11 @@ function AgentChatPaneContent({
   const handleDraftMachinePickerOpen = useCallback(() => {
     setDraftMachinePickerOpened(true);
     refreshDraftMachineProjectsRef.current?.();
-    refetchCursorCloudRepos();
     if (laneGitRemoteStatus === "error") refetchLaneGitRemote();
     refetchDevinCloudAuth();
-  }, [laneGitRemoteStatus, refetchCursorCloudRepos, refetchDevinCloudAuth, refetchLaneGitRemote]);
+  }, [laneGitRemoteStatus, refetchDevinCloudAuth, refetchLaneGitRemote]);
   const devinCloudPanelAvailable = Boolean(laneId) && devinCloudAuthConfigured === true;
-  // Devin Cloud launches have the same "fresh chat" rule as Cursor's: once any
-  // turns exist, or the chat is already promoted, the cloud target is closed.
+  // Only a fresh chat can launch in Devin Cloud.
   const devinCloudCanLaunch = devinCloudPanelAvailable
     && selectedEvents.length === 0
     && !selectedSession?.devinSessionId;
@@ -11601,41 +11361,15 @@ function AgentChatPaneContent({
     }
     return null;
   }, [devinCloudPanelAvailable, laneGitRemote, laneGitRemoteError, laneGitRemoteStatus, laneId]);
-  // Cloud mode drops the moment the chat stops being launchable — a chat that
-  // has started or a lost Cursor connection. A model switch is handled by the
-  // cloud eligibility hook instead of hiding the entry point.
-  useEffect(() => {
-    if (!cursorCloudCanLaunch && cursorCloudMode) setCursorCloudMode(false);
-  }, [cursorCloudCanLaunch, cursorCloudMode, setCursorCloudMode]);
   useEffect(() => {
     if (!devinCloudCanLaunch && devinCloudMode) setDevinCloudMode(false);
   }, [devinCloudCanLaunch, devinCloudMode, setDevinCloudMode]);
-  const applyCursorCloudModelSwitch = useCallback((nextModelId: string) => {
-    setModelId(nextModelId);
-    setReasoningEffort(null);
-    setFastModeState(false);
-    setCursorCloudServiceTier(null);
-    // Mark the draft as touched, exactly like every other draft-state writer.
-    // Without it, a re-hydration of the saved launch config undoes the switch
-    // and the auto-switch fires again.
-    draftLaunchConfigTouchedKeyRef.current = draftLaunchConfigScopeKey;
-  }, [draftLaunchConfigScopeKey, setFastModeState]);
-  // Declared after `useCursorCloudDraftState` because it reads `cursorCloudMode` from it.
-  const { cursorCloudModelIds, cursorCloudModelReady } = useCursorCloudModelEligibility({
-    availableModelIds,
-    availableModelIdsOverride,
-    modelCatalogScopeKey,
-    modelId,
-    runtimeCatalogVersion,
-    cursorCloudMode,
-    onSwitchModel: applyCursorCloudModelSwitch,
-  });
   // Same runtime derivation for Devin-linked chats — the composer takes one
   // local|cloud value, so both cloud providers fold into it.
   const devinRuntime: "local" | "cloud" = selectedSession?.devinRuntime
     ?? (selectedSession?.devinSessionId ? "cloud" : "local");
   const composerCloudRuntime: "local" | "cloud" =
-    cursorRuntime === "cloud" || devinRuntime === "cloud" ? "cloud" : "local";
+    devinRuntime === "cloud" ? "cloud" : "local";
   // The chat's DAEX Cloud computer is asleep or deleted: what it last said it
   // runs, with DAEX Cloud's own list. Every model control of the chat reads it.
   const { models: restingModels, source: restingModelsSource } = useRestingChatModels({
@@ -11679,7 +11413,7 @@ function AgentChatPaneContent({
     const baseIds = chatComputerAway != null
       ? [...merged].filter((id) => !isRestingSavedKeyModel(id))
       : [...merged];
-    const filtered = filterCursorModelIdsForDraftKind(baseIds, "chat", modelCatalogScopeKey);
+    const filtered = baseIds;
     const ordered = MODEL_REGISTRY
       .filter((model) => !model.deprecated && filtered.includes(model.id))
       .map((model) => model.id);
@@ -11729,9 +11463,7 @@ function AgentChatPaneContent({
   // Fork is available for every source: same-family uses the native provider
   // fork when one exists; any other target model replays the full transcript.
   const handoffForkSupported = true;
-  // Cursor's same-family fork reseeds context rather than copying a provider
-  // thread, so the panel must not promise the whole conversation comes along
-  // verbatim on that path. Cross-family targets still get the full replay.
+  // Archived sessions can only replay their transcript.
   const handoffForkReplaysTranscript = providerForkReplaysTranscript(selectedSession?.provider);
   const handoffForkModelFilter = useCallback((_descriptor: ModelDescriptor) => true, []);
   const handoffForkAvailableModelIds = handoffAvailableModelIds;
@@ -11744,8 +11476,6 @@ function AgentChatPaneContent({
     opencodePermissionMode: handoffOpenCodePermissionMode,
     droidPermissionMode: handoffDroidPermissionMode,
     musePermissionMode: handoffMusePermissionMode,
-    cursorModeId: handoffCursorModeId,
-    cursorConfigValues: handoffCursorConfigValues,
   }), [
     interactionMode,
     handoffClaudePermissionMode,
@@ -11755,8 +11485,6 @@ function AgentChatPaneContent({
     handoffOpenCodePermissionMode,
     handoffDroidPermissionMode,
     handoffMusePermissionMode,
-    handoffCursorModeId,
-    handoffCursorConfigValues,
   ]);
   /**
    * Writes a whole `NativeControlState` back into the individual handoff fields.
@@ -11772,8 +11500,6 @@ function AgentChatPaneContent({
     setHandoffOpenCodePermissionMode(next.opencodePermissionMode);
     setHandoffDroidPermissionMode(next.droidPermissionMode);
     setHandoffMusePermissionMode(next.musePermissionMode);
-    setHandoffCursorModeId(next.cursorModeId);
-    setHandoffCursorConfigValues(next.cursorConfigValues);
   }, []);
   const handoffNativePermissionMode = useMemo((): AgentChatPermissionMode | undefined | null => {
     if (!handoffTargetProvider) return null;
@@ -11833,16 +11559,12 @@ function AgentChatPaneContent({
     droidPermissionMode: handoffDroidPermissionMode,
     musePermissionMode: handoffMusePermissionMode,
     ...(remoteHandoffNativePermissionMode != null ? { permissionMode: remoteHandoffNativePermissionMode } : {}),
-    cursorModeId: handoffCursorModeId,
-    cursorConfigValues: handoffCursorConfigValues,
   }), [
     fastModeAllowedForComposer,
     handoffClaudePermissionMode,
     handoffCodexApprovalPolicy,
     handoffCodexConfigSource,
     handoffCodexSandbox,
-    handoffCursorConfigValues,
-    handoffCursorModeId,
     handoffDroidPermissionMode,
     handoffFastMode,
     handoffFastTier,
@@ -11869,7 +11591,6 @@ function AgentChatPaneContent({
     const nextConnections = {
       claude: status.providerConnections?.claude ?? null,
       codex: status.providerConnections?.codex ?? null,
-      cursor: status.providerConnections?.cursor ?? null,
       droid: status.providerConnections?.droid ?? null,
       muse: status.providerConnections?.muse ?? null,
     };
@@ -12026,7 +11747,6 @@ function AgentChatPaneContent({
       const lists = await Promise.all([
         getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "codex", pin: catalogPin }).catch(noAnswer),
         getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "claude", pin: catalogPin }).catch(noAnswer),
-        getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "cursor", activateRuntime: true, pin: catalogPin }).catch(noAnswer),
         getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "droid", pin: catalogPin }).catch(noAnswer),
         getAgentChatModelsCached({ projectRoot: runtimeProjectRoot, provider: "muse", pin: catalogPin }).catch(noAnswer),
         getAgentChatModelsCached({
@@ -12040,7 +11760,7 @@ function AgentChatPaneContent({
         if (!isStale()) setAvailableModelIds((prev) => reuseStructurallyEqualArray(lastModelIds, prev));
         return lastModelIds;
       }
-      const [codexModels, claudeModels, cursorModels, droidModels, museModels, openCodeModels] = lists;
+      const [codexModels, claudeModels, droidModels, museModels, openCodeModels] = lists;
       const available = new Set<string>();
 
       for (const model of codexModels) {
@@ -12049,10 +11769,6 @@ function AgentChatPaneContent({
       }
       for (const model of claudeModels) {
         const resolved = resolveCliRegistryModelId("claude", model.id);
-        if (resolved) available.add(resolved);
-      }
-      for (const model of cursorModels) {
-        const resolved = resolveCliRegistryModelId("cursor", model.id, modelCatalogScopeKey);
         if (resolved) available.add(resolved);
       }
       for (const model of droidModels) {
@@ -12875,8 +12591,9 @@ function AgentChatPaneContent({
     setTurnActiveBySession((prev) => ({ ...prev, [sessionId]: false }));
     setPendingInputsBySession((prev) => ({ ...prev, [sessionId]: [] }));
     setPendingSteersBySession((prev) => ({ ...prev, [sessionId]: [] }));
+    clearPromptSuggestionForSession(sessionId);
     clearHistoryCompleted(sessionId);
-  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, clearHistoryCompleted]);
+  }, [applyNewerHistoryCursor, applyOlderHistoryCursor, clearHistoryCompleted, clearPromptSuggestionForSession]);
 
   const commitSessionViewState = useCallback((
     sessionId: string,
@@ -13991,9 +13708,6 @@ function AgentChatPaneContent({
     selectedSession?.copilotAutoTier,
     selectedSession?.musePermissionMode,
     selectedSession?.permissionMode,
-    selectedSession?.cursorModeId,
-    selectedSession?.cursorModeSnapshot?.currentModeId,
-    selectedSession?.cursorModeSnapshot?.configOptions,
     syncComposerToSession,
   ]);
 
@@ -14044,28 +13758,6 @@ function AgentChatPaneContent({
     sessions,
     surfaceProfile,
     workDraftKind,
-  ]);
-
-  useEffect(() => {
-    if (!isTileActive || !selectedSessionId || !selectedSessionModelId || turnActive) return;
-    const desc = isConnectionRoute(selectedSession?.presetId) ? undefined : getModelById(selectedSessionModelId);
-    if (!desc?.isCliWrapped || desc.family !== "cursor") return;
-    const warmupKey = `${selectedSessionId}:${selectedSessionModelId}:${selectedSession?.cursorModeSnapshot?.currentModeId ?? cursorModeId ?? "agent"}`;
-    if (cursorWarmupKeyRef.current === warmupKey) return;
-    cursorWarmupKeyRef.current = warmupKey;
-    withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.warmupModel({
-      sessionId: selectedSessionId,
-      modelId: selectedSessionModelId,
-    }, chatPin)).then(() => refreshSessions()).catch(() => {});
-  }, [
-    cursorModeId,
-    refreshSessions,
-    selectedSession?.cursorModeSnapshot?.currentModeId,
-    selectedSession?.presetId,
-    selectedSessionId,
-    selectedSessionModelId,
-    isTileActive,
-    turnActive,
   ]);
 
   // An open Claude chat: the first keystroke asks its machine to load the
@@ -14278,7 +13970,7 @@ function AgentChatPaneContent({
     // catalog does not list) is kept until Send applies it.
     if (selectedSessionId && deferredComposerSessionIdRef.current === selectedSessionId) return;
     const modelDesc = resolveScopedModelDescriptor(modelId, modelCatalogScopeKey);
-    // Runtime catalog can surface Cursor/Droid SDK models before ai status catches up.
+    // Runtime catalog can surface Droid SDK models before ai status catches up.
     if (isKnownSelectableChatModelId(modelId) || modelDesc) return;
     if (selectedSessionModelId && selectableModelIds.includes(selectedSessionModelId)) {
       setModelId(selectedSessionModelId);
@@ -14313,7 +14005,7 @@ function AgentChatPaneContent({
 
   /**
    * Open the chat's Apple drawer. It yields the right pane only on the closed
-   * to open transition, and only to App Control and Cursor Cloud, which cannot
+   * to open transition, and only to App Control and  which cannot
    * share the split; the chat actions drawer stays as the user left it.
    */
   const openIosSimulatorDrawer = useCallback(() => {
@@ -14619,7 +14311,14 @@ function AgentChatPaneContent({
     const sourceModelId = selectedSessionModelId && handoffAvailableModelIds.includes(selectedSessionModelId)
       ? selectedSessionModelId
       : null;
-    const preferredTargetId = sourceModelId ?? handoffAvailableModelIds[0] ?? "";
+    const grokFallbackId = selectedSession?.provider === "cursor"
+      ? (() => {
+          const defaultGrok = getDefaultModelDescriptor("grok")?.id ?? "";
+          if (defaultGrok && handoffAvailableModelIds.includes(defaultGrok)) return defaultGrok;
+          return handoffAvailableModelIds.find((id) => id.startsWith("xai/")) ?? (defaultGrok || null);
+        })()
+      : null;
+    const preferredTargetId = sourceModelId ?? grokFallbackId ?? handoffAvailableModelIds[0] ?? "";
     setHandoffModelId((current) => {
       // A model the person picked stays, also one whose provider is signed
       // out (the picker offers it, but this machine's list does not hold it).
@@ -14650,8 +14349,6 @@ function AgentChatPaneContent({
       setHandoffOpenCodePermissionMode(opencodePermissionMode);
       setHandoffDroidPermissionMode(droidPermissionMode);
       setHandoffMusePermissionMode(musePermissionMode);
-      setHandoffCursorModeId(cursorModeId);
-      setHandoffCursorConfigValues({ ...cursorConfigValues });
       // Only the source family's control is this chat's real choice; the others
       // hold defaults or an older choice. Carry the source level to every other
       // family, so a Full auto chat hands off as Full auto to any model.
@@ -14663,7 +14360,6 @@ function AgentChatPaneContent({
           opencodePermissionMode,
           droidPermissionMode,
           musePermissionMode,
-          cursorModeId,
         });
         const resolved = resolvePermissionLevel(sourceLevel);
         if (activeLadderFamily !== "claude") setHandoffClaudePermissionMode(resolved.claudePermissionMode);
@@ -14677,7 +14373,7 @@ function AgentChatPaneContent({
         }
         if (activeLadderFamily !== "droid") setHandoffDroidPermissionMode(resolved.droidPermissionMode);
         if (activeLadderFamily !== "muse") setHandoffMusePermissionMode(resolved.musePermissionMode);
-        if (activeLadderFamily !== "cursor") setHandoffCursorModeId(resolved.cursorModeId);
+        {}
       }
       const prefill = pendingHandoffPrefillRef.current;
       pendingHandoffPrefillRef.current = null;
@@ -15165,7 +14861,6 @@ function AgentChatPaneContent({
       reasoningEffort: picked.reasoningEffort,
       fastMode: picked.fastMode,
       fastTier: picked.fastTier ?? null,
-      cursorCloudServiceTier: picked.cursorCloudServiceTier,
       executionMode: picked.executionMode,
       controls: picked.nativeControls,
       updatedAt: new Date().toISOString(),
@@ -16119,15 +15814,14 @@ function AgentChatPaneContent({
         if (meta.claudeGoal !== undefined) summaryPatch.claudeGoal = meta.claudeGoal;
         if (meta.musePermissionMode !== undefined) summaryPatch.musePermissionMode = meta.musePermissionMode;
         if (meta.devinPermissionMode !== undefined) summaryPatch.devinPermissionMode = meta.devinPermissionMode;
-        if (meta.cursorModeId !== undefined) {
-          summaryPatch.cursorModeId = meta.cursorModeId;
-          summaryPatch.cursorModeIdWasCleared = meta.cursorModeId === null;
-        }
-        if (meta.cursorModeSnapshot !== undefined) summaryPatch.cursorModeSnapshot = meta.cursorModeSnapshot;
-        if (meta.cursorConfigValues !== undefined) summaryPatch.cursorConfigValues = meta.cursorConfigValues;
         if (meta.spawnKind !== undefined) summaryPatch.spawnKind = meta.spawnKind;
         if (meta.orchestrationParentSessionId !== undefined) {
           summaryPatch.orchestrationParentSessionId = meta.orchestrationParentSessionId ?? undefined;
+          if (meta.orchestrationParentSessionId === null) {
+            summaryPatch.spawnKind = undefined;
+            summaryPatch.parentIdentityKey = undefined;
+            summaryPatch.parentBotId = undefined;
+          }
         }
         if (meta.sideChatSessionId !== undefined) {
           summaryPatch.sideChatSessionId = meta.sideChatSessionId ?? undefined;
@@ -16141,7 +15835,21 @@ function AgentChatPaneContent({
             ...(meta.sideChatAnswering !== undefined ? { answering: meta.sideChatAnswering } : {}),
           });
         }
-        if (typeof meta.instanceId === "string" && meta.instanceId) summaryPatch.instanceId = meta.instanceId;
+        if (meta.instanceId !== undefined) summaryPatch.instanceId = meta.instanceId ?? undefined;
+        if (meta.credentialId !== undefined) summaryPatch.credentialId = meta.credentialId ?? undefined;
+        if (meta.antigravityGoogle !== undefined) summaryPatch.antigravityGoogle = meta.antigravityGoogle ?? undefined;
+        if (meta.connectionKeyVersion !== undefined) summaryPatch.connectionKeyVersion = meta.connectionKeyVersion ?? undefined;
+        if (meta.openCodeSelection !== undefined) summaryPatch.openCodeSelection = meta.openCodeSelection ?? undefined;
+        if (meta.pendingAccountSwitch !== undefined) summaryPatch.pendingAccountSwitch = meta.pendingAccountSwitch;
+        if (
+          meta.instanceId !== undefined
+          || meta.credentialId !== undefined
+          || meta.presetId !== undefined
+          || meta.antigravityGoogle !== undefined
+          || meta.openCodeSelection !== undefined
+        ) {
+          setSessionRoutePick((current) => (current?.sessionId === envelope.sessionId ? null : current));
+        }
         // The host republishes the whole usage-limit resume state on every
         // transition (armed -> resuming -> paused, or cleared), so the pill
         // updates live for every viewer of this chat instead of waiting for a
@@ -16204,6 +15912,12 @@ function AgentChatPaneContent({
           && key !== "reasoningEffort"
           && key !== "fellBackToModelId"
           && key !== "openCodeRecovery"
+          && key !== "instanceId"
+          && key !== "credentialId"
+          && key !== "antigravityGoogle"
+          && key !== "connectionKeyVersion"
+          && key !== "openCodeSelection"
+          && key !== "pendingAccountSwitch"
         );
         if (
           modeChanged
@@ -16234,33 +15948,6 @@ function AgentChatPaneContent({
           if (meta.copilotAutoTier !== undefined) setCopilotAutoTier(meta.copilotAutoTier);
           if (meta.musePermissionMode !== undefined) setMusePermissionMode(meta.musePermissionMode);
           if (meta.devinPermissionMode) setDevinPermissionMode(meta.devinPermissionMode);
-          if (
-            meta.cursorModeId !== undefined
-            || meta.cursorModeSnapshot !== undefined
-            || meta.cursorConfigValues !== undefined
-          ) {
-            const snapshot = meta.cursorModeSnapshot;
-            if ("cursorModeId" in meta) {
-              // The event carries an explicit cursorModeId — including a `null`
-              // clear, which must reach the composer rather than `??`-falling
-              // back to a stale mode/snapshot. summaryPatch above already stored
-              // the same cleared value, so the two stay in agreement.
-              setCursorModeId(meta.cursorModeId ?? null);
-            } else if (snapshot !== undefined) {
-              // Key absent but a snapshot arrived: derive the current mode from
-              // it. A partial event with neither field leaves the mode unchanged.
-              setCursorModeId(snapshot.currentModeId ?? initialNativeControls.cursorModeId);
-            }
-            // An explicit cursorConfigValues in the event is authoritative (it
-            // carries config-only changes the snapshot may not reflect, since
-            // the host only recomputes cursorModeSnapshot on mode changes);
-            // otherwise fall back to deriving values from the snapshot.
-            if (meta.cursorConfigValues !== undefined) {
-              setCursorConfigValues(userSetCursorConfigValues(meta.cursorConfigValues));
-            } else if (snapshot) {
-              setCursorConfigValues(cursorConfigValuesFromSnapshot(snapshot));
-            }
-          }
         }
         return;
       }
@@ -16794,10 +16481,18 @@ function AgentChatPaneContent({
     if (attachmentsRef.current.some((entry) => entry.path === attachment.path)) return true;
     if (!isPortableDraftAttachment(attachment)
       && !claimDraftAttachmentOwner({ savedOn: attachmentMachine(attachment.path) })) return false;
+    if (attachment.type !== "image-url") {
+      const owner = attachmentMachine(attachment.path)
+        ?? draftAttachmentOwnerBindingRef.current
+        ?? (chatScopeRef.current?.kind === "personal"
+          ? chatScopeRef.current.attachmentBinding ?? null
+          : selectedSessionIdRef.current ? chatRuntimePinRef.current : draftExecutionBindingRef.current);
+      if (owner) ownersMapForDraftKey(composerDraftStorageKeyRef.current).set(attachment.path, owner);
+    }
     notePersonalDraftEdit();
     setAttachments((prev) => [...prev, attachment]);
     return true;
-  }, [claimDraftAttachmentOwner, notePersonalDraftEdit, setAttachments]);
+  }, [claimDraftAttachmentOwner, notePersonalDraftEdit, ownersMapForDraftKey, setAttachments]);
 
   // Stage the image here, but attach it in the same turn as the selection.
   // The account, chat or machine can change before the caller resumes.
@@ -17025,15 +16720,28 @@ function AgentChatPaneContent({
       return true;
     }
     const paneMachine = (chatId ? null : draftAttachmentOwnerBindingRef.current) ?? composerMachine();
+    const sourceDraftOwners = draftAttachmentOwnersByStorageKeyRef.current.get(composerDraftStorageKeyRef.current);
+    const ownerForPath = (path: string): OpenProjectBinding | null => (
+      sourceDraftOwners?.get(path) ?? attachmentMachine(path) ?? paneMachine
+    );
     const paths = carriedMachineFiles(attachmentsRef.current);
     const [firstPath] = paths;
-    const firstOwner = (firstPath ? attachmentMachine(firstPath) : null) ?? paneMachine;
+    const firstOwner = firstPath ? ownerForPath(firstPath) : paneMachine;
     const hasSelections = iosElementContextItems.length || appControlContextItems.length || builtInBrowserContextItems.length;
     // A file can still be on the computer that staged it after moving into a chat.
     // Use that owner when the draft holds one group of files and no device selections.
-    const machine = !hasSelections && paths.every((path) => isSameMachine(attachmentMachine(path) ?? paneMachine, firstOwner))
+    const machine = !hasSelections && paths.every((path) => isSameMachine(ownerForPath(path), firstOwner))
       ? firstOwner
       : paneMachine;
+    const carriedOwners: Record<string, OpenProjectBinding> = {};
+    let carriedOwnerCount = 0;
+    for (const path of paths) {
+      if (path === "__proto__" || path === "constructor" || path === "prototype") continue;
+      const owner = ownerForPath(path);
+      if (!owner || Object.hasOwn(carriedOwners, path)) continue;
+      carriedOwners[path] = owner;
+      carriedOwnerCount += 1;
+    }
     const content = draftContentFor(to.roomForFiles(machine), {
       text: words,
       mentionLabels,
@@ -17044,6 +16752,7 @@ function AgentChatPaneContent({
       appControlContextItems: appControlContextItems,
       builtInBrowserContextItems: builtInBrowserContextItems,
       machine,
+      ...(carriedOwnerCount > 0 ? { attachmentOwnersByPath: carriedOwners } : {}),
     }, getLinkedDraftVisualAttachmentPaths());
     const taken = to.takeDraft(content);
     if (taken !== true) return taken === "refused";
@@ -17080,20 +16789,58 @@ function AgentChatPaneContent({
       return "refused";
     }
     const files = carriedMachineFiles(content.attachments);
+    const carriedOwnerFor = (path: string): OpenProjectBinding | null => (
+      (content.attachmentOwnersByPath && Object.hasOwn(content.attachmentOwnersByPath, path)
+        ? content.attachmentOwnersByPath[path]
+        : undefined)
+      ?? attachmentMachine(path)
+      ?? content.machine
+    );
+    if (files.length) {
+      const existingPaths = new Set(carriedMachineFiles(attachmentsRef.current));
+      if (existingPaths.size > 0) {
+        const existingOwners = draftAttachmentOwnersByStorageKeyRef.current.get(composerDraftStorageKeyRef.current);
+        const existingDraftOwner = selectedSessionIdRef.current ? null : draftAttachmentOwnerBindingRef.current;
+        const hasSamePathOwnerConflict = files.some((path) => {
+          if (!existingPaths.has(path)) return false;
+          const incomingOwner = carriedOwnerFor(path);
+          const existingOwner = existingOwners?.get(path)
+            ?? existingDraftOwner
+            ?? attachmentMachine(path)
+            ?? composerMachine();
+          return incomingOwner?.key !== existingOwner?.key;
+        });
+        if (hasSamePathOwnerConflict) {
+          setError({ message: "The prompt stayed in the other box because it has a file with the same path from another computer.", kind: "status" });
+          return "refused";
+        }
+      }
+    }
     if (selectedSessionIdRef.current) {
       // The send copies them when this chat is on another machine.
-      for (const path of files) if (!attachmentMachine(path)) rememberAttachmentMachine(path, content.machine);
+      const draftOwners = ownersMapForDraftKey(composerDraftStorageKeyRef.current);
+      for (const path of files) {
+        const owner = carriedOwnerFor(path);
+        if (owner && !draftOwners.has(path)) draftOwners.set(path, owner);
+        if (owner && !attachmentMachine(path)) rememberAttachmentMachine(path, owner);
+      }
     } else if (files.length) {
       // Until the copy completes, a new draft can persist only one file owner.
       if (!claimDraftAttachmentOwner({ checkOnly: true })) return "refused";
       if (handleRoomForFiles(content.machine) === "none"
-        || files.some((path) => !isSameMachine(attachmentMachine(path) ?? content.machine, content.machine))) {
+        || files.some((path) => !isSameMachine(carriedOwnerFor(path), content.machine))) {
         setError({ message: "The prompt stayed in the other box because its files are on different computers.", kind: "status" });
         return "refused";
       }
       // The draft copies them to its own machine (`useDraftAttachmentTransfer`).
       const target = composerMachine();
-      draftAttachmentOwnerBindingRef.current = isSameMachine(content.machine, target) ? target : content.machine;
+      const carriedOwner = isSameMachine(content.machine, target) ? target : content.machine;
+      draftAttachmentOwnerBindingRef.current = carriedOwner;
+      const draftOwners = ownersMapForDraftKey(composerDraftStorageKeyRef.current);
+      for (const path of files) {
+        const owner = carriedOwnerFor(path) ?? carriedOwner;
+        if (owner && !draftOwners.has(path)) draftOwners.set(path, owner);
+      }
     }
     setMentionLabels((current) => (Object.keys(content.mentionLabels).length ? { ...current, ...content.mentionLabels } : current));
     let text = content.text;
@@ -17124,6 +16871,14 @@ function AgentChatPaneContent({
     const carry = lateFilesToRef.current;
     if (carry?.sourceKey === composerDraftStorageKeyRef.current) {
       const machine = attachmentMachine(attachment.path) ?? composerMachine();
+      const carriedOwners = machine
+        && attachment.type !== "image-url"
+        && !isPortableDraftAttachment(attachment)
+        && attachment.path !== "__proto__"
+        && attachment.path !== "constructor"
+        && attachment.path !== "prototype"
+        ? { [attachment.path]: machine }
+        : undefined;
       const content = draftContentFor(carry.to.roomForFiles(machine), {
         text: "",
         mentionLabels: {},
@@ -17134,6 +16889,7 @@ function AgentChatPaneContent({
         appControlContextItems: [],
         builtInBrowserContextItems: [],
         machine,
+        ...(carriedOwners ? { attachmentOwnersByPath: carriedOwners } : {}),
       }, new Set());
       if (content.attachments.length && !answersQuestion && carry.to.takeDraft(content) === true) return;
     }
@@ -17669,8 +17425,6 @@ function AgentChatPaneContent({
     copilotAutoTier,
     musePermissionMode,
     ...(devinPermissionMode ? { devinPermissionMode } : {}),
-    cursorModeId,
-    cursorConfigValues,
   }), [
     devinPermissionMode,
     interactionMode,
@@ -17684,8 +17438,6 @@ function AgentChatPaneContent({
     copilotContextTier,
     copilotAutoTier,
     musePermissionMode,
-    cursorModeId,
-    cursorConfigValues,
   ]);
   const nativeControlsRef = useRef<NativeControlState>(currentNativeControls);
   useEffect(() => {
@@ -17717,7 +17469,6 @@ function AgentChatPaneContent({
         case "opencode": return opencodePermissionMode === initialNativeControls.opencodePermissionMode;
         case "droid": return droidPermissionMode === initialNativeControls.droidPermissionMode;
         case "muse": return musePermissionMode === initialNativeControls.musePermissionMode;
-        case "cursor": return cursorModeId === initialNativeControls.cursorModeId;
         case "acp": return opencodePermissionMode === initialNativeControls.opencodePermissionMode;
       }
     })();
@@ -17726,7 +17477,7 @@ function AgentChatPaneContent({
       return;
     }
 
-    // Switching AWAY from Cursor or an ACP provider carries a level too, so the
+    // Switching AWAY from an ACP provider carries a level too, so the
     // ladder works in both directions for every family.
     const level = permissionLevelForFamily(previous, {
       claudePermissionMode,
@@ -17735,7 +17486,6 @@ function AgentChatPaneContent({
       opencodePermissionMode,
       droidPermissionMode,
       musePermissionMode,
-      cursorModeId,
     });
 
     // ACP takes its mode from the OpenCode table on this surface, so it must be
@@ -17771,10 +17521,6 @@ function AgentChatPaneContent({
         nativeControlsRef.current = { ...nativeControlsRef.current, musePermissionMode: resolved.musePermissionMode };
         setMusePermissionMode(resolved.musePermissionMode);
         break;
-      case "cursor":
-        nativeControlsRef.current = { ...nativeControlsRef.current, cursorModeId: resolved.cursorModeId };
-        setCursorModeId(resolved.cursorModeId);
-        break;
       case "acp":
         // ACP providers take their level through the shared in-process mode,
         // which OpenCode's control already owns on this surface. It also has
@@ -17788,7 +17534,6 @@ function AgentChatPaneContent({
     claudePermissionMode,
     codexApprovalPolicy,
     codexSandbox,
-    cursorModeId,
     droidPermissionMode,
     initialNativeControls,
     musePermissionMode,
@@ -17872,6 +17617,7 @@ function AgentChatPaneContent({
     sentDraftItemsClearRef.current = null;
     lateFilesToRef.current = null;
     draftAttachmentOwnerBindingRef.current = null;
+    draftAttachmentOwnersByStorageKeyRef.current.clear();
     linkedIosAttachmentPathsRef.current.clear();
     linkedAppControlAttachmentPathsRef.current.clear();
     linkedBuiltInBrowserAttachmentPathsRef.current.clear();
@@ -17930,6 +17676,7 @@ function AgentChatPaneContent({
       | "appControlContextItems"
       | "builtInBrowserContextItems"
       | "attachmentOwnerBinding"
+      | "attachmentOwnersByPath"
     >> = {};
     if (sentItems) {
       const jsonKey = (item: unknown) => JSON.stringify(item);
@@ -17952,6 +17699,15 @@ function AgentChatPaneContent({
           iosContextItems: nextIos.next,
           appControlContextItems: nextAppControl.next,
           builtInBrowserContextItems: nextBrowser.next,
+          ...(nextAtts.changed
+            ? {
+              attachmentOwnersByPath: mergeAttachmentOwnersByPath(
+                newest.attachmentOwnersByPath ?? saved?.attachmentOwnersByPath,
+                undefined,
+                nextAtts.attachments,
+              ),
+            }
+            : {}),
           ...(nextAtts.attachments.length === 0 ? { attachmentOwnerBinding: null } : {}),
         };
       }
@@ -18149,6 +17905,15 @@ function AgentChatPaneContent({
         && nextDetailAttachments.some((file) => !isPortableDraftAttachment(file))) {
         draftAttachmentOwnerBindingRef.current = detail.attachmentOwnerBinding;
       }
+      if (detail.attachmentOwnersByPath && nextDetailAttachments.length > 0) {
+        const currentOwners = ownersMapForDraftKey(composerDraftStorageKeyValue);
+        for (const file of nextDetailAttachments) {
+          if (file.type === "image-url" || currentOwners.has(file.path)) continue;
+          if (!Object.hasOwn(detail.attachmentOwnersByPath, file.path)) continue;
+          const owner = detail.attachmentOwnersByPath[file.path];
+          if (owner) currentOwners.set(file.path, owner);
+        }
+      }
       mergeRestoredIntoComposer({
         text: nextDetailText,
         attachments: nextDetailAttachments,
@@ -18170,7 +17935,7 @@ function AgentChatPaneContent({
     };
     window.addEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
     return () => window.removeEventListener(UNSENT_TEXT_RESTORED_EVENT, onRestored);
-  }, [composerDraftStorageKeyValue, draftStore, mergeRestoredIntoComposer, setContextAttachments]);
+  }, [composerDraftStorageKeyValue, draftStore, mergeRestoredIntoComposer, ownersMapForDraftKey, setContextAttachments]);
   useEffect(() => () => {
     const sendsInDoubt = sendsInDoubtRef.current;
     if (!sendsInDoubt.size) return;
@@ -18430,7 +18195,10 @@ function AgentChatPaneContent({
           setModelId(stored.modelId);
         }
       } else {
-        setDraftPayer(current => current.chosen || current.invalid ? EMPTY_PAYER : current);
+        setDraftPayer(current => current.chosen || current.invalid || current.grokAccount
+          || current.grokMachineKey !== undefined || current.google
+          || current.cloudKey || current.automaticCloudKey || current.brain.credentialId || current.brain.presetId
+          ? EMPTY_PAYER : current);
       }
     }
     composerDraftHydratingRef.current = true;
@@ -18445,7 +18213,14 @@ function AgentChatPaneContent({
       setDraft(saved.text);
       updateSubmittedDraftTextEdit(saved.submittedDraftTextEdit);
       if (!keepLiveFiles) {
-        draftAttachmentOwnerBindingRef.current = draftHasFiles(saved) ? saved.attachmentOwnerBinding : null;
+        const restoredOwner = draftHasFiles(saved) ? saved.attachmentOwnerBinding : null;
+        draftAttachmentOwnerBindingRef.current = restoredOwner;
+        reconcileDraftAttachmentOwners(
+          composerDraftStorageKeyValue,
+          saved.attachments,
+          saved.attachmentOwnersByPath,
+          restoredOwner,
+        );
         setAttachmentsWithIds(saved.attachments, saved.attachmentDraftIds, "hydrate");
       }
       restoredComposerRef.current = saved.restoredFor
@@ -18482,7 +18257,6 @@ function AgentChatPaneContent({
           reasoningEffort: personal ? personal.reasoningEffort : saved.reasoningEffort,
           fastMode: saved.fastMode,
           fastTier: saved.fastTier ?? null,
-          cursorCloudServiceTier: saved.cursorCloudServiceTier,
           executionMode: saved.executionMode,
           controls: saved.controls,
           updatedAt: saved.updatedAt,
@@ -18512,7 +18286,14 @@ function AgentChatPaneContent({
     setDraft(remembered?.text ?? "");
     updateSubmittedDraftTextEdit(null);
     if (!keepLiveFiles) {
-      draftAttachmentOwnerBindingRef.current = remembered?.attachmentOwnerBinding ?? null;
+      const restoredOwner = remembered?.attachmentOwnerBinding ?? null;
+      draftAttachmentOwnerBindingRef.current = restoredOwner;
+      reconcileDraftAttachmentOwners(
+        composerDraftStorageKeyValue,
+        remembered?.attachments ?? [],
+        remembered?.attachmentOwnersByPath,
+        restoredOwner,
+      );
       setAttachmentsWithIds(remembered?.attachments ?? [], remembered?.attachmentDraftIds ?? [], "hydrate");
     }
     restoredComposerRef.current = null;
@@ -18546,6 +18327,7 @@ function AgentChatPaneContent({
     lastLaunchConfigStorageKey,
     personalDraftOwner,
     popupDraftMoveRef,
+    reconcileDraftAttachmentOwners,
     selectedSessionId,
     sessionDraftRoot,
     setAttachmentsWithIds,
@@ -18681,7 +18463,6 @@ function AgentChatPaneContent({
       clearNewLaneConfig();
       // The named lane runs on its own machine, not on a cloud picked earlier.
       markDraftCloudChosen();
-      setCursorCloudMode(false);
       setDevinCloudMode(false);
       setAdeCloudPicked(false);
       setAdeCloudLaneId(null);
@@ -18691,38 +18472,43 @@ function AgentChatPaneContent({
 
   // Everything but the text, which is read from the store when the snapshot is
   // taken (see `snapshotWithDraftText`).
-  const currentComposerDraftSnapshotBase = useMemo<Omit<ComposerDraftStorageSnapshot, "text">>(() => ({
-    version: 1,
-    mentionLabels,
-    modelId: !selectedSessionId && draftPayer.baseModelId ? draftPayer.baseModelId : modelId,
-    ...(!selectedSessionId && (draftPayer.chosen?.by === "person" || draftPayer.invalid)
-      ? { draftConnection: draftPayer.chosen ?? null } : {}),
-    reasoningEffort,
-    fastMode,
-    ...(fastMode && fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
-    cursorCloudServiceTier,
-    executionMode,
-    controls: {
-      ...currentNativeControls,
-      cursorConfigValues: { ...currentNativeControls.cursorConfigValues },
-    },
-    attachments,
-    attachmentDraftIds: [...attachmentDraftIdsRef.current],
-    submittedDraftTextEdit,
-    attachmentOwnerBinding: draftAttachmentOwnerBindingRef.current,
-    contextAttachments,
-    iosContextItems: iosElementContextItems,
+  const currentComposerDraftSnapshotBase = useMemo<Omit<ComposerDraftStorageSnapshot, "text">>(() => {
+    const attachmentOwnersByPath = recordFromAttachmentOwnerMap(
+      draftAttachmentOwnersByStorageKeyRef.current.get(composerDraftStorageKeyValue),
+      attachments,
+    );
+    return {
+      version: 1,
+      mentionLabels,
+      modelId: !selectedSessionId && draftPayer.baseModelId ? draftPayer.baseModelId : modelId,
+      ...(!selectedSessionId && (draftPayer.chosen?.by === "person" || draftPayer.invalid)
+        ? { draftConnection: draftPayer.chosen ?? null } : {}),
+      reasoningEffort,
+      fastMode,
+      ...(fastMode && fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
+      executionMode,
+      controls: {
+        ...currentNativeControls,
+      },
+      attachments,
+      attachmentDraftIds: [...attachmentDraftIdsRef.current],
+      submittedDraftTextEdit,
+      attachmentOwnerBinding: draftAttachmentOwnerBindingRef.current,
+      ...(attachmentOwnersByPath ? { attachmentOwnersByPath } : {}),
+      contextAttachments,
+      iosContextItems: iosElementContextItems,
+      appControlContextItems,
+      builtInBrowserContextItems,
+      draftLaunchTargetId,
+      ...(personalDraftOwner ? { draftOwner: personalDraftOwner } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+  }, [
     appControlContextItems,
-    builtInBrowserContextItems,
-    draftLaunchTargetId,
-    ...(personalDraftOwner ? { draftOwner: personalDraftOwner } : {}),
-    updatedAt: new Date().toISOString(),
-  }), [
-    appControlContextItems,
     attachments,
     builtInBrowserContextItems,
+    composerDraftStorageKeyValue,
     contextAttachments,
-    cursorCloudServiceTier,
     currentNativeControls,
     draftLaunchTargetId,
     draftPayer,
@@ -18789,6 +18575,7 @@ function AgentChatPaneContent({
       if (pendingComposerDraftWriteRef.current?.storageKey === send.storageKey) pendingComposerDraftWriteRef.current = null;
       draftsPerSessionRef.current.delete(companionStateKey);
       draftAttachmentOwnerBindingRef.current = null;
+      draftAttachmentOwnersByStorageKeyRef.current.delete(send.storageKey);
       setAttachmentsWithIds([], []);
       clearSentAttachmentOriginals(send.sent.attachmentDraftIds, []);
       setContextAttachments(takeBackRestoredItems(live.contextAttachments));
@@ -18887,7 +18674,6 @@ function AgentChatPaneContent({
   const buildNativeControlPayload = useCallback((provider: ChatRuntimeProviderKey) => {
     return {
       ...summarizeNativeControls(provider, currentNativeControls),
-      ...(provider === "cursor" ? { cursorConfigValues: currentNativeControls.cursorConfigValues } : {}),
     };
   }, [currentNativeControls]);
 
@@ -18895,7 +18681,6 @@ function AgentChatPaneContent({
     const native = nativeControlSliceFromParallelSlot(slot);
     return {
       ...summarizeNativeControls(provider, native),
-      ...(provider === "cursor" ? { cursorConfigValues: slot.cursorConfigValues } : {}),
     };
   }, []);
   const buildModelSelectionSnapshot = useCallback((nextModelId: string, presetId?: string) => {
@@ -18969,7 +18754,7 @@ function AgentChatPaneContent({
   const buildChatCreateArgs = useCallback((launchState?: DraftLaunchSnapshot, lead = launchLeadOf(launchState)) => {
     const launchModelId = launchState?.modelId ?? modelId;
     const payer = launchState?.payer ?? draftCloudPayerRef.current ?? draftPayer;
-    if (!launchState && payerBlockRef.current) throw new Error(payerBlockRef.current);
+    if (!launchState && payerBlockRef.current) throw new PayerBlockHintError(payerBlockRef.current);
     // `effectiveReasoningEffort`, not the raw state: the control displays the
     // remembered family effort when nothing explicit is set, and the launch
     // must carry the value the user can actually see.
@@ -19002,7 +18787,6 @@ function AgentChatPaneContent({
     const sessionProfile = resolveChatSessionProfile();
     const nativeControlPayload = {
       ...summarizeNativeControls(provider, launchControls),
-      ...(provider === "cursor" ? { cursorConfigValues: launchControls.cursorConfigValues } : {}),
     };
     const createArgs = {
       provider,
@@ -19083,7 +18867,7 @@ function AgentChatPaneContent({
     if (!created?.id) {
       throw new Error(`The chat was not created: this ${BRAND.NAME} runtime returned a session with no id.`);
     }
-    assertWorkChatPayer(built.payer, built.launchModelId, created);
+    assertWorkChatPayer(built.payer, built.launchModelId, created, built.provider);
     if (built.createArgs.lead) showLaunchedLead(created.id, built.createArgs.lead);
     invalidateAgentChatSessionListCache({ laneId: targetLaneId });
     // ADE's pick stays its own until a person picks a model. Read from the
@@ -19147,7 +18931,7 @@ function AgentChatPaneContent({
         draftSelectionLockedRef.current = false;
         setSelectedSessionId(created.id);
       }
-      if (!options.sendFollows && desc?.isCliWrapped && (desc.family === "anthropic" || desc.family === "cursor")) {
+      if (!options.sendFollows && desc?.isCliWrapped && (desc.family === "anthropic")) {
         withChatPin(chatApiPin(options.pin ?? chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.warmupModel({
           sessionId: created.id,
           modelId: launchModelId,
@@ -19241,12 +19025,10 @@ function AgentChatPaneContent({
       reasoningEffort: effectiveReasoningEffort,
       fastMode,
       ...(fastMode && fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
-      cursorCloudServiceTier,
       executionMode,
       interactionMode,
       nativeControls: {
         ...currentNativeControls,
-        cursorConfigValues: { ...currentNativeControls.cursorConfigValues },
       },
       attachments: [...attachments],
       attachmentDraftIds: [...attachmentDraftIdsRef.current],
@@ -19264,7 +19046,6 @@ function AgentChatPaneContent({
     attachments,
     attachmentDraftIdsRef,
     builtInBrowserContextItems,
-    cursorCloudServiceTier,
     fastMode,
     fastTier,
     contextAttachments,
@@ -19316,7 +19097,6 @@ function AgentChatPaneContent({
         reasoningEffort: snapshot.reasoningEffort,
         fastMode: snapshot.fastMode,
         fastTier: snapshot.fastTier ?? null,
-        cursorCloudServiceTier: snapshot.cursorCloudServiceTier,
         executionMode: snapshot.executionMode,
         controls: snapshot.nativeControls,
         updatedAt: new Date().toISOString(),
@@ -20321,14 +20101,7 @@ function AgentChatPaneContent({
     const desc = resolveScopedModelDescriptor(prepared.modelId, modelCatalogScopeKey);
     const openCode = payer.chosen?.connection?.harness === "opencode" || Boolean(openCodeConnectionModel(prepared.modelId));
     if (!desc && !openCode) throw new Error("Select a model before launching a CLI session.");
-    if (
-      !openCode && desc?.family === "cursor"
-      && desc.cursorAvailability?.cli !== true
-      && !(adeCloudModeRef.current && desc.id === "cursor/auto")
-    ) {
-      throw new Error("This Cursor model is available for chat only. Choose a Cursor CLI model for a CLI session.");
-    }
-    const provider = openCode || !desc ? "opencode" : desc.family === "cursor" ? "cursor" : resolveCliProviderForModel(desc) ?? "opencode";
+    const provider = openCode || !desc ? "opencode" : (resolveCliProviderForModel(desc) ?? "opencode");
     if (payer.chosen?.connection && payer.chosen.connection.harness !== provider) throw new Error("Choose a model for this CLI.");
     const cliPayer = workPayerFields(payer, provider, prepared.modelId, "cli");
     const runtimeModel = openCode || !desc ? prepared.modelId : getRuntimeModelRefForDescriptor(desc, provider);
@@ -20336,12 +20109,7 @@ function AgentChatPaneContent({
     const launchFastMode = fastModeAllowedForComposer && supportsFastMode
       ? prepared.fastMode
       : false;
-    const launchModel = !openCode && desc?.family === "cursor"
-      ? resolveCursorCliModelVariant(desc, {
-          reasoningEffort: prepared.reasoningEffort,
-          fastMode: fastModeAllowedForComposer && supportsFastMode && prepared.fastMode,
-        })
-      : runtimeModel;
+    const launchModel = (runtimeModel);
     const permissionMode = cliPermissionModeForProvider(provider, prepared.nativeControls);
     const cliPrompt = buildWorkCliInitialPrompt({
       text: prepared.finalText,
@@ -20503,7 +20271,9 @@ function AgentChatPaneContent({
     try {
       run = buildRun(prepared);
     } catch (buildError) {
-      setError(errorMessage(buildError));
+      setError(buildError instanceof PayerBlockHintError
+        ? { message: buildError.message, kind: "hint" }
+        : errorMessage(buildError));
       return false;
     }
 
@@ -21000,6 +20770,16 @@ function AgentChatPaneContent({
     if (cloudSend) {
       // Send is off while the label above the box shows; this is the guard.
       if (cloudSend.notice) return;
+      // A local beta or variant may still be selected after changing Run on.
+      // Keep the draft and ask for a choice before allocating a computer.
+      const pickedId = snapshot.modelId;
+      if (pickedId?.startsWith("xai/") && !snapshot.payer?.brain.presetId
+        && !cloudDraftModelIdsRef.current?.includes(pickedId)) {
+        setError({ kind: "hint", message: cloudDraftModelIdsRef.current
+          ? "Choose a starting Grok Build model for Cloud. More models may appear after sign-in."
+          : "The Cloud model list is unavailable. Try again once it loads." });
+        return;
+      }
       const cloudLane = cloudSend.lane;
       const cloudRequestKey = `ade-cloud:${cloudLane?.laneId ?? "new"}:${draftLaunchRequestKey({
         kind,
@@ -21282,7 +21062,7 @@ function AgentChatPaneContent({
   const launchDraftCliSession = useCallback((mode: DraftLaunchMode) => launchDraftSession("cli", mode), [launchDraftSession]);
 
   /**
-   * A Cursor Cloud or Devin Cloud chat is made by its own create call, which
+   * A Devin Cloud chat is made by its own create call, which
    * takes no Lead: it becomes one right after, or the person hears it did not.
    */
   const promoteProviderCloudLead = useCallback((
@@ -21303,7 +21083,7 @@ function AgentChatPaneContent({
   }, [workDraftProjectStateKey]);
 
   /**
-   * Take over a chat session that a Cursor Cloud or Devin Cloud launch opened:
+   * Take over a chat session that a Devin Cloud launch opened:
    * seed the caches a freshly created chat would have seeded, hand it to the
    * parent, and select it so a locked pane (single chat tile) follows the new
    * session instead of snapping back to its lock id. A launch the person moved
@@ -21337,37 +21117,6 @@ function AgentChatPaneContent({
     void refreshSessions().catch(() => undefined);
   }, [notifySessionCreated, refreshSessions, touchSession, setSelectedSessionId]);
 
-  useEffect(() => {
-    const session = selectedSession;
-    if (!session?.cursorCloudAgentId) return;
-    if (chatHasMessages || selectedChatCold) return;
-    if (cursorCloudBackfillAttemptedRef.current.has(session.sessionId)) return;
-    cursorCloudBackfillAttemptedRef.current.add(session.sessionId);
-    setCloudHydrateFailed(false);
-    const cloudAgentId = session.cursorCloudAgentId;
-    const backfillPin = chatRuntimePinRef.current;
-    void withChatPin(backfillPin, (chatPin) => window.ade.ai.cursorCloudOpenChat({
-      cloudAgentId,
-      laneId: session.laneId,
-      sessionId: session.sessionId,
-    }, chatPin)).then((result) => {
-      if (result.session) notifySessionCreated(result.session, backfillPin ? { runtimePin: backfillPin } : undefined);
-      loadedHistoryRef.current.delete(session.sessionId);
-      void refreshSessions().catch(() => undefined);
-    }).catch((error) => {
-      setCloudHydrateFailed(true);
-      setCloudOverlayArmed(false);
-      setError(cursorCloudErrorMessage(error));
-    });
-  }, [
-    chatHasMessages,
-    cloudBackfillNonce,
-    notifySessionCreated,
-    refreshSessions,
-    selectedChatCold,
-    selectedSession,
-  ]);
-
   // Devin-linked chats get the same cold-start backfill: `cloudAgents.open`
   // finds the linked chat, re-attaches the ACP relay, and loads its history
   // once per selection.
@@ -21398,36 +21147,8 @@ function AgentChatPaneContent({
     selectedSession,
   ]);
 
-  useEffect(() => {
-    const sessionId = selectedSession?.sessionId;
-    const agentId = selectedSession?.cursorCloudAgentId?.trim();
-    const watchFn = window.ade.ai.cursorCloudWatchMirror;
-    // The mirror runs on the chat's machine.
-    const watchPin = chatRuntimePinRef.current;
-    if (!sessionId || !agentId || subagentView || typeof watchFn !== "function" || !watchPin) return;
-
-    let watching = false;
-    const sync = () => {
-      const shouldWatch = document.visibilityState !== "hidden";
-      if (shouldWatch === watching) return;
-      watching = shouldWatch;
-      void watchFn({ sessionId, watching }, watchPin).catch(() => undefined);
-    };
-    document.addEventListener("visibilitychange", sync);
-    sync();
-    return () => {
-      document.removeEventListener("visibilitychange", sync);
-      if (watching) void watchFn({ sessionId, watching: false }, watchPin).catch(() => undefined);
-    };
-  }, [
-    chatRuntimePinKey,
-    selectedSession?.cursorCloudAgentId,
-    selectedSession?.sessionId,
-    subagentView,
-  ]);
-
   const selectedCloudLinked = Boolean(
-    selectedSession?.cursorCloudAgentId || selectedSession?.devinSessionId,
+    selectedSession?.devinSessionId,
   );
   useEffect(() => {
     if (!selectedCloudLinked || chatHasMessages || selectedChatCold || subagentView) {
@@ -21446,292 +21167,9 @@ function AgentChatPaneContent({
     cloudBackfillNonce,
     selectedChatCold,
     selectedCloudLinked,
-    selectedSession?.cursorCloudAgentId,
     selectedSession?.devinSessionId,
     selectedSession?.sessionId,
     subagentView,
-  ]);
-
-  /**
-   * Send the composer's prompt to Cursor Cloud.
-   *
-   * Every value comes from a control the composer already has: the repo from the lane's remote,
-   * the branch from the lane picker, the model from the model picker. Lane selection carries the
-   * whole branch decision — an existing lane means "work on that branch", and auto-create means
-   * the same thing it means for a local send: ADE creates the lane first, then the cloud agent
-   * works on it. That keeps ADE's one-lane-one-branch rule intact; a cloud agent inventing its
-   * own branch would leave the launching lane pointing at work it does not contain.
-   */
-  const launchCursorCloudRun = useCallback(async (promptText: string): Promise<boolean> => {
-    const snapshot = buildDraftLaunchSnapshotForCurrentState();
-    if (!snapshot) {
-      setError({ message: "Add a message before sending.", kind: "hint" });
-      return false;
-    }
-    const prompt = promptText.trim() || snapshot.text.trim();
-    if (snapshot.attachments.length > 0) {
-      setError({ message: "Cursor Cloud doesn't support file or image attachments on launch. Remove them to send this chat.", kind: "hint" });
-      return false;
-    }
-    if (!cursorCloudRepoUrl) {
-      setError({ message: cursorCloudUnavailableReason
-        ?? "Connect this repo to Cursor before sending work to Cursor Cloud.", kind: "status" });
-      return false;
-    }
-    const cloudModelId = modelId.startsWith("cursor/") ? modelId.slice("cursor/".length) : "";
-    if (!cloudModelId || !cursorCloudModelIds.includes(modelId)) {
-      setError({ message: cursorCloudModelIds.length > 0
-        ? CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE
-        : CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE, kind: "hint" });
-      return false;
-    }
-    if (draftMachineUnavailableRef.current) {
-      setError({ message: "The selected machine is not currently available.", kind: "status" });
-      return false;
-    }
-    const launchBinding = draftExecutionBindingRef.current;
-    if (!launchBinding) {
-      setError({ message: "The selected machine project is not available. Reconnect it or choose another machine.", kind: "status" });
-      return false;
-    }
-    // The chat's machine launches it, through its own (shared) Cursor sign-in.
-    const { pin: cloudPin, isActiveBinding: cloudOnTab, git: pinnedGit } = cloudLaunchScope(launchBinding, projectBinding);
-    if (cursorCloudLaunchInFlightRef.current) return false;
-    cursorCloudLaunchInFlightRef.current = true;
-    setError(null);
-
-    // A cloud launch has the same shape as a local one — make the lane, start the agent, hand
-    // over the prompt — so it reports through the same launch-status strip. It just spends
-    // longer in each stage, which is exactly why the stages are worth showing.
-    const jobId = createDraftLaunchJobId();
-    const newDraftMarkAtSend = markNewDraftRequests(workDraftProjectStateKey);
-    setDraftLaunchJobs((current) => pruneDraftLaunchJobs([
-      {
-        id: jobId,
-        mode: "foreground" as const,
-        draftKind: "chat" as const,
-        target: "cursor-cloud" as const,
-        status: "creating-lane" as const,
-        title: buildDraftLaunchJobTitle("chat", snapshot),
-        laneId: null,
-        laneName: null,
-        sessionId: null,
-        namingModelId: null,
-        error: null,
-        warning: null,
-        autoOpen: false,
-        createdAtMs: Date.now(),
-        snapshot,
-        pin: cloudPin,
-      },
-      ...current.map((entry) => (entry.mode === "foreground" ? { ...entry, autoOpen: false } : entry)),
-    ]));
-
-    const draftKey = `${snapshot.text}\0${cursorCloudRepoUrl}`;
-    let idempotencyKey = cursorCloudIdempotencyByDraftRef.current.get(draftKey);
-    if (!idempotencyKey) {
-      idempotencyKey = crypto.randomUUID();
-      cursorCloudIdempotencyByDraftRef.current.set(draftKey, idempotencyKey);
-    }
-
-    let createdLaneId: string | null = null;
-    let created: Awaited<ReturnType<typeof window.ade.ai.cursorCloudCreateRun>> | null = null;
-    let launchTimedOut = false;
-    const assertLaunchActive = () => {
-      if (launchTimedOut) {
-        throw new Error("Draft launch aborted after timeout.");
-      }
-    };
-    const markLaunchTimedOut = () => {
-      launchTimedOut = true;
-    };
-    try {
-      let targetLaneId = laneId;
-      if (draftLaunchTargetIsAutoCreate) {
-        // Same lane-first flow a local auto-create send runs: deterministic name now, AI rename
-        // in the background. The branch it produces is the branch the cloud agent works on.
-        const createdLane = await withDraftLaunchTimeout(
-          resolveDraftLaunchLane(snapshot, {
-            pin: launchBinding,
-            assertActive: assertLaunchActive,
-          }),
-          "Lane setup",
-          markLaunchTimedOut,
-        );
-        createdLaneId = createdLane.autoCreated ? createdLane.laneId : null;
-        targetLaneId = createdLane.laneId;
-        patchDraftLaunchJob(jobId, { laneId: createdLane.laneId, laneName: createdLane.laneName });
-        await pushAutoCreatedLaneOriginForCursorCloud({
-          laneId: createdLane.laneId,
-          branchHint: createdLane.laneName,
-          git: pinnedGit,
-        });
-      } else if (targetLaneId) {
-        await ensureExistingLaneOriginReadyForCursorCloud({
-          laneId: targetLaneId,
-          git: pinnedGit,
-        });
-      }
-      if (!targetLaneId) throw new Error("Select a lane before sending.");
-      const info = await withChatPin(cloudPin, (chatPin) => window.ade.git.getOriginRemote({ laneId: targetLaneId }, chatPin)).catch(() => null);
-      const startingRef = info?.branch ?? null;
-      if (!startingRef) {
-        throw new Error("Could not read this lane's branch, so there is nothing for the cloud agent to work on.");
-      }
-      const sessionId = crypto.randomUUID();
-      const openPr = await withChatPin(cloudPin, (chatPin) => window.ade.git.getOpenPrForBranch({
-        laneId: targetLaneId,
-        branch: startingRef,
-      }, chatPin)).catch(() => null);
-      const prFields = resolveCursorCloudPrCreateFields({
-        existingPrUrl: openPr?.prUrl,
-        autoCreatePR: cursorCloudAutoPr,
-      });
-      created = await withChatPin(cloudPin, (chatPin) => window.ade.ai.cursorCloudCreateRun({
-        promptText: prompt,
-        repoUrl: cursorCloudRepoUrl,
-        startingRef,
-        modelId: cloudModelId || null,
-        reasoningEffort: snapshot.reasoningEffort,
-        ...(fastModeAllowedForComposer && snapshot.cursorCloudServiceTier
-          ? { serviceTier: snapshot.cursorCloudServiceTier }
-          : {}),
-        autoCreatePR: prFields.autoCreatePR,
-        // Lane selection already decided the branch, so the agent always commits to it rather
-        // than branching again underneath us. `prUrl` also implies the PR head branch.
-        workOnCurrentBranch: true,
-        ...(prFields.prUrl ? { prUrl: prFields.prUrl } : {}),
-        skipReviewerRequest: true,
-        idempotencyKey,
-        sessionId,
-        laneId: targetLaneId,
-        linearIssueId: pinnedLinearIssue?.identifier ?? null,
-        secretNames: selectedSecretNames,
-        rememberSecretNames,
-      }, chatPin));
-      // The lane now lives on Cursor Cloud: the agent works on its branch.
-      {
-        const targetLane = laneOnLaunchMachine(targetLaneId, cloudOnTab, chatMachineLanes, lanes);
-        if (targetLane && !(targetLane.tags ?? []).includes(cloudLaneTag("cursor"))) {
-          void withChatPin(cloudPin, (chatPin) => window.ade.lanes.updateAppearance({
-            laneId: targetLaneId,
-            tags: withCloudLaneTag(targetLane.tags, "cursor"),
-          }, chatPin)).then(() => refreshLanesStore()).catch(() => undefined);
-        }
-      }
-      // The agent exists; leave the draft pane immediately. Hydrate/attach
-      // continue in the daemon and fill the transcript as Cursor's VM comes up.
-      patchDraftLaunchJob(jobId, { status: "starting-session", sessionId });
-      let opened: Awaited<ReturnType<typeof window.ade.ai.cursorCloudOpenChat>>;
-      const cloudAgentId = created.agent.agentId;
-      try {
-        opened = await withChatPin(cloudPin, (chatPin) => window.ade.ai.cursorCloudOpenChat({
-          cloudAgentId,
-          laneId: targetLaneId,
-          sessionId,
-          ...(cloudModelId ? { modelId: cloudModelId } : {}),
-          reasoningEffort: snapshot.reasoningEffort,
-          ...(snapshot.cursorCloudServiceTier
-            ? { serviceTier: snapshot.cursorCloudServiceTier }
-            : {}),
-        }, chatPin));
-      } catch {
-        opened = { sessionId };
-      }
-      const openedSession = opened.session ?? {
-        id: opened.sessionId || sessionId,
-        laneId: targetLaneId,
-        provider: "cursor" as const,
-        model: cloudModelId || "composer-2",
-        modelId: `cursor/${cloudModelId || "composer-2"}`,
-        status: "active" as const,
-        createdAt: new Date().toISOString(),
-        lastActivityAt: new Date().toISOString(),
-        cursorRuntime: "cloud" as const,
-        cursorCloudAgentId: created.agent.agentId,
-        cursorCloudServiceTier: snapshot.cursorCloudServiceTier,
-      };
-      cursorCloudIdempotencyByDraftRef.current.delete(draftKey);
-      if (createdLaneId) {
-        invalidateAgentChatSessionListCache({ laneId: createdLaneId });
-        await refreshLanesStore().catch(() => undefined);
-      }
-      // Read after the last await: a new draft asked for during it counts.
-      const opensChat = launchMayOpenItsSession(newDraftMarkAtSend);
-      // A draft the person moved on to keeps its own cloud and lane choices.
-      if (opensChat) {
-        setCursorCloudMode(false);
-        if (createdLaneId) {
-          onLaneChange?.(createdLaneId);
-          setDraftLaunchTargetId(null);
-        }
-      }
-      patchDraftLaunchJob(jobId, {
-        status: "ready",
-        sessionId: openedSession.id,
-        draftKind: "chat",
-        autoOpen: false,
-      });
-      adoptCloudChatSession({
-        sessionId: openedSession.id,
-        session: openedSession,
-      }, cloudPin, opensChat);
-      promoteProviderCloudLead(snapshot, openedSession.id, cloudPin);
-      if (onDraftLaunched && opensChat) {
-        // The quick prompt pop-up shows the chat started and opens it on request.
-        openLaunchedDraftSession({
-          laneId: openedSession.laneId,
-          laneName: launchLaneDisplayName(laneOnLaunchMachine(openedSession.laneId, cloudOnTab, chatMachineLanes, lanes), openedSession.laneId),
-          sessionId: openedSession.id,
-          draftKind: "chat",
-          jobId,
-          pin: cloudPin,
-        });
-      }
-      return true;
-    } catch (cloudError) {
-      let message = cursorCloudErrorMessage(cloudError);
-      if (created) {
-        const location = created.agent.webUrl?.trim()
-          || cursorCloudAgentWebUrl(created.agent.agentId)
-          || created.agent.agentId;
-        message = `${message} The cloud agent is already running at ${location}.`;
-      }
-      // The lane, if one was created, is left alone: it is a normal empty lane and deleting it
-      // would throw away a branch that may already be on the remote.
-      patchDraftLaunchJob(jobId, { status: "failed", error: message, autoOpen: false });
-      setError(message);
-      return false;
-    } finally {
-      cursorCloudLaunchInFlightRef.current = false;
-    }
-  }, [
-    adoptCloudChatSession,
-    promoteProviderCloudLead,
-    buildDraftLaunchSnapshotForCurrentState,
-    chatMachineLanes,
-    cursorCloudAutoPr,
-    cursorCloudModelIds,
-    cursorCloudRepoUrl,
-    cursorCloudUnavailableReason,
-    draftLaunchTargetIsAutoCreate,
-    laneId,
-    modelId,
-    onDraftLaunched,
-    onLaneChange,
-    openLaunchedDraftSession,
-    patchDraftLaunchJob,
-    pinnedLinearIssue?.identifier,
-    projectBinding?.key,
-    refreshLanesStore,
-    rememberSecretNames,
-    resolveDraftLaunchLane,
-    selectedSecretNames,
-    setCursorCloudMode,
-    setDraftLaunchJobs,
-    setDraftLaunchTargetId,
-    lanes,
-    workDraftProjectStateKey,
   ]);
 
   /**
@@ -21739,8 +21177,7 @@ function AgentChatPaneContent({
    *
    * Devin's create call takes the repo URL itself, so the whole launch
    * context is the lane: lane resolves repo + branch, and ADE records
-   * provenance tags server-side. Same draft-launch-job reporting as Cursor's
-   * flow, minus the model and account-repo-list checks Devin does not have.
+   * provenance tags server-side.
    */
   const launchDevinCloudSession = useCallback(async (
     promptText: string,
@@ -21757,12 +21194,10 @@ function AgentChatPaneContent({
             modelId,
             reasoningEffort,
             fastMode,
-            cursorCloudServiceTier,
             executionMode,
             interactionMode,
             nativeControls: {
               ...currentNativeControls,
-              cursorConfigValues: { ...currentNativeControls.cursorConfigValues },
             },
             attachments: [],
             contextAttachments: [],
@@ -21854,16 +21289,6 @@ function AgentChatPaneContent({
         createdLaneId = createdLane.autoCreated ? createdLane.laneId : null;
         targetLaneId = createdLane.laneId;
         patchDraftLaunchJob(jobId, { laneId: createdLane.laneId, laneName: createdLane.laneName });
-        await pushAutoCreatedLaneOriginForCursorCloud({
-          laneId: createdLane.laneId,
-          branchHint: createdLane.laneName,
-          git: pinnedGit,
-        });
-      } else if (targetLaneId) {
-        await ensureExistingLaneOriginReadyForCursorCloud({
-          laneId: targetLaneId,
-          git: pinnedGit,
-        });
       }
       if (!targetLaneId) throw new Error("Select a lane before sending.");
       // The lane now lives on Devin Cloud: its branch is where the VM works,
@@ -21960,7 +21385,6 @@ function AgentChatPaneContent({
     promoteProviderCloudLead,
     chatMachineLanes,
     currentNativeControls,
-    cursorCloudServiceTier,
     devinCloudPlatformSel,
     devinCloudUnavailableReason,
     devinCloudVersionSel,
@@ -22113,8 +21537,6 @@ function AgentChatPaneContent({
         droidPermissionMode: handoffDroidPermissionMode,
         musePermissionMode: handoffMusePermissionMode,
         ...(resolvedHandoffPermissionMode != null ? { permissionMode: resolvedHandoffPermissionMode } : {}),
-        cursorModeId: handoffCursorModeId,
-        cursorConfigValues: handoffCursorConfigValues,
       }, chatPin));
       handoffSucceeded = true;
       setReplayForkDisclosure(result.replayFork?.truncated ? result.replayFork : null);
@@ -22206,8 +21628,6 @@ function AgentChatPaneContent({
     handoffFastTier,
     handoffForkPoint,
     handoffCodexSandbox,
-    handoffCursorConfigValues,
-    handoffCursorModeId,
     handoffDroidPermissionMode,
     handoffMusePermissionMode,
     handoffModelId,
@@ -23011,6 +22431,8 @@ function AgentChatPaneContent({
       || sessionEffort !== sendEffort
       || (routeChanged && reasoningTiers.includes(sendEffort))
     );
+    const copilotContextTierChanged = sessionProvider === "copilot"
+      && (whole || (selectedSession?.copilotContextTier ?? "default") !== (nativeControls.copilotContextTier ?? "default"));
     const modelUpdate: { modelId?: string; presetId?: string | null } = !modelChanged
       ? {}
       : openCode ? { modelId, ...(selectedSession?.presetId || whole ? { presetId: null } : {}) }
@@ -23024,6 +22446,7 @@ function AgentChatPaneContent({
       modelChanged,
       fastModeChanged,
       reasoningChanged,
+      copilotContextTierChanged,
       target: connection?.harness,
       // The message rechecks the Cloud version after the switch. The
       // update itself accepts exactly one of connection and cloudApiKey.
@@ -23040,9 +22463,7 @@ function AgentChatPaneContent({
         // A side chat's access is fixed read-only by the brain: its model
         // change carries no permission controls (they would be refused).
         ...(modelChanged && !selectedSession?.sideChatParentSessionId ? summarizeNativeControls(sessionProvider, nativeControls) : {}),
-        ...(modelChanged && sessionProvider === "cursor"
-          ? { cursorConfigValues: nativeControls.cursorConfigValues }
-          : {}),
+        ...(!modelChanged && copilotContextTierChanged ? { copilotContextTier: nativeControls.copilotContextTier ?? "default" } : {}),
       },
     };
   }, [effectiveReasoningEffort, fastMode, fastTier, modelId, reasoningEffort, reasoningTiers, selectedSession, selectedSessionModelId, effortPicked, sessionEffortConfirmed, sessionProvider, shownReasoningEffort]);
@@ -23219,8 +22640,10 @@ function AgentChatPaneContent({
   const pendingCloudChoice = cloudWorkChat && sessionRoutePick?.sessionId === cloudWorkChat.sessionId
     ? sessionRoutePick.connection : undefined;
   const recovery = pendingCloudChoice && (pendingCloudChoice.id.startsWith("api:")
-    || pendingCloudChoice.id === "account:google" || pendingCloudChoice.id === "account:github")
-    ? { ...cloudRecovery, blocked: null, geminiBlock: null, reason: null }
+    || pendingCloudChoice.id === "account:google" || pendingCloudChoice.id === "account:github"
+    || pendingCloudChoice.id === "account:grok"
+    || (pendingCloudChoice.id === "key:xai:default" && !cloudRecovery.grokBlock))
+    ? { ...cloudRecovery, blocked: null, geminiBlock: null, grokBlock: null, reason: null }
     : cloudRecovery;
   const recoveryBlockRef = useRef(recovery.blocked);
   recoveryBlockRef.current = recovery.blocked;
@@ -23230,7 +22653,7 @@ function AgentChatPaneContent({
   const [usageLimitSwitch, setUsageLimitSwitch] = useState<{ sessionId: string; pick: number } | null>(null);
   // Switches write one at a time, and one a newer pick of the same chat
   // replaced while it waited is never written. An earlier write still in
-  // flight (a Cursor model check) cannot land after a later one and leave
+  // flight (a model check) cannot land after a later one and leave
   // the released queue on the earlier model.
   const usageLimitSwitchChainRef = useRef<Promise<void>>(Promise.resolve());
   const usageLimitSwitchNewestRef = useRef(new Map<string, number>());
@@ -23274,7 +22697,6 @@ function AgentChatPaneContent({
       await withChatPin(switchPin, (chatPin) => applyDeferredUpdate(chatPin, {
         sessionId,
         ...update,
-        ...(sessionProvider === "cursor" ? { cursorCloudServiceTier } : {}),
       }, target));
       // The switch counts as unfinished until the summary shows it.
       await refreshSessions().catch(() => {});
@@ -23584,11 +23006,21 @@ function AgentChatPaneContent({
         text?: string;
         attachments?: AgentChatFileRef[];
         attachmentDraftIds?: string[];
+        attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
         contextAttachments: AgentChatContextAttachment[];
       }) => {
         const putBackAttachments = putBack.attachments ?? [];
         const putBackIds = putBack.attachmentDraftIds ?? [];
         if (paneMountedRef.current && composerDraftStorageKeyRef.current === draftStorageKeyAtQueue) {
+          if (putBack.attachmentOwnersByPath && putBackAttachments.length > 0) {
+            const currentOwners = ownersMapForDraftKey(draftStorageKeyAtQueue);
+            for (const file of putBackAttachments) {
+              if (file.type === "image-url" || currentOwners.has(file.path)) continue;
+              if (!Object.hasOwn(putBack.attachmentOwnersByPath, file.path)) continue;
+              const owner = putBack.attachmentOwnersByPath[file.path];
+              if (owner) currentOwners.set(file.path, owner);
+            }
+          }
           mergeRestoredIntoComposer({
             text: putBack.text ?? "",
             attachments: putBackAttachments,
@@ -23605,6 +23037,7 @@ function AgentChatPaneContent({
           text: putBack.text ?? "",
           attachments: putBackAttachments,
           attachmentDraftIds: putBackIds,
+          attachmentOwnersByPath: putBack.attachmentOwnersByPath,
           contextAttachments: putBack.contextAttachments,
           iosContextItems: [],
           appControlContextItems: [],
@@ -23619,10 +23052,23 @@ function AgentChatPaneContent({
             text: putBack.text ?? "",
             attachments: putBackAttachments,
             attachmentDraftIds: putBackIds,
+            attachmentOwnersByPath: putBack.attachmentOwnersByPath,
             contextAttachments: putBack.contextAttachments,
           },
         }));
       };
+      const draftOwnersAtQueue = draftAttachmentOwnersByStorageKeyRef.current.get(draftStorageKeyAtQueue);
+      const queuedAttachmentOwners = new Map<string, OpenProjectBinding>();
+      for (const file of queuedAttachments) {
+        if (file.type === "image-url") continue;
+        const owner = draftOwnersAtQueue?.get(file.path)
+          ?? attachmentMachine(file.path)
+          ?? draftAttachmentOwnerBindingRef.current
+          ?? activeComposerRuntimeBinding;
+        if (owner) queuedAttachmentOwners.set(file.path, owner);
+        draftOwnersAtQueue?.delete(file.path);
+      }
+      if (draftOwnersAtQueue?.size === 0) draftAttachmentOwnersByStorageKeyRef.current.delete(draftStorageKeyAtQueue);
       setError(null);
       setDraft("");
       forgetSentDraft(draftsPerSessionRef.current, selectedSessionId);
@@ -23639,6 +23085,7 @@ function AgentChatPaneContent({
           ...(queuedContextAttachments.length ? { contextAttachments: queuedContextAttachments } : {}),
         }, {
           attachmentOwner: draftAttachmentOwnerBindingRef.current ?? activeComposerRuntimeBinding,
+          attachmentOwnersByPath: queuedAttachmentOwners,
         });
         if (!issueContextKept) {
           // An older DAEX on the chat's computer queued the words but not the issues.
@@ -23650,6 +23097,7 @@ function AgentChatPaneContent({
           text: draftBeforeQueue,
           attachments: queuedAttachments,
           attachmentDraftIds: queuedAttachmentDraftIds,
+          attachmentOwnersByPath: recordFromAttachmentOwnerMap(queuedAttachmentOwners, queuedAttachments),
           contextAttachments: queuedContextAttachments,
         });
         noteForChat(selectedSessionId, { message: errorMessage(queueError), kind: "failure" });
@@ -23837,13 +23285,27 @@ function AgentChatPaneContent({
           // The account gate applies to every slot at creation, even one
           // configured while Fast was allowed.
           const slotFastMode = fastModeAllowedForComposer && slot.fastMode === true;
+          let slotPayer = slot.payer;
+          if (cloudConnectionTarget && provider === "grok") {
+            const resolvedSlot = resolveCloudGrokDraftPayer({
+              payer: slot.payer,
+              modelId: slot.modelId,
+              keyStatus: pickerKeys.grok,
+              keyVersion: pickerKeys.versions?.grok,
+              parallel: true,
+            });
+            if (resolvedSlot.kind === "blocked") {
+              throw new Error(resolvedSlot.reason);
+            }
+            slotPayer = resolvedSlot.payer;
+          }
           const created = await agentChatApiRef.current.create({
             laneId: childLane.id,
             provider,
             model,
             modelId: slot.modelId,
-            ...workPayerFields(slot.payer, provider, slot.modelId, "chat"),
-            ...(slot.payer.chosen?.connection?.id.startsWith("api:") ? { rememberLaunchDefaults: false } : {}),
+            ...workPayerFields(slotPayer, provider, slot.modelId, "chat"),
+            ...(slotPayer.chosen?.connection?.id.startsWith("api:") ? { rememberLaunchDefaults: false } : {}),
             ...(launchedLead ? { lead: launchedLead } : {}),
             sessionProfile: resolveChatSessionProfile(),
             reasoningEffort: slot.reasoningEffort,
@@ -23851,7 +23313,7 @@ function AgentChatPaneContent({
             ...(provider === "codex" && slotFastMode && slot.fastTier === "ultrafast" ? { fastTier: "ultrafast" as const } : {}),
             ...buildNativeControlPayloadForSlot(slot, provider),
           }, launchBinding);
-          assertWorkChatPayer(slot.payer, slot.modelId, created);
+          assertWorkChatPayer(slotPayer, slot.modelId, created, provider);
           if (launchedLead) showLaunchedLead(created.id, launchedLead);
           sessionByLane.set(childLane.id, created.id);
         }
@@ -23942,7 +23404,7 @@ function AgentChatPaneContent({
             sentLaneIds,
             status: sentLaneIds.length >= createdLaneIds.length ? "completed" : "sending",
           }), launchBinding);
-          if (desc?.isCliWrapped && (desc.family === "anthropic" || desc.family === "cursor")) {
+          if (desc?.isCliWrapped && (desc.family === "anthropic")) {
             agentChatApiRef.current.warmupModel(
               { sessionId, modelId: slot.modelId },
               launchBinding,
@@ -24978,6 +24440,7 @@ function AgentChatPaneContent({
       const selectedFastModeChanged = deferredUpdate?.fastModeChanged === true;
       // A chat with no level of its own takes the one its control shows.
       const selectedReasoningChanged = deferredUpdate?.reasoningChanged === true;
+      const selectedCopilotContextTierChanged = deferredUpdate?.copilotContextTierChanged === true;
       const selectedAttachments = attachmentsSnapshot;
       const selectedContextAttachments = contextAttachmentsSnapshot;
       const optimisticEnvelope = (nextSessionId: string): AgentChatEventEnvelope =>
@@ -25000,6 +24463,7 @@ function AgentChatPaneContent({
         selectedModelChanged
         || selectedFastModeChanged
         || selectedReasoningChanged
+        || selectedCopilotContextTierChanged
         || hasComputerUseSelectionChanged
         || shouldPromoteLightSession
       )) {
@@ -25011,7 +24475,7 @@ function AgentChatPaneContent({
         }, deferredUpdate?.target, true, () => {
           if (accountChanged() || backInDraft || takenBackBy()) throw new Error("The message was withdrawn.");
           if (routePickAtSend?.openCodePick && (sessionRoutePickRef.current !== routePickAtSend || payerBlockRef.current)) {
-            throw new Error(payerBlockRef.current || "The OpenCode selection changed. Review it and send again.");
+            throw new PayerBlockHintError(payerBlockRef.current || "The OpenCode selection changed. Review it and send again.");
           }
         }));
         if (accountChanged()) return null;
@@ -25320,7 +24784,6 @@ function AgentChatPaneContent({
             ...(effortPicked ? { reasoningEffort } : {}),
             executionMode: launchModeEditable ? executionMode : null,
             interactionMode: sendInteractionMode,
-            ...(sessionProvider === "cursor" ? { runtime: cursorRuntime } : {}),
             // A turn may start first: then it joins that turn, as the person's own message.
             sentByUser: true,
           }, chatPin));
@@ -25595,6 +25058,7 @@ function AgentChatPaneContent({
       // goes in its chat's saved draft now, unless it already shows in the
       // chat or a newer draft is there.
       if (!paneMountedRef.current) {
+        const isUnmountedPayerHint = submitError instanceof PayerBlockHintError;
         if (takenBack && handedOff) {
           // Its words are in the draft below, or not wanted: it leaves the chat's queue once a pane shows its
           // row (`useShownOutgoingMessages`).
@@ -25614,7 +25078,7 @@ function AgentChatPaneContent({
               clearUnknownPersonalDraft(firstSend.companionStateKey);
             }
             const kept = putUnsentSendInSavedDraft(targetKey, unsentRestoreAtSend, undefined, true);
-            toastUnsentSend({ savedInDraft: kept, error: submitError });
+            toastUnsentSend({ savedInDraft: kept, error: submitError, ...(isUnmountedPayerHint ? { report: false } : {}) });
             return null;
           }
           const savedSnap = targetKey
@@ -25623,6 +25087,7 @@ function AgentChatPaneContent({
           toastUnsentSend({
             savedInDraft: storedDraftIsSent(savedSnap, firstSend.sent, firstSend.files),
             error: submitError,
+            ...(isUnmountedPayerHint ? { report: false } : {}),
           });
           return null;
         }
@@ -25632,7 +25097,10 @@ function AgentChatPaneContent({
             if (targetKey) putUnsentSendInSavedDraft(targetKey, unsentRestoreAtSend, handedOff?.clientSendId);
             else keepUnsentInUnknownMemory();
           } else {
-            keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, { error: submitError });
+            keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, {
+              error: submitError,
+              ...(isUnmountedPayerHint ? { report: false } : {}),
+            });
           }
         }
         return null;
@@ -25833,9 +25301,11 @@ function AgentChatPaneContent({
           clearUnknownPersonalDraft(firstSend.companionStateKey);
         }
       }
+      const isPayerBlockHint = submitError instanceof PayerBlockHintError;
       if (!submittingChatOpen && !arrivedAnyway) {
         keepFailedSendElsewhere(handedOff?.clientSendId, notSent || handedOff == null, {
           error: submitError,
+          ...(isPayerBlockHint ? { report: false } : {}),
         });
       }
       const putBack = submittingChatOpen && !arrivedAnyway ? putSendBackInComposer() : undefined;
@@ -25850,6 +25320,12 @@ function AgentChatPaneContent({
       if (!submittingChatOpen) {
         // The open chat is another one: this failure is not its news.
         console.warn("[chat] a send failed after another chat was opened", { sessionId: failedChatId, message });
+      } else if (isPayerBlockHint) {
+        setError({
+          message,
+          kind: "hint",
+          ...(failedChatId ? { sessionId: failedChatId } : {}),
+        });
       } else setError(notSent
         ? {
           message: updatingAtSend.updating
@@ -25973,7 +25449,6 @@ function AgentChatPaneContent({
     draftStore,
     mergeRestoredIntoComposer,
     sessionProvider,
-    cursorRuntime,
     touchSession,
     turnActive,
     turnActiveBySession,
@@ -26350,13 +25825,13 @@ function AgentChatPaneContent({
         if (selectedSessionId !== renderSelectedSessionIdRef.current || modelId !== composerModelIdRef.current) return null;
         if (!isAccountReadCurrent(retryAccount) || cloudAccountNow()?.freeModels?.consent !== "granted") return "Free Models access changed. Review it and retry.";
       }
-      if (deferred.modelChanged || deferred.fastModeChanged) {
+      const retryNeedsUpdate = deferred.modelChanged || deferred.fastModeChanged || deferred.copilotContextTierChanged;
+      if (retryNeedsUpdate) {
         try {
           if (payerBlockRef.current) return payerBlockRef.current;
           confirmedSend = await withChatPin(retryPin, (chatPin) => applyDeferredUpdate(chatPin, {
             sessionId: selectedSessionId,
             ...deferred.update,
-            ...(sessionProvider === "cursor" ? { cursorCloudServiceTier } : {}),
           }, deferred.target, !scheduleId));
         } catch (switchError) {
           return errorMessage(switchError);
@@ -26366,7 +25841,7 @@ function AgentChatPaneContent({
         retirePickedEffort(effortPick);
       }
       const retireRetryPick = () => {
-        if (sessionRoutePickRef.current !== retryPick || !(deferred.modelChanged || deferred.fastModeChanged)) return;
+        if (sessionRoutePickRef.current !== retryPick || !retryNeedsUpdate) return;
         if (deferredComposerSessionIdRef.current === selectedSessionId) deferredComposerSessionIdRef.current = null;
         setSessionRoutePick(current => current === retryPick ? null : current);
       };
@@ -26384,7 +25859,7 @@ function AgentChatPaneContent({
       if (!failure) retireRetryPick();
       return failure;
     },
-    [applyDeferredUpdate, buildDeferredSessionUpdate, confirmExistingChatFreeModelConsent, cursorCloudServiceTier, modelId, resendLastUserMessage, retirePickedEffort, selectedSessionId, sessionProvider, turnActive],
+    [applyDeferredUpdate, buildDeferredSessionUpdate, confirmExistingChatFreeModelConsent, modelId, resendLastUserMessage, retirePickedEffort, selectedSessionId, sessionProvider, turnActive],
   );
   const chooseScopeModel = chatScope?.openModelSettings;
   const handleListChooseProviderFailureModel = useCallback(() => {
@@ -26539,8 +26014,6 @@ function AgentChatPaneContent({
     setCopilotAutoTier(nextControls.copilotAutoTier ?? null);
     setMusePermissionMode(nextControls.musePermissionMode);
     setDevinPermissionMode(nextControls.devinPermissionMode);
-    setCursorModeId(nextControls.cursorModeId);
-    setCursorConfigValues(nextControls.cursorConfigValues);
 
     if (!selectedSessionId) return;
 
@@ -26559,7 +26032,6 @@ function AgentChatPaneContent({
     const provider = selectedSession?.provider ?? sessionProvider;
     const nextSummary = {
       ...summarizeNativeControls(provider, nextControls),
-      ...(provider === "cursor" ? { cursorConfigValues: userSetCursorConfigValues(nextControls.cursorConfigValues) } : {}),
       ...(provider === "copilot" ? {
         copilotPermissionMode: nextControls.copilotPermissionMode,
         copilotContextTier: nextControls.copilotContextTier,
@@ -26601,8 +26073,6 @@ function AgentChatPaneContent({
           copilotAutoTier: updatedSession.copilotAutoTier,
           musePermissionMode: updatedSession.musePermissionMode,
           devinPermissionMode: updatedSession.devinPermissionMode,
-          cursorModeId: updatedSession.cursorModeId,
-          cursorModeSnapshot: updatedSession.cursorModeSnapshot,
         });
         void refreshSessions().catch(() => {});
       } catch (err) {
@@ -26852,44 +26322,6 @@ function AgentChatPaneContent({
     sessionMutationKind,
   ]);
 
-  const handleCursorCloudServiceTierChange = useCallback((tier: CursorCloudServiceTier | null) => {
-    // The derived value, not the raw field: a session promoted before
-    // `cursorRuntime` existed carries only `cursorCloudAgentId`.
-    if (!cursorCloudMode && cursorRuntime !== "cloud") return;
-    setCursorCloudServiceTier(tier);
-    setFastModeState(tier === "fast");
-    if (!selectedSessionId) {
-      draftLaunchConfigTouchedKeyRef.current = draftLaunchConfigScopeKey;
-      return;
-    }
-    if (isPersistentIdentitySurface && sessionMutationKind) return;
-    patchSessionSummary(selectedSessionId, { cursorCloudServiceTier: tier, fastMode: tier === "fast" });
-    void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
-      sessionId: selectedSessionId,
-      cursorCloudServiceTier: tier,
-      fastMode: tier === "fast",
-    }, chatPin)).then((updatedSession) => {
-      patchSessionSummary(selectedSessionId, {
-        cursorCloudServiceTier: updatedSession.cursorCloudServiceTier ?? null,
-        fastMode: updatedSession.fastMode === true,
-      });
-      void refreshSessions().catch(() => {});
-    }).catch((err) => {
-      setError(reportChatSettingError(err, `${BRAND.NAME} couldn't change the speed tier.`));
-      void refreshSessions().catch(() => {});
-    });
-  }, [
-    cursorCloudMode,
-    cursorRuntime,
-    draftLaunchConfigScopeKey,
-    isPersistentIdentitySurface,
-    patchSessionSummary,
-    refreshSessions,
-    selectedSessionId,
-    sessionMutationKind,
-    setFastModeState,
-  ]);
-
   const handleExecutionModeChange = useCallback((nextExecutionMode: AgentChatExecutionMode) => {
     if (!selectedSessionId) {
       draftLaunchConfigTouchedKeyRef.current = draftLaunchConfigScopeKey;
@@ -26905,11 +26337,7 @@ function AgentChatPaneContent({
   const compactShell = embedDraft || layoutVariant === "grid-tile";
   const isEmptyState = !selectedSessionId;
   const cloudConversationPending = Boolean(
-    selectedSession?.cursorCloudAgentId
-    && !chatHasMessages
-    && !selectedChatCold
-    && !subagentView
-    && cloudOverlayArmed,
+    false,
   );
   const showDraftLaunchControls =
     showWorkspaceChrome
@@ -27004,7 +26432,6 @@ function AgentChatPaneContent({
   const adeCloudTabDraft = isAdeCloudBinding(projectBinding)
     && !draftCopyPicked
     && selectedDraftMachineId === ADE_CLOUD_MACHINE_ID
-    && !cursorCloudMode
     && !devinCloudMode;
   // The tab's computer is offline and no copy is online: the draft goes to
   // ADE Cloud (as the new lane dialog does) until the person picks a computer
@@ -27019,7 +26446,6 @@ function AgentChatPaneContent({
     && !draftTabMachineReconnecting
     && selectedDraftMachineId === boundLaneMachineId
     && selectedDraftMachine == null
-    && !cursorCloudMode
     && !devinCloudMode
     && !parallelChatMode
     && adeCloud.doBlock == null;
@@ -27033,6 +26459,7 @@ function AgentChatPaneContent({
     const ids = resolveAdeCloudDraftModelIds(adeCloudModelCatalog);
     return ids.length > 0 ? ids : null;
   }, [adeCloudModelCatalog]);
+  cloudDraftModelIdsRef.current = adeCloudModelIds;
   // ADE Cloud signs a provider in on its own computer (a pass the account
   // keeps, or the setup card's sign-in step), so the sign-ins of the tab's
   // machine, which may be offline, don't gate the picker: every provider ADE
@@ -27041,7 +26468,7 @@ function AgentChatPaneContent({
     if (!adeCloudModelIds) return null;
     const status: Partial<Record<ProviderFamily, "ok">> = {};
     for (const id of adeCloudModelIds) {
-      const descriptor = resolveScopedModelDescriptor(id, modelCatalogScopeKey);
+      const descriptor = resolveScopedModelDescriptor(id, NEW_CLOUD_CATALOG_SCOPE, true);
       if (!descriptor) continue;
       const family = descriptor.providerRoute === "opencode"
         ? "opencode"
@@ -27051,11 +26478,11 @@ function AgentChatPaneContent({
       status[family] = "ok";
     }
     return Object.keys(status).length > 0 ? status : null;
-  }, [adeCloudModelIds, modelCatalogScopeKey]);
+  }, [adeCloudModelIds]);
   const adeCloudIndex = adeCloud.index;
   // A tab already bound to a Cloud computer can create a chat directly on
   // that host. It needs the same billing decision as a new Cloud launch.
-  const directCloudDraft = !adeCloudMode && !draftCopyPicked && !cursorCloudMode && !devinCloudMode
+  const directCloudDraft = !adeCloudMode && !draftCopyPicked && !devinCloudMode
     && draftExecutionBinding?.kind === "remote" && isAdeCloudComputer({
       hostname: draftExecutionBinding.hostname,
       targetId: draftExecutionBinding.targetId,
@@ -27180,14 +26607,11 @@ function AgentChatPaneContent({
   // The shelf picks the machine separately, so its lane list is already scoped
   // to one machine — a flat list of bare lane ids rather than the grouped,
   // machine-qualified option ids the combined selector needed.
-  // Auto-create means the same thing on Cursor Cloud as it does here — ADE makes the lane, the
-  // agent works in it — so the lane picker is identical either way. Only the machine differs.
   // A configured recipe rides the auto-create target; relabel that row (and so
   // the trigger) to the pending lane's name instead of "Auto-create lane", and
   // mark it "New" so the list says it is not created yet.
-  // A cloud lane lives on its cloud: Devin Cloud lists only Devin Cloud lanes,
-  // Cursor Cloud only Cursor Cloud lanes, and a real machine only its own.
-  const draftShelfCloudFilter: CloudLaneProvider | null = cursorCloudMode ? "cursor" : devinCloudMode ? "devin" : null;
+  // Each machine lists only its own lanes.
+  const draftShelfCloudFilter: CloudLaneProvider | null = (devinCloudMode ? "devin" : null);
   // "New lane"'s start and the New lane dialog's links, on the draft's machine.
   const {
     overrideDetail: draftLaneStartOverrideDetail,
@@ -27206,7 +26630,7 @@ function AgentChatPaneContent({
     configRef: draftNewLaneConfigRef,
     applyConfigured: handleNewLaneConfigured,
     clearConfig: clearNewLaneConfig,
-    remoteOnly: adeCloudMode || cursorCloudMode || devinCloudMode,
+    remoteOnly: adeCloudMode || devinCloudMode,
     setNotice: setError,
     setDialogOpen: setNewLaneDialogOpen,
     openLinearSettings,
@@ -27359,7 +26783,7 @@ function AgentChatPaneContent({
    * The Run on menu. Its rows keep one order whatever loads when: the
    * connected computers in connection order (a computer that gains the
    * project stays in its place), then the computers that wake when picked,
-   * then ADE Cloud, then Cursor and Devin Cloud. ADE Cloud is always there
+   * then ADE Cloud, then Devin Cloud. ADE Cloud is always there
    * with access, even with no lanes yet and before the account answers.
    */
   const draftShelfMachineOptions = useMemo<DraftMachineOption[]>(() => {
@@ -27451,7 +26875,7 @@ function AgentChatPaneContent({
             : {}),
         }
       : withThisComputerName({ id: boundLaneMachineId, name: THIS_MACHINE_NAME });
-    if (!cursorCloudCanLaunch && !devinCloudCanLaunch) {
+    if (!devinCloudCanLaunch) {
       return [
         ...(machines.length || !adeCloudRow.length || tabOnAdeCloud ? machines : [standInRow]),
         ...adeCloudRow,
@@ -27460,29 +26884,16 @@ function AgentChatPaneContent({
     const withLocal = machines.length || tabOnAdeCloud
       ? machines
       : [standInRow];
-    // Cursor and Devin Cloud launch from whichever computer the chat is set
+    // Devin Cloud launch from whichever computer the chat is set
     // to, through that computer's shared sign-in (the launch carries its pin).
     // What still keeps a row from being picked (no lane, the git remote
     // check) shows as its second line, not only on hover.
-    const cloudUnavailableReason = parallelChatMode
-      ? PARALLEL_MODELS_HERE_ONLY
-      : cursorCloudUnavailableReason;
     const devinUnavailableReason = parallelChatMode
       ? PARALLEL_MODELS_HERE_ONLY
       : devinCloudUnavailableReason;
     return [
       ...withLocal,
       ...adeCloudRow,
-      ...(cursorCloudCanLaunch
-        ? [{
-            id: CURSOR_CLOUD_MACHINE_ID,
-            name: "Cursor Cloud",
-            kind: "cloud" as const,
-            cloudProvider: "cursor" as const,
-            unavailableReason: cloudUnavailableReason,
-            separatorBefore: adeCloudRow.length === 0,
-          }]
-        : []),
       ...(devinCloudCanLaunch
         ? [{
             id: DEVIN_CLOUD_MACHINE_ID,
@@ -27499,8 +26910,6 @@ function AgentChatPaneContent({
     adeCloudMode,
     adeCloudUnavailableReason,
     boundLaneMachineId,
-    cursorCloudCanLaunch,
-    cursorCloudUnavailableReason,
     devinCloudCanLaunch,
     devinCloudUnavailableReason,
     draftMachineOrder,
@@ -27525,54 +26934,41 @@ function AgentChatPaneContent({
     ? draftCopyDestination.rowId
     : adeCloudMode
       ? ADE_CLOUD_MACHINE_ID
-      : cursorCloudMode
-        ? CURSOR_CLOUD_MACHINE_ID
-        : devinCloudMode
+      : (devinCloudMode
           ? DEVIN_CLOUD_MACHINE_ID
-          : selectedDraftMachineId;
+          : selectedDraftMachineId);
   // A draft opened in a cloud lane (from the sidebar, a deeplink) is on that
   // cloud: the lane has no other machine.
   useEffect(() => {
     if (selectedSession || !laneId || draftLaunchTargetIsAutoCreate) return;
     const cloud = laneCloudById.get(laneId) ?? null;
     if (cloud === "devin" && !devinCloudMode && devinCloudCanLaunch) {
-      setCursorCloudMode(false);
       setAdeCloudPicked(false);
       setDevinCloudMode(true);
-    } else if (cloud === "cursor" && !cursorCloudMode && cursorCloudCanLaunch) {
-      setDevinCloudMode(false);
-      setAdeCloudPicked(false);
-      setCursorCloudMode(true);
-    }
+    } else {}
   }, [
-    cursorCloudCanLaunch,
-    cursorCloudMode,
     devinCloudCanLaunch,
     devinCloudMode,
     draftLaunchTargetIsAutoCreate,
     laneCloudById,
     laneId,
     selectedSession,
-    setCursorCloudMode,
   ]);
   // The Run on pick, when a cloud, is kept with the draft's machine pick.
   const applySavedDraftCloud = useCallback((saved: WorkDraftCloudTarget) => {
-    setCursorCloudMode(saved.provider === "cursor");
     setDevinCloudMode(saved.provider === "devin");
     setAdeCloudPicked(saved.provider === "ade");
     if (saved.provider !== "ade") return;
     setAdeCloudLaneId(saved.laneId);
     if (saved.sizeId) restoreAdeCloudTier(saved.sizeId);
-  }, [restoreAdeCloudTier, setCursorCloudMode]);
+  }, [restoreAdeCloudTier,]);
   const { markChosen: markDraftCloudChosen } = useDraftCloudPick({
     projectKey: workDraftProjectStateKey,
     keeps: Boolean(onDraftMachineChange) && !selectedSessionId && !lockSessionId,
     adePicked: adeCloudPicked,
     adeLaneId: adeCloudLaneId,
     adeSizeId: adeCloud.pickedTier,
-    cursorPicked: cursorCloudMode,
     devinPicked: devinCloudMode,
-    cursorCanLaunch: cursorCloudCanLaunch,
     devinCanLaunch: devinCloudCanLaunch,
     apply: applySavedDraftCloud,
   });
@@ -27585,7 +26981,6 @@ function AgentChatPaneContent({
       setError(null);
       setAdeCloudPicked(false);
       setAdeCloudLaneId(null);
-      setCursorCloudMode(false);
       setDevinCloudMode(false);
       // It has no lanes yet, so the draft goes to a new one.
       handleDraftLaneSelectionChange(AUTO_CREATE_LANE_OPTION.id);
@@ -27597,42 +26992,31 @@ function AgentChatPaneContent({
       // The machine routing keeps the tab's machine; ADE Cloud lanes are
       // picked in the lane list beside it.
       setError(null);
-      setCursorCloudMode(false);
       setDevinCloudMode(false);
       setAdeCloudPicked(true);
       return;
     }
     setAdeCloudPicked(false);
     setAdeCloudLaneId(null);
-    if (nextMachineId === CURSOR_CLOUD_MACHINE_ID) {
-      setError(null);
-      setDevinCloudMode(false);
-      setCursorCloudMode(true);
-      keepLaneOnMachine("cursor");
-      return;
-    }
     if (nextMachineId === DEVIN_CLOUD_MACHINE_ID) {
       setError(null);
-      setCursorCloudMode(false);
       setDevinCloudMode(true);
       keepLaneOnMachine("devin");
       return;
     }
-    setCursorCloudMode(false);
     setDevinCloudMode(false);
     keepLaneOnMachine(null);
     handleDraftMachineChange(nextMachineId);
-  }, [chooseDraftSetupRow, clearDraftCopyPick, draftSetupOwnsRow, handleDraftLaneSelectionChange, handleDraftMachineChange, keepLaneOnMachine, markDraftCloudChosen, setCursorCloudMode, workDraftProjectStateKey]);
+  }, [chooseDraftSetupRow, clearDraftCopyPick, draftSetupOwnsRow, handleDraftLaneSelectionChange, handleDraftMachineChange, keepLaneOnMachine, markDraftCloudChosen, workDraftProjectStateKey]);
   const chooseThisComputerForDraft = useCallback(() => {
     markDraftCloudChosen();
     clearDraftCopyPick();
-    setCursorCloudMode(false);
     setDevinCloudMode(false);
     setAdeCloudPicked(false);
     setAdeCloudLaneId(null);
     handleDraftMachineChange(THIS_MACHINE_ID);
     setError(null);
-  }, [clearDraftCopyPick, handleDraftMachineChange, markDraftCloudChosen, setCursorCloudMode, setError]);
+  }, [clearDraftCopyPick, handleDraftMachineChange, markDraftCloudChosen, setError]);
   const offloadDraft = useCallback((token: string, name: string, runLocally = false) => {
     const draft = draftStore.get();
     if (runLocally) {
@@ -27845,8 +27229,7 @@ function AgentChatPaneContent({
       } catch {
         return;
       }
-      const cursorRuntimeForSend = built.provider === "cursor" ? (cursorCloudMode ? "cloud" as const : "local" as const) : undefined;
-      const key = JSON.stringify([laneId, pin.key, built.createArgs, cursorRuntimeForSend ?? null]);
+      const key = JSON.stringify([laneId, pin.key, built.createArgs]);
       const current = draftWarmRef.current;
       if (current?.key === key) return;
       // The id stays with the draft until a create takes it; the brain
@@ -27863,7 +27246,6 @@ function AgentChatPaneContent({
         laneId,
         ...built.createArgs,
         sessionId,
-        ...(cursorRuntimeForSend ? { cursorRuntime: cursorRuntimeForSend } : {}),
       }, pin).catch(() => { /* best-effort: the first send starts the provider */ });
     };
     const requestDraftWarm = (deferForKeystroke: boolean) => {
@@ -27886,7 +27268,7 @@ function AgentChatPaneContent({
     };
     // Keyed on the binding's key, not the binding: a rebuilt pin for the same
     // machine must not re-warm.
-  }, [buildChatCreateArgs, cursorCloudMode, draftExecutionBindingKey, draftStore, draftWarmEligible, laneId]);
+  }, [buildChatCreateArgs, draftExecutionBindingKey, draftStore, draftWarmEligible, laneId]);
   const activeComposerRuntimeBinding = selectedSessionId
     ? (chatRuntimePin ?? projectBinding)
     : draftExecutionBinding;
@@ -27895,7 +27277,7 @@ function AgentChatPaneContent({
   // The open chat ran on a lane kept without a computer: Send gives it a new one (`startFreedLaneChat`).
   freedChatLaneRef.current = useCloudLaneWithoutComputerForChat(
     activeComposerRuntimeBinding,
-    Boolean(selectedSessionId) && !chatScope && cursorRuntime !== "cloud",
+    Boolean(selectedSessionId) && !chatScope,
   );
   // The open chat's ADE Cloud computer was deleted (its lane kept, or only its
   // saved chats left): the banner says so and what the next message does, and
@@ -27937,6 +27319,7 @@ function AgentChatPaneContent({
   useEffect(() => {
     if (launchDefaultsBindingKey == null || lockSessionId) return undefined;
     let cancelled = false;
+    let latestLoad = 0;
     // A new target machine starts from nothing: the previous machine's
     // defaults must never seed this one's draft, even when it cannot answer.
     // A refetch for the same machine keeps what it has until the answer lands.
@@ -27949,6 +27332,10 @@ function AgentChatPaneContent({
       setMachineLaunchDefaults((current) => (current?.updatedAt === next?.updatedAt ? current : next));
     };
     const load = () => {
+      // Focus and account changes can overlap within the same binding.
+      const request = ++latestLoad;
+      const owner = accountReadStamp();
+      const current = () => !cancelled && request === latestLoad && isAccountReadCurrent(owner);
       // The account's row (`chat.launchDefaults.v1`): the last launch on any
       // computer. Account level, no pin. With no machine picked yet (ADE
       // Cloud, or a web tab with no computer) it alone seeds the draft.
@@ -27966,18 +27353,27 @@ function AgentChatPaneContent({
         })
         : Promise.resolve(null);
       void Promise.all([machine, account])
-        .then(([defaults, accountDefaults]) => {
-          if (cancelled) return;
+        .then(async ([defaults, accountDefaults]) => {
+          if (!current()) return;
+          // A web display read can be cached or shared with a previous load.
+          // Only a potential write needs to check the relay again.
+          if (defaults && owner.scope && accountDefaults !== undefined && isWebClientMode()
+            && (!accountDefaults || Date.parse(defaults.updatedAt) > Date.parse(accountDefaults.updatedAt))) {
+            accountDefaults = await readAccountLaunchDefaults(true);
+            if (!current()) return;
+          }
           // The machine that will run this draft also owns the account policy
           // it enforces. Adopt its answer for the Fast-mode lock.
           if (defaults) noteFastModeAllowedFromHost(defaults.fastModeAllowed);
           // The machine's newer pick goes to the account for the others.
-          if (defaults) void publishLaunchDefaults(defaults, accountDefaults);
-          apply(newerLaunchDefaults(defaults, accountDefaults));
+          if (defaults && owner.scope && accountDefaults !== undefined) {
+            void publishLaunchDefaults(defaults, accountDefaults, owner.scope);
+          }
+          apply(newerLaunchDefaults(defaults, accountDefaults ?? null));
         })
         .catch((error: unknown) => {
           captureError(error, { level: "warning", handled: true, fingerprint: ["chat-launch-defaults", "apply"] });
-          if (!cancelled) setMachineLaunchDefaults(null);
+          if (current()) setMachineLaunchDefaults(null);
         });
     };
     load();
@@ -28067,7 +27463,7 @@ function AgentChatPaneContent({
     return signInProvider;
   }, [activeLaunchTarget, draftCredentialId, draftLaunchTarget, draftPayer, parallelDraftActive, selectedSession, selectedSessionId, sessionRoutePick, signInProvider]);
   /**
-   * A draft bound for ADE Cloud, Cursor Cloud or Devin runs elsewhere, and a
+   * A draft bound for DAEX Cloud or Devin runs elsewhere, and a
    * CLI draft signs in inside the CLI itself, so this computer's login check
    * does not apply: no local sign-in strip or card, and Send is not held off
    * for it.
@@ -28089,8 +27485,9 @@ function AgentChatPaneContent({
   const connectionTargetId = !selectedSessionId && draftCopyPicked ? draftCopyPick?.targetId ?? null
     : connectionPin?.kind === "remote" ? connectionPin.targetId : null;
   const connectionsEnabled = Boolean(accountScopeValue && !isPersistentIdentitySurface && !subagentView
-    && !selectedSession?.sideChatParentSessionId && !chatScope && (selectedSession?.surface ?? "work") === "work"
-    && !cursorCloudMode && !devinCloudMode);
+    && !selectedSession?.sideChatParentSessionId && !selectedSession?.identityKey
+    && !selectedSession?.automationId && !selectedSession?.automationRunId
+    && !chatScope && (selectedSession?.surface ?? "work") === "work" && !devinCloudMode);
   const localConnection = useThisMachineKeyRead(connectionsEnabled && !cloudConnectionTarget && !connectionTargetId && !isWebClientMode());
   const remoteConnectionKey = useRemoteTargetMachineKey(connectionTargetId);
   const connectionMachineKey = cloudConnectionTarget ? DAEX_CLOUD_WHERE_KEY
@@ -28100,9 +27497,10 @@ function AgentChatPaneContent({
   const sessionPick = selectedSessionId && sessionRoutePick?.sessionId === selectedSessionId ? sessionRoutePick : null;
   const committedConnection = selectedSession && selectedSession.sessionId === selectedSessionId
     ? chatConnection(selectedSession, []) : null;
-  const activeConnection = selectedSessionId ? committedConnection
-    : (parallelConfiguringRow?.payer ?? draftPayer).chosen?.connection ?? null;
-  const { picker: connectionPicker, reading: readingConnections, refresh: refreshConnections } = useLaunchConnections({
+  const activeConnection = selectedSessionId
+    ? (committedConnection && committedConnection.harness !== "grok" ? committedConnection : null)
+    : pickerActiveConnectionForMachine(parallelConfiguringRow?.payer ?? draftPayer, connectionMachineKey);
+  const { picker: connectionPicker, reading: readingConnections, grokKeyVersion, grokKey, refresh: refreshConnections } = useLaunchConnections({
     enabled: connectionsEnabled,
     machineKey: connectionMachineKey,
     pin: connectionPin,
@@ -28112,11 +27510,52 @@ function AgentChatPaneContent({
     cloudKeys: pickerKeys,
     readsMachine: selectedSessionId ? !chatComputerAway : !adeCloudMode && !draftCopyPicked && !draftMachineUnavailable,
   });
+  // Remember the last known email of the draft's picked account while still on
+  // its original computer, keyed by (machineKey, connectionId) so switching
+  // accounts never leaks a prior account's email into a later rematch.
+  const lastDraftAccountEmailRef = useRef<{ machineKey: string | null; connectionId: string; email: string } | null>(null);
+  useEffect(() => {
+    if (selectedSessionId) {
+      lastDraftAccountEmailRef.current = null;
+      return;
+    }
+    const chosen = draftPayer.chosen;
+    if (!chosen?.connection?.id.startsWith("account:")) {
+      lastDraftAccountEmailRef.current = null;
+      return;
+    }
+    const chosenMachineKey = chosen.machineKey ?? null;
+    const chosenConnectionId = chosen.connection.id;
+    if (draftPayer.accountEmail) {
+      lastDraftAccountEmailRef.current = {
+        machineKey: chosenMachineKey,
+        connectionId: chosenConnectionId,
+        email: draftPayer.accountEmail,
+      };
+      return;
+    }
+    if (connectionPicker && chosenMachineKey === connectionPicker.machineKey) {
+      const email = findAccountEmailInPicker(connectionPicker, chosen.connection);
+      lastDraftAccountEmailRef.current = email
+        ? { machineKey: chosenMachineKey, connectionId: chosenConnectionId, email }
+        : null;
+      return;
+    }
+    const cached = lastDraftAccountEmailRef.current;
+    if (!cached || cached.machineKey !== chosenMachineKey || cached.connectionId !== chosenConnectionId) {
+      lastDraftAccountEmailRef.current = null;
+    }
+  }, [connectionPicker, draftPayer, selectedSessionId]);
   // Keep the exemption from "off for new chats" on the committed account.
   // A pending pick changes only what the picker highlights.
   const composerConnections = useMemo(() => {
     if (!connectionPicker) return undefined;
-    if (sessionPick) return { ...connectionPicker, active: sessionPick.connection ?? null };
+    if (sessionPick) {
+      return {
+        ...connectionPicker,
+        active: sessionPick.connection && sessionPick.connection.harness !== "grok" ? sessionPick.connection : null,
+      };
+    }
     const active = connectionPicker.active;
     if (!selectedSessionId || !active?.id.startsWith("api:")) return connectionPicker;
     const rows = connectionPicker.harnesses[active.harness]?.sources.flatMap(source => source.connections);
@@ -28126,9 +27565,21 @@ function AgentChatPaneContent({
       ?? (active.source.startsWith("custom:") ? rows?.find(entry => entry.id === active.id && !entry.api?.openCodeConsole) : undefined);
     return row ? { ...connectionPicker, active: { ...active, source: row.source } } : connectionPicker;
   }, [connectionPicker, selectedSessionId, sessionPick]);
-  const pendingDefault = useMemo(() => !selectedSessionId && !parallelDraftActive && !isFreeModelId(modelId)
+  // When a draft switches computers while holding another computer's local
+  // `account:<id>`, rematch by email on the new computer or clear back to
+  // EMPTY_PAYER so the new computer's default/sign-in applies (never for keys).
+  const pendingMachinePayer = useMemo(() => (
+    !selectedSessionId && !parallelDraftActive
+      ? reconcileDraftPayerForMachine(draftPayer, connectionPicker, { previousEmailEntry: lastDraftAccountEmailRef.current })
+      : null
+  ), [connectionPicker, draftPayer, parallelDraftActive, selectedSessionId]);
+  useEffect(() => {
+    if (!pendingMachinePayer || (isWorkDraftComposer && hydratedComposerDraftStorageKey !== composerDraftStorageKeyValue)) return;
+    setDraftPayer(pendingMachinePayer);
+  }, [composerDraftStorageKeyValue, hydratedComposerDraftStorageKey, isWorkDraftComposer, pendingMachinePayer]);
+  const pendingDefault = useMemo(() => !selectedSessionId && !parallelDraftActive && !pendingMachinePayer && !isFreeModelId(modelId)
     ? workDraftDefault(connectionPicker, sessionProvider, modelId, draftPayer) : null,
-  [connectionPicker, draftPayer, modelId, parallelDraftActive, selectedSessionId, sessionProvider]);
+  [connectionPicker, draftPayer, modelId, parallelDraftActive, pendingMachinePayer, selectedSessionId, sessionProvider]);
   useEffect(() => {
     if (!pendingDefault || (isWorkDraftComposer && hydratedComposerDraftStorageKey !== composerDraftStorageKeyValue)) return;
     if (pendingDefault.payer.chosen) draftModelChosenRef.current = true;
@@ -28142,11 +27593,85 @@ function AgentChatPaneContent({
   const waitingForConnections = connectionsEnabled && (connectionPicker?.loading || readingConnections
     || (missingRemoteKey && (!remoteKeysRead || draftTabMachineReconnecting))
     || (!connectionTargetId && !cloudConnectionTarget && !isWebClientMode() && !localConnection.settled));
+  // Clear draft billing state when the target machine/Cloud or provider
+  // changes so a local/Cloud or Claude/Codex/Antigravity/Grok payer never
+  // leaks across destinations or providers.
+  useEffect(() => {
+    if (selectedSessionId) return;
+    setDraftPayer((current) => clearIncompatibleDraftPayer(current, sessionProvider, cloudConnectionTarget, connectionMachineKey));
+  }, [cloudConnectionTarget, connectionMachineKey, selectedSessionId, sessionProvider]);
+  const cloudScopeFor = (provider: string, selectedModel: string) => JSON.stringify([
+    recoverAccount, selectedSessionId ?? composerDraftStorageKeyValue, provider, selectedModel, cloudChatDraft, draftAccountId,
+    adeCloudMode ? ["cloud", adeCloud.os, adeCloudSelectedLane?.laneId] : draftExecutionBindingKey,
+  ]);
+  const keySheetScope = cloudScopeFor(sessionProvider, modelId);
+  const seenAutoGrokKeyVersion = seenAutoGrokKey?.scope === keySheetScope ? seenAutoGrokKey.version : null;
   const checkPayer = (payer: WorkDraftPayer, id: string, provider: string): string | null => {
     if (payer.chosen && waitingForConnections) return "Checking accounts and keys…";
     if (connectionsEnabled && !payer.chosen && payer.brain.credentialId === "default"
       && (provider === "claude" || provider === "codex" || provider === "antigravity")) {
       return "Choose the API key again in the model picker to verify its version.";
+    }
+    if (provider === "grok" && !payer.chosen && !payer.brain.presetId) {
+      if (payer.grokMachineKey !== undefined && payer.grokMachineKey !== connectionMachineKey) {
+        return "The destination changed. Choose Grok Build or your xAI API key again in the model picker.";
+      }
+      if (cloudConnectionTarget && !isWorkCliLaunchDraft && !selectedSessionId) {
+        if (readingConnections && (payer.cloudKey || payer.automaticCloudKey)) {
+          return "Checking the xAI API key…";
+        }
+        const resolved = resolveCloudGrokDraftPayer({
+          payer,
+          modelId: id,
+          keyStatus: parallelDraftActive ? pickerKeys.grok : draftKeys.grok,
+          keyVersion: parallelDraftActive ? pickerKeys.versions?.grok : draftKeys.versions?.grok,
+          seenAutoKeyVersion: parallelDraftActive ? null : seenAutoGrokKeyVersion,
+          parallel: parallelDraftActive,
+        });
+        if (resolved.kind === "blocked") return resolved.reason;
+      } else if (payer.cloudKey) {
+        if (!cloudConnectionTarget || payer.cloudKey.provider !== "grok") {
+          return "The destination changed. Choose Grok Build or your xAI API key again in the model picker.";
+        }
+        if (readingConnections || draftKeys.grok === "loading") return "Checking the xAI API key…";
+        if (grokKey.status === "rejected" || draftKeys.grok === "rejected") {
+          return "xAI rejected the saved API key. Test or replace it in Settings, or switch to Grok Build sign-in.";
+        }
+        if (!grokKeyVersion) {
+          return "The xAI API key is no longer available on DAEX Cloud. Check it in Settings or switch to Grok Build sign-in.";
+        }
+        if (payer.cloudKey.version !== grokKeyVersion) {
+          return "The xAI API key changed after you chose it. Choose it again in the model picker.";
+        }
+      } else if (payer.brain.credentialId === "default") {
+        if (cloudConnectionTarget) {
+          return "The destination changed. Choose Grok Build or your xAI API key again in the model picker.";
+        }
+        if (!payer.brain.connectionKeyVersion) {
+          return "Choose the xAI API key again in the model picker to verify its version.";
+        }
+        if (readingConnections) return "Checking the xAI API key…";
+        if (grokKey.status === "rejected") {
+          return "xAI rejected the saved API key. Test or replace it in Settings, or switch to Grok Build sign-in.";
+        }
+        if (!grokKeyVersion) {
+          return "The xAI API key is no longer available here. Check it in Settings or switch to Grok Build sign-in.";
+        }
+        if (payer.brain.connectionKeyVersion !== grokKeyVersion) {
+          return "The xAI API key changed after you chose it. Choose it again in the model picker.";
+        }
+      } else if (payer.automaticCloudKey) {
+        if (!cloudConnectionTarget || payer.automaticCloudKey.provider !== "grok") {
+          return "The destination changed. Choose Grok Build or your xAI API key again in the model picker.";
+        }
+        if (isWorkCliLaunchDraft || parallelDraftActive) {
+          return "Choose Grok Build or your xAI API key in the model picker to confirm Cloud billing.";
+        }
+        if (readingConnections || draftKeys.grok === "loading") return "Checking the xAI API key…";
+        if (draftKeys.grok !== "saved" || draftKeys.versions?.grok !== payer.automaticCloudKey.version) {
+          return "The Cloud xAI API key changed. Choose Grok Build or your xAI API key again in the model picker.";
+        }
+      }
     }
     if (!payer.chosen && !payer.invalid && !payer.brain.presetId && !payer.brain.credentialId
       && isConnectionHarness(provider) && connectionsEnabled && !isFreeModelId(id)) {
@@ -28172,7 +27697,10 @@ function AgentChatPaneContent({
     const provider = resolveHarnessLaunchTarget(slot.payer.brain.presetId, harnessPresets, modelCatalogScopeKey)?.harness
       ?? (slot.payer.chosen?.connection?.harness === "opencode" ? "opencode"
         : resolveChatRuntimeProvider(resolveScopedModelDescriptor(slot.modelId, modelCatalogScopeKey)));
-    const next = !isFreeModelId(slot.modelId) ? workDraftDefault(connectionPicker, provider, slot.modelId, slot.payer) : null;
+    const reconciled = reconcileDraftPayerForMachine(slot.payer, connectionPicker);
+    const effectivePayer = reconciled ?? slot.payer;
+    const def = !isFreeModelId(slot.modelId) ? workDraftDefault(connectionPicker, provider, slot.modelId, effectivePayer) : null;
+    const next = def ?? (reconciled ? { payer: reconciled, modelId: slot.modelId } : null);
     return { slot, provider, next };
   }) : [], [connectionPicker, harnessPresets, modelCatalogScopeKey, parallelDraftActive, parallelModelSlots]);
   useEffect(() => {
@@ -28185,68 +27713,128 @@ function AgentChatPaneContent({
     || openCodePick.machineKey !== connectionMachineKey || openCodePick.modelId !== modelId)
     ? "The account, computer or model changed. Choose your OpenCode connection again."
     : selectedSessionId
-    ? sessionPick?.connection ? checkPayer(pickedPayer({
-      connection: sessionPick.connection, presetId: sessionPick.presetId ?? undefined,
-    }, connectionMachineKey), modelId, sessionProvider) : null
+    ? sessionPick?.connection
+      ? sessionPick.connection.harness === "grok"
+        ? (sessionPick.connection.id === "account:grok"
+          ? null
+          : !sessionPick.connection.keyVersion
+            ? "Choose the xAI API key again in the model picker to verify its version."
+            : (readingConnections || (cloudConnectionTarget && pickerKeys.grok === "loading"))
+              ? "Checking the xAI API key…"
+              : !grokKeyVersion
+                ? "The xAI API key is no longer available here. Check it in Settings or choose another model."
+                : sessionPick.connection.keyVersion !== grokKeyVersion
+                  ? "The xAI API key changed after you chose it. Choose it again to use it."
+                  : null)
+        : checkPayer(pickedPayer({
+            connection: sessionPick.connection, presetId: sessionPick.presetId ?? undefined,
+          }, connectionMachineKey, connectionPicker), modelId, sessionProvider)
+      : null
     : parallelDraftActive ? parallelPayers.map(({ slot, provider, next }) => next
       ? "Checking accounts and keys…" : checkPayer(slot.payer, slot.modelId, provider)).find(Boolean) ?? null
-    : pendingDefault ? "Checking accounts and keys…" : checkPayer(draftPayer, modelId, sessionProvider);
+    : (pendingMachinePayer || pendingDefault) ? "Checking accounts and keys…" : checkPayer(draftPayer, modelId, sessionProvider);
   payerBlockRef.current = payerBlock;
   const retryPayerKeptSeparate = selectedSessionId
-    ? pickerConnectionRetryKeptSeparate(connectionPicker, sessionPick?.connection, payerBlock)
+    ? pickerConnectionRetryKeptSeparate(
+        connectionPicker,
+        sessionPick?.connection && sessionPick.connection.harness !== "grok" ? sessionPick.connection : null,
+        payerBlock,
+      )
     : parallelDraftActive
       ? parallelPayers.map(({ slot }) => pickerConnectionRetryKeptSeparate(
         connectionPicker, slot.payer.chosen?.connection, payerBlock,
       )).find(Boolean)
       : pickerConnectionRetryKeptSeparate(connectionPicker, draftPayer.chosen?.connection, payerBlock);
-  const cloudScopeFor = (provider: string, selectedModel: string) => JSON.stringify([
-    recoverAccount, selectedSessionId ?? composerDraftStorageKeyValue, provider, selectedModel, cloudChatDraft, draftAccountId,
-    adeCloudMode ? ["cloud", adeCloud.os, adeCloudSelectedLane?.laneId] : draftExecutionBindingKey,
-  ]);
-  const keySheetScope = cloudScopeFor(sessionProvider, modelId);
   const googleDraft = cloudChatDraft && sessionProvider === "antigravity" && !activeHarnessPresetId
     && (!draftCredentialId || draftCredentialId === "default");
-  const billingProvider = googleDraft ? "antigravity" as const : nativeCloudDraft;
+  const grokDraft = cloudChatDraft && sessionProvider === "grok" && !activeHarnessPresetId
+    && (!draftCredentialId || draftCredentialId === "default");
+  const billingProvider = googleDraft ? "antigravity" as const : grokDraft ? "grok" as const : nativeCloudDraft;
   const draftKeyStatus = billingProvider ? draftKeys[billingProvider] : "unknown";
   const draftKeyVersion = billingProvider ? draftKeys.versions?.[billingProvider] : undefined;
-  const requestedCloudKey = draftPayer.chosen?.connection?.id.startsWith("key:") === true;
+  const requestedCloudKey = draftPayer.chosen?.connection?.id.startsWith("key:") === true
+    || Boolean(grokDraft && draftPayer.cloudKey?.provider === "grok");
   const canUseKey = draftKeyStatus === "manual" || draftKeyStatus === "saved";
-  const pickedCloudKey = requestedCloudKey && canUseKey && !!draftKeyVersion
-    && draftPayer.chosen?.machineKey === DAEX_CLOUD_WHERE_KEY
-    && draftPayer.chosen.connection?.keyVersion === draftKeyVersion
-    && (draftPayer.chosen.by === "person" || draftKeyStatus === "saved");
+  const pickedCloudKey = grokDraft
+    ? Boolean(requestedCloudKey && canUseKey && draftKeyVersion && draftPayer.cloudKey?.provider === "grok"
+      && draftPayer.cloudKey.version === draftKeyVersion)
+    : requestedCloudKey && canUseKey && !!draftKeyVersion
+      && draftPayer.chosen?.machineKey === DAEX_CLOUD_WHERE_KEY
+      && draftPayer.chosen.connection?.keyVersion === draftKeyVersion
+      && (draftPayer.chosen.by === "person" || draftKeyStatus === "saved");
   const useCloudKey = requestedCloudKey ? pickedCloudKey : draftKeyStatus === "saved"
-    && !draftPayer.chosen?.connection && !draftPayer.google;
-  // Freeze the displayed automatic key for this launch only. A default
-  // passes its revision without granting one-time Cloud billing consent.
+    && !draftPayer.chosen?.connection && !draftPayer.google && !draftPayer.grokAccount;
+  useEffect(() => {
+    if (!grokDraft || requestedCloudKey || draftPayer.grokAccount || draftPayer.automaticCloudKey) {
+      if (seenAutoGrokKey && seenAutoGrokKey.scope !== keySheetScope) setSeenAutoGrokKey(null);
+      return;
+    }
+    if (draftKeyStatus === "saved" && draftKeyVersion) {
+      setSeenAutoGrokKey((current) => current?.scope === keySheetScope ? current : { scope: keySheetScope, version: draftKeyVersion });
+    }
+  }, [draftKeyStatus, draftKeyVersion, draftPayer.automaticCloudKey, draftPayer.grokAccount, grokDraft, keySheetScope, requestedCloudKey, seenAutoGrokKey]);
+  const resolvedGrokCloudDraft = grokDraft
+    ? resolveCloudGrokDraftPayer({
+      payer: draftPayer,
+      modelId,
+      keyStatus: draftKeyStatus,
+      keyVersion: draftKeyVersion,
+      seenAutoKeyVersion: seenAutoGrokKeyVersion,
+    })
+    : null;
+  // Freeze the displayed automatic key or Cloud sign-in for this launch only.
+  // A default passes its revision without granting one-time Cloud billing consent,
+  // and a Cloud Grok Build sign-in draft pins `disableAutomaticApiKey: true` only
+  // after Cloud key state has settled (or when explicitly chosen by the user).
   draftCloudPayerRef.current = googleDraft && !useCloudKey ? { ...draftPayer, google: true }
-    : connectionsEnabled && billingProvider && useCloudKey && !draftPayer.chosen
+    : grokDraft
+      ? (resolvedGrokCloudDraft?.kind === "ready" ? resolvedGrokCloudDraft.payer : null)
+    : connectionsEnabled && billingProvider && billingProvider !== "grok" && useCloudKey && !draftPayer.chosen
       && !draftPayer.brain.presetId && !draftPayer.brain.credentialId && draftKeyVersion
       ? payerForChoice({
         connection: nativeKeyConnection(billingProvider, draftKeyVersion), machineKey: DAEX_CLOUD_WHERE_KEY, by: "default",
       }) : null;
   const googleKeyBlocked = googleDraft && requestedCloudKey && !pickedCloudKey;
+  const grokAutoKeyDrifted = grokDraft && !requestedCloudKey && !draftPayer.grokAccount && !draftPayer.automaticCloudKey
+    && Boolean(seenAutoGrokKeyVersion) && (draftKeyStatus !== "saved" || draftKeyVersion !== seenAutoGrokKeyVersion);
+  const grokKeyBlocked = grokDraft && ((requestedCloudKey && !pickedCloudKey) || grokAutoKeyDrifted);
+  const nativeSignInKeyBlocked = googleKeyBlocked || grokKeyBlocked;
   const chooseCloudKey = useCallback(() => {
     if (!billingProvider || !draftKeyVersion) return;
+    if (billingProvider === "grok") {
+      setSeenAutoGrokKey(null);
+      setDraftPayer({
+        brain: { credentialId: "default" },
+        cloudKey: { provider: "grok", version: draftKeyVersion },
+        grokMachineKey: DAEX_CLOUD_WHERE_KEY,
+      });
+      return;
+    }
     setDraftPayer(payerForChoice({
       connection: nativeKeyConnection(billingProvider, draftKeyVersion), by: "person", machineKey: DAEX_CLOUD_WHERE_KEY,
     }));
   }, [billingProvider, draftKeyVersion]);
-  const showCloudBilling = Boolean(billingProvider && (useCloudKey || (googleDraft && (canUseKey || googleKeyBlocked))));
+  const showCloudBilling = Boolean(billingProvider && (useCloudKey || ((googleDraft || grokDraft) && (canUseKey || nativeSignInKeyBlocked))));
   const directMachineRoute = directCloudDraft && nativeCloudDraft && !draftAccountId && !activeHarnessPresetId
     && connectionsByProvider?.[nativeCloudDraft]?.authMethod === "custom";
   const cloudClaudeCli = Boolean(nativeCloudDraft && !useCloudKey && (!directMachineRoute || requestedCloudKey));
   const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
-  const cloudClaudeBlock = !cloudClaudeCli && !googleKeyBlocked ? null : draftKeyStatus === "loading"
-    ? "Checking saved API keys…" : "Choose how to continue above.";
+  const grokUnsettledBlock = grokDraft && !draftPayer.grokAccount && !requestedCloudKey && !draftPayer.automaticCloudKey
+    && !isFreeModelId(modelId) && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
+  const cloudClaudeBlock = grokUnsettledBlock
+    ? (draftKeyStatus === "loading"
+      ? "Checking saved API keys…"
+      : "Couldn’t check your Cloud xAI API key. Retry or choose Grok Build sign-in in the model picker.")
+    : !cloudClaudeCli && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
+      ? "Checking saved API keys…" : "Choose how to continue above.";
   cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
   useEffect(() => {
     setCloudKeySheet(current => current?.scope === keySheetScope ? current : null);
   }, [keySheetScope]);
   const draftSkipsLocalSignIn = launchRunsOnAdeCloud
-    || (directCloudDraft && (Boolean(nativeCloudDraft) || (googleDraft && (useCloudKey || googleKeyBlocked))))
-    || (!selectedSessionId && (adeCloudMode || cursorCloudMode || devinCloudMode || draftCopyPicked || isWorkCliLaunchDraft));
-  // An open Cursor Cloud or Devin chat runs in its cloud too: this computer's
+    || (directCloudDraft && (Boolean(nativeCloudDraft) || ((googleDraft || grokDraft) && (useCloudKey || nativeSignInKeyBlocked))))
+    || (!selectedSessionId && (adeCloudMode || devinCloudMode || draftCopyPicked || isWorkCliLaunchDraft));
+  // An open Devin Cloud chat runs in its cloud too: this computer's
   // missing login does not hold it off (a failed turn still shows its card).
   const sessionRunsInACloud = Boolean(selectedSessionId) && composerCloudRuntime === "cloud";
   const providerSignInNeed = useMemo<(ProviderSignInNeed & { key: string }) | null>(() => {
@@ -28326,7 +27914,9 @@ function AgentChatPaneContent({
     freshDraft: freeDefaultDraftOpen && !draftSkipsLocalSignIn,
     cloudDraft: adeCloudFreeDraft ? { nothingSignedIn: adeCloudAccountNothingSignedIn, freeDefaultModelId: adeCloudFreeDefaultModelId } : null,
     modelId,
-    composerReady: preferencesReady && !loading && !waitingForConnections && !pendingDefault && !draftPayer.chosen && !draftPayer.invalid,
+    composerReady: preferencesReady && !loading && !waitingForConnections && !pendingDefault
+      && !draftPayer.chosen && !draftPayer.invalid
+      && !draftPayer.grokAccount && !draftPayer.cloudKey && !draftPayer.automaticCloudKey,
     personModelChangeRef,
     adeModelChangeRef,
     draftKeepsMachineDefaultsRef,
@@ -28487,14 +28077,14 @@ function AgentChatPaneContent({
   const openCodeNeed = openCodeRecovery
     ? openCodeKeyNeed(openCodeRecovery, openCodeRefusalKey != null && openCodeRefusalKey !== settledOpenCodeRefusal)
     : null;
-  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. The computer
-  // refuses a new key for a quick chat, a scout and unattended work. None of them gets keys to choose.
+  // A guest does not pay for the owner's chat. A side chat answers with its main chat's session. A quick
+  // chat, a scout and an automation's chat choose their model elsewhere. None of them gets keys to choose here.
   const openCodeKeyElsewhere = chatScope?.kind === "lane_share_guest" ? "The owner of this chat needs to choose an OpenCode key first"
     : selectedSession?.sideChatParentSessionId ? "Choose an OpenCode key in the main chat, then open a new side chat"
       : chatScope?.kind === "bot" ? "Choose another model in this scout's settings to continue"
       : chatScope || selectedSession?.identityKey === "cto" || selectedSession?.surface === "personal"
         || selectedSession?.surface === "automation" || selectedSession?.automationId || selectedSession?.automationRunId
-        || selectedSession?.inheritedUnattended ? "Choose another model to continue this chat" : null;
+        ? "Choose another model to continue this chat" : null;
   const openCodeSendBlockReason = openCodeNeed === "reconnect" || openCodeNeed === "fork"
     ? openCodeKeyElsewhere ?? (openCodeNeed === "fork" ? "Fork this chat to continue" : "Choose an OpenCode key first")
     : null;
@@ -28648,15 +28238,13 @@ function AgentChatPaneContent({
     const failure = await resendLastUserMessage(selectedSessionId, null);
     return typeof failure === "string" ? failure : null;
   }, [accountSwitchShown, resendLastUserMessage, selectedSessionId]);
-  const cursorCloudSessionActive = cursorCloudMode || cursorRuntime === "cloud";
   const devinCloudSessionActive = devinCloudMode || devinRuntime === "cloud";
   // The composer's models come from the account, and its picker asks no
   // computer: a new chat on DAEX Cloud has none yet, and an asleep or deleted
   // one can't answer. Its sign-ins are unknown then, not missing, so every
   // listed model is one to pick (the send wakes the computer, which names a
   // real sign-in problem).
-  const composerModelsFromAccount = !cursorCloudSessionActive
-    && (selectedSessionId ? chatComputerAway != null : adeCloudMode);
+  const composerModelsFromAccount = (selectedSessionId ? chatComputerAway != null : adeCloudMode);
   // A side chat stays on its main chat's provider (`modelProviderLock`).
   const restingPickerModelIds = useStableIdentity(useMemo(() => (modelProviderLock
     ? restingSwitchableModels?.filter((model) => model.provider === modelProviderLock).map((model) => model.id) ?? null
@@ -28667,21 +28255,29 @@ function AgentChatPaneContent({
       ? adeCloudModelIds
       // A caller's own list stays (`availableModelIdsOverride`).
       : modelSelectionConstrained ? null : restingPickerModelIds;
-  const composerAvailableModelIds = cursorCloudSessionActive
-    ? cursorCloudModelIds
-    : accountModelIds ?? effectiveAvailableModelIds;
-  // A new chat on ADE Cloud offers only the models ADE Cloud runs, each one to
-  // pick (see `adeCloudProviderAuthStatus`), as Cursor Cloud narrows to its own.
+  const composerAvailableModelIds = (accountModelIds ?? effectiveAvailableModelIds);
+  // A new Cloud computer has no provider session yet. Show the server's starting list.
   const adeCloudDraftAuthStatus = accountModelIds && !selectedSessionId ? adeCloudProviderAuthStatus : null;
+  // An awake DAEX Cloud chat reads that computer’s runtime catalog.
+  // A borrowed Cloud runner on a local chat is not this chat's computer.
+  const chatOnDaexCloud = Boolean(
+    ownCloudInstanceId
+    || chatCloudComputer
+    || isCloudChatPin(chatRuntimePin)
+    || chatComputerResting
+  );
+  // A Cloud draft's @ menu must not pull in models from this tab's computer.
+  const composerMentionModelIds = !selectedSessionId && composerModelsFromAccount
+    ? adeCloudModelIds ?? []
+    : handoffAvailableModelIds;
   // The handoff's pickers offer the same models for the same reason.
   const restingHandoffPickerProps = restingModelsSource ? {
     modelsFromAccount: true,
     accountModels: restingModelsSource,
     catalogScopeKey: modelCatalogScopeKey,
-    ...(restingModelIds ? { constrainToAvailableModelIds: true, skipRuntimeCatalogFilter: true, cursorAvailabilityMode: "all" as const } : {}),
   } : {};
   // A side chat's picker lists only its provider's models (`modelProviderLock`).
-  const composerConstrainModelSelection = modelSelectionConstrained || cursorCloudSessionActive || accountModelIds != null
+  const composerConstrainModelSelection = modelSelectionConstrained || accountModelIds != null
     || modelProviderLock != null;
   // The composer's model controls are locked (the same rule its picker uses).
   // A side chat keeps the model when it asks the main chat's session or runs
@@ -28956,6 +28552,20 @@ function AgentChatPaneContent({
         />
       );
     }
+    if (cloudWorkChat && recovery.grokBlock) {
+      return (
+        <GrokCloudKeyRecovery
+          title={recovery.grokBlock}
+          onKey={() => setCloudKeySheet({ provider: "grok", scope: keySheetScope })}
+          onUseSignIn={() => setSessionRoutePick({
+            sessionId: cloudWorkChat.sessionId,
+            presetId: null,
+            connection: grokAccountConnection(),
+          })}
+          onSwitchModel={handleListChooseProviderFailureModel}
+        />
+      );
+    }
     if (cloudWorkChat && provider && reason && awaitingTerminalSignIn !== provider) {
       const ready = !chatComputerAway && chatEffectiveBinding && !selectedSessionAwaitingInput;
       const version = recovery.versions?.[provider];
@@ -29062,18 +28672,22 @@ function AgentChatPaneContent({
           {cutShortStrip}
           {showCloudBilling && billingProvider && (
             <CloudDraftBilling provider={billingProvider} usingKey={useCloudKey}
-              blocked={googleKeyBlocked}
-              onReview={googleKeyBlocked ? () => canUseKey
+              blocked={nativeSignInKeyBlocked}
+              onReview={nativeSignInKeyBlocked ? () => canUseKey
                 ? chooseCloudKey()
-                : setCloudKeySheet({ scope: keySheetScope, provider: "antigravity" }) : undefined}
+                : setCloudKeySheet({ scope: keySheetScope, provider: billingProvider === "grok" ? "grok" : "antigravity" }) : undefined}
               canUseKey={canUseKey}
-              onChange={billingProvider !== "antigravity" && !onShowCliDraft ? undefined : () => {
-              if (useCloudKey && billingProvider !== "antigravity") {
+              onChange={billingProvider !== "antigravity" && billingProvider !== "grok" && !onShowCliDraft ? undefined : () => {
+              if (useCloudKey && billingProvider !== "antigravity" && billingProvider !== "grok") {
                 setDraftPayer(payerForChoice({
                   connection: { harness: billingProvider, id: `account:${billingProvider}`, source: billingProvider === "claude" ? "claude" : "chatgpt" },
                   machineKey: DAEX_CLOUD_WHERE_KEY, by: "person",
                 }));
                 onShowCliDraft?.();
+              } else if (billingProvider === "grok") {
+                setSeenAutoGrokKey(null);
+                if (useCloudKey || grokKeyBlocked) setDraftPayer({ brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY });
+                else chooseCloudKey();
               } else {
                 if (useCloudKey || googleKeyBlocked) setDraftPayer(payerForChoice({
                   connection: { harness: "antigravity", id: "account:google", source: "google" },
@@ -29489,7 +29103,22 @@ function AgentChatPaneContent({
         />
       )
       : null;
-    if (!cloudSizeWarning && !handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote && !leadPromotion) return providerSignInSlot;
+    const grokPendingBilling = selectedSessionId && sessionPick?.connection?.harness === "grok"
+      && !sessionRunsOnConnection(selectedSession, sessionPick.connection.id, sessionPick.connection.keyVersion)
+      ? (
+        <div data-testid="grok-pending-billing-banner" className="mx-auto mb-1.5 w-full max-w-[var(--chat-column,52rem)]">
+          <Banner
+            layout="inline"
+            model={{
+              id: `grok-pending-billing-${selectedSessionId}`,
+              tone: sessionPick.connection.id === "key:xai:default" ? "accent" : "neutral",
+              title: connectionBillingLine(sessionPick.connection, null, false),
+            }}
+          />
+        </div>
+      )
+      : null;
+    if (!cloudSizeWarning && !handBackHold && !cloudTray && !laneStatus && !tierRequests && !aboveComposer && !freeModelsNote && !leadPromotion && !grokPendingBilling) return providerSignInSlot;
     return (
       <>
         {!cloudClaudeCli && providerSignInSlot}
@@ -29502,11 +29131,12 @@ function AgentChatPaneContent({
         {cloudSizeWarning ? <div role="alert" className="px-3 py-2 text-xs text-fg">{cloudSizeWarning}</div> : null}
         {laneStatus}
         {freeModelsNote}
+        {grokPendingBilling}
         {aboveComposer}
         {cloudClaudeCli && providerSignInSlot}
       </>
     );
-  }, [cloudClaudeCli, aboveComposer, adeCloudNotice, chatComputerAway, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, focusComposerAfterPromotion, handBackHold, handleLeadPromotingChange, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, promotingLeadId, providerSignInSlot, selectedSessionId, showDraftLaunchControls]);
+  }, [cloudClaudeCli, aboveComposer, adeCloudNotice, chatComputerAway, chatLaneJob, chatLeadStatus, cloudSizeWarning, cloudTierRequestCards, composerRuntimePin, focusComposerAfterPromotion, handBackHold, handleLeadPromotingChange, freeModelChat, isTileVisible, modelId, openAdeCloudSettings, promotingLeadId, providerSignInSlot, selectedSession, selectedSessionId, sessionPick, showDraftLaunchControls]);
   // Layout effect, not effect: this publishes the machine the model memos above
   // read from, so running it after paint would show one frame of the previous
   // machine's model list when the composer switches machines. Setting the same
@@ -29680,9 +29310,8 @@ function AgentChatPaneContent({
   const listInsertDraft = useLatestCallback(insertComposerDraft);
   const listAddAttachment = useLatestCallback(addAttachment);
   const listEditUnprocessedMessage = useLatestCallback(handleEditUnprocessedMessage);
-  // A Cursor Cloud chat works on Cursor's computer: no file changes here to undo.
   const listRewindFiles = useLatestCallback(
-    isSupported(chatProfileFor(selectedSession?.provider).rewind) && !cursorSessionRunsInCloud(selectedSession)
+    isSupported(chatProfileFor(selectedSession?.provider).rewind)
       ? rewindFilesFromMessage
       : undefined,
   );
@@ -30029,17 +29658,13 @@ function AgentChatPaneContent({
   // Above the early return below: hooks must run in the same order every render.
   const composerCloudLaunch = useMemo<ComposerCloudLaunch>(
     () => ({
-      provider: devinCloudSessionActive ? "devin" : "cursor",
-      canLaunch: devinCloudMode ? devinCloudCanLaunch : cursorCloudCanLaunch,
-      modelReady: devinCloudSessionActive ? true : cursorCloudModelReady,
-      hasEligibleModels: devinCloudSessionActive ? true : cursorCloudModelIds.length > 0,
-      active: cursorCloudSessionActive || devinCloudSessionActive,
+      provider: "devin",
+      canLaunch: devinCloudCanLaunch,
+      modelReady: true,
+      hasEligibleModels: true,
+      active: devinCloudSessionActive,
     }),
     [
-      cursorCloudCanLaunch,
-      cursorCloudModelIds.length,
-      cursorCloudModelReady,
-      cursorCloudSessionActive,
       devinCloudCanLaunch,
       devinCloudMode,
       devinCloudSessionActive,
@@ -30168,7 +29793,7 @@ function AgentChatPaneContent({
       if (!draftMachineSelectionReconciled || !homeHandoffTargetsThisTab(handoff.target)) return false;
       const cloud = isAdeCloudBinding(projectBinding);
       if ((cloud && !adeCloud.available) || (!cloud && adeCloudStartOnDraft)) return false;
-      if (cloud !== adeCloudMode || cursorCloudMode || devinCloudMode
+      if (cloud !== adeCloudMode || devinCloudMode
         || (!cloud && selectedDraftMachineId !== boundLaneMachineId)) {
         handleDraftShelfMachineChange(cloud ? ADE_CLOUD_MACHINE_ID : boundLaneMachineId);
         return false;
@@ -30233,11 +29858,12 @@ function AgentChatPaneContent({
       // A Home submit is one chat, even when this tab was configuring parallel lanes.
       if (parallelChatMode) setParallelChatMode(false);
       const fromHome = launch.connection || launch.connectionDefaultModelId !== undefined
+        || launch.grokAutomaticCloudKeyVersion || launch.grokKeyVersion !== undefined || launch.grokAccount
         ? homeLaunchPayer(launch, next, connectionPicker, readingConnections) : null;
       // A failed preferences read blocks Send, but the exact choice stays in
       // the box so retrying the read cannot turn it into a different payer.
       if ((fromHome?.problem && fromHome.problem !== connectionPicker?.error) || (!launch.connection && (isConnectionRoute(launch.presetId)
-        || (homeHandoffWork && launch.credentialId === "default")))) {
+        || (homeHandoffWork && launch.credentialId === "default" && !launch.grokKeyVersion)))) {
         setDraftPayer({ brain: {}, invalid: true });
         return rejectHomeLaunch(fromHome?.problem ?? "Choose the account or key and model again here.");
       }
@@ -30246,6 +29872,7 @@ function AgentChatPaneContent({
       // pick, not a person's choice, so the free-model draft can still swap
       // in a model that runs (no "Sign in first" dead end on a first send).
       const handoffWithoutSignIn = !launch.connection && !launch.presetId && !launch.credentialId
+        && !launch.grokAccount && !launch.grokKeyVersion && !launch.grokAutomaticCloudKeyVersion
         && aiStatus?.freeModels?.nothingSignedIn === true
         && !isFreeModelId(next)
         && !(aiStatus.availableModelIds ?? []).includes(next);
@@ -30283,7 +29910,7 @@ function AgentChatPaneContent({
       if (launch.connection && !connectionMachineKey) {
         return rejectHomeLaunch("Work couldn’t verify this computer. Check the destination before sending.");
       }
-      if (parallelChatMode || (launch.pick && (adeCloudMode !== (launch.pick.kind === "cloud") || cursorCloudMode || devinCloudMode))
+      if (parallelChatMode || (launch.pick && (adeCloudMode !== (launch.pick.kind === "cloud") || devinCloudMode))
         || (launch.connection && (!launch.connectionMachineKey || launch.connectionMachineKey !== connectionMachineKey
           || draftPayer.chosen?.machineKey !== connectionMachineKey))) {
         return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
@@ -30294,12 +29921,39 @@ function AgentChatPaneContent({
           || (launch.laneMode === "primary" && !adeCloudMode && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id))) {
         return rejectHomeLaunch("Work couldn’t use the lane selected in Home. Choose a lane before sending.");
       }
-      if (!requested && !launch.connection && !draftPayer.chosen) return true;
+      if (launch.grokAutomaticCloudKeyVersion !== undefined
+        && (launch.connectionMachineKey !== DAEX_CLOUD_WHERE_KEY || connectionMachineKey !== DAEX_CLOUD_WHERE_KEY
+          || draftPayer.grokMachineKey !== DAEX_CLOUD_WHERE_KEY)) {
+        return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
+      }
+      if (launch.grokAccount === true
+        && (!launch.connectionMachineKey || launch.connectionMachineKey !== connectionMachineKey
+          || draftPayer.grokMachineKey !== connectionMachineKey)) {
+        return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
+      }
+      if (launch.grokKeyVersion !== undefined
+        && (!launch.connectionMachineKey || launch.connectionMachineKey !== connectionMachineKey
+          || draftPayer.grokMachineKey !== connectionMachineKey)) {
+        return rejectHomeLaunch("The destination changed. Check the computer and billing choice before sending.");
+      }
+      if (!requested && !launch.connection && !draftPayer.chosen
+        && !launch.grokAccount && launch.grokKeyVersion === undefined && launch.grokAutomaticCloudKeyVersion === undefined) return true;
       if (requested !== modelId || (launch.presetId ?? null) !== draftHarnessPresetId
         || !sameConnection(launch.connection, draftPayer.chosen?.connection)
         || (launch.connection && (launch.connection.harness !== sessionProvider
           || (launch.connectionDefaultModelId !== undefined) !== (draftPayer.chosen?.by === "default")
           || launch.connectionDefaultModelId !== draftPayer.baseModelId))
+        || (launch.grokAutomaticCloudKeyVersion !== undefined
+          && (sessionProvider !== "grok" || draftPayer.automaticCloudKey?.version !== launch.grokAutomaticCloudKeyVersion
+            || launch.connectionDefaultModelId !== draftPayer.baseModelId))
+        || (launch.grokAccount === true
+          && (sessionProvider !== "grok" || draftPayer.grokAccount !== true
+            || Boolean(draftPayer.cloudKey) || Boolean(draftPayer.automaticCloudKey) || Boolean(draftPayer.brain.credentialId)))
+        || (launch.grokKeyVersion !== undefined
+          && (sessionProvider !== "grok" || draftPayer.grokAccount === true || Boolean(draftPayer.automaticCloudKey)
+            || (connectionMachineKey === DAEX_CLOUD_WHERE_KEY
+              ? draftPayer.cloudKey?.provider !== "grok" || draftPayer.cloudKey.version !== launch.grokKeyVersion
+              : draftPayer.brain.credentialId !== "default" || draftPayer.brain.connectionKeyVersion !== launch.grokKeyVersion || Boolean(draftPayer.cloudKey))))
         || (launch.credentialId ?? null) !== (draftPayer.cloudKey ? "default" : draftCredentialId)) {
         return rejectHomeLaunch("The model, account or key no longer matches Home. Review the selection before sending.");
       }
@@ -30739,14 +30393,7 @@ function AgentChatPaneContent({
           onSelect={(value) => setHandoffMusePermissionMode(value)}
         />
       ) : null}
-      {handoffTargetProvider === "cursor" ? (
-        <PermissionModePicker
-          ariaLabel="Cursor agent mode for handoff"
-          selectedValue={handoffCursorModeId?.trim() || "agent"}
-          options={handoffPermissionOptions(CURSOR_AVAILABLE_MODE_IDS.map((modeId) => ({ value: modeId, label: modeId })))}
-          onSelect={(value) => setHandoffCursorModeId(value || "agent")}
-        />
-      ) : null}
+      {(null)}
     </div>
   ) : null;
   const handoffNoteExpanded = handoffNoteFocused || handoffNote.includes("\n") || handoffNote.length > 60;
@@ -30948,22 +30595,86 @@ function AgentChatPaneContent({
   );
   // Which login, key or endpoint this chat runs on. Only for the chat the
   // transcript shows, so a chat switch never pairs one chat's turns with
-  // another chat's bound account.
-  const selectedSessionPreset = effectiveSelectedSession?.presetId
-    ? harnessPresets.find((preset) => preset.id === effectiveSelectedSession.presetId) ?? null
+  // another chat's bound account. When the person picks a new connection/key
+  // in the Model Picker (`sessionPick`), reflect it right away rather than
+  // lagging behind until Send.
+  const accountNoteSessionPick = effectiveSelectedSession && sessionPick?.sessionId === effectiveSelectedSession.sessionId
+    ? sessionPick
     : null;
+  const accountNoteProvider = accountNoteSessionPick?.connection?.harness
+    ?? accountNoteSessionPick?.cloudApiKey
+    ?? effectiveSelectedSession?.provider
+    ?? "";
+  const accountNotePresetId = accountNoteSessionPick
+    ? accountNoteSessionPick.presetId
+    : (effectiveSelectedSession?.presetId ?? null);
+  const accountNotePreset = accountNotePresetId
+    ? harnessPresets.find((preset) => preset.id === accountNotePresetId) ?? null
+    : null;
+  const accountNotePickedConnection = accountNoteSessionPick?.connection ?? null;
+  const accountNoteInstanceId = accountNoteSessionPick
+    ? (accountNotePickedConnection && accountNotePickedConnection.harness !== "grok"
+      ? (connectionInstanceId(accountNotePickedConnection) ?? undefined)
+      : undefined)
+    : effectiveSelectedSession?.instanceId;
+  const accountNoteCredentialId = accountNoteSessionPick
+    ? (accountNoteSessionPick.cloudApiKey
+      ? "default"
+      : accountNotePickedConnection?.id.startsWith("key:")
+        ? (accountNotePickedConnection.id.split(":").slice(2).join(":") || "default")
+        : undefined)
+    : effectiveSelectedSession?.credentialId;
+  const accountNoteAntigravityGoogle = accountNoteSessionPick
+    ? (accountNoteProvider === "antigravity" && accountNotePickedConnection?.id === "account:google" ? true as const : undefined)
+    : effectiveSelectedSession?.antigravityGoogle;
+  const accountNoteOpenCodeSelection = accountNoteSessionPick
+    ? (accountNoteProvider === "opencode" && accountNotePickedConnection
+      ? {
+        source: accountNotePickedConnection.source,
+        id: accountNotePickedConnection.id,
+        ...(accountNotePickedConnection.keyVersion ? { keyVersion: accountNotePickedConnection.keyVersion } : {}),
+      }
+      : null)
+    : (effectiveSelectedSession?.openCodeSelection ?? null);
+  const accountNoteConnectionKeyVersion = accountNoteSessionPick
+    ? (accountNoteSessionPick.cloudKeyVersion ?? accountNotePickedConnection?.keyVersion ?? null)
+    : (effectiveSelectedSession?.connectionKeyVersion ?? null);
+  const accountNoteModelId = accountNoteSessionPick
+    ? (accountNoteSessionPick.openCodePick?.modelId ?? modelId ?? effectiveSelectedSession?.modelId ?? null)
+    : (effectiveSelectedSession?.modelId ?? null);
   const chatAccountNote = effectiveSelectedSession && effectiveSelectedSession.sessionId === renderedSessionId ? (
     <ChatAccountNote
       key={effectiveSelectedSession.sessionId}
       sessionId={effectiveSelectedSession.sessionId}
-      provider={effectiveSelectedSession.provider}
-      instanceId={effectiveSelectedSession.instanceId}
-      credentialId={effectiveSelectedSession.credentialId}
-      preset={selectedSessionPreset}
+      provider={accountNoteProvider}
+      modelId={accountNoteModelId}
+      instanceId={accountNoteInstanceId}
+      credentialId={accountNoteCredentialId}
+      presetId={accountNotePresetId}
+      preset={accountNotePreset}
+      antigravityGoogle={accountNoteAntigravityGoogle}
+      openCodeSelection={accountNoteOpenCodeSelection}
+      connectionKeyVersion={accountNoteConnectionKeyVersion}
+      pendingAccountSwitch={effectiveSelectedSession.pendingAccountSwitch ?? null}
+      devinRuntime={effectiveSelectedSession.devinRuntime ?? null}
+      providerConnectionStatus={connectionsByProvider?.[accountNoteProvider] ?? null}
+      connections={composerConnections}
+      allowConnectionSwitch={
+        !isPersistentIdentitySurface
+        && !subagentView
+        && !effectiveSelectedSession.sideChatParentSessionId
+        && !effectiveSelectedSession.identityKey
+        && !chatScope
+        && effectiveSelectedSession.surface !== "personal"
+      }
       events={selectedEvents}
       runtimePin={chatRuntimePin}
       busy={turnActiveBySession[effectiveSelectedSession.sessionId] ?? false}
-      onSwitched={() => void refreshSessions({ force: true }).catch(() => {})}
+      onSwitched={() => {
+        const switchedId = effectiveSelectedSession.sessionId;
+        setSessionRoutePick((current) => (current?.sessionId === switchedId ? null : current));
+        void refreshSessions({ force: true }).catch(() => {});
+      }}
     />
   ) : null;
   // Open what this chat reports to. A parent chat opens in Work, and an open
@@ -31465,6 +31176,7 @@ function AgentChatPaneContent({
     return { label: reportingTo.label, title: reportingTo.title, onBack: openReportingParent, reporting: true };
   })();
   const headerBackAction = cachedForRender(headerSlotCacheRef.current, "leading", [
+    parentRemoved,
     subagentView,
     teamBoard.open,
     reportingTo,
@@ -31503,6 +31215,10 @@ function AgentChatPaneContent({
         : <ArrowLeft size={12} weight="bold" aria-hidden className="shrink-0" />}
       <span className="min-w-0 truncate">{headerBack.label}</span>
     </button>
+  ) : parentRemoved ? (
+    <span className="truncate px-2 text-[11px] text-muted-fg" title="This chat now works independently.">
+      Parent chat removed
+    </span>
   ) : null);
   const headerTitleAccessory = cachedForRender(headerSlotCacheRef.current, "title", [
     selectedSessionId,
@@ -31517,7 +31233,6 @@ function AgentChatPaneContent({
     chatLeadStatus.sessionSummary,
     chatRuntimePin,
     chatComputerAway,
-    selectedSession?.cursorCloudAgentId,
     selectedSession?.devinSessionId,
   ], () => <>
         {selectedSessionId && chatLeadStatus.lead ? (
@@ -31529,22 +31244,7 @@ function AgentChatPaneContent({
             computerAway={chatComputerAway}
           />
         ) : null}
-        {selectedSession?.cursorCloudAgentId && cursorCloudAgentWebUrl(selectedSession.cursorCloudAgentId) ? (
-          <button
-            type="button"
-            data-testid="cursor-cloud-header-link"
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-violet-300/20 bg-violet-500/[0.08] px-1.5 py-0.5 font-sans text-[10px] font-medium text-violet-100/80 transition-colors hover:border-violet-300/35 hover:text-violet-50"
-            title="Open this Cursor Cloud agent in your browser"
-            aria-label="Open Cursor Cloud agent in browser"
-            onClick={() => {
-              const href = cursorCloudAgentWebUrl(selectedSession.cursorCloudAgentId);
-              if (href) openExternalUrl(href);
-            }}
-          >
-            <CloudArrowUp size={11} weight="fill" className="text-violet-200" />
-            <span>Cursor Cloud</span>
-          </button>
-        ) : null}
+        {(null)}
         {selectedSession?.devinSessionId ? (
           <button
             type="button"
@@ -31806,20 +31506,18 @@ function AgentChatPaneContent({
   const composerMachineBinding = activeComposerRuntimeBinding;
   // ADE Free Models (`shared/adeFreeModels.ts`) come from the account, on any
   // machine: offered in a chat a person watches, never in CLI mode, a
-  // subagent's composer, a parallel set, Cursor Cloud or the CTO (which runs
+  // subagent's composer, a parallel set or the CTO (which runs
   // unattended, and these models answer only while someone has the chat open),
   // nor in an Upstream chat, as its launch never does.
   const canOfferAdeFreeModelsInChat = !subagentView
     && !parallelChatMode
-    && !cursorCloudSessionActive
     && !isPersistentIdentitySurface
     && !isUpstreamChat;
   const offersAdeFreeModels = workDraftKind !== "cli" && canOfferAdeFreeModelsInChat;
 
   const compactionIdleMode = selectedSession?.compactionIdleMode;
   const selectedProvider = selectedSession?.provider ?? "";
-  // OpenCode only offers `/compact` when its server lists the command, and
-  // Cursor only on local chats, so a chat without it has nothing to run.
+  // OpenCode only offers /compact when its server lists the command.
   const compactionOfferable = compactionIdleMode != null
     && (!manualCompactDependsOnChat(selectedProvider) || selectedSession?.manualCompactAvailable === true);
   // The dial can fall back to turn totals. Only the thread measurements in
@@ -31844,7 +31542,7 @@ function AgentChatPaneContent({
       onDismiss={() => compactFirst.setChoice({ sessionId: selectedSessionId, value: false, dismissed: true })}
     />
   ) : null;
-  // A registry server this chat's running agent did not start with.
+  // Sign-in prompts for this chat’s integrations.
   const mcpRefreshChip = composerSessionId && !parallelChatMode ? (
     <McpRefreshChip
       sessionId={composerSessionId}
@@ -31916,14 +31614,44 @@ function AgentChatPaneContent({
     const snapshot = buildModelSelectionSnapshot(nextModelId, options?.presetId);
     // Older Cloud rows can still carry just credentialId. A version from
     // Home or the picker always wins over whatever the key slot holds now.
-    const cloudProvider = cloudConnectionTarget && (options?.credentialId === "default" || options?.connection?.id.startsWith("key:")) && !options?.presetId
+    const isNativeKeyPick = (options?.credentialId === "default" || options?.connection?.id.startsWith("key:")) && !options?.presetId;
+    const cloudProvider = cloudConnectionTarget && isNativeKeyPick
       ? options?.connection?.harness ?? snapshot.nextProvider : null;
-    const connection = options?.connection ?? (cloudProvider === "claude" || cloudProvider === "codex" || cloudProvider === "antigravity"
-      ? nativeKeyConnection(cloudProvider, pickerKeys.versions?.[cloudProvider]) : undefined);
+    const grokKeyPick = isNativeKeyPick && (options?.connection?.harness ?? snapshot.nextProvider) === "grok";
+    const grokSwitchVersion = (options && "grokKeyVersion" in options && typeof options.grokKeyVersion === "string"
+      ? options.grokKeyVersion
+      : undefined)
+      ?? (cloudConnectionTarget ? pickerKeys.versions?.grok : grokKeyVersion ?? undefined);
+    const preservedGrokSwitch = !options?.presetId && !options?.connection && !options?.credentialId
+      && snapshot.nextProvider === "grok" && selectedSessionId
+      && sessionRoutePickRef.current?.sessionId === selectedSessionId
+      && sessionRoutePickRef.current.connection?.harness === "grok"
+      ? sessionRoutePickRef.current.connection
+      : undefined;
+    const connection: SessionConnectionInfo | undefined = options?.connection
+      ?? options?.grokConnection
+      ?? preservedGrokSwitch
+      ?? (grokKeyPick
+        ? (grokSwitchVersion ? nativeKeyConnection("grok", grokSwitchVersion) : undefined)
+        : cloudProvider === "claude" || cloudProvider === "codex" || cloudProvider === "antigravity"
+          ? nativeKeyConnection(cloudProvider, pickerKeys.versions?.[cloudProvider])
+          : undefined);
     // applyLaunch installs the verified Settings payer after the model takes.
     // Passing it through pickedPayer would grant one-time Cloud key consent.
     const homeDefault = !selectedSessionId && options && "connectionDefaultModelId" in options && options.connectionDefaultModelId !== undefined;
-    const payer = homeDefault ? null : pickedPayer({ ...options, connection }, connectionMachineKey);
+    const preservedGrokDraftPayer = !selectedSessionId && !options?.presetId && !options?.connection && !options?.grokConnection && !options?.credentialId
+      ? preserveGrokDraftPayer(draftPayer, sessionProvider, snapshot.nextProvider, connectionMachineKey)
+      : null;
+    const grokDraftTargetKey = cloudConnectionTarget ? DAEX_CLOUD_WHERE_KEY : connectionMachineKey;
+    const payer: WorkDraftPayer | null = homeDefault ? null
+      : preservedGrokDraftPayer
+      ?? (connection?.harness === "grok"
+        ? (connection.id === "account:grok"
+          ? { brain: {}, grokAccount: true, grokMachineKey: grokDraftTargetKey }
+          : cloudConnectionTarget && connection.keyVersion
+            ? { brain: { credentialId: "default" }, cloudKey: { provider: "grok", version: connection.keyVersion }, grokMachineKey: DAEX_CLOUD_WHERE_KEY }
+            : { brain: { credentialId: "default", ...(connection.keyVersion ? { connectionKeyVersion: connection.keyVersion } : {}) }, grokMachineKey: grokDraftTargetKey })
+        : pickedPayer({ ...options, connection }, connectionMachineKey, connectionPicker));
     if (payer?.invalid || (selectedSessionId && !connection && (options?.credentialId || openCodeConnectionModel(nextModelId)
       || (!options?.presetId && openCodeConsoleModelSource(nextModelId))))) {
       setError({ message: "Choose the account or key and model again in the model picker.", kind: "hint" });
@@ -31932,7 +31660,8 @@ function AgentChatPaneContent({
     let openCodePick: NonNullable<typeof sessionRoutePick>["openCodePick"];
     if (selectedSessionId && connection?.harness === "opencode") {
       if (!selectedSession || selectedSession.sessionId !== selectedSessionId || selectedSession.sideChatParentSessionId
-        || selectedSession.automationId || reportsToParent || turnActive || selectedSession.currentTurnStartedAt
+        || selectedSession.automationId || selectedSession.automationRunId
+        || reportsToParent || turnActive || selectedSession.currentTurnStartedAt
         || selectedSession.status === "active" || selectedSessionAwaitingInput || selectedSession.awaitingInput) {
         setError({ message: "Choose an OpenCode connection in an idle chat of your own.", kind: "hint" });
         return false;
@@ -31946,24 +31675,29 @@ function AgentChatPaneContent({
       openCodePick = { modelId: nextModelId, machineKey: connectionMachineKey, owner };
     }
     if (!selectedSessionId && payer) setDraftPayer(payer);
+    const cloudApiKey = cloudProvider === "codex" || cloudProvider === "claude" ? cloudProvider : undefined;
+    const cloudKeyVersion = cloudConnectionTarget && connection?.id.startsWith("key:") ? connection.keyVersion : undefined;
+    const returnsToSessionRoute = Boolean(
+      selectedSessionId
+      && !usageLimitSwitchNewestRef.current.has(selectedSessionId)
+      && sessionMatchesConnectionPick(
+        selectedSession?.sessionId === selectedSessionId ? selectedSession : null,
+        { modelId: nextModelId, presetId: options?.presetId ?? null, connection, cloudApiKey, cloudKeyVersion },
+      ),
+    );
     // A new model starts on its default context tier unless the pick
-    // came from its context chip.
-    setCopilotContextTier(options?.copilotContextTier ?? "default");
-    setSessionRoutePick(selectedSessionId ? {
+    // came from its context chip; returning to the chat's current route
+    // without an explicit chip keeps the session's current context tier.
+    setCopilotContextTier(
+      options?.copilotContextTier ?? (returnsToSessionRoute ? (selectedSession?.copilotContextTier ?? "default") : "default"),
+    );
+    setSessionRoutePick(selectedSessionId && !returnsToSessionRoute ? {
       sessionId: selectedSessionId, presetId: options?.presetId ?? null,
       ...(connection ? { connection } : {}),
       ...(openCodePick ? { openCodePick } : {}),
-      ...(cloudProvider === "codex" || cloudProvider === "claude" ? { cloudApiKey: cloudProvider } : {}),
-      ...(cloudConnectionTarget && connection?.id.startsWith("key:") ? { cloudKeyVersion: connection.keyVersion } : {}),
+      ...(cloudApiKey ? { cloudApiKey } : {}),
+      ...(cloudKeyVersion ? { cloudKeyVersion } : {}),
     } : null);
-    // Ordinary model selection clears the previous cloud service
-    // tier. A service-tier row selection carries the newly chosen
-    // tier through this same handler, even when it targets another
-    // model in the picker.
-    const nextCursorCloudTier = resolveCursorCloudServiceTierOnModelChange(
-      cursorCloudSessionActive,
-      options,
-    );
     /* A Custom pick carries its own thinking level.
        A preset saved at High launches at High: it was chosen with
        the model in front of the person who saved it, and reconciling
@@ -31981,12 +31715,10 @@ function AgentChatPaneContent({
       // change leaves behind a value the new model may not expose.
       // Reconcile here, before launch: the launch snapshot reads this
       // state raw, and the main process rejects an effort the model
-      // does not advertise. This is the rule the Cursor Cloud
-      // auto-switch already applies, generalized to every draft model
-      // change.
+      // does not advertise.
       const reconciledControls = reconcileDraftModelControls(snapshot.nextDesc, {
         reasoningEffort,
-        fastMode: cursorCloudMode ? options?.fastMode === true : options ? options.fastMode : previousFastMode,
+        fastMode: (options ? options.fastMode : previousFastMode),
       });
       const nextEffort = presetEffort !== undefined ? presetEffort : reconciledControls.reasoningEffort;
       setReasoningEffort(nextEffort);
@@ -31996,7 +31728,6 @@ function AgentChatPaneContent({
         reconciledControls.fastMode,
         modelSupportsUltrafast(snapshot.nextDesc) ? fastTierRef.current : null,
       );
-      setCursorCloudServiceTier(nextCursorCloudTier);
     } else if (options) {
       if (presetEffort !== undefined) {
         setReasoningEffort(presetEffort);
@@ -32006,9 +31737,7 @@ function AgentChatPaneContent({
         options.fastMode,
         modelSupportsUltrafast(snapshot.nextDesc) ? fastTierRef.current : null,
       );
-      setCursorCloudServiceTier(nextCursorCloudTier);
     } else {
-      setCursorCloudServiceTier(nextCursorCloudTier);
     }
     if (selectedSessionId && personalLaunchScope) {
       const nextEffort = presetEffort !== undefined
@@ -32038,7 +31767,7 @@ function AgentChatPaneContent({
     // existing updateSession handoff immediately before send(), so
     // no provider runtime is torn down or rebound while the user is
     // still choosing a model or typing.
-    deferredComposerSessionIdRef.current = selectedSessionId;
+    deferredComposerSessionIdRef.current = returnsToSessionRoute ? null : selectedSessionId;
     applyModelSelectionSnapshot(snapshot);
     return true;
   };
@@ -32142,10 +31871,6 @@ function AgentChatPaneContent({
     if (!nativePermission) return;
     const requestedFamily = permissionLadderFamilyForProvider(provider);
     if (requestedFamily) visitedLadderFamiliesRef.current.add(requestedFamily);
-    if (provider === "cursor") {
-      void updateNativeControls({ cursorModeId: nativePermission });
-      return;
-    }
     if (provider === "droid") {
       void updateNativeControls({ droidPermissionMode: nativePermission as AgentChatDroidPermissionMode });
       return;
@@ -32171,7 +31896,115 @@ function AgentChatPaneContent({
       ? adeCloudOsForInstanceId(ownCloudInstanceId, cloudLaneIndex)
       : null;
 
-  const composerElement = (
+  const grokBillingControl: GrokBillingControl | null = (() => {
+    const cloudKeyUnsettledOrRejected = cloudConnectionTarget
+      && (draftKeys.grok === "unknown" || pickerKeys.grok === "unknown"
+        || draftKeys.grok === "rejected" || pickerKeys.grok === "rejected");
+    if (grokKey.status === "unavailable"
+      && !cloudKeyUnsettledOrRejected
+      && !(committedConnection?.harness === "grok" && committedConnection.id === "key:xai:default")
+      && !(sessionPick?.connection?.harness === "grok" && sessionPick.connection.id === "key:xai:default")
+      && !(sessionProvider === "grok" && (((!draftPayer.chosen && draftPayer.brain.credentialId === "default") || draftPayer.cloudKey?.provider === "grok" || draftPayer.automaticCloudKey?.provider === "grok")))) {
+      return null;
+    }
+    const active: "account" | "key" = sessionProvider !== "grok"
+      ? (cloudConnectionTarget && pickerKeys.grok === "saved" ? "key" : "account")
+      : selectedSessionId
+        ? (sessionPick?.connection?.harness === "grok"
+          ? (sessionPick.connection.id === "key:xai:default" ? "key" : "account")
+          : committedConnection?.harness === "grok" && committedConnection.id === "key:xai:default"
+            ? "key"
+            : "account")
+        : (((!draftPayer.chosen && draftPayer.brain.credentialId === "default") || draftPayer.cloudKey?.provider === "grok" || draftPayer.automaticCloudKey?.provider === "grok")
+          ? "key"
+          : draftPayer.grokAccount
+            ? "account"
+            : (cloudConnectionTarget && pickerKeys.grok === "saved" ? "key" : "account"));
+    return {
+      active,
+      keyStatus: grokKey.status,
+      keyVersion: grokKey.version,
+      keyTail: grokKey.tail,
+      appliesImmediately: sessionProvider === "grok",
+      onSelectMode: (mode) => {
+        if (sessionProvider !== "grok") return;
+        if (selectedSessionId) {
+          if (mode === "key") {
+            if (grokKey.status !== "available" || !grokKey.version) return;
+            const nextConn = nativeKeyConnection("grok", grokKey.version);
+            if (selectedSession && sessionRunsOnConnection(selectedSession, nextConn.id, nextConn.keyVersion)
+              && (!sessionPick || sessionPick.presetId === (selectedSession.presetId ?? null))) {
+              setSessionRoutePick(null);
+            } else {
+              setSessionRoutePick({
+                sessionId: selectedSessionId,
+                presetId: null,
+                connection: nextConn,
+                ...(cloudConnectionTarget ? { cloudKeyVersion: grokKey.version } : {}),
+              });
+            }
+          } else {
+            const nextConn = grokAccountConnection();
+            if (selectedSession && sessionRunsOnConnection(selectedSession, nextConn.id)
+              && (!sessionPick || sessionPick.presetId === (selectedSession.presetId ?? null))) {
+              setSessionRoutePick(null);
+            } else {
+              setSessionRoutePick({
+                sessionId: selectedSessionId,
+                presetId: null,
+                connection: nextConn,
+              });
+            }
+          }
+          return;
+        }
+        if (mode === "key") {
+          if (grokKey.status !== "available" || !grokKey.version) return;
+          setSeenAutoGrokKey(null);
+          setDraftPayer(cloudConnectionTarget
+            ? { brain: { credentialId: "default" }, cloudKey: { provider: "grok", version: grokKey.version }, grokMachineKey: DAEX_CLOUD_WHERE_KEY }
+            : { brain: { credentialId: "default", connectionKeyVersion: grokKey.version }, grokMachineKey: connectionMachineKey });
+        } else {
+          setSeenAutoGrokKey(null);
+          setDraftPayer({
+            brain: {},
+            grokAccount: true,
+            grokMachineKey: cloudConnectionTarget ? DAEX_CLOUD_WHERE_KEY : connectionMachineKey,
+          });
+        }
+      },
+    };
+  })();
+
+  const composerElement = selectedSession?.provider === "cursor" ? (
+    <div
+      data-testid="legacy-cursor-readonly-bar"
+      role="region"
+      aria-label="Read-only chat"
+      className="mx-auto flex w-full max-w-[var(--chat-column,52rem)] flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-[14px] border border-[color:var(--chat-panel-border,var(--color-border))] bg-[color:var(--chat-panel-bg-strong,var(--color-card))] px-4 py-3 text-[13px] shadow-sm backdrop-blur-md"
+    >
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="font-medium text-[color:var(--color-fg)]">This chat is read-only.</span>
+        <span className="text-[12px] text-[color:var(--color-muted-fg)]">Legacy Cursor chats are archived. Continue this conversation in Grok Build.</span>
+      </div>
+      <button
+        type="button"
+        className="kit-btn kit-btn-primary shrink-0"
+        data-size="sm"
+        onClick={() => {
+          const defaultGrok = getDefaultModelDescriptor("grok")?.id ?? "";
+          const nextModel = (defaultGrok && handoffAvailableModelIds.includes(defaultGrok) ? defaultGrok : null)
+            ?? handoffAvailableModelIds.find((id) => id.startsWith("xai/"))
+            ?? defaultGrok;
+          handoffModelAutoseedRef.current = false;
+          setHandoffModelId(nextModel);
+          openHandoffDestination("local");
+        }}
+      >
+        Continue in Grok Build
+      </button>
+    </div>
+  ) : (
       <LiveDraftComposer
             key={keepsOwnLaunchMemory ? `personal-${personalComposerAccountEpoch}` : undefined}
             hostCloudOs={composerHostCloudOs}
@@ -32196,6 +32029,7 @@ function AgentChatPaneContent({
               || Boolean(recovery.onKey && recovery.provider === "codex" && recovery.ready)}
             cloudClaudeKeyStatus={recovery.reviewProvider === "claude" ? "rejected" : pickerKeys.claude}
             cloudCodexKeyStatus={recovery.reviewProvider === "codex" ? "rejected" : pickerKeys.codex}
+            grokBilling={grokBillingControl}
             modelAccessory={composerSessionId && composerSessionId === renderedSessionId ? fallbackChainMark : null}
             // The CTO identity surface is steer-only: the composer reads this
             // to drop "queue" from the active-turn send options.
@@ -32225,23 +32059,18 @@ function AgentChatPaneContent({
             modelPickerOpenRequestKey={modelPickerOpenRequestKey}
             modelPickerOpenRequestTarget={modelPickerOpenRequestTarget}
             onModelPickerOpenRequestHandled={handleModelPickerOpenRequestHandled}
-            // Cloud mode narrows the picker to the models Cursor Cloud can actually run. Leaving
-            // it (or picking a non-cursor model another way) restores the full list.
             // With no list from the account yet, the picker shows every model this build knows.
             {...(composerModelsFromAccount && !accountModelIds && !composerConstrainModelSelection ? {} : { availableModelIds: composerAvailableModelIds })}
-            mentionModelIds={handoffAvailableModelIds}
-            catalogScopeKey={modelCatalogScopeKey}
+            mentionModelIds={composerMentionModelIds}
+            catalogScopeKey={composerModelsFromAccount && !selectedSessionId ? NEW_CLOUD_CATALOG_SCOPE : modelCatalogScopeKey}
             constrainModelSelection={composerConstrainModelSelection}
-            skipRuntimeCatalogFilter={cursorCloudSessionActive || accountModelIds != null}
-            {...(accountModelIds ? { cursorAvailabilityMode: "all" as const } : {})}
-            modelUnavailableMessage={cursorCloudSessionActive ? undefined : constrainedModelSelectionError ?? undefined}
             {...(adeCloudDraftAuthStatus
               ? { providerAuthStatus: adeCloudDraftAuthStatus, providerRuntimeMissing: NO_RUNTIME_MISSING }
               : {
                 ...(modelPickerProviderAuthStatus && !composerModelsFromAccount ? { providerAuthStatus: modelPickerProviderAuthStatus } : {}),
                 ...(modelPickerProviderRuntimeMissing && !composerModelsFromAccount ? { providerRuntimeMissing: modelPickerProviderRuntimeMissing } : {}),
               })}
-            allowCliOnlyModels={workDraftKind === "cli" && !cursorCloudSessionActive}
+            allowCliOnlyModels={workDraftKind === "cli"}
             offersAdeFreeModels={offersAdeFreeModels}
             {...(isWorkCliLaunchDraft && canOfferAdeFreeModelsInChat && onShowChatDraft
               ? { onSwitchToChat: onShowChatDraft }
@@ -32262,8 +32091,6 @@ function AgentChatPaneContent({
             // everywhere else. A subagent composer runs its own model, so it
             // does not inherit the chat's report.
             effectiveFastTier={subagentComposerModel ? null : (selectedSession?.codexServiceTier ?? null)}
-            cursorCloudServiceTier={cursorCloudServiceTier}
-            onCursorCloudServiceTierChange={handleCursorCloudServiceTierChange}
             usageViewModel={selectedUsageViewModel}
             compactionPulse={contextCompactionPulse}
             onCompactContext={compactContext}
@@ -32279,7 +32106,6 @@ function AgentChatPaneContent({
             composerMachineLabel={launchRunsOnAdeCloud ? ADE_CLOUD_NAME : null}
             machineChipAction={machineChipAction}
             laneMove={laneMoveSource}
-            cursorRuntime={composerCloudRuntime}
             modelRuntimePin={activeComposerRuntimeBinding}
             attachmentPersistenceUnavailableReason={draftAttachmentUnavailableReason}
             attachmentTransferPaths={draftAttachmentPendingPaths}
@@ -32344,7 +32170,6 @@ function AgentChatPaneContent({
               // The OpenCode word follows, so the ladder and older readers agree.
               void updateNativeControls({ devinPermissionMode: value, opencodePermissionMode: openCodePermissionModeForDevin(value) });
             }}
-            cursorModeSnapshot={effectiveCursorModeSnapshot}
             executionMode={selectedExecutionMode?.value ?? "focused"}
             computerUseSnapshot={renderedComputerUseSnapshot}
             iosElementContextItems={iosElementContextItems}
@@ -32390,7 +32215,6 @@ function AgentChatPaneContent({
             onMusePermissionModeChange={(value, nextInteractionMode) => {
               void updateNativeControls({ musePermissionMode: value, interactionMode: nextInteractionMode });
             }}
-            onCursorModeChange={(value) => { void updateNativeControls({ cursorModeId: value }); }}
             onComputerUsePolicyChange={handleComputerUsePolicyChange}
             onRemoveIosElementContext={removeIosElementContext}
             onRemoveAppControlContext={removeAppControlContext}
@@ -32492,11 +32316,9 @@ function AgentChatPaneContent({
                 modelId,
                 reasoningEffort,
                 fastMode,
-                cursorCloudServiceTier,
                 executionMode,
                 controls: {
                   ...currentNativeControls,
-                  cursorConfigValues: { ...currentNativeControls.cursorConfigValues },
                 },
                 attachments: [...attachments],
                 attachmentDraftIds: [...attachmentDraftIdsRef.current],
@@ -32621,9 +32443,7 @@ function AgentChatPaneContent({
               });
             }}
             cloudLaunch={composerCloudLaunch}
-            cloudSessionLinked={Boolean(selectedSession?.devinSessionId || selectedSession?.cursorCloudAgentId)}
-            cursorCloudPanelAvailable={cursorCloudPanelAvailable}
-            onToggleCursorCloudPanel={() => openCloudAgentsPanel("cursor")}
+            cloudSessionLinked={Boolean(selectedSession?.devinSessionId)}
             devinCloudPanelAvailable={devinCloudPanelAvailable}
             onToggleDevinCloudPanel={() => openCloudAgentsPanel("devin")}
             devinCloudHandoffAvailable={
@@ -32635,9 +32455,7 @@ function AgentChatPaneContent({
             hostMenuItems={hostMenuItems}
             onSubmitToCloud={async (promptText) => {
               void copyPromptForLaunch(promptText);
-              const sent = await (devinCloudSessionActive
-                ? launchDevinCloudSession(promptText)
-                : launchCursorCloudRun(promptText));
+              const sent = await launchDevinCloudSession(promptText);
               if (sent) sentPromptHistory.record(promptText);
               return sent;
             }}
@@ -32650,7 +32468,6 @@ function AgentChatPaneContent({
               }
               setParallelChatMode(enabled);
               if (enabled) {
-                setCursorCloudMode(false);
                 setDevinCloudMode(false);
               }
               if (!enabled) {
@@ -32688,7 +32505,7 @@ function AgentChatPaneContent({
               if (modelSelectionConstrained && !options?.connection?.id.startsWith("api:") && !effectiveAvailableModelIds.includes(nextModelId)) return;
               const nextDesc = isConnectionRoute(options?.presetId) ? undefined : resolveScopedModelDescriptor(nextModelId, modelCatalogScopeKey);
               patchParallelSlot(index, {
-                payer: pickedPayer(options, connectionMachineKey),
+                payer: pickedPayer(options, connectionMachineKey, connectionPicker),
                 modelId: nextModelId,
                 ...(options ? { fastMode: options.fastMode } : {}),
                 // Ultrafast carries over only to a model that offers it too.
@@ -32773,7 +32590,7 @@ function AgentChatPaneContent({
         || job.status === "creating-lane"
         // A cloud launch reports every stage: it is the only place the user can see that ADE is
         // waiting on the cloud provider rather than idle.
-        || ((job.target === "cursor-cloud" || job.target === "devin-cloud")
+        || ((job.target === "devin-cloud")
           && !isDraftLaunchJobTerminal(job.status)))
     : EMPTY_DRAFT_LAUNCH_JOBS;
   const restorableErrorDraftLaunchJob = error
@@ -33319,36 +33136,23 @@ function AgentChatPaneContent({
                     />
                     {cloudConversationPending ? (
                       <div
-                        data-testid="cursor-cloud-connecting"
+                        data-testid="devin-cloud-connecting"
                         className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center"
                       >
                         <CircleNotch size={16} className="animate-spin text-violet-200/70" aria-hidden />
                         <p className="font-sans text-[12px] text-violet-100/80">
-                          Loading Cursor Cloud conversation…
+                          Loading Devin Cloud conversation…
                         </p>
-                        {cursorCloudAgentWebUrl(selectedSession?.cursorCloudAgentId) ? (
-                          <button
-                            type="button"
-                            className="font-mono text-[11px] text-violet-200/70 underline-offset-2 hover:text-violet-100 hover:underline"
-                            onClick={() => {
-                              const href = cursorCloudAgentWebUrl(selectedSession?.cursorCloudAgentId);
-                              if (href) openExternalUrl(href);
-                            }}
-                          >
-                            open on cursor.com
-                          </button>
-                        ) : null}
+
                       </div>
                     ) : null}
-                    {cloudHydrateFailed && !chatHasMessages && !cloudConversationPending && (selectedSession?.cursorCloudAgentId || selectedSession?.devinSessionId) ? (
+                    {cloudHydrateFailed && !chatHasMessages && !cloudConversationPending && (selectedSession?.devinSessionId) ? (
                       <div
-                        data-testid={selectedSession?.cursorCloudAgentId ? "cursor-cloud-hydrate-failed" : "devin-cloud-hydrate-failed"}
+                        data-testid={("devin-cloud-hydrate-failed")}
                         className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center"
                       >
                         <p className="font-sans text-[12px] text-violet-100/80">
-                          {selectedSession?.devinSessionId
-                            ? "Couldn’t load the Devin Cloud conversation into this chat."
-                            : "Couldn’t load the Cursor Cloud conversation into this chat."}
+                          Couldn’t load the Devin Cloud conversation into this chat.
                         </p>
                         <div className="flex items-center gap-3">
                           <button
@@ -33356,7 +33160,6 @@ function AgentChatPaneContent({
                             className="font-mono text-[11px] text-violet-200/80 underline-offset-2 hover:text-violet-100 hover:underline"
                             onClick={() => {
                               if (selectedSession?.sessionId) {
-                                cursorCloudBackfillAttemptedRef.current.delete(selectedSession.sessionId);
                                 devinCloudBackfillAttemptedRef.current.delete(selectedSession.sessionId);
                               }
                               setCloudHydrateFailed(false);
@@ -33365,18 +33168,7 @@ function AgentChatPaneContent({
                           >
                             Retry
                           </button>
-                          {cursorCloudAgentWebUrl(selectedSession?.cursorCloudAgentId) ? (
-                            <button
-                              type="button"
-                              className="font-mono text-[11px] text-violet-200/70 underline-offset-2 hover:text-violet-100 hover:underline"
-                              onClick={() => {
-                                const href = cursorCloudAgentWebUrl(selectedSession?.cursorCloudAgentId);
-                                if (href) openExternalUrl(href);
-                              }}
-                            >
-                              open on cursor.com
-                            </button>
-                          ) : null}
+
                         </div>
                       </div>
                     ) : null}
@@ -33759,19 +33551,7 @@ function AgentChatPaneContent({
                                   onChooseOs={adeCloud.chooseOs}
                                 />
                               ) : null}
-                              {cursorCloudMode && !parallelChatMode ? (
-                                <CursorCloudAdvancedMenu
-                                  autoCreatePR={cursorCloudAutoPr}
-                                  onAutoCreatePRChange={setCursorCloudAutoPr}
-                                  existingPr={existingPr}
-                                  hideExistingPr={draftLaunchTargetIsAutoCreate}
-                                  availableNames={availableSecretNames}
-                                  selectedNames={selectedSecretNames}
-                                  remember={rememberSecretNames}
-                                  onSelectedNamesChange={setSelectedSecretNames}
-                                  onRememberChange={setRememberSecretNames}
-                                />
-                              ) : null}
+
                               {devinCloudMode && !parallelChatMode ? (
                                 <DevinCloudMenu
                                   version={devinCloudVersionSel}
@@ -33781,9 +33561,9 @@ function AgentChatPaneContent({
                                 />
                               ) : null}
                               {/* Shell and Import act on a lane folder on a computer: not on
-                                  DAEX Cloud, Cursor Cloud or Devin Cloud, whose lanes run on a
+                                  DAEX Cloud, Devin Cloud, whose lanes run on a
                                   cloud VM. */}
-                              {!adeCloudMode && !cursorCloudMode && !devinCloudMode && !draftCopyDestination && (onOpenShellSession || onImportedSession) ? (
+                              {!adeCloudMode && !devinCloudMode && !draftCopyDestination && (onOpenShellSession || onImportedSession) ? (
                                 <div className="ml-auto flex shrink-0 items-center gap-1">
                                   {onOpenShellSession ? (
                                     <SmartTooltip
@@ -33967,18 +33747,31 @@ function AgentChatPaneContent({
         <Suspense fallback={null}>
           <CloudProviderKeySheet
             open
-            provider={cloudKeySheet.provider === "claude" ? "anthropic" : cloudKeySheet.provider === "antigravity" ? "antigravity-gemini" : "openai"}
+            provider={cloudKeySheet.provider === "claude" ? "anthropic" : cloudKeySheet.provider === "antigravity" ? "antigravity-gemini" : cloudKeySheet.provider === "grok" ? "xai" : "openai"}
             defaultWhere={ONLY_CLOUD}
             onRepaired={cloudWorkChat ? (version) => {
               recovery.acknowledgeRepair(version);
               // Keep an existing one-time pick on this chat, without choosing
               // a key for a draft, a different route, or another session.
-              setSessionRoutePick(current => current && current === sessionRoutePick
-                && current.sessionId === cloudWorkChat.sessionId && current.connection?.harness === cloudKeySheet.provider
-                && current.connection.id.startsWith("key:")
-                ? { ...current, cloudKeyVersion: version, ...(current.connection
-                  ? { connection: { ...current.connection, keyVersion: version } } : {}) } : current);
-            } : undefined}
+              setSessionRoutePick(current => {
+                if (!current || current !== sessionRoutePick
+                  || current.sessionId !== cloudWorkChat.sessionId || current.connection?.harness !== cloudKeySheet.provider
+                  || !current.connection.id.startsWith("key:")) {
+                  return current;
+                }
+                const nextConnection: SessionConnectionInfo = current.connection.harness === "grok"
+                  ? nativeKeyConnection("grok", version)
+                  : { ...current.connection, keyVersion: version };
+                return { ...current, cloudKeyVersion: version, connection: nextConnection };
+              });
+            } : (version) => {
+              if (cloudKeySheet.provider === "grok") {
+                setSeenAutoGrokKey(null);
+                setDraftPayer((current) => current.cloudKey?.provider === "grok"
+                  ? { ...current, cloudKey: { provider: "grok", version }, grokMachineKey: DAEX_CLOUD_WHERE_KEY }
+                  : current);
+              }
+            }}
             onClose={() => {
               setCloudKeySheet(null);
               if (cloudWorkChat) recovery.refresh();

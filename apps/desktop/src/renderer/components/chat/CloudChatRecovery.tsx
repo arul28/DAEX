@@ -68,7 +68,7 @@ export type CloudWay = { id: string; label: string; hint: string; icon: ReactNod
 export function CloudWaysStrip({
   provider, title, why, help, ways, accounts, busy = false, error, onDismiss, testId, dataAttributes,
 }: {
-  provider: CloudChatRecoveryProvider | "antigravity";
+  provider: CloudChatRecoveryProvider | "antigravity" | "grok";
   title: string;
   /** One short sentence. A narrow box hides it. */
   why: string;
@@ -386,11 +386,35 @@ export function GeminiCloudKeyRecovery({ title, onKey, onSwitchModel }: {
   );
 }
 
+export function GrokCloudKeyRecovery({ title, onKey, onSwitchModel, onUseSignIn }: {
+  title: string;
+  onKey: () => void;
+  onSwitchModel: () => void;
+  onUseSignIn?: () => void;
+}) {
+  return (
+    <CloudWaysStrip
+      provider="grok"
+      title={title}
+      why="Test or replace the key, switch to Grok Build sign-in, or choose another model."
+      testId="grok-cloud-key-recovery"
+      ways={[
+        { id: "key", label: "Manage API key", icon: <Key aria-hidden />, opensDialog: true,
+          hint: "Check the xAI API key this Cloud chat uses.", run: onKey },
+        ...(onUseSignIn ? [{ id: "signin", label: "Use Grok Build sign-in", icon: <UserSwitch aria-hidden />,
+          hint: "Continue this chat with your Grok Build sign-in instead of the API key.", run: onUseSignIn }] : []),
+        { id: "model", label: "Switch model", icon: <ArrowsLeftRight aria-hidden />, opensDialog: true,
+          hint: "Stay in this chat with another model.", run: onSwitchModel },
+      ]}
+    />
+  );
+}
+
 /** Payment route visible before Send, including when a provider default is on. */
 export function CloudDraftBilling({
   provider, usingKey, onChange, blocked, onReview, canUseKey,
 }: {
-  provider: CloudChatRecoveryProvider | "antigravity";
+  provider: CloudChatRecoveryProvider | "antigravity" | "grok";
   usingKey: boolean;
   onChange?: () => void;
   blocked?: boolean;
@@ -398,20 +422,23 @@ export function CloudDraftBilling({
   onReview?: () => void;
 }) {
   const google = provider === "antigravity";
-  const vendor = google ? "Gemini" : provider === "codex" ? "OpenAI" : "Anthropic";
-  const label = usingKey || blocked ? (google ? "Use Google sign-in" : "Switch to CLI") : "Use Gemini API key";
+  const grok = provider === "grok";
+  const nativeSignIn = google || grok;
+  const vendor = google ? "Gemini" : grok ? "xAI" : provider === "codex" ? "OpenAI" : "Anthropic";
+  const signInName = google ? "Google sign-in" : "Grok Build sign-in";
+  const label = usingKey || blocked ? (nativeSignIn ? `Use ${signInName}` : "Switch to CLI") : `Use ${vendor} API key`;
   return (
     <CloudWaysStrip
       provider={provider}
       testId="cloud-draft-billing"
-      title={blocked ? "Check the selected Gemini key" : usingKey ? `${vendor} API key · Billed separately` : "Chat uses Google sign-in"}
+      title={blocked ? `Check the selected ${vendor} key` : usingKey ? `${vendor} API key · Billed separately` : `Chat uses ${signInName}`}
       why={blocked ? "Choose how to continue" : usingKey ? "For this Cloud chat" : "API usage is billed separately"}
       ways={[...(onReview ? [{
         id: "manage", label: canUseKey ? "Use current key" : "Manage key", icon: <Key aria-hidden />,
-        opensDialog: !canUseKey, hint: canUseKey ? "Use the current Gemini API key, billed separately." : "Test or replace the saved key.", run: onReview,
+        opensDialog: !canUseKey, hint: canUseKey ? `Use the current ${vendor} API key, billed separately.` : "Test or replace the saved key.", run: onReview,
       }] : []), ...(onChange ? [{
-        id: "billing", label, icon: !usingKey && !blocked ? <Key aria-hidden /> : google ? <UserSwitch aria-hidden /> : <TerminalWindow aria-hidden />,
-        hint: usingKey || blocked ? "Use your subscription for this draft." : "Use a separately billed Gemini key for this chat only.",
+        id: "billing", label, icon: !usingKey && !blocked ? <Key aria-hidden /> : nativeSignIn ? <UserSwitch aria-hidden /> : <TerminalWindow aria-hidden />,
+        hint: usingKey || blocked ? "Use your subscription for this draft." : `Use a separately billed ${vendor} key for this chat only.`,
         run: onChange,
       }] : [])]}
     />

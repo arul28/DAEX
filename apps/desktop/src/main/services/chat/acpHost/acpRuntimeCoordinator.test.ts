@@ -1,6 +1,10 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { devinDialect, grokDialect, kimiDialect, qwenDialect } from "./acpDialects";
 import { qwenModelIdFromAgent } from "./acpDialects/qwen";
+import { acpScratchRoot, allocateAcpScratchDir, sweepStaleAcpScratchDirs } from "./acpScratchDirs";
 import type { AcpDialect } from "./acpHostTypes";
 import type { AcpSessionConfigOption } from "./acpProtocolTypes";
 import type { Logger } from "../../logging/logger";
@@ -405,10 +409,10 @@ describe("model and effort selection", () => {
     ]);
   });
 
-  it("keeps Grok's own model when it does not offer the requested one, and still runs", async () => {
+  it("opens Grok on its own model but marks an unoffered selection for refusal before prompting", async () => {
     const logger = testLogger();
     const session = fakeSession(grokDialect, { options: grokOptions("grok-4.7", "medium") });
-    const { onReady } = await openRuntime({
+    const { onReady, runtime } = await openRuntime({
       dialect: grokDialect,
       session,
       model: "grok-9",
@@ -416,11 +420,22 @@ describe("model and effort selection", () => {
       reasoningEffort: "ultracode",
       logger,
     });
+    expect(runtime.refusedModel).toBe("grok-9");
     expect(session.configCalls).toEqual([{ configId: "reasoning_effort", value: "xhigh" }]);
     expect(warningsNamed(logger, "agent_chat.acp_model_not_offered")).toEqual([
       { sessionId: "chat-1", provider: "grok", model: "grok-9", offered: GROK_MODELS },
     ]);
     expect(onReady).toHaveBeenCalledOnce();
+  });
+
+  it("sends Max unchanged when Grok advertises it on the selected model", async () => {
+    const model = "grok-5-beta";
+    const session = fakeSession(grokDialect, { options: [
+      selectOption("model", model, [model]),
+      selectOption("reasoning_effort", "medium", ["low", "medium", "high", "max"]),
+    ] });
+    await openRuntime({ dialect: grokDialect, session, model, reasoningEffort: "max" });
+    expect(session.configCalls).toEqual([{ configId: "reasoning_effort", value: "max" }]);
   });
 
   it("sends nothing the Grok session already runs, and no effort when the chat picked none", async () => {
@@ -637,6 +652,44 @@ describe("Devin session mode", () => {
     } else {
       await expect(opened).rejects.toThrow("mode refused");
       expect(session.close).toHaveBeenCalledOnce();
+    }
+  });
+});
+
+describe("acpScratchDirs OS seam and sweep safety", () => {
+  it("scopes short macOS scratch roots per UID well under the 104-byte AF_UNIX sun_path limit", () => {
+    expect(acpScratchRoot("darwin", 501)).toBe("/tmp/ade-501");
+    expect(acpScratchRoot("darwin", 502)).toBe("/tmp/ade-502");
+    expect(acpScratchRoot("darwin", null)).toBe("/tmp/ade-u");
+
+    const dir = allocateAcpScratchDir("antigravity", "darwin", 501);
+    expect(dir).toMatch(/^\/tmp\/ade-501\/\d+-[a-z0-9]{1,3}-[0-9a-f]{6}$/);
+    expect(Buffer.byteLength(dir, "utf8")).toBeLessThan(40);
+    expect(Buffer.byteLength(`${dir}/pymp-12345678/listener-123456.sock`, "utf8")).toBeLessThan(104);
+
+    expect(acpScratchRoot("linux")).toBe(path.join(os.tmpdir(), "ade-agent-tmp"));
+    const linuxDir = allocateAcpScratchDir("antigravity", "linux");
+    expect(path.dirname(linuxDir)).toBe(path.join(os.tmpdir(), "ade-agent-tmp"));
+    expect(path.basename(linuxDir)).toMatch(new RegExp(`^${process.pid}-antigravity-[0-9a-f]{8}$`));
+  });
+
+  it("sweeps stale directories matching short and full provider names while leaving unrelated dirs intact", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-scratch-sweep-"));
+    try {
+      const staleShort = path.join(root, "999999-ant-a1b2c3");
+      const staleFull = path.join(root, "999999-antigravity-a1b2c3d4");
+      const unrelated = path.join(root, "keep-me");
+      fs.mkdirSync(staleShort);
+      fs.mkdirSync(staleFull);
+      fs.mkdirSync(unrelated);
+
+      const removed = await sweepStaleAcpScratchDirs(root);
+      expect(removed).toBe(2);
+      expect(fs.existsSync(staleShort)).toBe(false);
+      expect(fs.existsSync(staleFull)).toBe(false);
+      expect(fs.existsSync(unrelated)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

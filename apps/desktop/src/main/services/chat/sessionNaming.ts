@@ -543,7 +543,7 @@ export function isProviderLevelNamingFailure(error: unknown): boolean {
 
 /**
  * Keep a session's own model in the naming pool even when it is missing from
- * the current auth snapshot (OpenCode/Cursor chats can outlive inventory).
+ * the current auth snapshot (OpenCode chats can outlive inventory).
  */
 export function withSessionModelDescriptors(
   availableModels: ModelDescriptor[],

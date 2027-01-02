@@ -39,10 +39,15 @@ export type FreeConsentRow = {
   terms_version: number;
 };
 
+/** Statement for the stored consent row (`readFreeConsent` and batched callers). */
+export function freeConsentStatement(env: CloudDb, userId: string): D1PreparedStatement {
+  return env.DB.prepare("select consent, email_hash, decided_at, country, region, gpc, terms_version from cloud_free_model_consent where user_id = ?")
+    .bind(userId);
+}
+
 /** The stored answer, whatever terms it was given for. */
 export async function readFreeConsent(env: CloudDb, userId: string): Promise<FreeConsentRow | null> {
-  return env.DB.prepare("select consent, email_hash, decided_at, country, region, gpc, terms_version from cloud_free_model_consent where user_id = ?")
-    .bind(userId).first<FreeConsentRow>();
+  return freeConsentStatement(env, userId).first<FreeConsentRow>();
 }
 
 /**
@@ -175,11 +180,11 @@ export async function honorFreeGpc(env: CloudDb, userId: string, read: FreeConse
 export const freeYesNow = async (env: SponsoredConsentEnv & CloudDb, userId: string, who: SponsoredRequester, now: number): Promise<boolean> =>
   freeYesHolds(env, await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now), who);
 
-/** A chat the proxy served, with the last model call's usage. */
-export type FreeModelChatRow = { last_at: number; last_usage_json: string | null };
+/** A chat the proxy served, with the last model call's usage and verified server-side request count. */
+export type FreeModelChatRow = { last_at: number; last_usage_json: string | null; requests: number };
 
 /** The chat, when the proxy served it at or after `since`. */
 export async function readFreeModelChat(env: CloudDb, userId: string, chatId: string, since: number): Promise<FreeModelChatRow | null> {
-  return env.DB.prepare("select last_at, last_usage_json from cloud_free_model_chats where user_id = ? and chat_id = ? and last_at >= ?")
+  return env.DB.prepare("select last_at, last_usage_json, requests from cloud_free_model_chats where user_id = ? and chat_id = ? and last_at >= ?")
     .bind(userId, chatId, since).first<FreeModelChatRow>();
 }

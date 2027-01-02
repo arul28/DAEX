@@ -30,7 +30,6 @@ import {
 } from "../../../../desktop/src/shared/types";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
-import type { createCursorCloudFleetService } from "../../../../desktop/src/main/services/chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../../../../desktop/src/main/services/chat/cloudAgentsService";
 import type { createAiIntegrationService } from "../../../../desktop/src/main/services/ai/aiIntegrationService";
 import type { createCtoStateService } from "../../../../desktop/src/main/services/cto/ctoStateService";
@@ -188,7 +187,6 @@ type SyncServiceArgs = {
   /** The tools each session uses now: the phone's and the web client's row marks. */
   sessionToolUse?: Pick<SessionToolUseRecord, "withToolUse"> | null;
   chatLaunchService?: ChatLaunchService | null;
-  cursorCloudFleetService?: ReturnType<typeof createCursorCloudFleetService> | null;
   /** The `cloud` action domain (the phone's ADE Cloud page); null with no project runtime yet. */
   cloudActions?: () => Record<string, unknown> | null;
   /** The `cloud_phone` action domain (the account's ADE Cloud iPhone), read lazily from the runtime's registry. */
@@ -293,7 +291,7 @@ type SyncServiceArgs = {
    * Approve on a request push reaches the project the phone has open; a
    * request for another project's lane is answered there.
    */
-  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
+  otherLaneShareServices?: (until: AbortSignal) => Promise<LaneShareHostService[]>;
   rosterProvider?: SyncRosterProvider;
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   remoteCommandExecutor?: SyncHostRemoteCommandExecutor;
@@ -1084,7 +1082,6 @@ export function createSyncService(args: SyncServiceArgs) {
     agentChatService: args.agentChatService,
     sessionToolUse: args.sessionToolUse ?? null,
     chatLaunchService: args.chatLaunchService,
-    cursorCloudFleetService: args.cursorCloudFleetService,
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     laneShareService,
@@ -1296,7 +1293,6 @@ export function createSyncService(args: SyncServiceArgs) {
     agentChatService: args.agentChatService,
     sessionToolUse: args.sessionToolUse ?? null,
     chatLaunchService: args.chatLaunchService,
-    cursorCloudFleetService: args.cursorCloudFleetService,
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     cloudAgentsService: args.cloudAgentsService,
@@ -1937,6 +1933,7 @@ export function createSyncService(args: SyncServiceArgs) {
    */
   const getLightweightTransferReadiness = async (
     awaitReadiness: boolean,
+    holdUntil?: (work: Promise<unknown>) => void,
   ): Promise<SyncTransferReadiness> => {
     if (transferReadinessCache) return transferReadinessCache.value;
     if (!awaitReadiness) {
@@ -1956,10 +1953,10 @@ export function createSyncService(args: SyncServiceArgs) {
       );
     });
     try {
-      return await Promise.race([
-        getTransferReadiness().catch(() => buildSkippedTransferReadiness()),
-        bound,
-      ]);
+      const readiness = getTransferReadiness().catch(() => buildSkippedTransferReadiness());
+      // Chat enumeration can outlive the reply and still query the project database.
+      holdUntil?.(readiness);
+      return await Promise.race([readiness, bound]);
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
@@ -1979,7 +1976,7 @@ export function createSyncService(args: SyncServiceArgs) {
       return initializingPromise;
     },
 
-    async getStatus(options?: SyncGetStatusArgs): Promise<SyncRoleSnapshot> {
+    async getStatus(options?: SyncGetStatusArgs, holdUntil?: (work: Promise<unknown>) => void): Promise<SyncRoleSnapshot> {
       let localDevice = deviceRegistryService.ensureLocalDevice();
       const activeHostPort = hostService?.getPort() ?? null;
       if (activeHostPort != null && localDevice.lastPort !== activeHostPort) {
@@ -2164,7 +2161,7 @@ export function createSyncService(args: SyncServiceArgs) {
         routeHealth,
         client,
         transferReadiness: options?.includeTransferReadiness === false
-          ? await getLightweightTransferReadiness(options?.awaitTransferReadiness === true)
+          ? await getLightweightTransferReadiness(options?.awaitTransferReadiness === true, holdUntil)
           : await getTransferReadiness({ force: options?.forceTransferReadiness === true }),
         crdtSyncAvailable,
         survivableStateText:

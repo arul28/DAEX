@@ -143,7 +143,8 @@ export function searchSettings(
   options: { limit?: number; everyWord?: boolean; excluded?: (entry: SettingEntry) => boolean } = {},
 ): SettingEntry[] {
   const { limit = 20, everyWord = false, excluded } = options;
-  const candidates = excluded ? rows().filter((row) => !excluded(row.entry)) : rows();
+  const visible = rows();
+  const candidates = excluded ? visible.filter((row) => !excluded(row.entry)) : visible;
   const best = new Map<string, Hit>();
   // The word "ade" also searches as "daex".
   for (const variant of brandSearchQueries(query.trim())) {

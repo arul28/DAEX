@@ -1,4 +1,5 @@
 import { wasReportedToSentry } from "../../../desktop/src/shared/sentry/capture";
+import type { SnapshotFailure } from "../../../desktop/src/shared/sentry/isolatedFailures";
 import {
   isLocalServiceDefect,
   reportBrainServiceProblem,
@@ -13,7 +14,7 @@ export type SyncFault<S extends SyncStage> = BrainServiceFailure[S][number] | nu
 /** Count completed attempts, never ticks, joined callers, or elapsed time alone. */
 export function createSyncStallTracker<S extends SyncStage>(stage: S) {
   let episode: { fault: SyncFault<S>; first: number; last: number; attempts: number; reported: boolean } | null = null;
-  return (fault: SyncFault<S>, now = Date.now()): void => {
+  return (fault: SyncFault<S>, now = Date.now(), snapshotFailure?: SnapshotFailure): void => {
     if (!fault) {
       episode = null;
       return;
@@ -27,7 +28,8 @@ export function createSyncStallTracker<S extends SyncStage>(stage: S) {
     episode.attempts += 1;
     if (!episode.reported && episode.attempts >= 3 && now - episode.first >= 5 * 60_000) {
       episode.reported = true;
-      reportBrainServiceProblem(stage, fault);
+      // Only the attempt crossing the threshold supplies the category. Mixed failures share one episode.
+      reportBrainServiceProblem(stage, fault, snapshotFailure);
     }
   };
 }

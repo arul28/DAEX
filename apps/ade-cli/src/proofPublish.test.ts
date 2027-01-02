@@ -10,6 +10,7 @@ import {
   GH_UPLOAD_NEEDS_GH_LOGIN,
   publishProofIntoPullRequestBody,
   publishProofToPullRequest,
+  readPullRequestBody,
   resolveProofUploadPlan,
 } from "./proofPublish";
 import { createGithubSessionEnv } from "../../desktop/src/main/services/github/githubSessionEnv";
@@ -299,6 +300,41 @@ describe("publishProofIntoPullRequestBody", () => {
     expect(() => publishProofIntoPullRequestBody({ pr: "12", projectRoot: root, env: {}, run, artifacts: [picture("gone", "missing.png")] }))
       .toThrow(/nothing to upload: gone \(its stored file is not on this machine/);
     expect(sent.body).toBeNull();
+  });
+
+  it("passes --repo to gh pr view when known and retries briefly on read-after-write lag", () => {
+    const calls: string[][] = [];
+    const sleeps: number[] = [];
+    let attempt = 0;
+    const run = vi.fn((_cmd: string, args: readonly string[]) => {
+      calls.push([...args]);
+      attempt += 1;
+      const body = attempt < 3 ? "Old PR description before prs body update" : "Updated:\n![Shot](ade-proof://pic-a)";
+      return { status: 0, stdout: JSON.stringify({ url: PR_URL, body }) };
+    }) as unknown as Run;
+
+    const result = readPullRequestBody("12", {
+      repo: "owner/repo",
+      env: {},
+      run,
+      retryDelaysMs: [100, 200, 300],
+      sleep: (ms) => sleeps.push(ms),
+    });
+
+    expect(result.url).toBe(PR_URL);
+    expect(result.body).toContain("ade-proof://pic-a");
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).toEqual(["pr", "view", "12", "--repo", "owner/repo", "--json", "url,body"]);
+    expect(sleeps).toEqual([100, 200]);
+
+    // Also infers --repo from a full PR URL without a git cwd.
+    const urlCalls: string[][] = [];
+    const urlRun = vi.fn((_cmd: string, args: readonly string[]) => {
+      urlCalls.push([...args]);
+      return { status: 0, stdout: JSON.stringify({ url: PR_URL, body: "![Shot](ade-proof://pic-a)" }) };
+    }) as unknown as Run;
+    readPullRequestBody(PR_URL, { env: {}, run: urlRun, sleep: () => {} });
+    expect(urlCalls).toEqual([["pr", "view", PR_URL, "--repo", "owner/repo", "--json", "url,body"]]);
   });
 });
 

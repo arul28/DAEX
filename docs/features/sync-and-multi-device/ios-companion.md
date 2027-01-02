@@ -86,7 +86,7 @@ Deployment target iOS 26+. iPhone, iPad and iPhone Duo share one design.
   `AttentionActionIntents.swift`).
 - `ADE/Views/` — one folder per area: `Work/`, `Lanes/`, `PRs/`, `Files/`,
   `Cto/`, `Hub/`, `Settings/`, `Activity/`, `Cloud/`, `Duo/`, `Linear/`,
-  `GitHubIssues/`, `CursorCloud/`, `PersonalChats/`, `Components/`.
+  `GitHubIssues/`, `PersonalChats/`, `Components/`.
 - `ADEWidgets/` — lock and home widgets and the Live Activity.
 - `ADE/Debug/ADEInspectorKit/` — DEBUG-only element inspector
   ([inspector](../apple-device/inspector.md)).
@@ -222,9 +222,12 @@ The phone sends `mobileChatSlimV1`; the host applies
   `canInvokeChatRemoteAction` confirms `chat.cancelScheduledWork` (not
   queueable). Pause/Resume use `chat.setScheduledWorkPaused`. Personal chats map
   to `personalChats.*`.
-- **Account row** (`WorkChatAccountNote`): provider and account from the chat's
-  `instanceId`, read from `providerAccounts.list` on the chat's machine; may
-  open "Run this chat on" (`chat.switchAccount`).
+- **Account row** (`WorkChatAccountNote`): always visible at the bottom of Chat
+  Info with the chat's active account, starred API key (`••••••••<last4>`,
+  redacted in Streamer Mode), or provider source (`providerConnections` email or
+  sign-in label); opens "Run this chat on" with `queueIfBusy: true` mid-turn
+  switching (`chat.switchAccount` for account-to-account and `chat.updateSession`
+  for key/connection switches, displaying `Next turn → …` while queued).
 - **Sections** mirror the desktop drawer (Subagents, Background, Schedule; caps
   12 / 8 / 10; a Completed fold).
 - **Subagents.** An in-thread subagent (native Task) has a card, not a

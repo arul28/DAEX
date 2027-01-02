@@ -1330,7 +1330,7 @@ private struct TerminalMessageBar: View, Equatable {
 
   // Match agentCliReadsFreePrompt on the host. Other CLIs take a line immediately.
   private var readsFreePrompt: Bool {
-    ["claude", "codex", "cursor", "droid", "opencode", "pi", "muse"].contains(providerFamilyKey(runtimeLabel))
+    ["claude", "codex", "droid", "opencode", "pi", "muse"].contains(providerFamilyKey(runtimeLabel))
   }
 
   @ViewBuilder

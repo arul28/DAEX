@@ -350,4 +350,80 @@ describe("apple test pass/fail verdict", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("prefers file:line compiler diagnostics over Swift error: argument labels and formats buildOnly cleanly", () => {
+    const logWithSwiftLabel = [
+      "    handle(error: err)",
+      "/Users/dev/App/ViewModel.swift:42:15: error: cannot find 'missingSymbol' in scope",
+    ].join("\n");
+    expect(testRunFailureReason(logWithSwiftLabel, {
+      exitCode: 65,
+      timedOut: false,
+      timeoutMs: 60_000,
+      testsExecuted: null,
+      testsFailed: null,
+      buildOnly: false,
+      onlyTesting: [],
+    })).toBe("/Users/dev/App/ViewModel.swift:42:15: error: cannot find 'missingSymbol' in scope");
+
+    const buildOnlyFormatted = formatAppleTests({
+      passed: true,
+      buildOnly: true,
+      testsExecuted: null,
+      scheme: "App",
+      deviceName: "iPhone 17 Pro",
+      deviceUdid: "SIM-1",
+    });
+    expect(buildOnlyFormatted).toContain("Build for testing succeeded.");
+    expect(buildOnlyFormatted).not.toContain("No test totals in the log.");
+  });
+
+  it("triggers the output-stall watchdog with phase diagnostic when xcodebuild hangs silently", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "apple-test-stall-"));
+    try {
+      const derivedDataPath = path.join(root, ".ade", "cache", "ios-simulator", "DerivedData");
+      const warn = vi.fn();
+      const fakeSpawn = vi.fn(() => {
+        const child = new EventEmitter() as ChildProcess;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        child.stdout = stdout;
+        child.stderr = stderr;
+        Object.assign(child, { pid: undefined, exitCode: null, signalCode: null });
+        child.kill = vi.fn(() => {
+          stdout.end();
+          stderr.end();
+          child.emit("close", null);
+          return true;
+        }) as unknown as ChildProcess["kill"];
+        return child;
+      }) as unknown as typeof spawn;
+
+      const onFinished = vi.fn();
+      const result = await runXcodebuildTests({
+        projectRoot: root,
+        projectPath: "Demo.xcodeproj",
+        scheme: "Demo",
+        device: { udid: "SIM-1", name: "iPhone 16" },
+        derivedDataPath,
+        testArgs: {},
+        spawnProcess: fakeSpawn,
+        logger: { warn },
+        platform: "darwin",
+        stallTimeoutMs: 40,
+        onXcodebuildFinished: onFinished,
+      });
+
+      expect(result.passed).toBe(false);
+      expect(result.timedOut).toBe(true);
+      expect(result.reason).toMatch(/xcodebuild stalled during starting with no output.*0% output/);
+      expect(onFinished).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("apple.tests.stalled", expect.objectContaining({
+        phase: "starting",
+        receivedOutput: false,
+      }));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

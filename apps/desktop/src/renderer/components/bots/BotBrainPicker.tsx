@@ -1,7 +1,8 @@
 import React, { useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
-import { UnattendedSignIn, unattendedProviderOf, type SignInHome } from "../shared/UnattendedSignIn";
+import { nativeKeyedProviderOf } from "../../../shared/backgroundModel";
+import { ScoutKeyChoice, type SignInHome } from "../shared/HomeApiKey";
 import { keepBotApiKey } from "../../../shared/botRegistry";
 import { botMayRunOnProvider } from "../../../shared/botBrain";
 import { ModernRow, ModernRows } from "../settings/primitives";
@@ -140,7 +141,7 @@ export function BotBrainPicker(props: BotModelChoiceProps) {
       <BotModelPicker {...props} />
       {modelId ? <BotEffortPicker {...props} /> : null}
       {signInHome === "cloud" || useApiKey ? (
-        <UnattendedSignIn
+        <ScoutKeyChoice
           modelId={modelId}
           home={signInHome}
           selected={useApiKey}
@@ -164,11 +165,11 @@ export function BotModelRows({ hint, ...props }: BotModelChoiceProps & { hint: R
       <ModernRow title="Main model" hint={hint} control={<BotModelPicker {...props} />} />
       {/* A model with no levels draws no picker, and the row hides itself: scoutSettings.css. */}
       {modelId ? <ModernRow title="Reasoning" control={<BotEffortPicker {...props} disabled={savedDisabled} />} /> : null}
-      {unattendedProviderOf(modelId) && (signInHome === "cloud" || useApiKey) ? (
+      {nativeKeyedProviderOf(modelId) && (signInHome === "cloud" || useApiKey) ? (
         <ModernRow
           title="Sign-in"
           control={(
-            <UnattendedSignIn
+            <ScoutKeyChoice
               compact
               modelId={modelId}
               home={signInHome}

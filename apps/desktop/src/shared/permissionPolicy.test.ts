@@ -164,7 +164,7 @@ describe("evaluatePermissionPolicy precedence", () => {
     ["Antigravity/Droid single-underscore generic server deny", { fallback: "ask", autoApproveMcpServers: ["srv"], deniedTools: ["mcp:srv:delete_project"] }, "mcp_srv_delete_project", "deny"],
     ["Antigravity/Droid single-underscore generic server allow", { fallback: "ask", autoApproveMcpServers: ["srv"] }, "mcp_srv_list_agents", "allow"],
     ["OpenCode daex-cto_* shape", { fallback: "ask", allowedTools: ["mcp:daex-cto:*"] }, "daex-cto_spawnChat", "allow"],
-    ["Copilot/Cursor daex-cto:* shape", { fallback: "ask", allowedTools: ["mcp:daex-cto:*"] }, "daex-cto:spawnChat", "allow"],
+    ["Copilot daex-cto:* shape", { fallback: "ask", allowedTools: ["mcp:daex-cto:*"] }, "daex-cto:spawnChat", "allow"],
     ["Grok daex-cto__* shape", { fallback: "ask", deniedTools: ["mcp:daex-cto:spawnChat"] }, "daex-cto__spawnChat", "deny"],
     ["Codex daex_cto.* shape", { fallback: "ask", autoApproveMcpServers: ["daex-cto"] }, "daex_cto.spawnChat", "allow"],
     ["allow for daex-cto still does not allow single-underscore ade-cto", { fallback: "ask", autoApproveMcpServers: ["daex-cto"] }, "mcp_ade-cto_spawnChat", "ask"],

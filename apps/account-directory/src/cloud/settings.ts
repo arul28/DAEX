@@ -140,13 +140,16 @@ export function isCloudSettingValue<K extends CloudSettingKey>(key: K, value: un
   return typeof value === "string" && (CLOUD_SETTINGS[key] as readonly string[]).includes(value);
 }
 
+const SETTING_KEYS = Object.keys(CLOUD_SETTINGS) as CloudSettingKey[];
+const READ_CLOUD_SETTINGS_SQL = `select key, value from cloud_settings where key in (${SETTING_KEYS.map(() => "?").join(", ")})`;
+
 /** Every switch as stored, each missing or unknown one at its first value. One read. */
 export async function readCloudSettings(env: CloudDb): Promise<CloudSettings> {
-  const rows = await env.DB.prepare("select key, value from cloud_settings where key in (select value from json_each(?))")
-    .bind(JSON.stringify(Object.keys(CLOUD_SETTINGS))).all<{ key: string; value: string }>();
+  const rows = await env.DB.prepare(READ_CLOUD_SETTINGS_SQL)
+    .bind(...SETTING_KEYS).all<{ key: string; value: string }>();
   const stored = new Map((rows.results ?? []).map((row) => [row.key, row.value]));
   const settings = {} as Record<CloudSettingKey, string>;
-  for (const key of Object.keys(CLOUD_SETTINGS) as CloudSettingKey[]) {
+  for (const key of SETTING_KEYS) {
     const value = stored.get(key);
     settings[key] = isCloudSettingValue(key, value) ? value : CLOUD_SETTINGS[key][0];
   }

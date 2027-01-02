@@ -366,9 +366,8 @@ struct CloudLaunchSnapshotInfo: Decodable, Equatable {
   }
 }
 
-/// First-launch free-snapshot notice (`CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE` in contract.ts).
-let cloudFirstLaunchSnapshotNotice =
-  "Next time in this repo will be much faster — \(Brand.name) is saving a warm snapshot to your account for free."
+/// First-launch free-snapshot notice (`LaneSetupCard` on desktop).
+let cloudFirstLaunchSnapshotNotice = "Next launch here will be faster"
 /// Warm snapshot label (`CLOUD_WARM_SNAPSHOT_LABEL` in contract.ts).
 let cloudWarmSnapshotLabel = "Warm snapshot"
 
@@ -591,7 +590,7 @@ struct CloudKeyVersion: Equatable, Sendable {
 extension CloudAccountSignIns {
   /// A fresh explicit choice must name exactly one usable credential revision.
   func launchKeyVersion(_ id: String) -> CloudKeyVersion? {
-    guard !unknown, ["claude", "codex", "antigravity"].contains(id) else { return nil }
+    guard !unknown, ["claude", "codex", "antigravity", "grok"].contains(id) else { return nil }
     let rows = signIns.filter { $0.id == id }
     guard rows.count == 1, let row = rows.first, row.saved, row.rejectedAt == nil,
           row.eligibleForExplicitUse == true else { return nil }

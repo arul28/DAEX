@@ -114,7 +114,7 @@ and the optional flags above. Clients must gate the surface on it.
 
 - **Caller MCP** (`mcpServers`, tristate `strictMcpConfig`; see
   [Caller-injected MCP](../chat/README.md#caller-injected-mcp)). Accepted for
-  Claude (`enforced`) and Codex, Cursor, Droid, OpenCode and Muse
+  Claude (`enforced`) and Codex, Droid, OpenCode and Muse
   (`best-effort`); Pi and the rest refuse. No typed CLI flags; use
   `--arg-json`. Per-server `allowedTools` / `disallowedTools`: Codex enforces
   both (`enabled_tools` / `disabled_tools`); Claude enforces only
@@ -314,8 +314,7 @@ has neither variable, works too.
 Off for both, on purpose: planning mode, lane guidance and memory, the
 worktree directive, the computer-use proof directive. OpenCode shares one
 personal server, so assistant OpenCode chats learn skills from the prompt's
-roots, not `skills.paths`. A Cursor run moved to the cloud gets the neutral
-prompt for both profiles.
+roots, not `skills.paths`.
 
 ## Agent behavior
 

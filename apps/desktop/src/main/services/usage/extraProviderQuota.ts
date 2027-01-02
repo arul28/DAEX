@@ -1,5 +1,5 @@
 /**
- * Live quota for Kimi, Cursor, Copilot, and Grok: credentials,
+ * Live quota for Kimi and Copilot: credentials,
  * requests, and polling. The response parsers are in `providerQuotaParsers.ts`.
  *
  * The request shapes follow the public CodexBar provider notes. ADE does not
@@ -7,7 +7,6 @@
  * A provider with no local credential returns `not_signed_in` before any
  * network call, so an unsigned install never becomes an error chip.
  */
-import type { DatabaseSync } from "node:sqlite";
 import { homedir } from "node:os";
 import path from "node:path";
 import { access, readFile } from "node:fs/promises";
@@ -22,18 +21,15 @@ import { getApiKey } from "../ai/apiKeyStore";
 import { parseCopilotLoggedInUsers } from "../ai/authDetector";
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { readCopilotCurrentAuth } from "../chat/copilotSdkPool";
-import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
 import { resolveKimiCodeLogin } from "../shared/kimiCodeLogin";
-import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome, grokConfigHome } from "../shared/providerConfigHomes";
+import { COPILOT_TOKEN_ENV_KEYS, copilotConfigHome } from "../shared/providerConfigHomes";
 import { withCopilotCarriedEnv } from "../providerLogins/providerLoginCopilotEnv";
 import { asRecord, finiteNumberOrNull, sha256Hex, toOptionalString } from "../shared/utils";
 import { runGhAuthTokenCommand } from "../github/ghCliAuth";
 import {
   parseCopilotIdentity,
   parseCopilotQuota,
-  parseCursorUsageSummary,
   parseFactorySessionCredits,
-  parseGrokCredits,
   parseKimiIdentity,
   parseKimiUsage,
   stringField,
@@ -53,11 +49,8 @@ let copilotCreditsSpentAt = 0;
 export function noteCopilotCreditsSpent(): void {
   copilotCreditsSpentAt = Date.now();
 }
-
-const CURSOR_USAGE_URL = "https://cursor.com/api/usage-summary";
 const COPILOT_USAGE_URL = "https://api.github.com/copilot_internal/user";
 const COPILOT_USER_URL = "https://api.github.com/user";
-const GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const FACTORY_SESSIONS_URL = "https://api.factory.ai/api/v0/sessions";
 
 type QuotaFetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -69,10 +62,8 @@ export type ExtraQuotaIo = {
   platform?: NodeJS.Platform;
   fetchImpl?: QuotaFetch;
   readText?: (filePath: string) => Promise<string | null>;
-  readCursorSession?: (dbPath: string) => Promise<{ token: string | null; unreadable: boolean }>;
   readGhToken?: (force: boolean) => Promise<string | null>;
   readFactoryApiKey?: () => string | null;
-  readCursorApiKey?: () => string | null;
   /** The Copilot runtime's `account.getCurrentAuth` answer; throws when the runtime cannot answer. */
   readCopilotRuntimeAuth?: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
   /** Optional DAEX Copilot OAuth / stored PAT token resolver (injectable for hermetic tests). */
@@ -86,10 +77,8 @@ type ResolvedIo = {
   platform: NodeJS.Platform;
   fetchImpl: QuotaFetch;
   readText: (filePath: string) => Promise<string | null>;
-  readCursorSession: (dbPath: string) => Promise<{ token: string | null; unreadable: boolean }>;
   readGhToken: (force: boolean) => Promise<string | null>;
   readFactoryApiKey: () => string | null;
-  readCursorApiKey: () => string | null;
   readCopilotRuntimeAuth: (env: NodeJS.ProcessEnv, baseDirectory: string) => Promise<unknown>;
   resolveCopilotAccountToken: (env: NodeJS.ProcessEnv) => Promise<{ token: string; login?: string | null } | null>;
 };
@@ -121,10 +110,8 @@ function resolveIo(io: ExtraQuotaIo = {}): ResolvedIo {
     platform: io.platform ?? process.platform,
     fetchImpl: io.fetchImpl ?? ((input, init) => fetch(input, init)),
     readText: io.readText ?? readTextFile,
-    readCursorSession: io.readCursorSession ?? readCursorSessionToken,
     readGhToken: io.readGhToken ?? readCachedGhAuthToken,
     readFactoryApiKey: io.readFactoryApiKey ?? (() => readStoredApiKey("droid")),
-    readCursorApiKey: io.readCursorApiKey ?? (() => readStoredApiKey("cursor")),
     readCopilotRuntimeAuth: io.readCopilotRuntimeAuth ?? ((env, baseDirectory) => readCopilotCurrentAuth({ env, baseDirectory })),
     resolveCopilotAccountToken: io.resolveCopilotAccountToken ?? (io.fetchImpl ? async () => null : defaultResolveCopilotAccountToken),
   };
@@ -203,31 +190,9 @@ function xdgConfigDir(io: ResolvedIo): string {
   return configured && configured.length > 0 ? configured : path.join(io.homeDir, ".config");
 }
 
-export function cursorStateDbPath(io: Pick<ResolvedIo, "homeDir" | "platform" | "env">): string {
-  if (io.platform === "darwin") {
-    return path.join(io.homeDir, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb");
-  }
-  if (io.platform === "win32") {
-    return path.join(appDataDir(io as ResolvedIo), "Cursor", "User", "globalStorage", "state.vscdb");
-  }
-  return path.join(xdgConfigDir(io as ResolvedIo), "Cursor", "User", "globalStorage", "state.vscdb");
-}
-
 export function copilotHostsPath(io: Pick<ResolvedIo, "homeDir" | "platform" | "env">): string {
   if (io.platform === "win32") return path.join(appDataDir(io as ResolvedIo), "github-copilot", "hosts.json");
   return path.join(xdgConfigDir(io as ResolvedIo), "github-copilot", "hosts.json");
-}
-
-function sqliteText(value: unknown): string | null {
-  if (typeof value === "string") {
-    const text = value.replace(/\0/g, "").trim();
-    return text.length > 0 ? text : null;
-  }
-  if (value instanceof Uint8Array) {
-    const text = Buffer.from(value).toString("utf8").replace(/\0/g, "").trim();
-    return text.length > 0 ? text : null;
-  }
-  return null;
 }
 
 function jwtPayload(token: string): { exp?: unknown; sub?: unknown } | null {
@@ -246,22 +211,6 @@ function jwtExpiryMs(token: string): number | null {
   return exp == null ? null : exp * 1000;
 }
 
-/**
- * `cursor.com` rejects the bare access token as `WorkosCursorSessionToken`.
- * The cookie value is `userId::accessToken`. The user id is the JWT `sub`
- * after the last `|` (`github|12345678` → `12345678`). A token that already
- * contains `::` is already in that shape.
- */
-export function cursorSessionCookie(token: string): string {
-  const trimmed = token.trim();
-  if (!trimmed || trimmed.includes("::")) return trimmed;
-  const sub = jwtPayload(trimmed)?.sub;
-  if (typeof sub !== "string" || !sub.trim()) return trimmed;
-  const userId = sub.includes("|") ? sub.slice(sub.lastIndexOf("|") + 1) : sub.trim();
-  if (!userId || userId.includes(".")) return trimmed;
-  return `${userId}::${trimmed}`;
-}
-
 export function usableSessionToken(token: string | null, nowMs: number): string | null {
   if (!token) return null;
   const exp = jwtExpiryMs(token);
@@ -275,60 +224,6 @@ async function readTextFile(filePath: string): Promise<string | null> {
   } catch {
     return null;
   }
-}
-
-export async function readCursorSessionToken(dbPath: string): Promise<{ token: string | null; unreadable: boolean }> {
-  try {
-    await access(dbPath);
-  } catch {
-    return { token: null, unreadable: false };
-  }
-  let db: DatabaseSync | null = null;
-  try {
-    // Loads `node:sqlite` only now, when a Cursor session file is actually there.
-    db = openReadOnlyDatabase(dbPath);
-    const row = db.prepare("select value from ItemTable where key = ?").get("cursorAuth/accessToken") as { value?: unknown } | undefined;
-    return { token: sqliteText(row?.value ?? null), unreadable: false };
-  } catch {
-    return { token: null, unreadable: true };
-  } finally {
-    db?.close();
-  }
-}
-
-function rejectedGrokToken(token: string): boolean {
-  if (token.startsWith("xai-")) return true;
-  if (/^cookie\s*:/i.test(token)) return true;
-  if (token.includes("=") && !token.includes(".")) return true;
-  return false;
-}
-
-export function readGrokBearer(auth: unknown, nowMs: number, envToken?: string | null): {
-  token: string;
-  email: string | null;
-} | null {
-  const root = asRecord(auth);
-  const entries: Array<Record<string, unknown>> = [];
-  if (root) {
-    if (typeof root.key === "string") entries.push(root);
-    const ranked = Object.entries(root)
-      .filter(([, value]) => asRecord(value)?.key)
-      .sort(([left], [right]) => Number(right.includes("auth.x.ai")) - Number(left.includes("auth.x.ai")));
-    for (const [, value] of ranked) {
-      const entry = asRecord(value);
-      if (entry) entries.push(entry);
-    }
-  }
-  for (const entry of entries) {
-    const token = stringField(entry, "key");
-    if (!token || rejectedGrokToken(token)) continue;
-    const expires = expiryMs(entry.expires_at ?? entry.expiresAt);
-    if (expires != null && expires <= nowMs + 60_000) continue;
-    return { token, email: stringField(entry, "email") };
-  }
-  const pasted = envToken?.trim() ?? "";
-  if (!pasted || rejectedGrokToken(pasted)) return null;
-  return { token: pasted, email: null };
 }
 
 export function readCopilotTokenFromHosts(raw: string): string | null {
@@ -356,7 +251,7 @@ export function readKimiAccessToken(auth: unknown, nowMs: number): string | null
   return token;
 }
 
-function readStoredApiKey(provider: "droid" | "cursor"): string | null {
+function readStoredApiKey(provider: "droid"): string | null {
   try {
     return getApiKey(provider)?.trim() || null;
   } catch {
@@ -447,50 +342,6 @@ function freshResult(
     ...(facts.email ? { accountEmail: facts.email } : {}),
     ...(facts.plan ? { accountPlan: facts.plan } : {}),
   };
-}
-
-export async function pollCursorQuota(
-  context: UsageProviderPollContext = { reason: "automatic" },
-  io: ExtraQuotaIo = {},
-): Promise<UsageProviderPollResult> {
-  const resolved = resolveIo(io);
-  const dbPath = cursorStateDbPath(resolved);
-  let session: { token: string | null; unreadable: boolean };
-  try {
-    session = await resolved.readCursorSession(dbPath);
-  } catch {
-    session = { token: null, unreadable: true };
-  }
-  const token = usableSessionToken(session.token, resolved.nowMs);
-  if (!token) {
-    if (!session.unreadable && resolved.readCursorApiKey()) {
-      // Signed in through ADE: chats work, but the limits endpoint only takes
-      // the Cursor app's session. "Not signed in" would be wrong.
-      return {
-        windows: [],
-        errors: ["cursor: limits are only readable after signing in to the Cursor app"],
-        errorKind: "auth",
-        authMessage: "Sign in to the Cursor app to see Cursor limits",
-        source: "http",
-      };
-    }
-    if (!session.unreadable) return notSignedIn();
-    const hadWindows = context.previousSnapshot?.windows.some((window) => window.provider === "cursor") ?? false;
-    if (!hadWindows) return notSignedIn();
-    return {
-      windows: [],
-      errors: ["cursor: local session unreadable"],
-      errorKind: "unavailable",
-      source: "http",
-    };
-  }
-  const response = await fetchJson(resolved.fetchImpl, CURSOR_USAGE_URL, {
-    Accept: "application/json",
-    Cookie: `WorkosCursorSessionToken=${encodeURIComponent(cursorSessionCookie(token))}`,
-  });
-  if (!response.ok) return httpFailure("cursor", response);
-  const parsed = parseCursorUsageSummary(response.body, resolved.nowMs);
-  return freshResult("cursor", parsed.windows, { email: parsed.email, plan: parsed.plan }, "usage response had no plan percentage");
 }
 
 function envToken(env: NodeJS.ProcessEnv, ...names: string[]): string | null {
@@ -683,54 +534,6 @@ export async function pollCopilotQuota(
   );
   const parsed = parseCopilotQuota(response.body, resolved.nowMs, identity.email);
   return freshResult("copilot", parsed.windows, { email: identity.email, plan: parsed.plan }, "usage response had no premium quota");
-}
-
-/**
- * Whether the last snapshot still has a current reading of this same login. A
- * failed reading, one past its reset or with no reset time, or one whose
- * account is not proved to be this login's is not kept while nothing asks xAI:
- * it could only get older or name the wrong person.
- */
-function holdsGrokReading(snapshot: UsageSnapshot | undefined, email: string | null, nowMs: number): boolean {
-  const status = snapshot?.providerStatus?.grok;
-  if (!snapshot || status?.state !== "ok") return false;
-  const previousEmail = status.accountEmail?.trim().toLowerCase();
-  const currentEmail = email?.trim().toLowerCase();
-  if (!currentEmail || previousEmail !== currentEmail) return false;
-  const windows = snapshot.windows.filter((window) => window.provider === "grok");
-  return windows.length > 0 && windows.every((window) => Date.parse(window.resetsAt) > nowMs);
-}
-
-export async function pollGrokQuota(
-  context: UsageProviderPollContext = { reason: "automatic" },
-  io: ExtraQuotaIo = {},
-): Promise<UsageProviderPollResult> {
-  const resolved = resolveIo(io);
-  const authPath = path.join(grokConfigHome({ env: resolved.env, homeDir: resolved.homeDir }), "auth.json");
-  const raw = await resolved.readText(authPath);
-  let parsed: unknown = null;
-  if (raw) {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = null;
-    }
-  }
-  const bearer = readGrokBearer(parsed, resolved.nowMs, resolved.env.GROK_OAUTH_TOKEN);
-  if (!bearer) return notSignedIn();
-  if (context.localOnly) {
-    return holdsGrokReading(context.previousSnapshot, bearer.email, resolved.nowMs)
-      ? { disposition: "preserve_previous", windows: [], errors: [] }
-      : notSignedIn();
-  }
-  const response = await fetchJson(resolved.fetchImpl, GROK_BILLING_URL, {
-    Authorization: `Bearer ${bearer.token}`,
-    "x-xai-token-auth": "xai-grok-cli",
-    Accept: "application/json",
-  });
-  if (!response.ok) return httpFailure("grok", response);
-  const credits = parseGrokCredits(response.body, resolved.nowMs, bearer.email);
-  return freshResult("grok", credits.windows, { email: bearer.email, plan: credits.plan }, "billing response had no usage percent");
 }
 
 /**

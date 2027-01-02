@@ -1,9 +1,9 @@
+import { agentSkillShimRoot, prepareAgentSkillShim } from "../skills/agentSkillShim";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathKey } from "../shared/pathCompare";
 import { existingAgentSkillRoots } from "../skills/agentSkillRuntimeService";
-import { cursorAgentSkillShimRoot, prepareCursorAgentSkillShim } from "../skills/cursorAgentSkillShim";
 import {
   ensureQwenAdeSkillDefaultsFile,
   QWEN_SYSTEM_DEFAULTS_PATH_ENV,
@@ -22,7 +22,7 @@ import {
  * Each mechanism, from the pinned CLI:
  * - Cursor 2026.11.22: `--add-dir <path>` adds a workspace root, and Cursor
  *   scans `<root>/.agents/skills` in every root, the same walk the SDK's
- *   `dirs` feed in chat. The root is the lane's shim (`cursorAgentSkillShim.ts`),
+ *   `dirs` feed in chat. The root is the lane's shim (`agentSkillShim.ts`),
  *   shared with the lane's Cursor chats.
  * - Pi 1.7.0: `--skill <path>` (repeatable) reaches the resource loader's
  *   `additionalSkillPaths`, as chat's option does; the CLI keeps its own
@@ -63,10 +63,10 @@ export type CliNativeSkillLaunch = {
   reason?: string;
 };
 
-export type CliNativeSkillProvider = "cursor" | "pi" | "qwen" | "copilot" | "kimi" | "antigravity";
+export type CliNativeSkillProvider = "pi" | "qwen" | "copilot" | "kimi" | "antigravity";
 
 export function isCliNativeSkillProvider(provider: string | null | undefined): provider is CliNativeSkillProvider {
-  return provider === "cursor" || provider === "pi" || provider === "qwen" || provider === "copilot" || provider === "kimi"
+  return provider === "pi" || provider === "qwen" || provider === "copilot" || provider === "kimi"
     || provider === "antigravity";
 }
 
@@ -147,13 +147,12 @@ export function cliNativeSkillLaunch(args: {
     reason,
   });
   switch (args.provider) {
-    case "cursor":
     case "antigravity": {
-      const mechanism = args.provider === "cursor" ? "cursor-add-dir" : "antigravity-add-dir";
+      const mechanism = ("antigravity-add-dir");
       if (!roots.length) return none(mechanism, "no_existing_roots");
-      const shim = prepareCursorAgentSkillShim({
+      const shim = prepareAgentSkillShim({
         skillRoots: roots,
-        shimRoot: cursorAgentSkillShimRoot({ laneWorktreePath: args.laneWorktreePath }),
+        shimRoot: agentSkillShimRoot({ laneWorktreePath: args.laneWorktreePath }),
       });
       if (!shim.ok) return none(mechanism, shim.reason);
       return { args: ["--add-dir", shim.root], env: {}, mechanism, rootCount: roots.length, delivered: true };

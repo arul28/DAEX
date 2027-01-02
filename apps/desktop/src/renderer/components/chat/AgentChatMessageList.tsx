@@ -116,8 +116,9 @@ import { canHostMcpApps, McpAppCard } from "./McpAppFrame";
 import { MCP_APP_CARD_VARIANT } from "../../../shared/mcpApp";
 import { latestScenePreviewOutput, ScenePreviewThumb } from "./ScenePreviewThumb";
 import { SCENE_FENCE_LANGUAGE } from "../../../shared/chatScene";
-import { userMessageStartsTurn } from "../../../shared/chatTranscript";
+import { assistantRefreshOffer, userMessageStartsTurn } from "../../../shared/chatTranscript";
 import { MarkdownBlock } from "./chatMarkdownBlock";
+import { RefreshChatButton } from "./RefreshChatButton";
 import { ChatRowRenderBoundary } from "./ChatRenderBoundary";
 import {
   extractTypedUserPreviewText,
@@ -171,7 +172,7 @@ import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { getToolMeta } from "./chatToolAppearance";
 import { deriveChatSources, type ChatSource, type ChatSources } from "../../../shared/chatSources";
 import { ChatSourceIcon } from "./ChatSourcesPanel";
-import { ClaudeLogo, CodexLogo, CursorAgentLogo } from "../terminals/ToolLogos";
+import { ClaudeLogo, CodexLogo, } from "../terminals/ToolLogos";
 import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
 import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
@@ -183,6 +184,7 @@ import {
   type UserMessageStatus,
   type UserMessageStatusTone,
 } from "../../../shared/chatUserMessageStatus";
+import { LAUNCH_PROMPT_PENDING_METADATA_KEY } from "./launch/chatLaunchSynthetic";
 import { formatLegacyProviderRetryActivityDetail } from "../../../shared/providerRetryPresentation";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { isHostResumedNoticeEvent, isHostSleepNoticeEvent } from "../../../shared/hostSleepNotice";
@@ -284,7 +286,8 @@ import { buildDrawnRowKeyIndex, resolveDrawnRowKey } from "./chatDrawnRowIndex";
 import { AgentCliAuthCard, type AgentCliAuthCardInfo } from "./AgentCliAuthCard";
 import { isInvalidProviderKey } from "../../../shared/types/apiCredentials";
 import { isCloudSubscriptionRefusal } from "../../../shared/cloudSignIns";
-import { ProviderSignInReceipt } from "./ProviderSignInCard";
+import { ModelUnavailableCard } from "./ModelUnavailableCard";
+import { ProviderSignInReceipt, providerSignInSpec } from "./ProviderSignInCard";
 import { ChatContinuityRecoveryCard } from "./ChatContinuityRecoveryCard";
 import { liveTranscriptTurnId, parentChatEvents, underfillPageBytes } from "./chatHistoryWindow";
 import { splitOutgoingBubbles } from "./outgoingMessages";
@@ -298,12 +301,15 @@ import { freeModelFailureMark } from "./freeModelFailureMark";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
 import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnlockDialog";
 import { connectGithubForCloud } from "../../lib/githubConnect";
+import { refreshCloudAccount, useCloudAccount } from "../../state/cloudAccountStore";
+import { useCloudFreeUnlock } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { formatCloudFreeGithubDay } from "../../../shared/adeCloud";
 import { classifyProviderFailure, foldTurnFailureRows } from "./turnFailureRows";
 import {
   isUsageLimitTurn,
   usageLimitTurnFooterLabel,
 } from "../../../shared/usageLimitResumePresentation";
-import { chatErrorKindFromCategory, presentChatFailure, presentDiskFullRefusal, readChatErrorPresentation } from "../../../shared/chatErrorPresentation";
+import { chatErrorKindFromCategory, presentChatFailure, presentDiskFullRefusal, readChatErrorPresentation, type ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import {
   CHAT_TIMELINE_ROW_GAP_PX,
   collectUserMessageMinimapSourceEntries,
@@ -1246,11 +1252,18 @@ const IOS_SIMULATOR_CONTEXT_PREFIX = "Selected iOS simulator context:";
  * Whether a user message's attachments reached the agent. Only a state that
  * proves delivery counts: `processed`, `delivered` or `inline`. A message with
  * no delivery state predates the field and was delivered. `accepted` ("Steering…",
- * not read yet), `queued`, `unprocessed` and `failed` do not get the check.
+ * not read yet), `queued`, `unprocessed` and `failed` do not get the check,
+ * nor does a launch's opening prompt before its agent starts.
  */
 function userMessageAttachmentsAccepted(event: Extract<AgentChatEvent, { type: "user_message" }>): boolean {
+  if (event.metadata?.[LAUNCH_PROMPT_PENDING_METADATA_KEY] === true) return false;
   const state = event.deliveryState;
   return state === undefined || state === "processed" || state === "delivered" || state === "inline";
+}
+
+function syntheticLaunchMessageId(event: Extract<AgentChatEvent, { type: "user_message" }>): string | null {
+  const id = event.messageId;
+  return id && (id.startsWith("launch-prompt:") || id.startsWith("launch-queued:")) ? id : null;
 }
 
 function UserMessageSendConfirmations({
@@ -2777,15 +2790,14 @@ function resolveModelMeta(modelId?: string, rawModel?: string): {
   const key = modelId ?? model;
   const descriptor = key ? (getModelById(key) ?? resolveModelDescriptor(key)) : undefined;
   const idHint = String(modelId ?? model ?? "").trim();
-  const inferredCursor = !descriptor && idHint.startsWith("cursor/");
   const inferredDroid = !descriptor && idHint.startsWith("droid/");
   return {
     label: resolveModelLabel(modelId, model),
-    family: descriptor?.family ?? (inferredCursor ? "cursor" : inferredDroid ? "factory" : null),
-    cliCommand: descriptor?.cliCommand ?? (inferredCursor ? "cursor" : inferredDroid ? "droid" : null),
+    family: descriptor?.family ?? (inferredDroid ? "factory" : null),
+    cliCommand: descriptor?.cliCommand ?? (inferredDroid ? "droid" : null),
     modelId: descriptor?.id ?? (idHint || null),
     providerModelId: descriptor?.providerModelId
-      ?? (inferredCursor ? idHint.slice("cursor/".length) : inferredDroid ? idHint.slice("droid/".length) : null),
+      ?? (inferredDroid ? idHint.slice("droid/".length) : null),
   };
 }
 
@@ -2863,9 +2875,6 @@ function ModelGlyph({
   className?: string;
 }) {
   const meta = resolveModelMeta(modelId, model);
-  if (meta.family === "cursor" || meta.cliCommand === "cursor") {
-    return <CursorAgentLogo size={size} className={className} />;
-  }
   if (meta.family === "factory" || meta.cliCommand === "droid") {
     return (
       <ModelRowLogo
@@ -3348,6 +3357,7 @@ function renderEvent(
      * Copy float into the gap above that line instead of reserving a strip.
      */
     turnEndText?: boolean;
+    latestReply?: boolean;
     /** Interrupt-receipt identities whose queued messages already ran → collapse. */
     staleInterruptReceipts?: Set<string>;
     /** True when a host is listening for `ade:chat:open-info` (see the registry). */
@@ -3585,6 +3595,7 @@ function renderEvent(
                 mode={options?.surfaceMode ?? "standard"}
                 sessionId={options?.sessionId}
                 accepted={userMessageAttachmentsAccepted(event)}
+                launchMessageId={syntheticLaunchMessageId(event)}
               />
             </div>
           ) : null}
@@ -3757,6 +3768,7 @@ function renderEvent(
                 mode={options?.surfaceMode ?? "standard"}
                 sessionId={options?.sessionId}
                 accepted={userMessageAttachmentsAccepted(event)}
+                launchMessageId={syntheticLaunchMessageId(event)}
               />
             </div>
           ) : null}
@@ -3802,7 +3814,10 @@ function renderEvent(
   if (event.type === "text") {
     // In a side chat, a send block reads as a "Sent to the main chat" note,
     // and Copy takes the same text the row shows.
-    const shownText = options?.sideChatTranscript ? sideChatSendBlocksToMarkdown(event.text) : event.text;
+    // An assistant may offer this single action on its own final line. No
+    // links, user text, tool output or model-supplied targets are executable.
+    const reply = assistantRefreshOffer(event.text, options?.turnActive);
+    const shownText = options?.sideChatTranscript ? sideChatSendBlocksToMarkdown(reply.text) : reply.text;
     // Null for a reply with no id to name it by: it takes no reaction.
     const reactKey = assistantMessageReactionKey(event);
     return (
@@ -3904,6 +3919,9 @@ function renderEvent(
               ? undefined
               : envelope.sceneScopeKey ?? envelope.key}
           />
+          {reply.offer && options?.latestReply && !options.sideChatTranscript && options.sessionId && !options.turnActive && !options.sessionEnded ? (
+            <RefreshChatButton key={options.sessionId} sessionId={options.sessionId} active={!!options.sessionTurnActive} />
+          ) : null}
           {/* A finished turn's last reply: an inline sponsored line may end it (ADE Cloud chats only). */}
           {options?.turnEndText && event.turnId ? <SponsoredInlineOutlet turnId={event.turnId} /> : null}
           {/* Hover actions sit in their own line under the prose, never on it:
@@ -5217,7 +5235,7 @@ function renderEvent(
     // Ads are off for the account: the way on is turning them on for this message, or a model without ads.
     const adsOff = freeModelsRefusal === "consent";
     const switchFreeModel = options?.onSwitchFreeModel
-      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || adsOff })
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed || adsOff || freeModelsRefusal === "too_large" })
       : options?.onChooseProviderFailureModel;
     const selectFreeModel = options?.onSwitchFreeModel
       ? (modelId: string) => options.onSwitchFreeModel!({ modelId })
@@ -5237,6 +5255,7 @@ function renderEvent(
             mark={failureMark}
             daexDayUsed={daexDayUsed}
             planRequired={planRequired}
+            stillOnAdeFreeModel={options?.retriesOnAdeFreeModel}
             onTurnAdsOn={adsOff && options?.retriesOnAdeFreeModel && options.onRetryProviderFailure
               ? () => options.onRetryProviderFailure!(event.turnId ?? null, undefined, true)
               : undefined}
@@ -5257,16 +5276,64 @@ function renderEvent(
     const switchModel: TurnFailureAction[] = options?.onChooseProviderFailureModel
       ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
       : [];
+    if (freeModelsRefusal === "locked" || freeModelsRefusal === "connect_github" || freeModelsRefusal === "network_limit") {
+      return (
+        <div className="flex flex-col gap-2">
+          <FreeModelsVerificationFailureCard
+            refusal={freeModelsRefusal}
+            presentation={presentation}
+            mark={failureMark}
+            repeatCount={envelope.repeatCount ?? 1}
+            disabled={Boolean(options?.sessionTurnActive)}
+            switchModel={switchModel}
+            onRetry={options?.onRetryProviderFailure
+              ? () => options.onRetryProviderFailure!(event.turnId ?? null)
+              : undefined}
+          />
+          {renderAgentCliAuthCard()}
+        </div>
+      );
+    }
+    const terminalFreeModelsOther = freeModelsRefusal === "other" && (
+      event.detail === "free_models_too_large"
+      || event.detail === "free_models_country"
+      || event.detail === "free_models_off"
+      || event.detail === "free_models_unknown_model"
+      || /free_models_(?:too_large|country|off|unknown_model)|account_blocked|turned off for this account|suspended/i.test(`${errorCode ?? ""} ${event.detail ?? ""} ${event.message ?? ""}`)
+    );
+    if (recovery?.kind === "model_unavailable" && !freeModelsRefusal && options?.onChooseProviderFailureModel) {
+      const provider = options.sessionProvider;
+      const spec = providerSignInSpec(provider);
+      return (
+        <ModelUnavailableCard
+          provider={spec?.brandId ?? provider ?? "unknown"}
+          providerLabel={spec?.label ?? errorProvider ?? "Model access"}
+          presentation={presentation}
+          disabled={Boolean(options.sessionTurnActive)}
+          repeatCount={envelope.repeatCount ?? 1}
+          onChoose={options.onChooseProviderFailureModel}
+          onRetry={options.onRetryProviderFailure ? () => options.onRetryProviderFailure!(event.turnId ?? null) : undefined}
+        />
+      );
+    }
     const failureActions = ((): TurnFailureAction[] => {
-      if (freeModelsRefusal === "tracking") return switchModel;
-      if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
-      if (freeModelsRefusal === "connect_github") {
+      if (freeModelsRefusal === "no_ads_all") {
         return [
-          { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
-          ...switchModel,
+          ...(options?.onSwitchFreeModel
+            ? [{
+                label: "Use OpenCode Zen",
+                icon: <ProviderLogo family="opencode" size={14} />,
+                onClick: () => options.onSwitchFreeModel!({ withoutDaex: true }),
+              }]
+            : []),
+          ...(options?.onOpenModelPicker
+            ? [{ label: "Use my own provider", onClick: () => options.onOpenModelPicker!({ kind: "smart" }) }]
+            : switchModel),
         ];
       }
-      if (freeModelsRefusal === "model_day_over" || freeModelsRefusal === "no_ads") return switchModel;
+      if (freeModelsRefusal === "tracking" || freeModelsRefusal === "model_day_over" || freeModelsRefusal === "no_ads" || freeModelsRefusal === "no_cards" || freeModelsRefusal === "other") {
+        return switchModel;
+      }
       // A send the spend cap refused (`agentChatService` refusedBySpendCap).
       if (errorCategory === "budget") return [{ label: "Change spend cap", to: settingsRouteFor("agents.budget") }];
       return [];
@@ -5276,12 +5343,15 @@ function renderEvent(
         <TurnFailureCard
           presentation={presentation}
           title={recovery?.kind === "capacity" ? "Model at capacity" : undefined}
-          body={freeModelsRefusal ? presentation.body : undefined}
-          mark={failureMark}
+          body={recovery?.kind === "model_unavailable"
+            ? [presentation.body, presentation.nextAction].filter(Boolean).join(" ")
+            : freeModelsRefusal ? presentation.body : undefined}
+          mark={recovery?.kind === "model_unavailable" ? undefined : failureMark}
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
           actions={failureActions}
-          onRetry={options?.onRetryProviderFailure
+          retryLabel={freeModelsRefusal === "no_ads_all" ? "Try again" : undefined}
+          onRetry={!terminalFreeModelsOther && options?.onRetryProviderFailure
             ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}
         />
@@ -5878,7 +5948,7 @@ function DoneTurnDivider({
     <span className="inline-flex shrink-0 items-center gap-2">
         {assistantTurnCopyText?.trim() ? (
         <MessageCopyButton
-          value={assistantTurnCopyText}
+          value={assistantRefreshOffer(assistantTurnCopyText).text}
           label="Copy turn"
           title="Copy whole turn"
           iconOnly
@@ -6237,6 +6307,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   assistantTurnCopyText?: string | null;
   interimText?: boolean;
   turnEndText?: boolean;
+  latestReply?: boolean;
   staleInterruptReceipts?: Set<string>;
   onCancelQueuedMessage?: (uuid: string) => void;
   onRestoreCancelledQueue?: (recoveryId: string) => Promise<boolean>;
@@ -6338,6 +6409,7 @@ function EventRowContent({
   assistantTurnCopyText,
   interimText,
   turnEndText,
+  latestReply,
   staleInterruptReceipts,
   onCancelQueuedMessage,
   onRestoreCancelledQueue,
@@ -6488,6 +6560,7 @@ function EventRowContent({
             onScrollToRowKey,
             interimText,
             turnEndText,
+            latestReply,
             staleInterruptReceipts,
             onCancelQueuedMessage,
             onRestoreCancelledQueue,
@@ -8624,6 +8697,7 @@ function AgentChatMessageListMain({
   // turn fold is omitted. Per-message copy remains available on any text row
   // that the reader reveals by opening the fold.
   const previousAssistantTurnCopyRef = useRef<Map<string, AssistantTurnCopyInfo>>(new Map());
+  const latestReplyKey = useMemo(() => rows.findLast((row) => row.event.type === "text")?.key, [rows]);
   const assistantTurnCopyStateRef = useRef<{
     inputRows: readonly TranscriptRenderEnvelope[];
     compactOnlyTurnIds: Set<string>;
@@ -11863,6 +11937,7 @@ function AgentChatMessageListMain({
           assistantTurnCopyText={assistantTurnCopyText}
           interimText={interimText}
           turnEndText={turnEndText}
+          latestReply={envelope.key === latestReplyKey}
           staleInterruptReceipts={staleInterruptReceipts}
           onCancelQueuedMessage={onCancelQueuedMessage}
           onRestoreCancelledQueue={onRestoreCancelledQueue}
@@ -11956,6 +12031,7 @@ function AgentChatMessageListMain({
         assistantTurnCopyText={assistantTurnCopyText}
         interimText={interimText}
         turnEndText={turnEndText}
+        latestReply={envelope.key === latestReplyKey}
         staleInterruptReceipts={staleInterruptReceipts}
         onCancelQueuedMessage={onCancelQueuedMessage}
         onRestoreCancelledQueue={onRestoreCancelledQueue}
@@ -11970,7 +12046,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, retriesOnAdeFreeModel, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, latestReplyKey, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, retriesOnAdeFreeModel, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {
@@ -12270,6 +12346,88 @@ function AgentChatMessageListMain({
     </ChatWorkspacePathProvider>
     </ChipPrOpensInProjectContext.Provider>
     </ScoutHandoffContext.Provider>
+  );
+}
+
+/**
+ * Reactive leaf card for Free Models `locked` / `connect_github` turn refusals:
+ * subscribes to `useCloudAccount` locally so the transcript list doesn't re-render
+ * on cloud account refreshes, and calls `useCloudFreeUnlock({ purpose: "limit" })`
+ * directly for `connect_github` (where `freeModels.locked` is null).
+ */
+function FreeModelsVerificationFailureCard({
+  refusal,
+  presentation,
+  mark,
+  repeatCount,
+  disabled,
+  switchModel,
+  onRetry,
+}: {
+  refusal: "locked" | "connect_github" | "network_limit";
+  presentation: ChatErrorPresentation;
+  mark: React.ReactNode;
+  repeatCount: number;
+  disabled: boolean;
+  switchModel: TurnFailureAction[];
+  onRetry?: () => Promise<string | null>;
+}) {
+  const account = useCloudAccount(true);
+  const { addCard: addCardForLimit, busy: limitCardBusy } = useCloudFreeUnlock({ purpose: "limit" });
+  const { addCard: addCardForFreeModels, busy: freeModelsCardBusy } = useCloudFreeUnlock({ purpose: "free-models" });
+  const githubInfo = account?.freePlan?.github ?? null;
+  const youngGithubLogin = githubInfo?.githubLogin?.trim() ? `@${githubInfo.githubLogin.trim().replace(/^@/, "")}` : null;
+  const hasYoungGithub = Boolean(youngGithubLogin && githubInfo?.oldEnoughAt != null);
+  const body = (refusal === "connect_github" || refusal === "network_limit")
+    && hasYoungGithub
+    && githubInfo?.oldEnoughAt != null
+    && presentation.body
+    && !presentation.body.includes(youngGithubLogin!)
+    ? `${presentation.body} ${youngGithubLogin} is old enough on ${formatCloudFreeGithubDay(githubInfo.oldEnoughAt)}.`
+    : presentation.body;
+  const actions: TurnFailureAction[] = (() => {
+    if (refusal === "locked") {
+      const lock = account?.freeModels?.locked ?? null;
+      if (lock?.reason === "checking") {
+        return [{ label: "Check again", onClick: refreshCloudAccount }, ...switchModel];
+      }
+      if (lock?.reason === "used" || lock?.reason === "too_new") {
+        return [
+          { label: "Switch GitHub account", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { pickAccount: true, waitingToast: true }) },
+          ...(lock.canUnlockWithCard ? [{ label: "Add a card (no charge)", onClick: () => void askAdeFreeModelsUnlock() }] : []),
+          ...switchModel,
+        ];
+      }
+      const canFallbackCard = lock == null && (account == null || (account.freeModels == null && githubInfo?.canUnlockWithCard !== false) || githubInfo?.canUnlockWithCard === true);
+      return [
+        { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
+        ...(canFallbackCard
+          ? [{ label: "Add a card (no charge)", disabled: freeModelsCardBusy, onClick: () => void addCardForFreeModels() }]
+          : lock?.canUnlockWithCard
+            ? [{ label: "Add a card (no charge)", onClick: () => void askAdeFreeModelsUnlock() }]
+            : []),
+        ...switchModel,
+      ];
+    }
+    const canCard = githubInfo?.canUnlockWithCard === true;
+    return [
+      hasYoungGithub
+        ? { label: "Switch GitHub account", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { pickAccount: true, waitingToast: true }) }
+        : { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
+      ...(canCard ? [{ label: "Add a card (no charge)", disabled: limitCardBusy, onClick: () => void addCardForLimit() }] : []),
+      ...switchModel,
+    ];
+  })();
+  return (
+    <TurnFailureCard
+      presentation={presentation}
+      body={body}
+      mark={mark}
+      repeatCount={repeatCount}
+      disabled={disabled}
+      actions={actions}
+      onRetry={onRetry}
+    />
   );
 }
 

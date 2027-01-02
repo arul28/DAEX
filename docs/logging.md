@@ -184,6 +184,12 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   and sustained OpenCode event-stream stalls with active listeners (3
   consecutive stalls, one warning per server, fingerprinted
   `["opencode", "event_stream_stalled", platform]`).
+  On a final launch timeout, `opencode.first_timeout_stage` and
+  `opencode.final_timeout_stage` describe what the launcher observed at each
+  deadline. `worker_pending` means the worker had yet to report a process ID.
+  `worker_started`, `direct_started` and `wrapper_started` mean a process ID
+  was observed for that launch method. A wrapper can start before the server
+  does. Other cases use `unknown`. Neither tag contains the ID.
 - The brain's `sync_tunnel.relay_outage` warning after five continuous minutes
   down following a successful connection. Sleep, offline and no-route time
   are excluded. A stable sample of one in four non-Cloud machines reports
@@ -231,7 +237,14 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   can include Resend's error name and message with addresses replaced by
   `<address>` (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`).
   Quota exhaustion triggers one `cloud.email_quota_spent` warning per UTC
-  day across all senders (`cloud/resendBudget.ts`).
+  day across all senders (`cloud/resendBudget.ts`). On paid Resend plans,
+  crossing 80% or 95% of `RESEND_MONTHLY_QUOTA` triggers one
+  `cloud.email_monthly_quota_near` warning per UTC month (and a failed owner
+  alert logs `cloud.email_monthly_alert_failed`). Resend webhook async delivery
+  failures (`resend.email_delivery_failed`), spam complaints
+  (`resend.email_complained`), and unreadable webhook signing secrets
+  (`resend_webhook.secret_unreadable`) report to Sentry with email addresses
+  scrubbed (`src/resendWebhook.ts`).
   `directory.grant_revoke_misconfigured`, at most once a day, means
   `CLERK_SECRET_KEY` or `CLERK_OAUTH_APPLICATION_ID` is unset, or the
   app is unknown to Clerk or not the one whose client id is
@@ -259,11 +272,32 @@ at one event per hour. These limits apply before the shared process budget.
 | `brain_failure` | Full `serve` startup (up to 2 seconds to flush), sync initialization, paired RPC, commands, file requests and host/peer apply. Optional `detail_code`. | 12/hour |
 | `brain_failure` | Chat persistence, dispatch and launch, account publishing, settings/vault/password sync, Cloud save/restore, lane share moves, provider registry, proxy and wipe. | 8/hour, 20/day and 3/day per fingerprint |
 | `brain_failure` | `cloud_memory_guard` after 2 confirmed chat process kills in 10 minutes or `cloud_idle_sleep` after 3 qualifying failures in 30 minutes. | 1 per guard per 24 hours |
-| `child_failure` | The parent reports stage `child_exit` in area `brain` for capture, transcription, simulator, PTY and idle Cursor, Droid or Pi workers. Embedded hosts skip this path. | 9/hour |
+| `child_failure` | The parent reports stage `child_exit` in area `brain` for capture, transcription, simulator, PTY and idle Droid or Pi workers. Embedded hosts skip this path. | 9/hour |
 | `desktop_failure` | `crsqlite` and `crr` degradation on supported packaged hosts, autosave and sync, project moves and publishing, account settings/vault, scenes and Cloud operations. Depending on stage, inspect `reason`, `outcome`, `trigger`, `retry`, `route` or `operation`. Account settings/vault also report the pool mode observed at failure time as `runtime_mode` (`primary`, `isolated`, `app_fallback`) and `cause` (`domain_unavailable`, `project_registration`, `connection`, `brain_reply`, `other`). | 12/hour |
 | `desktop_failure` | Managed Copilot model discovery defects recurring across the 15-minute backoff. A protocol mismatch qualifies immediately. | 4/hour and 1/day per fingerprint |
 | `update_failure`, `desktop_failure` | Update download, verification, install, handoff, recovery and ownership (`last_step`, `retry`), login and background service failures (`install_step` for service installation). | 8/hour shared |
 | `renderer_failure` | Web diff/file saves, settings writes, project creation/publishing, checkout and machine removal, transcript and scene caches and saved chat sync. | 16/hour |
+
+For machine calls to `account_vault.get`, `cause` can distinguish the
+projectless vault restriction (`vault_scope_refused`), a policy denial
+(`policy_denied`) and a redacted internal error (`runtime_fault`). Other
+unclassified replies remain `brain_reply`. The isolated report omits the
+request arguments, error text, reference and wire details.
+
+For `auto_save` failures at `failure_kind: stage`, `stage_op` names the
+staging sub-operation (`remove`, `add`, `exclude` or `restore`) and
+`stage_cause` classifies the failed Git command (`timeout`, `worktree_missing`,
+`index_lock`, `disk_full`, `permission`, `missing_path`, `filter_failed`,
+`line_ending`, `invalid_path`, `unindexable_file` or `other`). Raw Git stderr,
+file paths and command arguments stay local.
+
+For fatal Brain `serve` module failures, `startup_step` names the active block
+(preflight, runtime imports, services, RPC, binding, sync or finalization).
+`module_target` classifies the requested module as `ws`, `zod`, `node-pty`,
+`koffi`, `chokidar`, `other_package`, `relative_file`, `absolute_file`,
+`native` or `unknown`. A dependency may request another module. These tags
+cannot establish which concurrent import failed or whether an installation
+is damaged. Raw specifiers, importer paths and require stacks stay local.
 
 The brain service helper skips Electron unless running as Node. Sync stalls
 require 3 completed attempts with the same fault over at least 5 minutes.
@@ -734,24 +768,13 @@ chat service (`handleClaudeModelFallback`, through `onModelFallback`) with the
 coarse provider family only, never the models or the chat. The same one-hour
 dedupe allows at most two an hour.
 
-**Turn resume.** A user resuming an interrupted turn (`chat.recoverTurn`
-`resume_turn`, Cursor local chats) is `ade_feature_used` with `feature:
-"chat"`, `action: "turn_resumed"` and `outcome` `completed` (the provider
-continued the turn from its last saved step) or `re_asked` (it refused, and
-DAEX asked the agent to pick up the last request). Captured in the chat
-service through `onTurnResumed`, with the coarse provider family only, never
-the chat, the turn or why it stopped. One event per resume (a local-only
-per-attempt dedupe key), so the continued-to-re-asked ratio is real; each is a
-person's click, under the existing `ade_feature_used` daily budget.
-
 **Turn-health actions.** A user acting on a quiet or stalled turn's card is
 `ade_feature_used` with `feature: "chat"` and `action` `turn_restarted`
 (Restart), `turn_kept_waiting` (Keep waiting), `turn_nudged` or
 `turn_retried` (Codex's Send nudge and Retry same server), with `outcome`
 `completed` or `failed`. Captured once per click in the quiet-turn handler
 (`chatQuietTurn.ts`, through `onTurnRecovered`) when the action ends, with the
-coarse provider family only, never the chat, the turn or the message; Resume
-reports as `turn_resumed` instead. The card shows at most once per silence, so
+coarse provider family only, never the chat, the turn or the message. The card shows at most once per silence, so
 the volume stays far under the `ade_feature_used` daily budget.
 
 **Copilot session recovery.** A person answering the card shown when Copilot

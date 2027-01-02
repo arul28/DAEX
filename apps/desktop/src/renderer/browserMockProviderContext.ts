@@ -19,8 +19,8 @@ const skill = (name: string, tokens: number): ProviderContextItem => ({
   timing: "every-request",
 });
 
-const ADE_ITEMS: ProviderContextItem[] = [
-  { id: "ade-prompt", owner: "ade", kind: "system-prompt", label: `${BRAND.NAME} system prompt (the rest)`, detail: "Added after Claude Code's own prompt for every request.", tokens: 1110, sizeKind: "exact", timing: "every-request" },
+const adeItemsFor = (provider: string): ProviderContextItem[] => [
+  { id: "ade-prompt", owner: "ade", kind: "system-prompt", label: `${BRAND.NAME} system prompt (the rest)`, detail: provider === "claude" ? "Added after Claude Code's own prompt for every request." : "Added after the agent's own prompt for every request.", tokens: 1110, sizeKind: "exact", timing: "every-request" },
   { id: "ade-cli-guidance", owner: "ade", kind: "instructions", label: `${BRAND.NAME} CLI guidance`, tokens: 1190, sizeKind: "exact", timing: "every-request" },
   {
     id: "ade-skill-listing",
@@ -76,7 +76,7 @@ export function browserMockProviderContextInventory(args: GetProviderContextInve
       sizeKind: claude ? "measured" : "unknown",
       timing: "every-request",
     },
-    ...ADE_ITEMS,
+    ...adeItemsFor(args.provider),
     ...(claude ? [...CLAUDE_USER, ...CLAUDE_PROJECT] : []),
     ...(!claude && !basic ? [
       { id: "agents-md", owner: "project", kind: "instructions", label: "Project AGENTS.md", source: "AGENTS.md", tokens: 5200, sizeKind: "estimated", timing: "every-request" } satisfies ProviderContextItem,

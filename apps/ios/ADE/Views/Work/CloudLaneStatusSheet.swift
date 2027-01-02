@@ -919,7 +919,7 @@ struct CloudLaneStatusSheet: View {
           await cloudNotePersonStart(instanceId: instanceId, chatId: requestingChatId)
         }
         guard let outcome = await CloudComputerActions.shared.run(instanceId: instanceId, using: sync, { client in
-          _ = try await client.start(instanceId: instanceId)
+          _ = try await client.start(instanceId: instanceId, wakeReason: "manual_wake")
           return CloudComputerOutcome(ok: true, message: "")
         }) else { return }
         if !outcome.ok {

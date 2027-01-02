@@ -61,7 +61,7 @@ import {
 import type { AgentChatStopMode as CanonicalAgentChatStopMode } from "../chatStopModes";
 import type { ClaudeContextCategoryKind } from "../claudeContextUsage";
 export type { AgentChatClaudeUsageArgs, ClaudeUsageReport } from "../claudeUsageReport";
-import type { AiSettingsStatus, CursorCloudServiceTier, ProjectConfigSnapshot } from "./config";
+import type { AiSettingsStatus, ProjectConfigSnapshot } from "./config";
 import type { ExternalSessionProvider } from "./externalSessions";
 import { BRAND } from "../brand";
 import type { SessionToolUse } from "../sessionToolUse";
@@ -103,26 +103,12 @@ export type AgentChatStopSource =
   | "unknown";
 
 export type AgentChatProvider =
-  | "codex"
-  | "claude"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity"
-  | (string & {});
+  "codex" | "claude" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | (string & {});
 
 /** Providers that can own persistent Work chats (some do not have a CLI). */
 export const CHAT_PROVIDER_IDS = [
   "claude",
   "codex",
-  "cursor",
   "droid",
   "opencode",
   "pi",
@@ -227,13 +213,13 @@ export type AgentChatDoneSubagentUsage = AgentChatSubagentTokenUsage & {
 
 /**
  * A charge in the plan's own unit: Copilot premium requests (`amount` = the
- * request multiplier) and AI units, Cursor request cost, Factory credits.
+ * request multiplier) and AI units, Factory credits.
  */
-export type AgentChatPlanUsageUnit = "premium_request" | "nano_aiu" | "cursor_request" | "factory_credit";
+export type AgentChatPlanUsageUnit = "premium_request" | "nano_aiu" | "factory_credit";
 export type AgentChatPlanUsage = { unit: AgentChatPlanUsageUnit; amount: number };
 
 /** Providers whose compactions ADE records. */
-export type AgentChatCompactProvider = "claude" | "codex" | "opencode" | "cursor" | "droid" | "copilot" | "pi" | "muse" | AcpChatProvider;
+export type AgentChatCompactProvider = "claude" | "codex" | "opencode" | "droid" | "copilot" | "pi" | "muse" | AcpChatProvider;
 
 /**
  * `provider` means the runtime reported the compaction itself. `inferred`
@@ -1981,7 +1967,7 @@ export type AgentChatWorkflowProgress = {
  * - Codex: `accepted` = the server took it into the live turn, then
  *   `processed` (the model read it) or `unprocessed` (interrupted before receipt).
  *   `unconfirmed` means the turn ended without a read receipt. Never auto-replay it.
- * - Cursor local, OpenCode, Pi: `accepted` = offered to the running turn
+ * - OpenCode, Pi: `accepted` = offered to the running turn
  *   ("Steering…"), then `inline` (the turn took it), `queued` (refused and
  *   staged), `delivered` (sent as its own turn), or `failed` (went nowhere).
  * - Claude: `inline` only.
@@ -2346,6 +2332,8 @@ export type AgentChatEvent =
         code?: AdeRecoveryErrorCode;
         /** The provider rejected a key. An OAuth retry cannot fix this. */
         credentialFailure?: "invalid_api_key";
+        /** Show the current chat's model picker alongside explicit Retry. */
+        modelUnavailable?: boolean;
         /** The routine owns the retry. Never replay this as a user message. */
         scheduledRoutineId?: string;
         provider?: string;
@@ -2558,7 +2546,7 @@ export type AgentChatEvent =
         /** Claude's present-continuous label ("Running tests") for the running item. */
         activeForm?: string;
         /**
-         * The provider cancelled this item (OpenCode/Cursor `cancelled`). The
+         * The provider cancelled this item (OpenCode `cancelled`). The
          * wire status stays `completed` because older clients (iOS decodes the
          * status as a closed enum) know no cancelled state.
          */
@@ -3164,8 +3152,7 @@ export type AgentChatEvent =
   | {
       /**
        * An interrupted turn (stopped, failed, its worker gone) can be resumed
-       * from its last saved step with `recoverTurn` `resume_turn` (ADE-350,
-       * local Cursor chats). The same event with no `supportedActions`
+       * from its last saved step with `recoverTurn` `resume_turn`. The same event with no `supportedActions`
        * withdraws it: a later turn started, or there is nothing left to
        * resume. A newer offer replaces an older one; a chat has at most one.
        * Not a `turn_health`: older clients would draw it as a quiet card.
@@ -3234,6 +3221,8 @@ export type AgentChatEvent =
        * before ADE recorded it, and when the pre-turn snapshot failed.
        */
       dirtyAtStart?: string[];
+      /** Completed after another turn opened. Protect peers' edits without extending this chat's rewind range. */
+      lateForRewind?: true;
     }
   | {
       /**
@@ -3312,9 +3301,6 @@ export type AgentChatEvent =
       claudeGoal?: ClaudeActiveGoal | null;
       musePermissionMode?: AgentChatMusePermissionMode;
       devinPermissionMode?: AgentChatDevinPermissionMode;
-      cursorModeId?: string | null;
-      cursorModeSnapshot?: AgentChatCursorModeSnapshot;
-      cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
       acpPermissionMode?: AgentChatAcpPermissionMode;
       acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
       /**
@@ -3329,7 +3315,17 @@ export type AgentChatEvent =
       /** The chain's live state changed (a move, a return, a pending move). */
       fallbackChainState?: AgentChatFallbackChainState | null;
       /** The chat moved to this provider account (a user switch or a usage-limit move). */
-      instanceId?: string;
+      instanceId?: string | null;
+      /** Active API credential id changed via a connection switch; null clears it. */
+      credentialId?: string | null;
+      /** Explicit Google sign-in flag for Antigravity; null clears it. */
+      antigravityGoogle?: true | null;
+      /** Revision confirmed for this session's native key or OpenCode provider; null clears it. */
+      connectionKeyVersion?: string | null;
+      /** Explicit OpenCode login or Console plan; null clears it. */
+      openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
+      /** Account or connection switch queued mid-turn; null clears it. */
+      pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
       spawnKind?: AgentChatSpawnKind;
       subagentTakeoverPromptShownAt?: string | null;
       /** The chat's parent changed; null means it no longer has one. */
@@ -3773,32 +3769,6 @@ export type AgentChatSurface = "work" | "automation" | "personal";
  * on work and automation chats.
  */
 export type AgentChatPersonalProfile = "assistant" | "embedded";
-export type AgentChatCursorConfigValue = string | boolean | number;
-export type AgentChatCursorConfigSelectOption = {
-  value: string;
-  label: string;
-  description?: string | null;
-  groupId?: string | null;
-  groupLabel?: string | null;
-};
-export type AgentChatCursorConfigOption = {
-  id: string;
-  name: string;
-  description?: string | null;
-  category?: string | null;
-  type: "select" | "boolean";
-  currentValue: AgentChatCursorConfigValue | null;
-  options?: AgentChatCursorConfigSelectOption[];
-};
-export type AgentChatCursorModeSnapshot = {
-  modeConfigId?: string | null;
-  currentModeId: string | null;
-  availableModeIds: string[];
-  modelConfigId?: string | null;
-  currentModelId?: string | null;
-  availableModelIds?: string[];
-  configOptions?: AgentChatCursorConfigOption[];
-};
 /**
  * ACP session configuration, shared by every ACP provider.
  *
@@ -3850,7 +3820,7 @@ export const AGENT_CHAT_ACP_PERMISSION_MODE_VALUES = [
  * is `session/request_permission` in every dialect, so a card cannot tell them
  * apart and does not need to.
  */
-export type PendingInputSource = "claude" | "codex" | "cursor" | "droid" | "opencode" | "pi" | "muse" | "acp" | "copilot" | "ade";
+export type PendingInputSource = "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "acp" | "copilot" | "ade";
 export type PendingInputKind = "approval" | "question" | "structured_question" | "permissions" | "plan_approval" | "model_selection";
 
 export type PendingInputOption = {
@@ -4010,8 +3980,6 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
    * is on and the model lists the tier; otherwise Fast is plain Fast.
    */
   fastTier?: "ultrafast" | null;
-  /** Cursor Cloud service tier; absent/null means let Cursor choose. */
-  cursorCloudServiceTier?: CursorCloudServiceTier | null;
   /** Effective service tier reported by the Codex app-server, when known. */
   codexServiceTier?: string | null;
   /**
@@ -4088,9 +4056,6 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   copilotAutoTierPending?: boolean;
   musePermissionMode?: AgentChatMusePermissionMode;
   devinPermissionMode?: AgentChatDevinPermissionMode;
-  cursorModeSnapshot?: AgentChatCursorModeSnapshot;
-  cursorModeId?: string | null;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue>;
   /**
    * MCP servers injected by an external embedder at chat creation. Persisted so
    * a resumed chat rebuilds the same tool surface it started with — an SDK
@@ -4124,12 +4089,6 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   fallbackChain?: AgentChatFallbackChain | null;
   /** The chain's live state: the step the chat is on, the model it returns to and when. */
   fallbackChainState?: AgentChatFallbackChainState | null;
-  /** Durable Cursor Cloud agent id once this session has been promoted to cloud. */
-  cursorCloudAgentId?: string;
-  /** Default runtime for new turns in this session (set on promotion). */
-  cursorRuntime?: AgentChatRuntime;
-  /** Turn id at which the session was first promoted to cloud (renders the system bubble). */
-  cursorPromotedTurnId?: string;
   /** Durable Devin cloud session id once this session has been promoted to cloud. */
   devinSessionId?: string;
   /** Default runtime for new turns in this session (set on promotion). */
@@ -4145,8 +4104,6 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
-  /** A child or handoff of an unattended session, even after the parent is gone. */
-  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -4330,7 +4287,6 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
    * is on and the model lists the tier; otherwise Fast is plain Fast.
    */
   fastTier?: "ultrafast" | null;
-  cursorCloudServiceTier?: CursorCloudServiceTier | null;
   /** Effective service tier reported by the Codex app-server, when known. */
   codexServiceTier?: string | null;
   /** Codex only: Daybreak is on for this chat (`AgentChatSession.codexDaybreak`). */
@@ -4355,6 +4311,7 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   presetId?: string;
   /** API credential this row's session launched under, when there is one. */
   credentialId?: string;
+  antigravityGoogle?: true;
   connectionKeyVersion?: string;
   openCodeSelection?: import("../connectionPreferences").ConnectionSelection;
   piProfileId?: string | null;
@@ -4373,11 +4330,6 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   copilotAutoTierPending?: boolean;
   musePermissionMode?: AgentChatMusePermissionMode;
   devinPermissionMode?: AgentChatDevinPermissionMode;
-  cursorModeSnapshot?: AgentChatCursorModeSnapshot;
-  cursorModeId?: string | null;
-  /** True when the host explicitly cleared Cursor's mode with `null`. */
-  cursorModeIdWasCleared?: boolean;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
   /** Caller-injected MCP servers, echoed back so an embedder can confirm them. */
   mcpServers?: Record<string, AgentChatMcpServerConfig>;
   strictMcpConfig?: boolean;
@@ -4392,6 +4344,12 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
    * restart.
    */
   mcpServersPending?: boolean;
+  /**
+   * An account or connection switch queued mid-turn (`queueIfBusy: true`) that
+   * applies automatically as soon as the current turn finishes (or before the
+   * next turn starts). In memory only.
+   */
+  pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
   autoContinueAtUsageLimit?: boolean;
@@ -4411,9 +4369,6 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
    * is live for this chat. See `AgentChatUsageLimitResume`.
    */
   usageLimitResume?: AgentChatUsageLimitResume | null;
-  cursorCloudAgentId?: string;
-  cursorRuntime?: AgentChatRuntime;
-  cursorPromotedTurnId?: string;
   devinSessionId?: string;
   devinRuntime?: AgentChatRuntime;
   devinCloud?: AgentChatDevinCloudConfig | null;
@@ -4430,7 +4385,6 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   parentIdentityKey?: string | null;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
-  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   capabilityMode?: CtoCapabilityMode;
@@ -4909,7 +4863,7 @@ export type AgentChatRewindFilesResult = {
    */
   agentFiles?: AgentChatRewindAgentFiles;
   /**
-   * A files-only rewind (Cursor, Kimi, Antigravity): the agent cannot forget
+   * A files-only rewind (Kimi, Antigravity): the agent cannot forget
    * messages, so DAEX restores the files only and the agent still remembers
    * what came after. `conversationRollback` is false. Absent from an older brain.
    */
@@ -5051,6 +5005,8 @@ export type AgentChatSubagentTranscriptArgs = {
   laneId?: string | null;
   limit?: number | null;
   offset?: number | null;
+  /** When true, only query an already-live provider server (never start a cold server on idle); returns null if unavailable. */
+  liveOnly?: boolean;
 };
 
 export type AgentChatMainTranscriptArgs = {
@@ -5091,10 +5047,6 @@ export type AgentChatModelInfo = import("../apiConnections").ApiModelMetadata & 
   supportsReasoning?: boolean;
   supportsTools?: boolean;
   color?: string;
-  cursorAvailability?: {
-    cli: boolean;
-    sdk: boolean;
-  };
   /** Copilot SDK context-window options advertised by its live model catalog. */
   supportedContextTiers?: string[];
   /** Default Copilot context window in tokens. */
@@ -5109,13 +5061,6 @@ export type AgentChatModelInfo = import("../apiConnections").ApiModelMetadata & 
   retiringNote?: string;
   /** Who supplies a Copilot enterprise or organization custom model ("Contoso · Azure OpenAI"). */
   copilotCustomSource?: string;
-  cursorCliVariants?: Array<{
-    modelId: string;
-    reasoningEffort?: string;
-    fastMode?: boolean;
-  }>;
-  /** Cursor rows: every catalog variant only runs in max mode (see `ModelDescriptor.cursorMaxModeOnly`). */
-  cursorMaxModeOnly?: boolean;
   /** OpenCode rows: how Fast runs and which efforts it keeps (see `ModelDescriptor.openCodeFast`). */
   openCodeFast?: OpenCodeFastRoutes;
 };
@@ -5177,7 +5122,6 @@ export const MODEL_CATALOG_REFRESH_PROVIDERS = [
   "opencode",
   "pi",
   "muse",
-  "cursor",
   "droid",
   "lmstudio",
   "ollama",
@@ -5193,19 +5137,9 @@ export type AgentChatModelCatalogRefreshProvider = (typeof MODEL_CATALOG_REFRESH
 
 export type AgentChatModelCatalogMode = "cached" | "refresh-stale" | "force";
 
-/**
- * Which cursor discovery source the requesting surface needs synchronously.
- * Chat surfaces run models through the Cursor SDK ("sdk"); Work-tab CLI lane
- * drafts run the cursor-agent CLI ("cli"). "all" (default) probes both, which
- * makes the refresh wait on the slower CLI spawn — surfaces that know their
- * flavor should pass it so the other source revalidates in the background.
- */
-export type AgentChatCursorModelSource = "sdk" | "cli" | "all";
-
 export type AgentChatModelCatalogArgs = {
   mode?: AgentChatModelCatalogMode;
   refreshProvider?: AgentChatModelCatalogRefreshProvider;
-  cursorSource?: AgentChatCursorModelSource;
   /**
    * A person pressed Refresh (or Retry) for `refreshProvider`. Only then does
    * the host check a cached "not signed in" verdict again and ask the agent
@@ -5439,7 +5373,7 @@ export type AgentChatPermissionPolicy = {
 };
 
 export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
-  /** Retry, restore, or unattended work must keep the original billing route. */
+  /** Retry, restore, or background work must keep the original billing route. */
   disableAutomaticApiKey?: boolean;
   /** Revision picked for a native key here or an OpenCode API connection. */
   connectionKeyVersion?: string;
@@ -5469,7 +5403,6 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
    * is on and the model lists the tier; otherwise Fast is plain Fast.
    */
   fastTier?: "ultrafast" | null;
-  cursorCloudServiceTier?: CursorCloudServiceTier | null;
   /** Codex Daybreak; see `AgentChatSession.codexDaybreak`. */
   codexDaybreak?: boolean;
   /**
@@ -5522,8 +5455,6 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
   musePermissionMode?: AgentChatMusePermissionMode;
   devinPermissionMode?: AgentChatDevinPermissionMode;
-  cursorModeId?: string | null;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
   identityKey?: AgentChatIdentityKey;
@@ -5535,7 +5466,6 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   botId?: string;
   surface?: AgentChatSurface;
   personalProfile?: AgentChatPersonalProfile;
-  inheritedUnattended?: true;
   automationId?: string | null;
   automationRunId?: string | null;
   openInUi?: boolean;
@@ -5543,10 +5473,7 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   runtimeMode?: AgentChatRuntimeMode;
   goal?: string | null;
   recoveredFromSessionId?: string;
-  /**
-   * Predetermined session id. Used so a Cursor Cloud Agent.create can stamp
-   * ade_session_id before the ADE chat row exists.
-   */
+  /** Optional session id reserved before the chat row exists. */
   sessionId?: string;
   // Spawn lineage — set when one chat spawns another.
   orchestrationParentSessionId?: string;
@@ -5620,7 +5547,7 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
    *
    * A bare string is accepted and means `{ mode: "append", text }`. Every
    * provider carries the text, but only four carry it on a real instruction
-   * channel; on Cursor and Droid it joins the prompt ADE already prefixes into
+   * channel; on Droid it joins the prompt ADE already prefixes into
    * the turn. Read `instructionsCapability` on the created session for the
    * per-provider truth. `INSTRUCTIONS_SUPPORT` in `shared/hostSessionConfig.ts`
    * is the source that report is computed from.
@@ -5647,8 +5574,6 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
  */
 export type AgentChatPrewarmDraftArgs = AgentChatCreateArgs & {
   sessionId: string;
-  /** Cursor's runtime pick for the first send; a cloud agent is not warmed. */
-  cursorRuntime?: AgentChatRuntime;
 };
 
 export type AgentChatPrewarmDraftResult = {
@@ -5733,19 +5658,7 @@ export type AgentChatLaunchArgs = AgentChatCreateArgs & {
 
 /** CLI provider profiles a headless CLI launch can target. */
 export type AgentChatCliLaunchProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 /**
  * Launch a tracked CLI/terminal agent (not the in-process chat SDK) with one or
@@ -5757,7 +5670,6 @@ export type AgentChatCliLaunchProvider =
 export type AgentChatLaunchCliArgs = Pick<AgentChatCreateArgs,
   "automationId" | "automationRunId" | "surface" | "connectionKeyVersion" | "openCodeSelection" | "cloudKeyVersion" | "disableAutomaticApiKey"
 > & {
-  inheritedUnattended?: true;
   /** Codex only: "ultrafast" asks for Ultrafast when Fast is on. */
   fastTier?: "ultrafast" | null;
   laneId: string;
@@ -5821,14 +5733,7 @@ export type AgentChatRuntimeMode = "interactive" | "print";
 /**
  * Providers ADE can fork into a new local chat: Claude (SDK `resume` +
  * `forkSession`), Codex (app-server `thread/fork`), OpenCode
- * (`POST /session/{id}/fork`), Droid (SDK `droid.fork_session`), and Cursor.
- *
- * Cursor is the odd one out: `@cursor/sdk` has no fork/clone surface at all and
- * a thread cannot be resumed twice, so ADE forks it at the ADE layer instead —
- * the new chat starts on a fresh Cursor agent with the source conversation
- * replayed into it verbatim (bounded by the target model's context window),
- * the same replay used when an agent rotates. Fork requires source and target
- * on the same provider; the model may still change within that provider.
+ * (`POST /session/{id}/fork`), and Droid (SDK `droid.fork_session`).
  *
  * Pi forks with its own `createBranchedSession` (the worker's `fork`), also
  * from an earlier turn. Kimi forks with ACP `session/fork`, whole sessions
@@ -5839,7 +5744,7 @@ export type AgentChatRuntimeMode = "interactive" | "print";
  * `session/fork`, so a fork from one of them replays the transcript.
  * Antigravity advertises `sessionCapabilities.fork` since 1.5.23.
  */
-export const HANDOFF_FORK_PROVIDERS = ["claude", "codex", "opencode", "droid", "copilot", "cursor", "muse", "pi", "kimi", "antigravity"] as const;
+export const HANDOFF_FORK_PROVIDERS = ["claude", "codex", "opencode", "droid", "copilot", "muse", "pi", "kimi", "antigravity"] as const;
 
 export function providerSupportsHandoffFork(provider: AgentChatProvider | null | undefined): boolean {
   return provider != null && (HANDOFF_FORK_PROVIDERS as readonly string[]).includes(provider);
@@ -5848,29 +5753,18 @@ export function providerSupportsHandoffFork(provider: AgentChatProvider | null |
 /**
  * True when a provider's fork is an ADE-side transcript replay onto a fresh
  * provider thread rather than a native provider fork, so the UI must not
- * promise a copied provider thread. Cursor is the only one today: its SDK has
- * no fork surface and a thread cannot be resumed twice, so the forked chat
- * starts on a new agent with the whole conversation replayed into it.
+ * promise a copied provider thread. Archived chats have only a transcript.
  */
 export function providerForkReplaysTranscript(provider: AgentChatProvider | null | undefined): boolean {
   return provider === "cursor";
 }
 
-/**
- * Droid and Muse fork locally (Muse with MSP `session/fork`), but their
- * session stores are machine-local (Muse's under `<museHome>/sessions`), so the
- * relocated-file resume path is not portable across ADE machines yet. Cursor's
- * fork is an ADE-side transcript replay with no transportable provider artifact
- * at all, so there is nothing to package for another machine. Derived from the
- * local set rather than restated, so adding a provider to one list cannot
- * silently leave the other behind.
- */
 // Cross-machine fork now covers every handoff-capable provider: providers
 // without a native (portable) session use the ADE-side full-transcript replay
 // onto a fresh destination thread, which is machine-independent.
 // Copilot's server-level fork belongs to the source CLI's connection and cannot
 // be resumed by a different machine's Copilot installation.
-export const CROSS_MACHINE_HANDOFF_FORK_PROVIDERS = ["claude", "codex", "opencode", "droid", "cursor", "muse"] as const;
+export const CROSS_MACHINE_HANDOFF_FORK_PROVIDERS = ["claude", "codex", "opencode", "droid", "muse"] as const;
 
 export function providerSupportsCrossMachineHandoffFork(provider: string | null | undefined): boolean {
   return provider != null
@@ -5939,8 +5833,6 @@ export type AgentChatHandoffArgs = Pick<AgentChatCreateArgs, "automationId" | "a
   musePermissionMode?: AgentChatMusePermissionMode;
   devinPermissionMode?: AgentChatDevinPermissionMode;
   permissionMode?: AgentChatPermissionMode;
-  cursorModeId?: string | null;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
 };
@@ -6044,6 +5936,8 @@ export type AgentChatStartSideChatArgs = {
   expectedSideSessionId?: string | null;
   /** Who made the call; see `AgentChatRuntimeActor`. Stamped by the RPC server only. */
   runtimeActor?: AgentChatRuntimeActor;
+  /** The automation run that wrote `text`, so it never counts as the person's. Stamped by the automation service only. */
+  automationRun?: AgentChatEventMetadata["automationRun"];
 };
 
 export type AgentChatStartSideChatResult = {
@@ -6106,8 +6000,6 @@ export type AgentChatCrossMachineTargetConfig = {
   musePermissionMode?: AgentChatMusePermissionMode;
   devinPermissionMode?: AgentChatDevinPermissionMode;
   permissionMode?: AgentChatPermissionMode;
-  cursorModeId?: string | null;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
 };
@@ -6118,8 +6010,6 @@ export type AgentChatCrossMachineHandoffCapsule = {
   createdAt: string;
   source: {
     machineName: string;
-    /** Keep the unattended billing restriction even when the parent stays behind. */
-    inheritedUnattended?: true;
     /** Machine identity stamped by the source brain for return validation. */
     machineKey?: string;
     sessionId: string;
@@ -6271,7 +6161,7 @@ export type AgentChatCrossMachineHandoffCapsule = {
  * keeps it in a file ADE can carry (Claude Code, Codex).
  */
 export type AgentChatCrossMachineCliMove = {
-  /** The source row's tool type ("claude", "codex", "cursor-cli", …). */
+  /** The source row's tool type ("claude", "codex", …). */
   toolType: string;
   /** The CLI's agent, as its launch names it. */
   provider: AgentChatCliLaunchProvider;
@@ -6629,7 +6519,6 @@ export type AgentChatCrossMachineDestinationPreflightArgs = {
   /** GitHub account of a Copilot chat or CLI. The destination must confirm it. */
   targetGithubUserId?: number;
   targetAccount?: boolean;
-  inheritedUnattended?: true;
   targetModelId: ModelId;
   sourceBranchRef: string;
   sourceHeadSha: string;
@@ -7081,8 +6970,6 @@ export type AgentChatCloudOverrides = {
   workOnCurrentBranch?: boolean;
   prUrl?: string | null;
   skipReviewerRequest?: boolean;
-  /** Cursor Cloud service tier; absent/null leaves the service tier unset. */
-  serviceTier?: CursorCloudServiceTier | null;
   /** Linear identifier kept on the ADE session; not sent as cloud.metadata. */
   linearIssueId?: string | null;
   /** Project secret names to inject as cloud.envVars. Values are resolved in main. */
@@ -7172,8 +7059,7 @@ export type AgentChatSendArgs = {
  * the brain's `chat.createSessionAndSend`). `message` is the opening send
  * without the session id. The brain sets its provider-specific fields from the
  * created chat, as the create-then-send path does: `interactionMode` only for
- * a Claude chat (the chat's own mode first, then the message's), and
- * `runtime: "local"` for a Cursor chat. A failed send deletes the new chat.
+ * a Claude chat (the chat's own mode first, then the message's). A failed send deletes the new chat.
  */
 export type AgentChatCreateAndSendArgs = {
   create: AgentChatCreateArgs;
@@ -7200,13 +7086,8 @@ export type ActiveTurnSendMode = "queue" | AgentChatDispatchSteerMode;
  * (`shared/providerCapabilities.ts`, where each provider's mechanism and each
  * "no" with its reason are written down): "inline" first when the provider
  * has it, then "queue" (every provider can stage the next turn), then
- * "interrupt". All 13 providers have a row, Droid and Devin included.
+ * "interrupt". All 12 providers have a row, Droid and Devin included.
  *
- * Cursor's inline mode is effectively local-only. A cloud run implements
- * `Run.steer` but refuses every call, so a cloud turn degrades to a follow-up
- * message. This table stays per-provider; the renderer withholds the inline
- * handler for a cloud Cursor session so the default never lands on a mode that
- * always degrades.
  */
 export const ACTIVE_TURN_DISPATCH_MODES: Readonly<Record<ProviderId, readonly ActiveTurnSendMode[]>> =
   mapProviderProfiles(({ chat: { steer } }): readonly ActiveTurnSendMode[] => [
@@ -7216,40 +7097,15 @@ export const ACTIVE_TURN_DISPATCH_MODES: Readonly<Record<ProviderId, readonly Ac
   ]);
 
 /**
- * True when a Cursor session's turns run in cloud rather than on the local agent.
- *
- * Lives beside the dispatch table because a cloud run differs from a local one:
- * it is steered through the cloud API (SDK 1.5.2 `steerRun`), which an account
- * without cloud steering refuses, so programmatic callers that need an atomic
- * redirect (the CTO, `messageSession`) still pick interrupt there. The table
- * stays per-provider — a session-shaped rule cannot live in a provider-keyed
- * record — so each surface that knows the session reads this.
- *
- * Both fields are checked because `cursorRuntime` is only ever written as
- * "cloud": a session promoted before that field existed carries only
- * `cursorCloudAgentId`, and reading the flag alone would call it local.
- */
-export function cursorSessionRunsInCloud(session: {
-  provider?: string | null;
-  cursorRuntime?: string | null;
-  cursorCloudAgentId?: string | null;
-} | null | undefined): boolean {
-  if (session?.provider !== "cursor") return false;
-  return (session.cursorRuntime ?? (session.cursorCloudAgentId ? "cloud" : "local")) === "cloud";
-}
-
-/**
  * Whether a session in continuity recovery gets a fresh provider thread in
  * the same chat instead of a "(recovered)" copy: the CTO, which is one chat
- * per project. A CTO on Cursor Cloud keeps its cloud agent and gets no refresh.
+ * per project.
  */
 export function ctoRecoversContinuityInPlace(session: {
   identityKey?: string | null;
   provider?: string | null;
-  cursorRuntime?: string | null;
-  cursorCloudAgentId?: string | null;
 } | null | undefined): boolean {
-  return session?.identityKey === "cto" && !cursorSessionRunsInCloud(session);
+  return session?.identityKey === "cto";
 }
 
 const QUEUE_ONLY_ACTIVE_TURN_MODES: readonly ActiveTurnSendMode[] = ["queue"];
@@ -7292,11 +7148,7 @@ export function supportsActiveTurnDispatchMode(
  * True when `provider`'s "inline" channel can carry attachments (files, images,
  * and context items such as browser or simulator captures).
  *
- * Cursor's `Run.steer(text)` takes text only, so a Cursor message with any
- * attachment can never join the running turn: it is staged for after the turn,
- * or sent through interrupt-and-continue, which starts a real turn that carries
- * the attachments. Surfaces offering "inline" read this so they never offer a
- * steer that is certain to be refused. iOS mirrors it by hand beside the table.
+ * iOS mirrors it by hand beside the table.
  * A provider with no inline mode reads true: there is no inline to refuse.
  */
 export function activeTurnInlineCarriesAttachments(provider: AgentChatProvider | null | undefined): boolean {
@@ -7306,10 +7158,7 @@ export function activeTurnInlineCarriesAttachments(provider: AgentChatProvider |
 
 /**
  * Why a message cannot be sent during the turn because of what it carries, or
- * null when it can. Cursor's live-run steer takes text only
- * (`activeTurnInlineCarriesAttachments`), so a message with images or other
- * attachments waits for the turn or interrupts it; offering "Send during turn"
- * would only queue it with a notice every time it was pressed.
+ * null when it can.
  */
 export function activeTurnInlineAttachmentBlock(
   provider: AgentChatProvider | null | undefined,
@@ -7390,7 +7239,7 @@ export function isUnsupportedActiveTurnDispatchModeError(message: string): boole
  *
  * This is the gate for every CTO and scout, wherever it runs (its project
  * runtime or its home's bots scope). In user copy the list reads "Claude,
- * Codex, Cursor, OpenCode or Copilot" (`CTO_ELIGIBLE_PROVIDERS_COPY`).
+ * Codex, OpenCode or Copilot" (`CTO_ELIGIBLE_PROVIDERS_COPY`).
  *
  * OpenCode in the bots scope: verified live on 2026-12-03. A scout's own
  * `daex` commands get in by the chat they name, and an OpenCode scout's shell
@@ -8062,18 +7911,45 @@ export type AgentChatContinueUsageLimitOnAlternateResult =
  * `fallbackChainRemoved` when the update changed the chat's model and so
  * removed its fallback chain (the chain as it was). Absent otherwise.
  */
+/** An account or connection switch queued mid-turn to apply as soon as the turn settles. */
+export type AgentChatPendingAccountSwitch = {
+  /** Connection target id, e.g. `"account:<instanceId>"`, `"key:<provider>:<credentialId>"`, `"api:<id>"`. */
+  targetId: string;
+  /** Display label (email, key label, or source name). */
+  label: string;
+  /** Optional masked key tail (never raw secret) when switching to an API key. */
+  maskedTail?: string | null;
+};
+
 export type AgentChatUpdateSessionResult = AgentChatSession & {
   fallbackChainRemoved?: AgentChatFallbackChain;
+  /** True when `queueIfBusy` held the connection switch until the active turn ends. */
+  queued?: boolean;
+  /** Present when a connection switch was queued or cleared by this update. */
+  pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
 };
 
 /** Move a chat to another account of its provider, keeping its thread. */
 export type AgentChatSwitchAccountArgs = {
   sessionId: string;
   instanceId: string;
+  /**
+   * When true and a turn is currently running, validate the target account now
+   * and queue the move to run automatically as soon as the turn ends (instead
+   * of refusing with `reason: "busy"`). Picking the current account cancels a
+   * queued switch.
+   */
+  queueIfBusy?: boolean;
 };
 
 export type AgentChatSwitchAccountResult =
-  | { ok: true; instanceId: string }
+  | {
+      ok: true;
+      instanceId: string;
+      /** True when the switch was queued to run as soon as the running turn ends. */
+      queued?: boolean;
+      pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
+    }
   | {
       ok: false;
       reason: "busy" | "signed_out" | "failed";
@@ -8147,8 +8023,6 @@ export type AgentChatLaunchDefaults = {
   musePermissionMode?: AgentChatMusePermissionMode | null;
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
   acpPermissionMode?: AgentChatAcpPermissionMode | null;
-  cursorModeId?: string | null;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
   updatedAt: string;
 };
 
@@ -8654,6 +8528,8 @@ export type DaexVoiceStatusResult = {
   unknown?: boolean;
   signedIn: boolean;
   eligible: boolean;
+  /** Why `eligible` is false, when the server named it (`account_blocked` vs `plan`). */
+  reason?: "account_blocked" | "plan";
   planId: "free" | "plus" | "pro" | "max";
   configured: boolean;
   capped: boolean;
@@ -8683,7 +8559,7 @@ export type DaexVoiceMintSessionResult =
   }
   | {
     ok: false;
-    code: "requires_paid_plan" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request" | "byo_key_rejected";
+    code: "requires_paid_plan" | "account_blocked" | "safety_cap" | "not_configured" | "signed_out" | "upstream_failed" | "bad_request" | "byo_key_rejected";
     message: string;
     planId?: "free" | "plus" | "pro" | "max";
   };
@@ -8799,7 +8675,6 @@ export type AgentChatRespondToInputArgs = {
 export type AgentChatModelsArgs = {
   provider?: AgentChatProvider;
   activateRuntime?: boolean;
-  cursorSource?: AgentChatCursorModelSource;
 };
 
 export type AgentChatDisposeArgs = {
@@ -8889,7 +8764,7 @@ export type AgentChatDismissSubagentTakeoverPromptArgs = {
  */
 export type AgentChatRuntimeActor =
   | { kind: "agent"; chatSessionId: string | null }
-  | { kind: "cto" };
+  | { kind: "cto"; remoteMcp?: true };
 
 export type AgentChatUpdateSessionArgs = {
   /**
@@ -8908,6 +8783,11 @@ export type AgentChatUpdateSessionArgs = {
   cloudApiKey?: "claude" | "codex";
   /** Reject a model switch if the selected Cloud key has since been replaced. */
   cloudKeyVersion?: string;
+  /**
+   * When true on a payer/connection switch while a turn is running, validate
+   * the connection now and queue the switch to apply as soon as the turn ends.
+   */
+  queueIfBusy?: boolean;
   sessionId: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;
@@ -8934,7 +8814,6 @@ export type AgentChatUpdateSessionArgs = {
    * is on and the model lists the tier; otherwise Fast is plain Fast.
    */
   fastTier?: "ultrafast" | null;
-  cursorCloudServiceTier?: CursorCloudServiceTier | null;
   /** Codex Daybreak; see `AgentChatSession.codexDaybreak`. */
   codexDaybreak?: boolean;
   /** @deprecated Use fastMode. Accepted for older renderer/IPC callers. */
@@ -8952,8 +8831,6 @@ export type AgentChatUpdateSessionArgs = {
   copilotAutoTier?: AgentChatCopilotAutoTier | null;
   musePermissionMode?: AgentChatMusePermissionMode;
   devinPermissionMode?: AgentChatDevinPermissionMode;
-  cursorModeId?: string | null;
-  cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
   autoContinueAtUsageLimit?: boolean;

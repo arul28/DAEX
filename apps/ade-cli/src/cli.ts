@@ -26,7 +26,7 @@ import { readShellStartScript, refuseTypedControlCharacters, shellEscapeToken, s
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
 import type { AccountRollupFetcher } from "../../desktop/src/main/services/usage/usageTrackingService";
 import type { AccountResetCreditSpender } from "../../desktop/src/main/services/usage/accountUsageLiveRefresh";
-import { defaultUnattendedModelId } from "../../desktop/src/shared/unattendedModel";
+import { defaultBackgroundModelId } from "../../desktop/src/shared/backgroundModel";
 import { REQUEST_CANCEL_METHOD } from "../../desktop/src/shared/runningRequests";
 import { setHostGoingAwayState } from "./services/runtime/hostGoingAwayState";
 import { DELETED_LANE_KEEP_DAYS } from "../../desktop/src/shared/laneCleanup";
@@ -190,7 +190,6 @@ import { createMachineDesktopHostForMachine } from "./services/machineDesktop/ma
 import { enrollSignedInAccountScreens } from "./services/machineDesktop/machineDesktopPhysicalConsent";
 import { setProcessMachineDesktopHost } from "./services/machineDesktop/machineDesktopProcessHost";
 import path from "node:path";
-import { CURSOR_HOOK_RUNNER_COMMAND, runCursorHookScript } from "../../desktop/src/main/services/chat/cursorSdkHooks";
 import {
   extendSdkWorkerConnectAttemptTimeout,
   SDK_WORKER_COMMANDS,
@@ -205,11 +204,6 @@ import {
   resolveLayerRuntime,
 } from "../../desktop/src/main/services/shared/layers";
 import { YAML } from "../../desktop/src/main/services/shared/lazyPackages";
-import {
-  CURSOR_CLOUD_HELP,
-  CursorCloudUsageError,
-  runCursorCloud,
-} from "./cursorCloud";
 import {
   CliDeeplinkUsageError,
   openUrlViaOs,
@@ -268,6 +262,7 @@ import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../
 import { createCloudRunnerLaneResolver, setCloudRunnerChatLocator } from "../../desktop/src/main/services/adeCloud/cloudRunnerLaneResolver";
 import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
+import type { BrainStartupStep } from "../../desktop/src/shared/sentry/isolatedFailures";
 import { reportBrainFailure, startBrainFailureReporting } from "./sentry/brainFailures";
 import { captureError, captureProblem, flushSentry, isSentryActive } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
@@ -366,7 +361,6 @@ import { prBriefHints } from "../../desktop/src/shared/prBrief";
 import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import { PR_THREAD_CLOSEOUT_RULE } from "../../desktop/src/shared/prWatch";
 import { prBodyHasUploadedProof, prBodyProofIds } from "../../desktop/src/shared/prBodyProof";
-import { effectiveCursorModeId } from "../../desktop/src/shared/cursorModes";
 import { INHERITED_PROVIDER_HOME_ENV_KEYS, stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../desktop/src/shared/parentAgentEnv";
 import {
   accountMachineDisplayName,
@@ -402,7 +396,6 @@ import { withTimeout } from "../../desktop/src/main/services/ai/utils";
 import { resolveClaudeCodeExecutable } from "../../desktop/src/main/services/ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../../desktop/src/main/services/ai/codexExecutable";
 import { resolveDroidExecutable } from "../../desktop/src/main/services/ai/droidExecutable";
-import { resolvePinnedCursorAgentCli } from "../../desktop/src/main/services/ai/pinnedProviderTools";
 import { resolveOpenCodeBinaryPath } from "../../desktop/src/main/services/opencode/openCodeBinaryManager";
 import type { SyncHostStartupLoopDeps } from "./services/sync/syncHostStartupLoop";
 import type { ProjectSecretStorage } from "../../desktop/src/shared/types/projectSecrets";
@@ -629,6 +622,7 @@ import {
   type RemoteProjectIconRecordMode,
 } from "./services/projects/projectIconResolver";
 import type { ProjectRecord } from "./services/projects/projectRegistry";
+import { withScopeSnapshot } from "./services/projects/scopeSnapshot";
 import {
   linkedWorktreeParentRoot,
   isAdeInstallHome,
@@ -653,7 +647,14 @@ import {
 } from "./services/projects/accountProjectSelector";
 import { createGithubRepoLookup, type GithubApiRequest } from "./services/projects/githubRepoLookup";
 import { createSavedGithubHeaderSweep } from "./services/github/savedGithubHeaderCleanup";
-import { folderIsNotAnswering, readProjectFolderMarks, readProjectFolderStates } from "./services/projects/projectFolderPresence";
+import {
+  FOLDER_PROBE_COMMAND,
+  configureFolderProbeLogger,
+  folderIsNotAnswering,
+  readProjectFolderMarks,
+  readProjectFolderStates,
+  runFolderProbeBatch,
+} from "./services/projects/projectFolderPresence";
 import { isDevTestMachineHome, isDevTestMachineProcess } from "./services/sync/devTestMachine";
 import type { SyncProjectCatalogListOptions, SyncProjectCatalogProvider } from "./services/sync/syncHostService";
 import { createBrainHomeRegistry, describeOtherBrains, readLinuxThreadGroupId } from "./services/runtime/brainHomeRegistry";
@@ -986,7 +987,7 @@ import {
 import type { AdeLastFailureReport, AdeRecoveryErrorCode } from "../../desktop/src/shared/types/recovery";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudDiskGrowStatePath, cloudDiskGuardOptions, readCloudDiskGrowState } from "./services/power/cloudDiskGuard";
-import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
+import { CLOUD_SLEEP_FREEZE_AFTER_PREPARE_MS, cloudFreezeHolds, cloudFreezeRefusal, liftCloudDeleteFreeze, liftCloudSleepFreeze } from "./services/power/cloudDeleteFreeze";
 import { CLEANUP_ADE_TOOLS, isAdeToolWrite, READ_ONLY_ADE_TOOLS } from "./adeToolAccess";
 import { DELETE_REMOTE_WORK_COPY_TOOL } from "./services/account/remoteWorkCopyDelete";
 import type { CloudRestSave } from "./services/cloudChats/cloudRestSave";
@@ -1339,6 +1340,7 @@ export type FormatterId =
   | "session-lifecycle"
   | "lane-drift"
   | "scheduled-work-create"
+  | "scheduled-work-list"
   | "chat-pending-inputs"
   | "ledger-record"
   | "ledger-list"
@@ -1754,7 +1756,6 @@ export type CliPlan =
   | { kind: "init"; targetPath: string | null }
   | { kind: "share-screen"; action: ShareScreenAction; control: boolean; durationMs: number | null }
   | { kind: "machines-capabilities"; includeProjects: boolean }
-  | { kind: "cursor-cloud"; rest: string[] }
   | { kind: "deeplink"; rest: string[] }
   | { kind: "skill"; rest: string[] }
   | {
@@ -2156,8 +2157,6 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex update                                   Update ${BRAND.NAME} on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every ${BRAND.NAME} service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
 
   Global options:
     --project-root <path>   ${BRAND.NAME} project root. Inside a lane worktree, this resolves to the parent project.
@@ -2495,12 +2494,12 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     --agent                Launch nothing; print contextPath, playbookPath,
                            playbookSource, suggestedPrompt and the detected
                            agent CLIs. Use this from inside an agent session.
-    --provider <name>      claude | codex | cursor-agent | opencode | droid | muse.
+    --provider <name>      claude | codex | opencode | droid | muse.
     --text                 Human-readable output.
     --json                 Structured JSON output (default).
 
   Notes:
-    Detection order is claude, codex, cursor-agent, opencode, droid, muse. With no
+    Detection order is claude, codex, opencode, droid, muse. With no
     agent CLI installed, triage prints the --agent output and exits 0 — the
     files are the deliverable, the launch is a convenience.
     When an agent is launched the terminal belongs to it: the file paths are
@@ -3007,7 +3006,7 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
 
   Inspect and populate the pinned agent-CLI cache. ${BRAND.NAME} pins exact,
   checksum-verified versions of every agent it runs (Claude Code, Codex,
-  OpenCode, Copilot, Droid, Grok, Qwen Code, Kimi, Devin, Pi, Muse, ...) and
+  OpenCode, Copilot, Droid, Grok Build, Qwen Code, Kimi, Devin, Pi, Muse, ...) and
   downloads them into a machine-level cache shared by the desktop app, the
   brain, and every channel. ${BRAND.NAME} never runs an agent CLI you installed yourself.
 
@@ -3127,8 +3126,8 @@ ${NEW_CLOUD_WHERE_HELP}  Billing follows the route. A subscription (Claude, Chat
                            reports back (the default). --no-report: it stays
                            linked to that agent's chat but does not report back,
                            until that agent sends it more work.
-    --provider <name>      Chat: claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
-                           CLI: claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity; CLI mode also accepts shell.
+    --provider <name>      Chat: claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+                           CLI: claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity; CLI mode also accepts shell.
     --model <id>           Required (not for a plain shell). The model id:
                            daex chat models --provider <p> --text, or
                            daex harness routes --text for any model in any harness.
@@ -3332,10 +3331,12 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex git redo --lane <lane>                   Restore the last undone HEAD
     $ daex git sync --lane <lane> --rebase --base main
                                                     Sync the lane with its base branch
-    $ daex git stage --lane <lane> src/file.ts      Stage one file
+    $ daex git stage --lane <lane> <file> [file ...] Stage one or more files (infers session lane if omitted)
     $ daex git stage-all --lane <lane>              Stage all current changes
     $ daex git unstage --lane <lane> src/file.ts    Unstage one file
-    $ daex git commit --lane <lane> -m <message>    Commit, adding Refs <issue-id> on linked Linear lanes
+    $ daex git commit --lane <lane> -m <message>    Stage all changes by default and commit (adds Refs <issue-id> on linked Linear lanes)
+    $ daex git commit --lane <lane> --no-stage-all -m <message>
+                                                    Commit only already-staged files (disable default stage-all)
     $ daex git push --lane <lane> --set-upstream    Push through ${BRAND.NAME}
     $ daex git push --lane <lane> --force-with-lease Force-push through ${BRAND.NAME} with lease
     $ daex git branches --lane <lane> --text        List branches with last-commit metadata
@@ -3816,10 +3817,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat steer <session> --text "context" --dispatch interrupt
                                                     Deliver into the running turn: inline | interrupt.
                                                     Omit --dispatch to stage for the next turn.
-                                                    Claude and Cursor take inline and interrupt; Codex and
-                                                    OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends in the same chat, and a Cursor cloud run
-                                                    declines inline and stages instead. Other providers
+                                                    Claude takes inline and interrupt; Codex and
+                                                    OpenCode take inline only. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
     $ daex chat wait <session> --for idle --timeout 10m  (or --timeout-ms 600000)
@@ -3957,7 +3956,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                             its first line break: send multi-line text this way.
 
   Create flags:
-    --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+    --provider <name>       claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text).
     --reasoning-effort <v>  Reasoning tier when the selected model supports it.
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
@@ -4027,13 +4026,13 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat create --lane <lane> --provider codex --model openai/gpt-5.6-sol --reasoning-effort xhigh --no-fast --permissions full-auto
     $ daex chat create --lane <lane> --provider claude --model anthropic/claude-opus-5 --effort high --permissions plan
     $ daex chat create --lane <lane> --provider claude --model anthropic/claude-opus-5 --effort max --prompt "fix"
-    $ daex chat create --lane <lane> --provider cursor --model cursor/<model> --standard --print-config --json
+    $ daex chat create --lane <lane> --provider grok --model xai/grok-4-6 --effort high --print-config --json
     $ daex chat create --from-linear-issue ENG-431 --provider codex --model openai/gpt-5.6-sol --prompt "Work this issue"
 
   Flags:
     --personal              Use machine-owned chats instead of a project/lane chat.
     --lane <lane>           Lane/worktree for the chat.
-    --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+    --provider <name>       claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text;
                             daex harness routes --text for any model in any harness).
     --reasoning-effort <v>  Reasoning tier when supported by the model.
@@ -4089,7 +4088,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     codex default     -> codexSandbox=workspace-write, codexApprovalPolicy=on-request.
     codex auto        -> codexSandbox=workspace-write, codexApprovalPolicy=auto-review.
     claude full-auto  -> bypassPermissions.
-    cursor full-auto  -> full-auto native mode.
     droid full-auto   -> auto-high autonomy.
     opencode full-auto -> allow permissions.
 
@@ -4105,11 +4103,11 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                        that types it at the next free prompt (its id cancels it:
                        daex chat wait --cancel <id>); --interrupt presses the
                        CLI's cancel key first. Text only: no images. Qwen, Kimi,
-                       Grok, Copilot, Antigravity and Devin: typed at once (${BRAND.NAME}
+                       Grok Build, Copilot, Antigravity and Devin: typed at once (${BRAND.NAME}
                        cannot tell when their prompt is free).
       steer            Typed now, even mid-turn; the CLI decides what to do with it.
       interrupt        Presses the provider's cancel key (Esc; Esc twice for
-                       OpenCode; Ctrl-C for Cursor). The process keeps running.
+                       OpenCode). The process keeps running.
       restart          Relaunches the CLI in its row, resuming its conversation.
       update           --title, --pin/--unpin; --model, --effort, --fast and
                        --permission-mode relaunch it with resume (refused mid-turn,
@@ -4117,8 +4115,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
       switch-account   Claude and Codex: relaunch under the other account, resumed.
       generate-names   The title, from its first prompt and output.
       pending/respond  While the CLI waits at its own permission prompt: --approve,
-                       --approve-session or --deny press Claude Code's, Codex's or
-                       Cursor's own key; other CLIs are answered in the terminal.
+                       --approve-session or --deny press Claude Code's or Codex's
+                       own key. Answer other CLIs in the terminal.
 `,
   "prs labels": `${ADE_BANNER}
   PR labels
@@ -4167,17 +4165,12 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex chat recover <session> --turn <turn-id> --action nudge
     $ daex chat recover <session> --turn <turn-id> --action retry
     $ daex chat recover <session> --turn <turn-id> --action resume
-    $ daex chat recover <session> --turn <turn-id> --action resume-turn
 
   Actions:
     wait    Keep the current turn alive and restart its stalled-turn watchdog.
     nudge   Ask the current provider turn for a short status update.
     retry   Interrupt, then retry on the same provider runtime.
     resume  Restart the provider runtime, resume the chat, then retry.
-    resume-turn
-            Continue a stopped, failed or crashed Cursor turn (local chats)
-            from its last saved step; --turn is that turn. When Cursor can't,
-            the agent is asked to pick up your last request instead.
 `,
   "chat fallback": `${ADE_BANNER}
   Chat fallback chain
@@ -4228,10 +4221,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Smart balance (Claude only), when on, moves accounts first and keeps the model.
   Setting a chain on a chat already paused at a limit moves it now. The chain
   moves with the chat to another machine. "Don't continue" does not stop it.
-  Can fall FROM: Claude, Codex, Cursor, OpenCode, Copilot, Droid, Antigravity.
-  Pi, Muse, Qwen, Kimi, Grok and Devin report no usage limit: a chain can fall
+  Can fall FROM: Claude, Codex, OpenCode, Copilot, Droid, Antigravity.
+  Pi, Muse, Qwen, Kimi, Grok Build and Devin report no usage limit: a chain can fall
   TO them, not past them. On the CTO's chat, steps must be Claude, Codex,
-  Cursor, OpenCode or Copilot models (the CTO runs only there). A chat that
+  OpenCode, Antigravity or Copilot models (the CTO runs only there). A chat that
   reports back to another chat carries its own chain. Not for side chats or
   provider CLIs in a terminal.
 `,
@@ -5468,6 +5461,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser observe --tab <tab-id> --map
     $ daex browser trace --tab <tab-id> --text
     $ daex browser click --tab <tab-id> --x 120 --y 420
+    $ daex browser right-click --tab <tab-id> --selector <css>  Right-click (same as click --button right)
     $ daex browser click --tab <tab-id> --selector "button[type=submit]"
     $ daex browser click --tab <tab-id> --text-match "Sign in"
     $ daex browser click --tab <tab-id> --handle obs-...:e:1
@@ -5816,10 +5810,9 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Every model this machine can run (the models each harness lists), joined
   with its model registry profile: Intelligence Index and every per-eval
   score, domain and personality indices, modalities, license, speed, list
-  prices, Coding Agent Index rows and linked speech leaderboard rows. Each
-  model says how you reach it: the harness, and who bills it (a plan, a
-  metered channel, or free). Read-only: it starts nothing. Registry data is
-  based on Artificial Analysis (artificialanalysis.ai).
+  prices and Coding Agent Index rows. Each model lists its harness and
+  billing method (plan, metered or free). This read starts nothing.
+  Registry data is based on Artificial Analysis (artificialanalysis.ai).
 
     $ daex models catalog --text                    One line per model, best Intelligence Index first
     $ daex models catalog --provider opencode --text One harness
@@ -5971,9 +5964,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex new chat --mode cli --lane <lane> --custom-provider "Opus at work" --model claude-opus-5-5
     $ daex chat create --lane <lane> --provider claude --model claude-opus-5-5 --credential openrouter
   --custom-provider, --credential and --via each say where the model runs; pass
-  at most one. A Custom provider runs one model, so --model must be its own. In CLI
-  mode a Custom provider on Cursor launches the native CLI instead: Cursor
-  takes no key or endpoint from the launch.
+  at most one. A Custom provider runs one model, so --model must be its own.
 
   Use any model you pay for in any harness, with nothing saved:
     $ daex chat create --lane <lane> --provider claude --via opencode-go --model deepseek-v4.1-flash
@@ -5983,7 +5974,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Any model you pay for, inside any harness
 
   A harness is the agent program ${BRAND.NAME} runs (the --provider list: claude, codex,
-  opencode, droid, pi, cursor, ...). Every launch names its model with --model.
+  opencode, droid, pi, grok, ...). Every launch names its model with --model.
 
   See the accounts, OpenCode sign-ins and keys available to each harness.
   A Claude account works only in Claude Code, on the computer signed in.
@@ -6018,7 +6009,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   proxy: `${ADE_BANNER}
   ${BRAND.NAME} subscription proxy
 
-  The local proxy runs your Grok, Kimi, Devin and Muse sign-ins
+  The local proxy runs your Grok Build, Kimi, Devin and Muse sign-ins
   in other harnesses. It needs no sign-in of its own: ${BRAND.NAME} lends it each login
   you already have (access token only) and renews it through that provider's
   own CLI. The status view never prints proxy credentials.
@@ -6057,8 +6048,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
     $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
-    $ daex secrets exec --stdin -- node -           Forward piped text locally (up to 1,000,000 UTF-8 bytes)
-                                                    Automatic for regular files or a standalone - in the command
+    $ cat x | daex secrets exec --stdin -- cmd      Forward piped stdin locally (up to 1,000,000 UTF-8 bytes);
+                                                    pass --stdin for piped commands (automatic for redirected files or standalone -)
     $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only. Relative --cwd paths start in your current working directory.
     $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
     $ daex secrets set TOKEN --value local --storage device  This computer only
@@ -6390,8 +6381,8 @@ ${ASC_HELP}`,
 
   When to ask: if the person named the server ("add the GitHub MCP"), raise
   the card at once. If it was your own idea, ask in words first and raise the
-  card only after they say yes. Your own chat picks up an added or removed
-  server only after the person presses Refresh chat; ask them to.
+  card only after they say yes. Chats pick up changes on the next idle turn.
+  Relaunch open provider terminals.
 `,
   linear: `${ADE_BANNER}
   Linear workflows
@@ -6513,10 +6504,10 @@ ${ASC_HELP}`,
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
 
-  Billing guard: an automation, including one run with --cloud, can't use a Claude
-  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
-  a model on an API key or another provider (daex harness routes --text), and check
-  a subscription's limits with daex usage limits --text.
+  An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
+  plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
+  an automation runs in a chat, and plans work only in CLI sessions there, so
+  give a rule run with --cloud an API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -6587,8 +6578,6 @@ ${ASC_HELP}`,
   Run filter:
     --status <queued|running|succeeded|failed|cancelled|paused|all>
 `,
-  cursor: `${ADE_BANNER}
-${CURSOR_CLOUD_HELP.cloud}`,
   update: `${ADE_BANNER}
   Update
 
@@ -7228,47 +7217,6 @@ function peekFirstPositional(args: string[]): string | null {
   return args.find((arg) => arg !== "--" && !arg.startsWith("-")) ?? null;
 }
 
-function buildCursorHelp(args: string[]): string {
-  // Accepts forms like:
-  //   ade cursor --help                  -> top-level cloud help
-  //   ade cursor cloud --help            -> top-level cloud help
-  //   ade cursor cloud agents --help     -> agents group help
-  //   ade help cursor cloud agents       -> agents group help
-  const positionals: string[] = [];
-  for (const token of args) {
-    if (token === "--" || token.startsWith("-")) continue;
-    positionals.push(token.toLowerCase());
-  }
-  // Drop a leading "cursor" / "cloud" if present so we land on the group token.
-  while (
-    positionals.length &&
-    (positionals[0] === "cursor" || positionals[0] === "cloud")
-  ) {
-    positionals.shift();
-  }
-  const group = positionals[0];
-  const aliasMap: Record<string, string> = {
-    agents: "agents",
-    agent: "agents",
-    runs: "runs",
-    run: "runs",
-    artifacts: "artifacts",
-    artifact: "artifacts",
-    repos: "repos",
-    repo: "repos",
-    repositories: "repos",
-    models: "models",
-    model: "models",
-    me: "me",
-    whoami: "me",
-    user: "me",
-  };
-  if (group && aliasMap[group] && CURSOR_CLOUD_HELP[aliasMap[group]]) {
-    return `${ADE_BANNER}${CURSOR_CLOUD_HELP[aliasMap[group]]}`;
-  }
-  return `${ADE_BANNER}${CURSOR_CLOUD_HELP.cloud}`;
-}
-
 function buildExpoHelp(args: string[]): string {
   const { apple } = expoCommandAsApple(args);
   return buildIosSimulatorHelp([apple === "scaffold" ? "expo-init" : apple ?? "expo"]);
@@ -7429,8 +7377,7 @@ type ChatRecoveryCliAction =
   | "wait"
   | "nudge"
   | "retry_same_runtime"
-  | "restart_resume"
-  | "resume_turn";
+  | "restart_resume";
 
 type UnprocessedMessageCliAction = "run_next" | "dismiss";
 
@@ -7477,10 +7424,8 @@ function normalizeChatRecoveryCliAction(value: string | null): ChatRecoveryCliAc
   ) {
     return "restart_resume";
   }
-  // A stopped, failed or crashed Cursor turn, continued where it stopped.
-  if (normalized === "resume_turn" || normalized === "continue") return "resume_turn";
   throw new CliUsageError(
-    "chat recover --action must be wait, nudge, retry, resume, or resume-turn.",
+    "chat recover --action must be wait, nudge, retry, or resume.",
   );
 }
 
@@ -8746,11 +8691,22 @@ const LANES_VALUE_FLAGS: ReadonlySet<string> = new Set([
 const INTEGRATIONS_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--provider", "--reason", "--why", "--message", "--session", "--session-id", "--timeout",
 ]);
+const LINEAR_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--title", "-t", "--description", "--body", "-d", "--description-file", "--body-file",
+  "-m", "--message", "--state", "--status", "--state-id", "--assignee", "--assignee-id", "--user",
+  "--priority", "--label", "--add-label", "--remove-label", "--unlabel", "--label-name", "--name",
+  "--project", "--project-id", "--milestone", "--cycle", "--estimate", "--due", "--due-date",
+  "--parent", "--template", "--team", "--team-key", "--from", "--source", "--source-issue",
+  "--issue", "--issue-id", "--comment", "--comment-id", "--of", "--duplicate-of", "--original",
+  "--blocks", "--blocked-by", "--related", "--related-to", "--query", "-q", "--limit",
+  "--session", "--session-id", "--chat", "--lane", "--lane-id", "--file", "--out", "--dir",
+]);
 const TRAILING_ROOT_FLAG_COMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["integrations", INTEGRATIONS_VALUE_FLAGS],
   ["integration", INTEGRATIONS_VALUE_FLAGS],
   ["lanes", LANES_VALUE_FLAGS],
   ["lane", LANES_VALUE_FLAGS],
+  ["linear", LINEAR_VALUE_FLAGS],
   ["secrets", SECRETS_VALUE_FLAGS],
   ["secret", SECRETS_VALUE_FLAGS],
   ["chat", CHAT_VALUE_FLAGS],
@@ -11448,10 +11404,6 @@ function permissionModePreview(permissionMode: string, droidPermissionMode?: str
             ? "auto"
             : "default",
     codex: codexPermissionPreview(mode),
-    // Preview the mode the created session actually persists. `edit` used to
-    // preview as `ask`, which no create path has ever produced: Cursor runs
-    // both `edit` and `default` as `agent`.
-    cursorMode: effectiveCursorModeId(null, mode),
     droidPermissionMode: droidPermissionMode
       ?? droidPermissionModeFromLegacyPermissionMode(mode)
       ?? "auto-medium",
@@ -11996,6 +11948,7 @@ function buildGitPlan(args: string[]): CliPlan {
           withLane({
             ...(mode ? { mode } : {}),
             ...(baseRef ? { baseRef } : {}),
+            failOnConflict: true,
           }),
         ),
       ],
@@ -12255,24 +12208,32 @@ function buildGitPlan(args: string[]): CliPlan {
     sub === "discard" ||
     sub === "restore"
   ) {
-    const pathArg = readRequiredFilePath(args);
     const actionBySub: Record<string, string> = {
       stage: "stageFile",
       unstage: "unstageFile",
       discard: "discardFile",
       restore: "restoreStagedFile",
     };
+    const explicitPaths = readRepeatedValues(args, ["--path"]);
+    const positionalPaths: string[] = [];
+    for (let next = firstPositional(args); next != null; next = firstPositional(args)) {
+      positionalPaths.push(next);
+    }
+    const paths = [...explicitPaths, ...positionalPaths].filter((entry) => entry.trim().length > 0);
+    if (!paths.length) throw new CliUsageError("path is required.");
+    const effectiveLaneId = laneId ?? envLaneIdForLaneCommand();
+    const baseArgs = collectGenericObjectArgs(args, effectiveLaneId ? { laneId: effectiveLaneId } : {});
     return {
       kind: "execute",
       label: `git ${sub}`,
-      steps: [
+      steps: paths.map((filePath, index) =>
         actionStep(
-          "result",
+          index === paths.length - 1 ? "result" : `step${index}`,
           "git",
           actionBySub[sub]!,
-          withLane({ path: pathArg }),
+          { ...baseArgs, path: filePath },
         ),
-      ],
+      ),
     };
   }
   if (sub === "stage-all" || sub === "unstage-all") {
@@ -12563,6 +12524,7 @@ async function resolveCliProofGithubToken(owner: string | null): Promise<string 
 function proofIntoPrBodySteps(options: {
   pr: (values: JsonObject) => string;
   ids?: string[];
+  expectedBodyText?: string;
   explicitProjectRoot?: string | null;
   optional?: boolean;
 }): InvocationStep[] {
@@ -12606,7 +12568,11 @@ function proofIntoPrBodySteps(options: {
         }).catch(fail);
         if (!options.ids) {
           try {
-            const { url, body } = requireLoadedProofPublish().readPullRequestBody(options.pr(values), { cwd: roots().cwd, env: uploadPlan.env });
+            const { url, body } = requireLoadedProofPublish().readPullRequestBody(options.pr(values), {
+              cwd: roots().cwd,
+              projectRoot: roots().projectRoot,
+              env: uploadPlan.env,
+            });
             ids = prBodyProofIds(body);
             if (!ids.length && prBodyHasUploadedProof(body)) {
               values.publish = { prUrl: url, alreadyUploaded: true, posted: [], skipped: [], warnings: [] };
@@ -12659,6 +12625,8 @@ function proofIntoPrBodySteps(options: {
             pr: options.pr(values),
             ...roots(),
             env: uploadPlan.env,
+            ...(options.ids?.length ? { expectedProofIds: options.ids } : {}),
+            ...(options.expectedBodyText ? { expectedBodyText: options.expectedBodyText } : {}),
             ...(hostedUrls ? { hostedUrls } : {}),
             artifacts: listed.map(publishableArtifact),
           });
@@ -13029,7 +12997,33 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
     if (laneId) input.laneId = laneId;
     maybePut(input, "baseBranch", readValue(args, ["--base", "--base-branch"]));
     maybePut(input, "title", readValue(args, ["--title"]));
-    const body = readPrText(args);
+    const inlineBody = readValue(args, ["--body"]);
+    const rawBodyFile = readValue(args, ["--body-file"]);
+    if (inlineBody != null && rawBodyFile != null) {
+      throw new CliUsageError("Use either --body or --body-file, not both.");
+    }
+    let body: string | undefined;
+    if (inlineBody != null) {
+      body = inlineBody;
+    } else if (rawBodyFile != null) {
+      const trimmedFile = rawBodyFile.trim();
+      if (!trimmedFile) throw new CliUsageError("--body-file requires a file path (or - for stdin).");
+      if (trimmedFile === "-") {
+        if (process.stdin.isTTY) {
+          throw new CliUsageError("Refusing to read --body-file - from an interactive terminal. Pipe the text in, or pass a file path.");
+        }
+        body = readAllStdinSync().replace(/^\uFEFF/, "");
+      } else {
+        const resolvedBodyFile = path.resolve(trimmedFile);
+        try {
+          body = fs.readFileSync(resolvedBodyFile, "utf8").replace(/^\uFEFF/, "");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new CliUsageError(`Could not read --body-file file '${rawBodyFile}': ${message}`);
+        }
+        input.bodyFilePath = resolvedBodyFile;
+      }
+    }
     maybePut(input, "body", body);
     const labels = readPrLabelValues(args, ["--label", "--labels"]);
     if (labels) input.labels = labels;
@@ -13074,6 +13068,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
               return url;
             },
             ids: citedProof,
+            expectedBodyText: asString(createArgs.body) ?? undefined,
             explicitProjectRoot,
             optional: true,
           })
@@ -13215,6 +13210,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
               return ref;
             },
             ids: citedProof,
+            expectedBodyText: body,
             explicitProjectRoot,
             optional: true,
           })
@@ -13243,17 +13239,22 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
       ],
     };
   }
-  if (sub === "watch" || sub === "ship" || sub === "unwatch" || sub === "watch-status") {
+  if (sub === "watch" || sub === "ship" || sub === "unwatch" || sub === "watch-status" || sub === "watches") {
     // A tracked agent shell watches for its own chat by default.
     const explicitSessionId = readValue(args, ["--session", "--session-id", "--chat"]);
     const sessionId = explicitSessionId ?? asString(process.env.ADE_CHAT_SESSION_ID);
     const on = readValue(args, ["--on"]);
+    const stopFlag = sub === "watch" && readFlag(args, ["--stop", "--off", "--cancel"]);
+    if (stopFlag && on != null) {
+      throw new CliUsageError("Use `daex chat event-waits --cancel <id>` to stop a `prs watch --on` wait.");
+    }
+    const effectiveSub = stopFlag ? "unwatch" : sub === "watches" ? "watch-status" : sub;
     if (on != null) {
-      if (sub !== "watch" || !["merge", "close"].includes(on)) throw new CliUsageError("Use prs watch --on merge or --on close.");
+      if (effectiveSub !== "watch" || !["merge", "close"].includes(on)) throw new CliUsageError("Use prs watch --on merge or --on close.");
       return eventWaitStep(args, requireValue(sessionId, "chat"), on === "merge" ? "github.pr_merged" : "github.pr_closed",
         requireValue(prId ?? firstStandalonePositional(args, WAIT_VALUE_FLAGS), "PR numbers"));
     }
-    if (sub === "watch-status") {
+    if (effectiveSub === "watch-status") {
       const input: JsonObject = {};
       maybePut(input, "sessionId", sessionId ?? undefined);
       maybePut(input, "prId", prId ?? firstPositional(args) ?? undefined);
@@ -13265,7 +13266,9 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
     }
     const named = prId ?? firstPositional(args);
     // A leftover flag may be a mistyped PR selector, so it never means "all".
-    if (sub === "unwatch" && named == null && args.length === 0) {
+    // Likewise, bare `prs watch --stop` without a PR target must refuse rather
+    // than silently clearing every watch.
+    if (effectiveSub === "unwatch" && !stopFlag && named == null && args.length === 0) {
       return unwatchAllChatPrsPlan(requireValue(sessionId, "sessionId (--chat, or run from a tracked agent shell)"));
     }
     const target = requireValue(
@@ -13274,12 +13277,12 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
     );
     return {
       kind: "execute",
-      label: sub === "unwatch" ? "PR unwatch" : sub === "ship" ? "PR ship" : "PR watch",
+      label: effectiveSub === "unwatch" ? "PR unwatch" : effectiveSub === "ship" ? "PR ship" : "PR watch",
       steps: [
         actionStep("result", "pr", "setChatWatch", {
           prId: target,
           sessionId: requireValue(sessionId, "sessionId (--chat, or run from a tracked agent shell)"),
-          mode: sub === "unwatch" ? null : sub,
+          mode: effectiveSub === "unwatch" ? null : effectiveSub,
           // From an agent's own shell the agent armed it; the chat header says so.
           armedBy: explicitSessionId ? "user" : "agent",
         }),
@@ -13392,6 +13395,9 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null, 
       // `ade lanes delete`, so accepting it here for the remote one would give
       // the same flag two opposite meanings.
       input.deleteRemoteBranch = readFlag(args, ["--delete-remote-branch"]);
+      maybePut(input, "commitTitle", readValue(args, ["--subject", "--commit-title"]));
+      maybePut(input, "expectedHeadSha", readValue(args, ["--expected-head-sha", "--match-head-commit"]));
+      if (readFlag(args, ["--bypass-rules", "--admin"])) input.bypassRules = true;
     }
     return {
       kind: "execute",
@@ -14003,25 +14009,44 @@ function buildShellPlan(args: string[], inWorkCopy = false, remote: ShellRemoteT
         ),
       ],
     };
-  if (sub === "close" || sub === "dispose")
+  if (sub === "close" || sub === "dispose" || sub === "stop") {
+    const requestedSignal = sub === "stop" ? readValue(args, ["--signal"]) : null;
+    const targetPtyId = readValue(args, ["--pty", "--pty-id"]) ?? firstPositional(args);
+    const targetSessionId = readValue(args, ["--session", "--session-id", "--terminal", "--terminal-id"]);
+    if (requestedSignal) {
+      return {
+        kind: "execute",
+        label: "shell stop",
+        steps: [
+          actionStep(
+            "result",
+            "terminal",
+            "signal",
+            collectGenericObjectArgs(args, {
+              ...(targetPtyId ? { ptyId: targetPtyId } : {}),
+              ...(targetSessionId ? { terminalId: targetSessionId } : {}),
+              signal: requestedSignal,
+            }),
+          ),
+        ],
+      };
+    }
     return {
       kind: "execute",
-      label: "shell close",
+      label: sub === "stop" ? "shell stop" : "shell close",
       steps: [
         actionStep(
           "result",
           "pty",
           "dispose",
           collectGenericObjectArgs(args, {
-            ptyId: requireValue(
-              readValue(args, ["--pty", "--pty-id"]) ?? firstPositional(args),
-              "ptyId",
-            ),
-            sessionId: readValue(args, ["--session", "--session-id"]),
+            ptyId: requireValue(targetPtyId, "ptyId"),
+            sessionId: targetSessionId,
           }),
         ),
       ],
     };
+  }
   return {
     kind: "execute",
     label: `shell ${sub}`,
@@ -14597,13 +14622,22 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
       steps.push({
         ...actionStep("result", "pty", "dispose"),
         calls: { name: "run_ade_action", domain: "pty", action: "dispose" },
+        skipWhen: (values) => {
+          const session = unwrappedRecord(values.session);
+          const resolved = asString(session.ptyId);
+          return session.id === sessionId && !isChatToolType(asString(session.toolType)) && !resolved && !ptyId;
+        },
         params: (values) => {
           const session = unwrappedRecord(values.session);
           const resolved = asString(session.ptyId);
-          if (!resolved || session.id !== sessionId || isChatToolType(asString(session.toolType)) || (ptyId && ptyId !== resolved)) {
+          if (session.id !== sessionId || isChatToolType(asString(session.toolType))) {
             throw new CliUsageError(`No matching PTY for terminal '${sessionId}'. Check daex terminal list.`);
           }
-          return { name: "run_ade_action", arguments: { domain: "pty", action: "dispose", args: { ptyId: resolved, sessionId } } };
+          const targetPtyId = resolved ?? ptyId;
+          if (!targetPtyId || (ptyId && resolved && ptyId !== resolved)) {
+            throw new CliUsageError(`No matching PTY for terminal '${sessionId}'. Check daex terminal list.`);
+          }
+          return { name: "run_ade_action", arguments: { domain: "pty", action: "dispose", args: { ptyId: targetPtyId, sessionId } } };
         },
       });
     } else {
@@ -14611,7 +14645,12 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     }
     return {
       kind: "execute", label: "terminal dispose", steps,
-      shapeResult: (values) => unwrapActionEnvelope(values.result),
+      shapeResult: (values) => {
+        if (values.result === undefined && sessionId) {
+          return { disposed: true, alreadyExited: true, sessionId };
+        }
+        return unwrapActionEnvelope(values.result);
+      },
       exitCodeFromResult: (result) => isRecord(result) && result.disposed === false ? 1 : 0,
     };
   }
@@ -15958,7 +15997,38 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
   // `show` / `set` / `clear`; the session defaults to the caller's own chat.
   if (fallbackSub) return buildChatFallbackPlan(args, explicitSessionId);
   if (sub === "read" || sub === "messages" || sub === "transcript") {
+    const explicitAgentId = readValue(args, ["--agent-id", "--agent"]);
     const targetSession = requireValue(sessionId, "sessionId");
+    const looksLikeNativeHelper = /^(?:agent|subagent|task)[_-]/i.test(targetSession);
+    if (explicitAgentId || looksLikeNativeHelper) {
+      const parentSession = explicitAgentId ? targetSession : envChatSessionId();
+      const agentId = explicitAgentId ?? targetSession;
+      if (!parentSession || parentSession === agentId) {
+        throw new CliUsageError(
+          `'${agentId}' looks like a provider-native subagent/helper id, not a standalone ${BRAND.NAME} chat. `
+          + `Read it with \`daex chat subagent <parent-session> ${agentId}\` (or list helpers with \`daex chat subagents <parent-session> --text\`).`,
+        );
+      }
+      const limit = readIntOption(args, ["--limit"], undefined);
+      const offset = readIntOption(args, ["--offset"], undefined);
+      return {
+        kind: "execute",
+        label: "chat subagent transcript",
+        steps: [
+          actionStep(
+            "result",
+            "chat",
+            "getSubagentTranscript",
+            collectGenericObjectArgs(args, {
+              sessionId: parentSession,
+              agentId,
+              ...(limit !== undefined ? { limit } : {}),
+              ...(offset !== undefined ? { offset } : {}),
+            }),
+          ),
+        ],
+      };
+    }
     const toolSequence = readValue(args, ["--tool", "--tool-output"]);
     if (toolSequence != null) {
       const sequence = Number(toolSequence.trim().replace(/^#/, ""));
@@ -17059,11 +17129,12 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
       ],
     };
   }
-  if (sub === "subagents" || sub === "list-subagents") {
+  if (sub === "subagents" || sub === "list-subagents" || sub === "children") {
+    const targetSession = requireValue(sessionId ?? envChatSessionId(), "sessionId");
     return {
       kind: "execute",
       label: "chat subagents",
-      steps: [actionStep("result", "chat", "listSubagents", withSession({ sessionId: requireSession() }))],
+      steps: [actionStep("result", "chat", "listSubagents", withSession({ sessionId: targetSession }))],
     };
   }
   if (sub === "subagent" || sub === "subagent-transcript") {
@@ -17109,6 +17180,8 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
       const prompt = requireValue(readValue(args, ["--prompt", "--text"]), "prompt");
       const reason = readValue(args, ["--reason"]);
       const once = readFlag(args, ["--once"]);
+      const resume = readFlag(args, ["--resume"]);
+      const targetSession = sessionId ?? envChatSessionId();
       let schedule: JsonObject;
       if (cron != null) {
         schedule = { cron: requireValue(cron, "cron"), recurring: !once };
@@ -17120,29 +17193,68 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
           recurring: false,
         };
       }
+      const steps: InvocationStep[] = [
+        actionStep(
+          "result",
+          "chat",
+          "createScheduledWork",
+          collectGenericObjectArgs(args, {
+            ...(targetSession ? { sessionId: targetSession } : {}),
+            ...schedule,
+            prompt,
+            ...(reason ? { reason } : {}),
+          }),
+        ),
+      ];
+      if (resume) {
+        steps.push({
+          ...actionStep("resumed", "chat", "setScheduledWorkPaused"),
+          skipWhen: (values) => {
+            const created = unwrapActionEnvelope(values.result);
+            const item = isRecord(created) && isRecord(created.item) ? created.item : null;
+            return item?.status !== "paused";
+          },
+          params: (values) => {
+            const created = unwrapActionEnvelope(values.result);
+            const item = isRecord(created) && isRecord(created.item) ? created.item : null;
+            const sid = asString(item?.sessionId) ?? targetSession;
+            if (!sid) throw new CliUsageError("scheduled-work create --resume needs a session id.");
+            return {
+              name: "run_ade_action",
+              arguments: {
+                domain: "chat",
+                action: "setScheduledWorkPaused",
+                args: { sessionId: sid, paused: false },
+              },
+            };
+          },
+        });
+      }
       return {
         kind: "execute",
         label: "chat scheduled-work create",
         formatter: "scheduled-work-create",
-        steps: [
-          actionStep(
-            "result",
-            "chat",
-            "createScheduledWork",
-            collectGenericObjectArgs(args, {
-              ...(sessionId ? { sessionId } : {}),
-              ...schedule,
-              prompt,
-              ...(reason ? { reason } : {}),
-            }),
-          ),
-        ],
+        steps,
+        ...(resume
+          ? {
+            shapeResult: (values: JsonObject) => {
+              const raw = values.result;
+              if (values.resumed === undefined) return raw;
+              const created = unwrapActionEnvelope(raw);
+              if (isRecord(created) && isRecord(created.item) && created.item.status === "paused") {
+                return { ...created, item: { ...created.item, status: "scheduled" }, resumed: true };
+              }
+              return raw;
+            },
+          }
+          : {}),
       };
     }
     if (scheduledWorkOperation === "list") {
       return {
         kind: "execute",
         label: "chat scheduled-work list",
+        formatter: "scheduled-work-list",
         steps: [
           actionStep(
             "result",
@@ -17197,7 +17309,7 @@ function buildChatPlan(args: string[], options: CliPlanOptions): CliPlan {
     }
     // Per-session scheduled-work control. The state query works for both chat
     // sessions and tracked provider CLI terminals.
-    const targetSession = requireValue(sessionId, "sessionId");
+    const targetSession = requireValue(sessionId ?? envChatSessionId(), "sessionId");
     if (scheduledWorkOperation === "status") {
       return {
         kind: "execute",
@@ -19437,7 +19549,9 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
     )
       return "screenshot";
     if (["mov", "mp4", "m4v", "webm", "avi", "mkv", "ogv"].includes(ext)) return "video_recording";
-    if (["zip", "har"].includes(ext)) return "browser_trace";
+    if (ext === "har" || (ext === "zip" && /(?:^|[._-])trace(?:[._-]|$)/i.test(path.basename(filePath, ".zip")))) {
+      return "browser_trace";
+    }
     return "browser_verification";
   };
   if (sub === "actions")
@@ -20175,12 +20289,22 @@ async function runChatHereThenElsewhere(
   }
   // Asleep on ADE Cloud: a send goes to the computer that saved the chat, and
   // the `--machine` call wakes it (a wake uses credits, except on a Small, like a send from the app).
-  // A read is not worth a wake: it gets the "asleep" sentence instead.
-  if (!match && report.restingCloud?.length && isChatSendCommand(parsed.command)) {
+  // A read/status is not worth a paid wake: still check `saved_chat_machine`
+  // (free, wakes nothing) so the hint points directly to `daex cloud chats read`.
+  if (!match && report.restingCloud?.length) {
     const resting = await restingCloudChatLocation(parsed.options, report);
     if (resting) {
-      process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it${resting.free ? "" : ", which uses credits"})\n`);
-      return await runOnMachine(routedToLocation(parsed, resting));
+      if (isChatSendCommand(parsed.command)) {
+        process.stderr.write(`· on ${resting.machineName} (asleep on ${BRAND.CLOUD_NAME}: waking it${resting.free ? "" : ", which uses credits"})\n`);
+        return await runOnMachine(routedToLocation(parsed, resting));
+      }
+      const restingEntry = report.restingCloud.find((entry) => entry.machineKey === resting.machineKey || entry.machine === resting.machineName);
+      report.savedCloudChat = {
+        machine: resting.machineName,
+        ...(resting.machineKey ? { machineKey: resting.machineKey } : {}),
+        ...(restingEntry?.instanceId ? { instanceId: restingEntry.instanceId } : {}),
+        free: resting.free,
+      };
     }
   }
   if (!match) chatLookupMiss = report;
@@ -20259,6 +20383,10 @@ async function chatNotFoundHintNamingMachine(
     || /chat session '([^']+)' was not found/i.exec(message)?.[1]?.trim()
     || null;
   if (!sessionId) return generic;
+  if (/^(?:agent|subagent|task)[_-]/i.test(sessionId)) {
+    return `'${sessionId}' looks like a provider-native subagent/helper id, not a standalone ${BRAND.NAME} chat. `
+      + `Read its transcript with \`daex chat subagent <parent-session> ${sessionId}\` or list helpers with \`daex chat subagents <parent-session> --text\`.`;
+  }
   try {
     const parsed = parseCliArgs(argv);
     const plan = buildCliPlan(["chat", "show", sessionId], parsed.options);
@@ -22188,11 +22316,16 @@ function buildIosSimulatorPlan(
       values: {
         ...GENERIC_OBJECT_ARG_FLAGS,
         "--target": "target", "--scheme": "scheme",
-        "--project": "project", "--xcodeproj": "project", "--workspace": "project",
+        "--project": "project", "--xcodeproj": "project", "--workspace": "project", "--path": "project",
         "--test-plan": "testPlan", "--only": "only", "--only-testing": "only", "--skip": "skip", "--skip-testing": "skip",
         "--timeout-ms": "timeoutMs", "--project-root": "projectRoot", "--root": "projectRoot",
       },
-      booleans: { "--build-only": "buildOnly", "--build-for-testing": "buildOnly" },
+      booleans: {
+        "--build-only": "buildOnly",
+        "--build-for-testing": "buildOnly",
+        "--wait": "wait",
+        "--no-wait": "noWait",
+      },
     }, "none");
     // Each value is read ONCE: `readValue` consumes the flag from `args`.
     const readList = (names: string[]): string[] =>
@@ -22200,12 +22333,17 @@ function buildIosSimulatorPlan(
     const targetId = readValue(args, ["--target"]);
     const scheme = readValue(args, ["--scheme"]);
     // `/` on the wire, as for the starter: a Mac reads `apps\\ios\\X.xcodeproj` as one name.
-    const rawProjectPath = readValue(args, ["--project", "--xcodeproj", "--workspace"]);
+    const rawProjectPath = readValue(args, ["--project", "--xcodeproj", "--workspace", "--path"]);
     const projectPath = rawProjectPath && !path.isAbsolute(rawProjectPath) ? rawProjectPath.split(path.sep).join("/") : rawProjectPath;
     const testPlan = readValue(args, ["--test-plan"]);
     const onlyTesting = readList(["--only", "--only-testing"]);
     const skipTesting = readList(["--skip", "--skip-testing"]);
     const buildOnly = readFlag(args, ["--build-only", "--build-for-testing"]);
+    const waitFlag = readFlag(args, ["--wait"]);
+    const noWaitFlag = readFlag(args, ["--no-wait"]);
+    if (waitFlag && noWaitFlag) {
+      throw new CliUsageError("apple test: use either --wait or --no-wait, not both.");
+    }
     const timeoutMs = readNumberOption(args, ["--timeout-ms"]);
     const minTimeoutMs = longRunningLocalRuntimeActionTimeoutMs("ios_simulator.runTests");
     return {
@@ -22231,6 +22369,7 @@ function buildIosSimulatorPlan(
           ...(onlyTesting.length ? { onlyTesting } : {}),
           ...(skipTesting.length ? { skipTesting } : {}),
           ...(buildOnly ? { buildOnly: true } : {}),
+          ...(noWaitFlag ? { noWait: true, wait: false } : waitFlag ? { wait: true } : {}),
           ...(timeoutMs == null ? {} : { timeoutMs }),
         })),
       ],
@@ -22501,6 +22640,13 @@ function buildIosSimulatorPlan(
     // device looks for it. `--floating` asks for the floating player instead.
     const floating = readFlag(args, ["--floating", "--float"]);
     return workToolShowPlan(claimArgs, floating ? "floating-apple" : "apple");
+  }
+  if (sub === "home") {
+    return iosAction("Apple device button", "pressButton", {
+      name: "home",
+      deviceUdid: readIosSimulatorDevice(args),
+      ...(laneId ? { laneId } : {}),
+    });
   }
   if (sub === "button" || sub === "press-button" || sub === "press") {
     const name = readIosSimulatorEnum(args, {
@@ -23646,7 +23792,7 @@ function buildAppControlSubcommandPlan(args: string[], remote: boolean): CliPlan
  */
 const BROWSER_SESSION_SUBCOMMANDS = {
   observe: ["observe", "snapshot"],
-  click: ["click"],
+  click: ["click", "right-click", "context-click"],
   type: ["type", "type-text"],
   fill: ["fill"],
   signin: ["signin"],
@@ -24149,11 +24295,11 @@ function browserCallIsAgents(claim: JsonObject): boolean {
  * them stops at `--`, so a fenced `--url` / `--key` / `--value` was eaten as a
  * flag (or its own name demanded a value) long before the fallback was reached.
  */
-function buildBrowserPlan(args: string[]): CliPlan {
+function buildBrowserPlan(args: string[], target: { remote?: boolean } = {}): CliPlan {
   // The tail first: a `--here` after `--` is text to type, not this flag.
   const literalTail = takeArgsAfterTerminator(args, BROWSER_VALUE_CARRIER_FLAGS) ?? [];
   const here = readFlag(args, ["--here"]);
-  const plan = buildBrowserPlanWithLiteralTail(args, literalTail);
+  const plan = buildBrowserPlanWithLiteralTail(args, literalTail, target);
   const placed = here ? withBrowserOnThisMachine(plan) : plan;
   // The built-in browser lives in the running ADE app. A headless one-shot
   // runtime has no tabs to drive or show, so fail clearly instead (this is what
@@ -24176,7 +24322,11 @@ function withBrowserOnThisMachine(plan: CliPlan): CliPlan {
   };
 }
 
-function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]): CliPlan {
+function buildBrowserPlanWithLiteralTail(
+  args: string[],
+  literalTail: string[],
+  target: { remote?: boolean } = {},
+): CliPlan {
   // The tail is a queue, not a snapshot: whatever the subcommand word takes out
   // of it must not come back as an argument further down.
   const tail = [...literalTail];
@@ -24405,6 +24555,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       return buildBrowserPlanWithLiteralTail(
         [action, "--browser-session", sessionId, ...args],
         wrappedTail,
+        target,
       );
     }
     throw new CliUsageError(`Unknown browser session command '${mode}'. Run daex help browser.`);
@@ -24643,21 +24794,23 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
         ),
       ],
     };
-  if (sub === "click" || sub === "tap") {
+  if (sub === "click" || sub === "tap" || sub === "right-click" || sub === "context-click") {
+    const isRightClick = sub === "right-click" || sub === "context-click";
     const x = readNumberOption(args, ["--x"]);
     const y = readNumberOption(args, ["--y"]);
     const targetArgs = readBrowserClickTargetArgs(args);
     const hasCoordinates = x != null || y != null;
     if (hasCoordinates && (x == null || y == null)) {
-      throw new CliUsageError("browser click requires both --x and --y when using coordinates.");
+      throw new CliUsageError(`browser ${isRightClick ? "right-click" : "click"} requires both --x and --y when using coordinates.`);
     }
     if (!hasCoordinates && Object.keys(targetArgs).length === 0) {
-      throw new CliUsageError("browser click requires --x/--y, --selector, --text-match, --test-id, --element, or --handle.");
+      throw new CliUsageError(`browser ${isRightClick ? "right-click" : "click"} requires --x/--y, --selector, --text-match, --test-id, --element, or --handle.`);
     }
     const dialogResponse = readBrowserDialogResponse(args);
+    const button = readValue(args, ["--button"]) ?? (isRightClick ? "right" : undefined);
     return {
       kind: "execute",
-      label: "browser click",
+      label: isRightClick ? "browser right-click" : "browser click",
       steps: [
         actionStep(
           "result",
@@ -24669,7 +24822,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...(y == null ? {} : { y }),
             ...targetArgs,
             coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
-            button: readValue(args, ["--button"]),
+            button,
             clickCount: readNumberOption(args, ["--click-count", "--count"]),
             ...(dialogResponse ? { dialogResponse } : {}),
           }),
@@ -24844,6 +24997,19 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     if (!url && !loadState && Object.keys(targetArgs).length === 0) {
       throw new CliUsageError("browser wait requires --selector, --text-match, --test-id, --element, --handle, --url, or --load-state.");
     }
+    const timeoutMsRaw = readNumberOption(args, ["--timeout-ms"]);
+    const timeoutDurationRaw = readValue(args, ["--timeout"]);
+    let timeoutMs = timeoutMsRaw;
+    if (timeoutMs == null && timeoutDurationRaw != null) {
+      const trimmedTimeout = timeoutDurationRaw.trim();
+      if (/^\d+(?:\.\d+)?$/.test(trimmedTimeout)) {
+        timeoutMs = Number(trimmedTimeout);
+      } else if (/^\d+(?:\.\d+)?ms$/i.test(trimmedTimeout)) {
+        timeoutMs = Math.round(Number(trimmedTimeout.slice(0, -2)));
+      } else {
+        timeoutMs = parseSnoozeDurationMs(trimmedTimeout, "--timeout");
+      }
+    }
     return {
       kind: "execute",
       label: "browser wait",
@@ -24858,7 +25024,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             ...(url ? { url } : {}),
             ...(loadState ? { loadState } : {}),
             ...(visible ? { visible: true } : {}),
-            timeoutMs: readNumberOption(args, ["--timeout-ms", "--timeout"]),
+            timeoutMs,
             networkIdleMs: readNumberOption(args, ["--network-idle-ms", "--idle-ms"]),
           }),
         ),
@@ -25265,8 +25431,9 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     const actionArgs = readBrowserAgentActionArgs(args);
     // `browserPositionals`, not a raw filter: the filter both kept flag values
     // and lost the tail, so `browser upload --selector x -- foo.txt` failed.
-    const paths = explicitPaths.length ? explicitPaths : browserPositionals(args);
-    if (!paths.length) throw new CliUsageError("browser upload requires at least one file path.");
+    const rawPaths = explicitPaths.length ? explicitPaths : browserPositionals(args);
+    if (!rawPaths.length) throw new CliUsageError("browser upload requires at least one file path.");
+    const paths = target.remote ? rawPaths : rawPaths.map((filePath) => path.resolve(filePath));
     return {
       kind: "execute",
       label: "browser upload",
@@ -25458,6 +25625,13 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       };
     }
     if (mode === "stop" || mode === "end" || mode === "finish") {
+      const stopCaption = readValue(args, ["--caption", "--description", "--desc"]);
+      const stopMaxSeconds = readNumberOption(args, ["--max-seconds"]);
+      if (stopCaption != null || stopMaxSeconds != null) {
+        throw new CliUsageError(
+          "--caption and --max-seconds belong to 'browser record start'.",
+        );
+      }
       const ownerBase = readProofOwnerBase(args);
       const titleFlag = readValue(args, ["--title", "--name"]);
       const plain = readFlag(args, ["--plain", "--keep-idle"]);
@@ -25478,6 +25652,13 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
             key: "proof",
             method: "ade/actions/call",
             unwrapToolResult: true,
+            skipWhen: (values) => {
+              const recording = unwrapActionEnvelope(values.result);
+              const caption = isRecord(recording) ? asString(recording.caption) : null;
+              const filePath = isRecord(recording) ? asString(recording.path) : null;
+              const alreadyFiledId = isRecord(recording) ? asString(recording.proofArtifactId) : null;
+              return !Boolean(caption && filePath && !alreadyFiledId);
+            },
             params: (values) => {
               // A caption supplied at `record start` is the opt-in signal that
               // this recording is reviewer-facing evidence. Without one the file
@@ -25486,9 +25667,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
               const recording = unwrapActionEnvelope(values.result);
               const caption = isRecord(recording) ? asString(recording.caption) : null;
               const filePath = isRecord(recording) ? asString(recording.path) : null;
-              const alreadyFiledId = isRecord(recording) ? asString(recording.proofArtifactId) : null;
               const demo = isRecord(recording) && isRecord(recording.demo) ? recording.demo : null;
-              const shouldIngest = Boolean(caption && filePath && !alreadyFiledId);
               return {
                 name: "ingest_computer_use_artifacts",
                 arguments: {
@@ -25497,19 +25676,17 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
                   toolName: "browser record",
                   ...proofCallerRootArgs(),
                   ...ownerBase,
-                  inputs: shouldIngest
-                    ? [
-                        {
-                          kind: "video_recording",
-                          // The caption given at `record start` names the
-                          // video in the drawer, as every other recorder does.
-                          title: titleFlag ?? caption ?? `${BRAND.NAME} browser recording`,
-                          description: caption,
-                          path: filePath,
-                          ...(demo ? { metadata: { demo } } : {}),
-                        },
-                      ]
-                    : [],
+                  inputs: [
+                    {
+                      kind: "video_recording",
+                      // The caption given at `record start` names the
+                      // video in the drawer, as every other recorder does.
+                      title: titleFlag ?? caption ?? `${BRAND.NAME} browser recording`,
+                      description: caption,
+                      path: filePath,
+                      ...(demo ? { metadata: { demo } } : {}),
+                    },
+                  ],
                 },
               };
             },
@@ -28306,7 +28483,7 @@ function automationsExampleText(): string {
       },
       prompt: "Investigate and propose a fix for {{trigger.issue.title}}.",
       modelConfig: {
-        modelId: defaultUnattendedModelId(),
+        modelId: defaultBackgroundModelId(),
       },
     },
     null,
@@ -29615,6 +29792,7 @@ function buildLinearPlan(args: string[]): CliPlan {
       ?? teamKeyFromIdentifier(fields.parent);
     base.teamKey = requireValue(teamKey, "--team (or a --from or --parent issue to take the team from)");
     if (readFlag(args, ["--allow-duplicate", "--force"])) base.allowDuplicate = true;
+    if (readConsentFlag(args, "--allow-public")) base.allowPublic = true;
     Object.assign(base, collectGenericObjectArgs(args));
     if (fields.title === undefined) {
       const words: string[] = [];
@@ -30365,9 +30543,6 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     if (primaryHelpKey === "apple") {
       return buildHelpPlan(buildIosSimulatorHelp(args), helpCatalogTopic(helpKey), options);
     }
-    if (primaryHelpKey === "cursor") {
-      return buildHelpPlan(buildCursorHelp(args), helpCatalogTopic(helpKey), options);
-    }
     if (primaryHelpKey === "app-control") {
       return buildHelpPlan(buildAppControlHelp(args), helpCatalogTopic(helpKey), options);
     }
@@ -30391,13 +30566,6 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     if (key === "apple") {
       return buildHelpPlan(
         buildIosSimulatorHelp(nestedHelpArgs),
-        helpKey ? helpCatalogTopic(helpKey) : null,
-        options,
-      );
-    }
-    if (key === "cursor") {
-      return buildHelpPlan(
-        buildCursorHelp(nestedHelpArgs),
         helpKey ? helpCatalogTopic(helpKey) : null,
         options,
       );
@@ -30833,7 +31001,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "windows-desktop" ||
     primary === "windows-desk"
   )
-    return buildMacDesktopPlan(args);
+    return buildMacDesktopPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (primary === "copilot" || primary === "co-pilot" || primary === "screen-control") return buildCopilotPlan(args);
   if (primary === "android") return buildAndroidPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (
@@ -30848,7 +31016,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "built-in-browser" ||
     primary === "builtin-browser"
   )
-    return buildBrowserPlan(args);
+    return buildBrowserPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (
     primary === "work-tools" ||
     primary === "worktools" ||
@@ -30910,7 +31078,6 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "updates"
   )
     return buildUpdatePlan(args);
-  if (primary === "cursor") return buildCursorPlan(args);
   if (primary === "issue") return buildIssuePlan(args);
   if (primary === "jira") return buildJiraPlan(args);
   if (primary === "github" || primary === "gh") return buildGithubPlan(args);
@@ -30980,28 +31147,6 @@ function buildGithubPlan(args: string[]): CliPlan {
   throw new CliUsageError(
     "github supports issue, app-auth (status | login | clear), and actions.",
   );
-}
-
-
-function buildCursorPlan(args: string[]): CliPlan {
-  // ade cursor <surface> <group> <sub> ... — only "cloud" is wired today.
-  const surface = firstPositional(args);
-  if (!surface || surface === "help" || hasHelpFlag([surface])) {
-    return { kind: "help", text: HELP_BY_COMMAND.cursor ?? topLevelHelpText() };
-  }
-  if (surface !== "cloud") {
-    throw new CliUsageError(
-      `Unknown 'daex cursor' surface '${surface}'. The only supported surface is 'cloud'.`,
-    );
-  }
-  if (hasHelpFlag(args)) {
-    const group = peekFirstPositional(args)?.toLowerCase();
-    if (group && CURSOR_CLOUD_HELP[group]) {
-      return { kind: "help", text: `${ADE_BANNER}${CURSOR_CLOUD_HELP[group]}` };
-    }
-    return { kind: "help", text: HELP_BY_COMMAND.cursor ?? topLevelHelpText() };
-  }
-  return { kind: "cursor-cloud", rest: args };
 }
 
 function commandExists(command: string): boolean {
@@ -31265,7 +31410,6 @@ function checkProviderReadiness(value: unknown): ReadinessCheck {
     claude: resolveClaudeCodeExecutable().source !== "fallback-command",
     codex: resolveCodexExecutable().source !== "fallback-command",
     opencode: resolveOpenCodeBinaryPath() != null,
-    cursor: resolvePinnedCursorAgentCli() != null,
     droid: resolveDroidExecutable().source !== "fallback-command",
   };
   const apiKeyProviders = [...new Set([
@@ -36433,7 +36577,7 @@ function removeDeadDevAccountStores(root: string): void {
   }
 }
 
-type ServeStartupReport = { mode: "off" | "capture" | "flush"; recoveryCode?: AdeRecoveryErrorCode };
+type ServeStartupReport = { mode: "off" | "capture" | "flush"; step?: BrainStartupStep; recoveryCode?: AdeRecoveryErrorCode };
 
 async function runServe(
   rest: string[],
@@ -36517,6 +36661,7 @@ async function runServe(
   if (!embedded && isSentryActive()) {
     startBrainFailureReporting();
     startupReport.mode = "capture";
+    startupReport.step = "preflight";
   }
   // One decision, two surfaces: the sentence below and the `brain.jsonl`
   // warning after the socket is up. `describeBrainRoleCeiling` returns null
@@ -36726,6 +36871,7 @@ async function runServe(
     }
   }
   const removeRuntimeProcessErrorBoundary = installRuntimeProcessErrorBoundary(`${BRAND.NAME} brain`);
+  startupReport.step = "runtime_imports";
   const [
     { brainLogPath, resolveMachineAdeLayout, isSyncCapableAdeHome },
     { openProjectHomesInBackground, ProjectRegistry, setMachineProjectReader },
@@ -36775,6 +36921,7 @@ async function runServe(
     import("./services/sync/machineUpdateRemoteCommands"),
   ]);
 
+  startupReport.step = "services";
   const layout = resolveMachineAdeLayout();
   const headlessProjectLogger: Logger = createBrainLogger(
     brainLogPath(layout),
@@ -36862,10 +37009,11 @@ async function runServe(
   installSyncFsCallTracker({ warn: (event, meta) => headlessProjectLogger.warn(event, meta) });
   const projectRootAccessMonitor = await import("./services/projects/projectRootAccessMonitor");
   projectRootAccessMonitor.configureProjectRootAccessMonitor({ logger: headlessProjectLogger });
+  configureFolderProbeLogger(headlessProjectLogger);
   // Started below for the machine brain only; the watchdog's five-minute sample drives it.
   let resourcePressureMonitor: { tick: () => Promise<void> } | null = null;
   // The open projects the simulators' low-memory pass reaches; set once the scope registry exists.
-  let simulatorReclaimScopes: (() => import("./services/runtime/simulatorMemoryReclaimer").SimulatorReclaimScope[]) | null = null;
+  let simulatorReclaimScopes: ((until: AbortSignal) => import("./services/runtime/simulatorMemoryReclaimer").SimulatorReclaimScope[]) | null = null;
   // Freeze kills counted against the project that was opening, read once from
   // this machine's runtime folder; the scope registry refuses a project with
   // enough of them (`projectOpenStrikes.ts`).
@@ -37049,7 +37197,7 @@ async function runServe(
         const { readProcessGroups, simulatorGroupMb } = await import("../../desktop/src/main/services/machineStats/processGroups");
         return simulatorGroupMb(await readProcessGroups({ platform: process.platform }));
       },
-      listScopes: () => simulatorReclaimScopes?.() ?? [],
+      listScopes: (until) => simulatorReclaimScopes?.(until) ?? [],
     });
     resourcePressureMonitor = createResourcePressureMonitor({
       runtimeDir: layout.runtimeDir,
@@ -37385,12 +37533,15 @@ async function runServe(
     if (scopeRegistry === undefined) return null;
     return (await scopeRegistry.getIfBooted(projectId)?.catch(() => null))?.runtime ?? null;
   };
-  /** Every runtime this brain has open: each project's, the personal chats', then the Scouts'. Boots none. */
-  const bootedRuntimes = async () => {
-    const projects = await Promise.all(projectRegistry.list({ skipOrigins: true }).map((record) => bootedProjectRuntime(record.projectId)));
+  const bootedChatRuntimes = async () => {
     const personal = await personalChatScope.bootedRuntime().catch(() => null);
     const bots = await botsScopeForTimers?.bootedRuntime().catch(() => null);
-    return [...projects, personal, bots].filter((runtime): runtime is NonNullable<typeof runtime> => Boolean(runtime));
+    return [personal, bots].filter((runtime): runtime is NonNullable<typeof runtime> => Boolean(runtime));
+  };
+  // Stop preparation interrupts turns and saves work that can outlive its reply.
+  const bootedRuntimesForStop = async () => {
+    const projects = await Promise.all(projectRegistry.list({ skipOrigins: true }).map((record) => bootedProjectRuntime(record.projectId)));
+    return [...projects.filter((runtime) => runtime != null), ...await bootedChatRuntimes()];
   };
   // One phone input ledger for the brain's own ingress and every project
   // sync host: a resent input id is a duplicate on either one. It holds the
@@ -37551,7 +37702,15 @@ async function runServe(
     logger: headlessProjectLogger,
     onKill: (kill, confirmOwner) => {
       void (async () => {
-        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(await bootedRuntimes(), kill, headlessProjectLogger, confirmOwner);
+        // Wait for opening chats without pinning unrelated projects. Read
+        // current runtimes after the last await, then notify synchronously.
+        const records = projectRegistry.list({ skipOrigins: true });
+        await Promise.all(records.map(({ projectId }) => scopeRegistry?.getIfBooted(projectId, "peek")?.catch(() => null)));
+        const others = await bootedChatRuntimes();
+        const projects = records.map(({ projectId }) => scopeRegistry?.getIfReady(projectId, "peek")?.runtime);
+        cloudMemoryGuardModule.tellChatsOfCloudMemoryKill(
+          [...projects.filter((runtime) => runtime != null), ...others], kill, headlessProjectLogger, confirmOwner,
+        );
       })().catch(() => {
         headlessProjectLogger.warn("cloud.memory_guard_tell_failed", { phase: "notify_runtimes", outcome: "failed" });
       });
@@ -37737,20 +37896,22 @@ async function runServe(
     let told = 0;
     for (const record of projectRegistry.list({ skipOrigins: true })) {
       try {
-        const chatService = scopeRegistry.getIfReady(record.projectId)?.runtime.agentChatService;
-        if (!chatService) continue;
-        const recent = (await chatService.listSessions(undefined, { openOnly: true }))
-          .filter((chat) => {
-            const at = Date.parse(chat.lastActivityAt);
-            return !chat.archivedAt && at >= since && at > (notedAt.get(chat.sessionId) ?? 0) + 10_000;
-          })
-          .sort((left, right) => Date.parse(right.lastActivityAt) - Date.parse(left.lastActivityAt))
-          .slice(0, 5);
-        for (const chat of recent) {
-          tell(chatService, chat.sessionId);
-          notedAt.set(chat.sessionId, Date.now());
-          told += 1;
-        }
+        await withScopeSnapshot(async (until) => {
+          const chatService = scopeRegistry.getIfReady(record.projectId, until)?.runtime.agentChatService;
+          if (!chatService) return;
+          const recent = (await chatService.listSessions(undefined, { openOnly: true }))
+            .filter((chat) => {
+              const at = Date.parse(chat.lastActivityAt);
+              return !chat.archivedAt && at >= since && at > (notedAt.get(chat.sessionId) ?? 0) + 10_000;
+            })
+            .sort((left, right) => Date.parse(right.lastActivityAt) - Date.parse(left.lastActivityAt))
+            .slice(0, 5);
+          for (const chat of recent) {
+            tell(chatService, chat.sessionId);
+            notedAt.set(chat.sessionId, Date.now());
+            told += 1;
+          }
+        });
       } catch (error) {
         headlessProjectLogger.warn(`${event}_failed`, { error: error instanceof Error ? error.message : String(error) });
       }
@@ -37817,10 +37978,10 @@ async function runServe(
         // then it keeps the computer awake (below).
         const opening = Date.now() - cloudBrainStartedAt < cloudProjectsOpeningBusyMs
           && projectRegistry.list({ skipOrigins: true }).some((record) =>
-            scopeRegistry.getIfBooted(record.projectId) != null && !scopeRegistry.getIfReady(record.projectId));
+            scopeRegistry.getIfBooted(record.projectId, "peek") != null && !scopeRegistry.getIfReady(record.projectId, "peek"));
         const readyScopes: Pick<InstanceType<typeof ProjectScopeRegistry>, "getIfBooted"> = {
-          getIfBooted: (projectId) => {
-            const scope = scopeRegistry.getIfReady(projectId);
+          getIfBooted: (projectId, read) => {
+            const scope = scopeRegistry.getIfReady(projectId, read);
             return scope ? Promise.resolve(scope) : null;
           },
         };
@@ -38006,7 +38167,7 @@ async function runServe(
         }
       };
       for (const project of projectRegistry.list({ skipOrigins: true })) {
-        const scope = scopeRegistry.getIfReady(project.projectId);
+        const scope = scopeRegistry.getIfReady(project.projectId, "peek");
         collect(scope?.runtime.agentChatService, { projectRoot: project.rootPath });
       }
       const [personal, bots] = await Promise.all([
@@ -38305,6 +38466,8 @@ async function runServe(
             signal: AbortSignal.timeout(15_000),
           });
           if (!response.ok) throw new Error(`the account server answered ${response.status}`);
+          const data = await response.json().catch(() => null) as { capped?: unknown } | null;
+          return data?.capped === true ? { capped: true } : undefined;
         },
         logger: headlessProjectLogger,
       })
@@ -39508,7 +39671,7 @@ async function runServe(
       projects: [...read].map((projectId) => async () => (await scopeRegistry.get(projectId)).runtime),
       logger: headlessProjectLogger,
     });
-    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady().map((scope) => scope.registryProjectId)];
+    const here = [...projectRegistry.list({ skipOrigins: true }).map((record) => record.projectId), ...scopeRegistry.listReady("peek").map((scope) => scope.registryProjectId)];
     const unread = new Set(here.filter((projectId) => !read.has(projectId))).size;
     if (unread) headlessProjectLogger.warn("cloud.push_work_projects_unread", { unread });
     return { ...tally, failed: tally.failed + unread };
@@ -39529,10 +39692,10 @@ async function runServe(
       if (cloudWaits) {
         runtime.automationService?.eventWaits.setAdmissionCheck(() => {
           // The rest save registers no wakes at all while a project's rules and waits can't be read.
-          if (projectRegistry.list({ skipOrigins: true }).some((record) => !scopeRegistry.getIfReady(record.projectId))) {
+          if (projectRegistry.list({ skipOrigins: true }).some((record) => !scopeRegistry.getIfReady(record.projectId, "peek"))) {
             throw new Error("This Cloud computer cannot register an event wake while one of its projects is not open. Open or remove that project, then try again.");
           }
-          const runtimes = scopeRegistry.listReady().map(scope => scope.runtime);
+          const runtimes = scopeRegistry.listReady("peek").map(scope => scope.runtime);
           const registration = cloudWaits.eventWakeSubscriptions(runtimes, brainAccountAuthService.getStatus().userId ?? null, undefined, scouts?.router.textsHookId());
           if (registration.rulesReadFailed || registration.waitsUncovered) {
             throw new Error("This Cloud computer cannot register another event wake. Check integrations or cancel unused waits first.");
@@ -39584,9 +39747,9 @@ async function runServe(
       projectCatalogProvider: machineProjectCatalogProvider,
       // The phone's Approve on a lane share request reaches the project it has
       // open; the request's own project answers it (only projects already open).
-      otherLaneShareServices: async () => {
+      otherLaneShareServices: async (until) => {
         const services = [];
-        for (const scope of scopeRegistry.listReady()) {
+        for (const scope of scopeRegistry.listReady(until)) {
           const service = scope.runtime.syncService?.getLaneShareService?.() ?? null;
           if (service) services.push(service);
         }
@@ -39614,7 +39777,7 @@ async function runServe(
       onRemoteUse: syncRemoteUse.onRemoteUse,
     },
   });
-  simulatorReclaimScopes = () => scopeRegistry.listReady().map((scope) => ({
+  simulatorReclaimScopes = (until) => scopeRegistry.listReady(until).map((scope) => ({
     simulator: scope.runtime.iosSimulatorService ?? null,
     chat: scope.runtime.agentChatService ?? null,
     pty: scope.runtime.ptyService,
@@ -39711,7 +39874,7 @@ async function runServe(
   };
   const watchAllBootedCloudScopes = (): void => {
     if (!cloudKeepAwake) return;
-    for (const scope of scopeRegistry.listReady()) watchRuntimeForCloudBusy(scope.runtime, scope.registryProjectId);
+    for (const scope of scopeRegistry.listReady("peek")) watchRuntimeForCloudBusy(scope.runtime, scope.registryProjectId);
     void personalChatScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime)).catch(() => undefined);
     if (scouts) {
       void scouts.botsScope.bootedRuntime().then((runtime) => watchRuntimeForCloudBusy(runtime, scouts.projectId)).catch((error: unknown) => {
@@ -39751,6 +39914,7 @@ async function runServe(
   process.env.ADE_DEFAULT_ROLE = options.role;
   try {
 
+  startupReport.step = "rpc";
   const states: HeadlessRpcServerState[] = [];
   let done = false;
   let resolveDone: (() => void) | null = null;
@@ -40287,11 +40451,7 @@ async function runServe(
     let cloudLaunchParents: ReturnType<typeof createCloudLaunchParents> | null = null;
     crossScopeChats = createCrossScopeChats({
       projectRegistry,
-      scopeRegistry: {
-        get: (projectId) => scopeRegistry.get(projectId),
-        getIfBooted: (projectId) => scopeRegistry.getIfBooted(projectId),
-        isOpenBlocked: (projectId) => scopeRegistry.isOpenBlocked(projectId),
-      },
+      scopeRegistry,
       personalChatScope: personalChatScope
         ? {
             stateRoot: resolvePersonalChatsStateRoot(layout),
@@ -41475,10 +41635,11 @@ async function runServe(
       if (!cloudKeepAwake) {
         const toolWrite = !directUseKind && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
         const toolWork = toolWrite != null && !CLEANUP_ADE_TOOLS.has(toolWrite);
+        const result = await handler(request);
         if (directUseKind === "work" || directUseKind === "typing" || toolWork) {
           noteRemoteInteraction();
         }
-        return await handler(request);
+        return result;
       }
       const keepAwake = cloudKeepAwake;
       const deliverWakePayload = request.method === "machines.deliverWake" && isRecord(request.params) && isRecord(request.params.payload)
@@ -41497,9 +41658,6 @@ async function runServe(
       const remoteWork = useKind === "work" || (useKind === "typing" && (keepAwake.noteTyping() || cloudFreezeRefusal() != null));
       const toolWrite = !remoteWork && request.method === "ade/actions/call" ? toolWriteName(request.params) : null;
       const toolWork = toolWrite != null && !CLEANUP_ADE_TOOLS.has(toolWrite);
-      if (useKind === "work" || useKind === "typing" || toolWork) {
-        noteRemoteInteraction();
-      }
       // A personal chat's other writes (a delete, a rename, an interrupt) or a
       // quiet child completion (card close only) are no use, and still meet the
       // freeze door so nothing lands after `saveForRest` or on a deleting computer.
@@ -41508,10 +41666,14 @@ async function runServe(
           && cloudKeepAwakeModule?.isPersonalChatWrite(asString(request.params.action)) === true)
         || request.method === "machines.deliverWake"
       );
-      // Noted before the door below: during the idle sleep's last look, before its ask, the use
-      // ends the freeze at once (`cloudKeepAwake.ts`), so this work goes ahead and the computer
-      // stays awake. A chat's own cleanup at its turn's end is not use.
-      if (useKind === "work" || toolWork) void keepAwake.noteUse(rpcUseName(request.method, request.params));
+      // During the idle sleep's last look (before its ask), lift only the
+      // pre-ask freeze before the door so legitimate work goes ahead, while
+      // deferring `keepAwake.noteUse` until after `handler(request)` succeeds
+      // so refused/rejected calls never reset the idle clock.
+      const shouldNoteUse = useKind === "work" || toolWork;
+      if (shouldNoteUse && cloudFreezeHolds("idle")) {
+        keepAwake.liftIdleFreezeBeforeAsk?.();
+      }
       if (remoteWork || toolWrite || personalWrite) {
         // The server deletes this computer next, or it goes to sleep and asked for it already
         // (`cloudDeleteFreeze.ts`): work that came now would be lost with it, or land after the
@@ -41562,7 +41724,16 @@ async function runServe(
         || request.method === "bots.ask";
       if (remoteWork) keepAwake.refreshState();
       try {
-        return remoteWork ? await remoteWorkHold.run(() => handler(request), { holdAwake: useKind === "work" }) : await handler(request);
+        const result = remoteWork
+          ? await remoteWorkHold.run(() => handler(request), { holdAwake: useKind === "work" })
+          : await handler(request);
+        if (useKind === "work" || useKind === "typing" || toolWork) {
+          noteRemoteInteraction();
+        }
+        if (shouldNoteUse) {
+          void keepAwake.noteUse(rpcUseName(request.method, request.params));
+        }
+        return result;
       } finally {
         if (touchesNonProjectScope) watchAllBootedCloudScopes();
         if (remoteWork || isTierRequestAnswer) keepAwake.refreshState();
@@ -41617,7 +41788,7 @@ async function runServe(
             // A disk grow's restart continues the turns it cuts (`continueAfterRestartAllowed`): keep them
             // running, once the note that marks the restart is written. No note: stop them, as before.
             const keepTurns = diskGrowToGb != null && (cloudDiskGrower?.noteOutsideGrow(diskGrowToGb, growId ?? null) ?? false);
-            const runtimes = await bootedRuntimes();
+            const runtimes = await bootedRuntimesForStop();
             // `--chats-only` (an older server's Sleep) saves no lane backups: the sleep waits for this prepare.
             const saveForRest = chatsOnly ? null : cloudRest?.saveBeforeStop ?? null;
             const prepared = prepareCloudComputerToStop({
@@ -42101,23 +42272,25 @@ async function runServe(
     await machineDesktopHost.dispose().catch(() => undefined);
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
+    // Start worker cleanup alongside the other pools, before process.exit
+    // can discard a queued OpenCode tree kill.
+    const openCodeStopped = import("../../desktop/src/main/services/opencode/openCodeServer")
+      .then(({ shutdownOpenCodeServers }) => shutdownOpenCodeServers({ forExit: true }, headlessProjectLogger))
+      .catch(() => undefined);
     try {
       // Scope disposal ends chat sessions, but shared SDK workers and pooled
       // ACP servers outlive sessions on idle timers unless ended here.
       const [
-        { disposeAllCursorSdkConnections },
         { disposeAllCopilotSdkConnections },
         { disposeAllDroidSdkConnections },
         { disposeAllPiSdkConnections, waitForPiSdkCredentialWrites },
         { acpSessionPool },
       ] = await Promise.all([
-        import("../../desktop/src/main/services/chat/cursorSdkPool"),
         import("../../desktop/src/main/services/chat/copilotSdkPool"),
         import("../../desktop/src/main/services/chat/droidSdkPool"),
         import("../../desktop/src/main/services/chat/piSdkPool"),
         import("../../desktop/src/main/services/chat/acpHost/acpSessionPool"),
       ]);
-      await disposeAllCursorSdkConnections();
       disposeAllCopilotSdkConnections();
       disposeAllDroidSdkConnections();
       disposeAllPiSdkConnections();
@@ -42125,14 +42298,6 @@ async function runServe(
       acpSessionPool.disposeAll("shutdown", { immediate: true });
     } catch {
       // Best effort: workers also exit on their own once the IPC channel closes.
-    }
-    try {
-      // The shared OpenCode server outlives its last chat by an idle timer that
-      // dies with this process, so stop it here or it runs on as an orphan.
-      const { shutdownOpenCodeServers } = await import("../../desktop/src/main/services/opencode/openCodeServer");
-      shutdownOpenCodeServers({}, headlessProjectLogger);
-    } catch {
-      // Best effort: the next start's orphan recovery stops a server left behind.
     }
     try {
       const {
@@ -42151,6 +42316,7 @@ async function runServe(
     clearSyncRuntimeRpcHandlerFactory?.();
     clearSyncRuntimeRpcHandlerFactory = null;
     clearMachineUpdateRemoteCommands();
+    await openCodeStopped;
   };
 
   const listen = async (
@@ -42176,6 +42342,7 @@ async function runServe(
     });
   };
 
+  startupReport.step = "binding";
   // Claim the RPC socket before entering the sync-host startup loop, not after.
   // That loop retries forever by design (so sync recovers when a rival brain
   // exits), which meant a brain whose socket was already owned never reached
@@ -42538,6 +42705,7 @@ async function runServe(
   }
 
   if (syncEnabled) {
+    startupReport.step = "sync";
     // One machine-wide MCP OAuth renewal timer per long-lived brain process
     // (never started in one-shot CLI commands or duplicated per project).
     const [{ startHeadlessMcpOAuthRenewal }, { createHeadlessAccountVaultBridge }] = await Promise.all([
@@ -42985,6 +43153,7 @@ async function runServe(
     machinePairingAutoRecovery.start();
   }
 
+  startupReport.step = "finalize";
   process.stderr.write(
     `${BRAND.NAME} brain listening on ${socketPath}${tcpUrl ? ` and ${tcpUrl}` : ""}\n`,
   );
@@ -43065,7 +43234,7 @@ async function runServe(
           });
           if (opened > 0) {
             const { noteProjectsOpenedWithoutClient } = await import("./services/runtime/brainIdleMemory");
-            noteProjectsOpenedWithoutClient({ listRuntimes: () => scopeRegistry.listReady().map((scope) => scope.runtime) });
+            noteProjectsOpenedWithoutClient({ listRuntimes: () => scopeRegistry.listReady("peek").map((scope) => scope.runtime) });
           }
         })();
       }
@@ -43178,14 +43347,14 @@ async function runServe(
       startBackgroundAgentToolsFetch(headlessProjectLogger);
     });
   }
-
   // A brain that died without unwinding (the loop watchdog SIGKILLs it) left
-  // SDK workers, OpenCode servers, ACP children, or deleted-lane servers behind.
-  // Reap dead-owner orphans on startup and periodically in the background.
-  void import("../../desktop/src/main/services/chat/cursorSdkWorkerOrphans")
-    .then(({ recoverCursorSdkWorkerOrphans }) => recoverCursorSdkWorkerOrphans({ logger: headlessProjectLogger }))
+  // SDK workers (Copilot, Droid, Pi), OpenCode servers, ACP children, or
+  // deleted-lane servers behind. Reap dead-owner orphans on startup and
+  // periodically in the background.
+  void import("../../desktop/src/main/services/chat/sdkWorkerOrphans")
+    .then(({ recoverSdkWorkerOrphans }) => recoverSdkWorkerOrphans({ logger: headlessProjectLogger }))
     .catch((error) => {
-      headlessProjectLogger.warn("brain.startup.cursor_sdk_orphan_sweep_failed", {
+      headlessProjectLogger.warn("brain.startup.sdk_worker_orphan_sweep_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
     });
@@ -43465,8 +43634,9 @@ async function runServe(
       bootedRuntimes: async () => {
         const personal = typeof personalChatScope.bootedRuntime === "function" ? await personalChatScope.bootedRuntime() : null;
         const bots = botsScopeForTimers ? await botsScopeForTimers.bootedRuntime().catch(() => null) : null;
-        return [...scopeRegistry.listReady().map((scope) => scope.runtime), ...(personal ? [personal] : []), ...(bots ? [bots] : [])];
+        return [...(personal ? [personal] : []), ...(bots ? [bots] : [])];
       },
+      readyProjectRuntimes: () => scopeRegistry.listReady("peek").map((scope) => scope.runtime),
       readActivity: () => readMachineRuntimeActivitySummary({
         projectRegistry,
         scopeRegistry,
@@ -44507,7 +44677,7 @@ export function formatUsageLimits(value: unknown): string {
           : `this chat runs on ${usageProviderTextLabel(chat.provider)} account ${chatAccountName}`]
       : []),
     "",
-    renderTable(headers, rows, "No provider limits on this machine. Providers that report limits: Claude, Codex, Cursor, Copilot, Grok, OpenCode, Kimi, Muse.", {
+    renderTable(headers, rows, "No provider limits on this machine. Providers that report limits: Claude, Codex, Copilot, Grok Build, OpenCode, Kimi, Muse.", {
       fullColumns: ["account"],
     }),
   ];
@@ -46731,7 +46901,7 @@ export function formatChatStatus(value: unknown, nowMs = Date.now()): string {
   // too old to answer `chat.getSessionSummary` simply has neither.
   const record = isRecord(value) ? value : null;
   if (!record || typeof record.sessionId !== "string" || typeof record.phase !== "string") {
-    return `${BRAND.NAME} chat status\n(no session)`;
+    return `${BRAND.NAME} chat status\n(no session — if this is a provider-native subagent/helper id, run \`daex chat subagent <parent-session> <id>\` or \`daex chat subagents --text\`; if it lives on a sleeping ${BRAND.CLOUD_NAME} computer, read its saved transcript for free with \`daex cloud chats read <id> --text\`)`;
   }
   const resumeRow = formatChatUsageLimitResume(
     record.usageLimitResume,
@@ -47149,7 +47319,6 @@ const CHAT_MODEL_FAMILY_PROVIDERS: Record<string, string> = {
   openai: "codex",
   // DAEX has no `gemini` provider: Google's models run in Antigravity.
   google: "antigravity",
-  cursor: "cursor",
   factory: "droid",
   opencode: "opencode",
   qwen: "qwen",
@@ -47573,7 +47742,9 @@ function formatProofReview(value: unknown): string {
   if (typeof record.artifactId === "string") {
     lines.push(`proof ${record.artifactId}${typeof record.title === "string" && record.title ? ` · ${record.title}` : ""}`);
   }
-  if (record.media === "video") {
+  const isVideo = record.media === "video";
+  const isImage = record.media === "image" || (!isVideo && Boolean(record.width && record.height));
+  if (isVideo) {
     const seconds = typeof record.durationSeconds === "number" ? `${record.durationSeconds} s` : "length unknown";
     lines.push(`video ${size} · ${seconds}`);
     if (typeof record.sheetPath === "string") {
@@ -47586,15 +47757,23 @@ function formatProofReview(value: unknown): string {
     } else {
       lines.push(`sheet none: ${String(record.sheetError ?? "unknown error")}. Watch the video itself: ${String(record.path ?? "")}`);
     }
-  } else {
+  } else if (isImage) {
     lines.push(`image ${size}`, `file  ${String(record.path ?? "")}`);
+  } else {
+    const kindLabel = asString(record.kind) ?? asString(record.media) ?? "artifact";
+    const bytesLabel = typeof record.bytes === "number" ? ` · ${record.bytes} B` : "";
+    lines.push(`${kindLabel}${bytesLabel}`, `file  ${String(record.path ?? "")}`);
   }
   lines.push(...findings.map((finding) => `fix   ${finding}`));
   const otherProof = Array.isArray(record.otherProof) ? record.otherProof as Array<Record<string, unknown>> : [];
   if (otherProof.length) {
     lines.push(`also  ${otherProof.map((entry) => `${String(entry.id)} (${String(entry.kind)})`).join(", ")}: \`daex proof review <id>\``);
   }
-  lines.push(`look  Open the image. ${PROOF_CLEAR_SCREEN_CHECK} Also check: no dev overlays or other windows, the subject fills the frame (no big empty areas) and reads at phone size, captions are short, no secrets.`);
+  if (isVideo || isImage) {
+    lines.push(`look  Open the image. ${PROOF_CLEAR_SCREEN_CHECK} Also check: no dev overlays or other windows, the subject fills the frame (no big empty areas) and reads at phone size, captions are short, no secrets.`);
+  } else {
+    lines.push("check Review the attached file directly for accuracy and make sure it contains no secrets.");
+  }
   return lines.join("\n");
 }
 
@@ -47625,8 +47804,9 @@ function formatProofList(value: unknown): string {
   return [
     header,
     renderTable(
-      ["kind", "created", "owner", "title", "path"],
+      ["id", "kind", "created", "owner", "title", "path"],
       artifacts.map((artifact) => [
+        artifact.id,
         artifact.kind ?? artifact.type,
         artifact.createdAt,
         proofArtifactOwnerCell(artifact),
@@ -47634,7 +47814,7 @@ function formatProofList(value: unknown): string {
         artifact.filePath ?? artifact.path ?? artifact.uri,
       ]),
       "(no artifacts)",
-      { fullColumns: ["path"] },
+      { fullColumns: ["id", "path"] },
     ),
   ].join("\n");
 }
@@ -48234,27 +48414,39 @@ function formatAppControlStatus(value: unknown): string {
   const providers = Array.isArray(status.providers)
     ? status.providers.filter(isRecord)
     : [];
-  const session = isRecord(status.activeSession)
+  const rawSession = isRecord(status.activeSession)
     ? status.activeSession
     : typeof status.status === "string" && status.label
       ? status
-      : {};
+      : null;
+  const sessionStatus = rawSession ? asString(rawSession.status)?.toLowerCase() ?? null : null;
+  const isInactive = Boolean(
+    sessionStatus && ["stopped", "exited", "closed", "disposed", "ended", "failed", "crashed"].includes(sessionStatus),
+  );
+  const session = rawSession && !isInactive ? rawSession : {};
   return [
     renderKeyValues(`${BRAND.NAME} App Control`, [
       ["supported", status.supported],
       ["platform", status.platform],
-      ["active app", session.label],
-      ["session", session.id],
-      ["status", session.status],
-      ["lane", session.laneId],
-      ["cdp port", session.cdpPort],
-      ["terminal", session.terminalSessionId],
-      ["pty", session.terminalPtyId],
-      ["chat session", session.chatSessionId],
-      ["pid", session.pid],
-      ["cwd", session.cwd],
-      ["command", session.command],
-      ["error", session.lastError],
+      ["active app", isInactive ? "(none)" : session.label],
+      ...(isInactive && rawSession
+        ? [
+          ["last app", rawSession.label ? `${String(rawSession.label)} (${sessionStatus})` : undefined],
+          ["error", rawSession.lastError],
+        ] as Array<[string, unknown]>
+        : [
+          ["session", session.id],
+          ["status", session.status],
+          ["lane", session.laneId],
+          ["cdp port", session.cdpPort],
+          ["terminal", session.terminalSessionId],
+          ["pty", session.terminalPtyId],
+          ["chat session", session.chatSessionId],
+          ["pid", session.pid],
+          ["cwd", session.cwd],
+          ["command", session.command],
+          ["error", session.lastError],
+        ] as Array<[string, unknown]>),
     ]),
     "",
     renderTable(
@@ -48360,11 +48552,12 @@ function nextTempScreenshotPath(): string {
  * desktop that captured it may be another machine, so the CLI writes the file,
  * not the service. A relative path resolves against the caller's cwd.
  */
-function saveScreenshotResult(
+async function saveScreenshotResult(
   result: unknown,
   outPath: string | null,
   surface: "browser" | "app-control" = "browser",
-): { savedPath: string; width: number | null; height: number | null; bytes: number; screenshotScale?: number; devicePixelRatio?: number; coordinateSpace?: string; warning?: string } {
+  options?: GlobalOptions,
+): Promise<{ savedPath: string; width: number | null; height: number | null; bytes: number; screenshotScale?: number; devicePixelRatio?: number; coordinateSpace?: string; warning?: string }> {
   const unwrapped = unwrapActionEnvelope(result);
   const shot = isRecord(unwrapped) ? unwrapped : {};
   const dataUrl = asString(shot.dataUrl);
@@ -48384,11 +48577,39 @@ function saveScreenshotResult(
   const jpeg = /^data:image\/jpe?g;/.test(dataUrl!);
   const requested = path.resolve(outPath ?? nextTempScreenshotPath());
   const savedPath = jpeg && /\.png$/i.test(requested) ? requested.replace(/\.png$/i, ".jpg") : requested;
-  fs.mkdirSync(path.dirname(savedPath), { recursive: true });
+  const managed = process.platform === "linux" && surface === "browser" && shot.headlessLinux === true;
+  if (managed && outPath) {
+    const roots = options && resolveRoots(options);
+    const root = [roots?.projectRoot, roots?.workspaceRoot, os.tmpdir(), "/tmp"]
+      .find((dir) => dir && isPathInside(savedPath, path.resolve(dir)));
+    if (!root) throw new CliToolError("Save browser screenshots inside the project, lane or temporary proof folder.", undefined);
+    const { secureMkdirWithinRoot } = await import("../../desktop/src/main/services/shared/utils");
+    const parent = secureMkdirWithinRoot(root, path.dirname(savedPath));
+    // Pin the resolved directory through the rename. A link swapped into
+    // the requested path cannot redirect the write, even in shared /tmp.
+    const fd = fs.openSync(parent, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      const pinned = `/proc/self/fd/${fd}`;
+      if (!isPathInside(fs.realpathSync(pinned), fs.realpathSync(root))) {
+        throw new CliToolError("The screenshot folder resolves outside the proof root.", undefined);
+      }
+      const temp = path.join(pinned, `.screenshot-${randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(temp, bytes, { flag: "wx", mode: 0o600 });
+        fs.renameSync(temp, path.join(pinned, path.basename(savedPath)));
+      } finally {
+        fs.rmSync(temp, { force: true });
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else if (outPath) {
+    fs.mkdirSync(path.dirname(savedPath), { recursive: true });
+    fs.writeFileSync(savedPath, bytes);
+  }
   // A temp screenshot stays private: exclusive create, owner-only. An explicit
   // `--out` is the caller's own path and keeps the default mode.
-  if (outPath) fs.writeFileSync(savedPath, bytes);
-  else fs.writeFileSync(savedPath, bytes, { flag: "wx", mode: 0o600 });
+  if (!outPath) fs.writeFileSync(savedPath, bytes, { flag: "wx", mode: 0o600 });
   // A blank capture of a hidden tab says so; dropping it here left the agent
   // reviewing a white image with no reason why.
   const warning = asString(shot.warning);
@@ -49167,6 +49388,7 @@ A copy under ${kept.map((scope) => scope.replace(/^repo:/, "")).join(", ")} was 
     ["name", "chars", "on", "updated"],
     rows,
     "This project's secrets\n(none yet: add one in Settings › Passwords & Secrets, or daex secrets request)",
+    { fullColumns: ["name"] },
   );
   const note = typeof record.note === "string" && record.note ? `\n${record.note}` : "";
   return `${header}\n\nIn Passwords & Secrets: those for every project, then this project's own.${note}`;
@@ -50037,7 +50259,7 @@ function formatTextOutput(
           brainNextRun = null;
         }
       }
-      return renderKeyValues("Scheduled work created", [
+      const table = renderKeyValues("Scheduled work created", [
         ["schedule id", item.id],
         ["kind", item.kind],
         ["status", item.status],
@@ -50046,6 +50268,31 @@ function formatTextOutput(
         ["next run (brain local)", brainNextRun],
         ["next run (ISO)", nextRunAt],
       ]);
+      if (item.status === "paused") {
+        const sid = asString(item.sessionId) ?? "<session>";
+        return `${table}\n\nWarning: scheduled work is currently paused for this chat, so this job will not run until resumed (\`daex chat scheduled-work resume ${sid}\`, or pass --resume when creating).`;
+      }
+      return table;
+    }
+    case "scheduled-work-list": {
+      const result = isRecord(value) && isRecord(value.result) ? value.result : value;
+      const items = Array.isArray(result)
+        ? result.filter(isRecord)
+        : firstArray(result, ["items", "schedules", "jobs"]);
+      return renderTable(
+        ["id", "session", "kind", "status", "schedule", "next run", "prompt"],
+        items.map((item) => [
+          item.id,
+          item.sessionId,
+          item.kind,
+          item.status,
+          item.cron ?? item.nextRunAt ?? "",
+          item.nextRunAt ?? "",
+          item.title ?? item.prompt,
+        ]),
+        "Scheduled work\n(none)",
+        { fullColumns: ["id"] },
+      );
     }
     case "tests-runs":
       return formatTestsRuns(value);
@@ -50926,7 +51173,7 @@ function summarizeExecution(args: {
     // agent cited the file's name, which no proof has.
     const recording = unwrapActionEnvelope(values.result);
     const filed = firstArray(unwrapActionEnvelope(values.proof) as JsonObject, ["artifacts"])[0] ?? null;
-    const proofId = filed ? asString(filed.id) : null;
+    const proofId = (filed ? asString(filed.id) : null) ?? (isRecord(recording) ? asString(recording.proofArtifactId) : null);
     const caption = isRecord(recording) ? asString(recording.caption) : null;
     return {
       ...(isRecord(recording) ? recording : {}),
@@ -52872,8 +53119,7 @@ async function runChatRecoverCommand(
         action: plan.action,
       });
     } catch (error) {
-      // `resume_turn` has no legacy twin: an older host cannot resume a turn.
-      if (!isUnsupportedRecoveryActionError(error) || plan.action === "resume_turn") throw error;
+      if (!isUnsupportedRecoveryActionError(error)) throw error;
       const legacyResult = await runRecoveryAction("recoverCodexTurn", {
         sessionId: plan.sessionId,
         turnId: plan.turnId,
@@ -53680,7 +53926,11 @@ async function runParsedCli(
       const scope = remoteMcpHelpScope();
       const catalog = createHelpCatalog({
         version: VERSION,
-        pages: cliCloudEnabled ? HELP_BY_COMMAND : helpPagesWithoutCloud(),
+        pages: (() => {
+          const pages = cliCloudEnabled ? HELP_BY_COMMAND : helpPagesWithoutCloud();
+          const { ...rest } = pages;
+          return rest;
+        })(),
         aliases: CLI_COMMAND_ALIASES,
         topic: plan.catalogTopic,
         scope,
@@ -53807,22 +54057,6 @@ async function runParsedCli(
   console.info = writeDiagnostic;
   console.warn = writeDiagnostic;
   try {
-    if (plan.kind === "cursor-cloud") {
-      // Cursor Cloud talks to @cursor/sdk directly. No ADE runtime endpoint / no headless
-      // RPC. The function handles its own --json/--text/--compact parsing on
-      // the remaining tokens.
-      try {
-        const result = await runCursorCloud(
-          plan.rest,
-          parsed.options.text ? "text" : "json",
-        );
-        return result;
-      } catch (error) {
-        if (error instanceof CursorCloudUsageError)
-          throw new CliUsageError(error.message);
-        throw error;
-      }
-    }
     if (plan.kind === "rpc-stdio") {
       await runNativeRpcStdio(parsed.options);
       return { output: "", exitCode: 0 };
@@ -54170,7 +54404,7 @@ async function runParsedCli(
         // The wipe and sync-loop error logs already create issues. Other
         // startup failures reach main as handled errors before forced exit.
         if (startupReport.mode === "flush" || (startupReport.mode === "capture" && !isExpectedRefusal && !(error instanceof CliToolError))) {
-          if (startupReport.mode === "capture") reportBrainFailure("serve", error, startupReport.recoveryCode);
+          if (startupReport.mode === "capture") reportBrainFailure("serve", error, startupReport.recoveryCode, startupReport.step);
           await withTimeout(flushSentry(2_000), 2_000, "Brain startup report timed out").catch(() => {});
         }
         throw error;
@@ -54267,7 +54501,7 @@ async function runParsedCli(
     }
     if (plan.saveScreenshot && (plan.saveScreenshot.outPath || parsed.options.text)) {
       const surface = plan.saveScreenshot.surface ?? "browser";
-      const saved = saveScreenshotResult(result, plan.saveScreenshot.outPath, surface);
+      const saved = await saveScreenshotResult(result, plan.saveScreenshot.outPath, surface, parsed.options);
       return {
         output: parsed.options.text
           ? `${surface === "browser" ? browserTargetLine(unwrapActionEnvelope(result)) : ""}${renderKeyValues(surface === "browser" ? `${BRAND.NAME} browser screenshot` : `${BRAND.NAME} App Control screenshot`, [
@@ -54385,13 +54619,6 @@ async function main(): Promise<void> {
   console.info = writeDiagnostic;
   console.warn = writeDiagnostic;
   try {
-    // Cursor's hook wrapper runs ADE's hook scripts through this on the
-    // standalone runtime (cursorSdkHooks.ts), before any argument parsing: the
-    // hook's own `--socket <path>` is not an `ade` flag.
-    if (process.argv[2] === CURSOR_HOOK_RUNNER_COMMAND) {
-      await runCursorHookScript(process.argv[3]);
-      return;
-    }
     // Git's credential helper for clones made on an ADE Cloud computer
     // (services/github/gitCredentialHelper.ts): answered here, with no brain
     // and no argument parsing, because git calls it on every push. A missing
@@ -54458,6 +54685,12 @@ async function main(): Promise<void> {
       // Claude waits on nothing from it, so end it here. Only a guard that
       // refuses (the WorktreeCreate one) exits non-zero.
       process.exit(hookExitCode);
+    }
+    // Standalone executables ignore Node's -e. Use the same private batch
+    // reader without opening a project or starting a brain.
+    if (process.argv[2] === FOLDER_PROBE_COMMAND) {
+      await runFolderProbeBatch(fs.promises.stat);
+      return;
     }
     // The proxy supervisor's synchronous health probe on the standalone runtime.
     if (process.argv[2] === PROXY_HEALTH_PROBE_COMMAND) {
@@ -54618,12 +54851,21 @@ function formatExpoServers(raw: unknown): string {
 /** A `--machine` name that matches no machine is a usage mistake (exit 2), wherever the refusal came from. */
 const MACHINE_NOT_FOUND_TEXT = /No machine on your \S+ account (?:is called|matches) "/;
 
-function runMainAndExit(): void {
+const CLI_STDOUT_EPIPE_GUARD_KEY = Symbol.for("daex.cliStdoutEpipeGuard");
+
+function installCliStdoutEpipeGuard(): void {
+  const g = globalThis as Record<symbol, boolean | undefined>;
+  if (g[CLI_STDOUT_EPIPE_GUARD_KEY]) return;
+  g[CLI_STDOUT_EPIPE_GUARD_KEY] = true;
   // A downstream reader such as head can finish before our final write.
   process.stdout.on("error", (error: NodeJS.ErrnoException) => {
     if (NO_READER_ERRORS.has(error.code ?? "") || error.code === "ERR_STREAM_DESTROYED") process.exit(0);
     throw error;
   });
+}
+
+function runMainAndExit(): void {
+  installCliStdoutEpipeGuard();
   void main().finally(async () => {
     try {
       const { shutdownAllSharedProductAnalyticsServices } = await import(
@@ -54650,6 +54892,7 @@ function runUnlessDelegated(delegated: boolean): void {
 }
 
 if (isCliMainArgv(process.argv[1])) {
+  installCliStdoutEpipeGuard();
   if (pendingCliDelegation) {
     void pendingCliDelegation.then(runUnlessDelegated);
   } else {

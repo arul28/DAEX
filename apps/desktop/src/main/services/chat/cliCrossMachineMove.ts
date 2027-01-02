@@ -16,7 +16,7 @@
  *   the same thread id, its `session_meta` / `turn_context` cwd rewritten),
  *   makes the CLI row in the destination lane and resumes it.
  * - Every other agent (OpenCode keeps its sessions in its own server store,
- *   Cursor, Droid, …), a conversation ADE could not find, or a `--brief` move
+ *   Droid, …), a conversation ADE could not find, or a `--brief` move
  *   starts a fresh CLI there with the same launch settings and the handoff
  *   brief as its first prompt, and the result says so.
  */
@@ -51,13 +51,12 @@ const PROVIDER_NAME: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
   opencode: "OpenCode",
-  cursor: "Cursor",
   droid: "Droid",
   pi: "Pi",
   muse: "Muse",
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
   devin: "Devin",
 };
@@ -93,11 +92,9 @@ export function cliMovePermissionLevel(mode: AgentChatPermissionMode): Permissio
   }
 }
 
-// The v1 CLI move protocol cannot promise a particular billing route or
-// automation guard. A Cloud rest save is read locally by the restore path.
+// The v1 CLI move protocol cannot promise a particular billing route. A Cloud rest save is read locally by the restore path.
 export function cliMoveRefusal(route: CliSessionRoute): string | null {
   if (route.disableAutomaticApiKey) return "This move can’t preserve the selected sign-in. Start a new CLI with that account on the other computer.";
-  if (route.inheritedUnattended) return "This automated CLI session must stay on this computer. Moving it could use a personal subscription.";
   if (route.credentialId || route.presetId || route.requiresLocalKey || route.connectionKeyVersion || route.openCodeSelection) {
     return "This CLI session uses a key or preset that a move cannot preserve. Keep it here or start a new CLI with that sign-in on the other computer.";
   }

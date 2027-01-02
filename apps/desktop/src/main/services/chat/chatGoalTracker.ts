@@ -15,11 +15,10 @@ import { OPENCODE_GOAL_RPC_ID } from "../pty/cliTurnSignals";
 import { acpDialectFor, type AcpGoalReading, type AcpRuntimeState } from "./acpHost";
 import { antigravityGoalOutcome } from "./acpHost/acpDialects/antigravity";
 import { claudeSetGoalCondition } from "./claudeMachineLaunch";
-import type { CursorSdkGoalReading } from "./cursorSdkProtocol";
 
 /**
  * DAEX's own goal record (`session.chatGoal`) for the providers that keep no
- * goal record of their own: Muse, OpenCode, Cursor's SDK and the ACP agents.
+ * goal record of their own: Muse, OpenCode and the ACP agents.
  * Codex, Claude and Copilot keep their own records (`codexGoal`, `claudeGoal`)
  * and events; readers fold all of them (`shared/chatGoals.ts`). The chat
  * service owns the chat, its events and its saved state, and hands those in.
@@ -109,6 +108,10 @@ export function createChatGoalTracker<TChat extends GoalTrackedChat>(deps: ChatG
       });
       return;
     }
+    applyAcpGoalReading(managed, runtime, reading);
+  };
+
+  const applyAcpGoalReading = (managed: TChat, runtime: AcpGoalRuntime, reading: AcpGoalReading | undefined): void => {
     if (reading === undefined || managed.closed || managed.runtime !== runtime) return;
     const turnId = runtime.activeTurnId ?? undefined;
     if (reading === null) {
@@ -177,48 +180,6 @@ export function createChatGoalTracker<TChat extends GoalTrackedChat>(deps: ChatG
   };
 
   /**
-   * A local Cursor run ended: put the goal its model holds
-   * (`CursorSdkGoalReading`, read from the agent's checkpoint) on the card.
-   * Cursor keeps a finished goal in its state, so a reached goal shows only
-   * while DAEX still has one on record or just asked for one. No goal after
-   * DAEX asked for one means Cursor's goal tools are off for the account
-   * (server gate `agent_goal_continuation`): the record stays "sent", and the
-   * chat says so once.
-   */
-  const applyCursorSdkGoal = (managed: TChat, reading: CursorSdkGoalReading | null): void => {
-    const pending = managed.goalPromptPending ?? null;
-    managed.goalPromptPending = null;
-    const current = chatGoalIsLive(managed.session.chatGoal) ? managed.session.chatGoal : null;
-    const live = reading && reading.status !== "cleared" ? reading : null;
-    if (live && (live.status !== "complete" || current || pending === "set" || pending === "edit")) {
-      const seconds = live.activeDurationMs != null && live.activeDurationMs > 0 ? live.activeDurationMs / 1000 : null;
-      applyChatGoal(managed, {
-        objective: live.objective,
-        status: chatGoalStatusFromProvider(live.status === "unspecified" ? "active" : live.status),
-        updatedAt: Date.now(),
-        statusReported: true,
-        ...(seconds != null ? { timeUsedSeconds: seconds } : {}),
-      });
-      return;
-    }
-    if (!current) return;
-    if (current.statusReported || pending === "clear") {
-      applyChatGoal(managed, null);
-      return;
-    }
-    if (pending === "set" || pending === "edit") {
-      emitChatEvent(managed, {
-        type: "system_notice",
-        noticeKind: "info",
-        message:
-          `Cursor didn't create a goal for this chat. Its goal tools are on only where Cursor turns on goals `
-          + `(\`agent_goal_continuation\`) for the account, so ${BRAND.NAME} shows this goal as sent, and Cursor `
-          + "won't keep working on it after a turn.",
-      });
-    }
-  };
-
-  /**
    * agy ends a `/goal` by writing `<!-- GOAL_COMPLETE -->` or
    * `<!-- GOAL_CANCELLED -->` in its reply (`antigravityGoalOutcome`), so the
    * turn's reply text is agy's goal status: reached, or dropped. A turn
@@ -257,8 +218,8 @@ export function createChatGoalTracker<TChat extends GoalTrackedChat>(deps: ChatG
   const noteSentGoalCommand = (managed: TChat, text: string, turnId?: string): void => {
     const provider = managed.session.provider;
     const goals = chatProfileFor(provider).goals;
-    // An ACP agent that reports its status when asked (`AcpDialect.goalStatus`)
-    // also starts from the command DAEX sent; `refreshAcpGoal` then refines it.
+    // Polling agents start from the command until the read completes.
+    // Push-only agents report changes directly, including rejected commands.
     const readsBack = isAcpChatProvider(provider) && Boolean(acpDialectFor(provider).goalStatus);
     if (goals.level === "none" || (goals.status !== "sent" && !readsBack)) return;
     const command = parseGoalCommand(text);
@@ -286,9 +247,9 @@ export function createChatGoalTracker<TChat extends GoalTrackedChat>(deps: ChatG
   return {
     applyChatGoal,
     refreshAcpGoal,
+    applyAcpGoalReading,
     applyOpenCodeGoal,
     readOpenCodeGoal,
-    applyCursorSdkGoal,
     settleAntigravityGoalOnTurnEnd,
     noteSentGoalCommand,
     noteClaudeModelSetGoal,

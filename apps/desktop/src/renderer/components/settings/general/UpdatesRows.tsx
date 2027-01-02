@@ -4,7 +4,9 @@ import type { AppInfo, AutoUpdatePreferences, AutoUpdateSnapshot, UpdateInstallT
 import { UPDATE_INSTALL_TIMINGS, UPDATE_INSTALL_TIMING_LABELS } from "../../../../shared/updateInstallTiming";
 import { updateTrackLabel } from "../../../../shared/updateTrack";
 import { BRAND } from "../../../../shared/brand";
+import { extractCodeFromMessage, withoutRefusalCode } from "../../../../shared/codedError";
 import { captureError } from "../../../../shared/sentry/capture";
+import { ipcErrorMessage } from "../../../lib/format";
 import { THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
 import { accountMachineDisplayName } from "../../../../shared/accountDirectory";
 import type { ProjectMachine } from "../../../state/projectMachines";
@@ -179,7 +181,7 @@ function UpdateRow({ anchor, name, isThis = false, art, words, tone, action, onO
 function InstallTimingRow({ snapshot }: { snapshot: AutoUpdateSnapshot }) {
   const [preferences, setPreferences] = useState<AutoUpdatePreferences | null>(null);
   const [saving, setSaving] = useState<UpdateInstallTiming | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; reportable: boolean } | null>(null);
 
   // Read again when another computer changed it (the snapshot carries the new choice).
   useEffect(() => {
@@ -189,7 +191,7 @@ function InstallTimingRow({ snapshot }: { snapshot: AutoUpdateSnapshot }) {
         if (!cancelled) setPreferences(next);
       })
       .catch(() => {
-        if (!cancelled) setError("Can't read the update settings right now.");
+        if (!cancelled) setError({ message: "Can't read the update settings right now.", reportable: true });
       });
     return () => {
       cancelled = true;
@@ -205,9 +207,14 @@ function InstallTimingRow({ snapshot }: { snapshot: AutoUpdateSnapshot }) {
     setError(null);
     try {
       setPreferences(await window.ade.updateSetPreferences({ installTiming }));
-    } catch {
-      // The main process already reported it.
-      setError(`${BRAND.NAME} couldn't save this. Try again.`);
+    } catch (cause) {
+      const code = extractCodeFromMessage(cause);
+      const isPolicy = code === "account_blocked" || code === "rate_limited";
+      const parsedMessage = withoutRefusalCode(ipcErrorMessage(cause));
+      setError({
+        message: isPolicy && parsedMessage ? parsedMessage : `${BRAND.NAME} couldn't save this. Try again.`,
+        reportable: !isPolicy,
+      });
     } finally {
       setSaving(null);
     }
@@ -233,7 +240,7 @@ function InstallTimingRow({ snapshot }: { snapshot: AutoUpdateSnapshot }) {
       {error ? (
         <Banner
           layout="inline"
-          model={{ id: "install-timing-error", tone: "error", title: error, report: { surface: "auto_updates_settings" }, dismiss: { onDismiss: () => setError(null) } }}
+          model={{ id: "install-timing-error", tone: "error", title: error.message, report: error.reportable ? { surface: "auto_updates_settings" } : false, dismiss: { onDismiss: () => setError(null) } }}
         />
       ) : null}
     </ModernRow>

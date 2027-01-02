@@ -1,3 +1,4 @@
+import { installSdkWorkerShutdownGuards } from "./sdkWorkerGuards";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,7 +29,6 @@ import {
   type PiSdkWorkerResponse,
 } from "./piSdkProtocol";
 import { materializeWorkerImages, withOmittedImageHints } from "./workerAttachmentImages";
-import { installSdkWorkerShutdownGuards } from "./cursorSdkWorkerGuards";
 import { authorizedSessionFileForId, forkSession, validatedSessionFile } from "./piSdkWorkerFork";
 import { createPiWorkerAuth } from "./piSdkWorkerAuth";
 import {

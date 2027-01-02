@@ -411,14 +411,15 @@ struct WorkChatLaunchStageRow: View {
   var onToggle: () -> Void = {}
 
   var body: some View {
+    let background = chatLaunchIsEnvironmentInBackground(stage, kind: kind)
     WorkChatLaunchStageLine(
       symbol: chatLaunchStageSymbol(stage.id, kind: kind, templateName: templateName),
-      status: stage.status,
+      status: background ? .done : stage.status,
       label: chatLaunchStageLabel(stage.id, kind: kind, templateName: templateName),
-      detail: stage.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+      detail: background ? chatLaunchEnvironmentBackgroundText(stage) : stage.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
       percent: stage.id == .checkout && stage.status == .running ? stage.percent : nil,
-      startedAt: stage.startedAt,
-      endedAt: stage.endedAt,
+      startedAt: background ? nil : stage.startedAt,
+      endedAt: background ? nil : stage.endedAt,
       compact: compact,
       isExpandable: isExpandable,
       isExpanded: isExpanded
@@ -432,7 +433,13 @@ struct WorkChatLaunchStageRow: View {
   }
 
   private var accessibilityText: String {
+    let background = chatLaunchIsEnvironmentInBackground(stage, kind: kind)
     var parts = [chatLaunchStageLabel(stage.id, kind: kind, templateName: templateName)]
+    if background {
+      parts.append("done")
+      parts.append(chatLaunchEnvironmentBackgroundText(stage))
+      return parts.joined(separator: ", ")
+    }
     switch stage.status {
     case .pending: parts.append("waiting")
     case .running: parts.append("in progress")

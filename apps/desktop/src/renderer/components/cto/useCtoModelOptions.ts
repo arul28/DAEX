@@ -56,7 +56,7 @@ export function ctoUnsupportedProviderReason(family: ProviderFamily): Unsupporte
 
 /**
  * The CTO only runs on a model whose chat can take a new message mid-turn
- * (Claude, Codex, Cursor, OpenCode, Copilot or Antigravity): child reports,
+ * (Claude, Codex, OpenCode, Copilot or Antigravity): child reports,
  * wakes and the person's follow-ups arrive constantly and must not wait for
  * a turn to end.
  *
@@ -98,7 +98,6 @@ export function resolveModelSelection(
 const CTO_DOWNLOADED_PROVIDERS = [
   { provider: "claude", family: "anthropic" },
   { provider: "codex", family: "openai" },
-  { provider: "cursor", family: "cursor" },
   { provider: "copilot", family: "github-copilot" },
   { provider: "antigravity", family: "antigravity" },
 ] as const satisfies readonly { provider: keyof AiProviderConnections; family: ProviderFamily }[];

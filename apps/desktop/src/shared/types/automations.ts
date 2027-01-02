@@ -102,14 +102,6 @@ export type AutomationLinearIngressStatus = {
   appManaged?: boolean;
 };
 
-export type AutomationCursorCloudIngressStatus = {
-  state: "unconfigured" | "ready" | "error";
-  webhookId: string | null;
-  lastEventAt: string | null;
-  lastError: string | null;
-  relayBaseUrl: string;
-};
-
 export type AutomationScheduledCleanup = {
   id: string;
   ruleId: string;
@@ -310,7 +302,6 @@ export type AutomationIngressSource =
   | "github-relay"
   | "github-polling"
   | "linear-relay"
-  | "cursor-relay"
   | "local-webhook"
   | "webhook-relay";
 
@@ -336,7 +327,6 @@ export type AutomationTriggerDeliveryVia =
   | "local-webhook"
   | "public-gateway"
   | "linear-relay"
-  | "cursor-relay"
   | "webhook-relay";
 
 export type AutomationTriggerDeliveryStatus = {
@@ -352,14 +342,12 @@ export type AutomationIngressDelivery = {
   githubWebhook: AutomationTriggerDeliveryStatus;
   webhook: AutomationTriggerDeliveryStatus;
   linear: AutomationTriggerDeliveryStatus;
-  cursor: AutomationTriggerDeliveryStatus;
 };
 
 export function triggerDeliveryKeyForType(type: string): keyof AutomationIngressDelivery | null {
   // Legacy git.pr_* trigger types alias to github.pr_* (LEGACY_GITHUB_PR_TRIGGER_ALIASES).
   if (type.startsWith("github.") || type.startsWith("git.pr_")) return "github";
   if (type.startsWith("linear.")) return "linear";
-  if (type.startsWith("cursor.")) return "cursor";
   if (type === "github-webhook") return "githubWebhook";
   if (type === "webhook") return "webhook";
   return null;
@@ -722,8 +710,6 @@ export type AutomationDraftAmbiguity = {
 export type AutomationDraftIssue = {
   level: "error" | "warning";
   path: string;
-  /** Only present when the host established that this route would use a subscription. */
-  code?: "subscription_not_allowed";
   message: string;
 };
 

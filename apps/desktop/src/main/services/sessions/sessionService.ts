@@ -1,10 +1,10 @@
+import { removeCopilotPlugin } from "../mcp/copilotGuidanceCleanup";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { AdeDb, RemoteSettleTupleChange } from "../state/kvDb";
 import { laneAcceptsSessionsSql } from "../lanes/leadLaneSessions";
 import type { Logger } from "../logging/logger";
 import { deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
-import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
 import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
@@ -243,7 +243,6 @@ const CLAUDE_SESSION_COLUMNS = `
 function isResumeProvider(value: unknown): value is TerminalResumeProvider {
   return value === "claude"
     || value === "codex"
-    || value === "cursor"
     || value === "droid"
     || value === "opencode"
     || value === "pi"
@@ -398,7 +397,7 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),
       ...openCodeIdentity,
-      ...((provider === "antigravity" || provider === "copilot") && launchRecord.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+      ...((provider === "antigravity" || provider === "copilot" || provider === "grok") && launchRecord.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
       ...(githubUserId !== undefined ? { githubUserId } : {}),
       ...(routeHomeId ? { routeHomeId } : {}),
     },
@@ -423,7 +422,7 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
 }
 
 /** Who launched a CLI session, and as what. Stored with the session's metadata. */
-type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind" | "inheritedUnattended"> & { reportingTakenOver?: boolean };
+type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind"> & { reportingTakenOver?: boolean };
 
 /**
  * The spawn lineage in a stored metadata record, whether or not the record is
@@ -445,7 +444,6 @@ function normalizeSpawnLineage(raw: unknown): SessionSpawnLineage {
     ? record.spawnKind
     : null;
   return {
-    ...(record.inheritedUnattended === true ? { inheritedUnattended: true } : {}),
     ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
     ...(launchedBySessionId ? { launchedBySessionId } : {}),
     ...(spawnKind ? { spawnKind } : {}),
@@ -1073,7 +1071,6 @@ export function createSessionService({
       "shell",
       "claude",
       "codex",
-      "cursor-cli",
       "droid",
       "opencode",
       "pi",
@@ -2361,8 +2358,7 @@ export function createSessionService({
     db.run("delete from terminal_sessions where id = ?", [trimmed]);
     db.run("delete from session_spawn_lineage where session_id = ?", [trimmed]);
     statusNoteUpdatedAtById.delete(trimmed);
-    // A Cursor terminal's private MCP plugin folder, outside the lane.
-    removeCursorMcpPlugin(trimmed);
+    removeCopilotPlugin(trimmed);
     // Reap the lifecycle token with its row. ADE has been bitten before by a
     // local table with no reaper, and every other session-keyed side table is
     // already cascaded here.

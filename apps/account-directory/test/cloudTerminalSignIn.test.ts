@@ -71,18 +71,6 @@ describe("Claude CLI launch sign-in", () => {
     });
   }
 
-  it("rejects subscription CLI workers for automations and their descendants before provisioning", async () => {
-    const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
-    for (const source of [
-      { madeBy: { kind: "agent", agent: "automation" } },
-      { madeBy: { kind: "agent", agent: "chat" }, launch: { ...launch, provider: "codex", modelId: "gpt-5.5", cli: { inheritedUnattended: true } } },
-    ]) {
-      const response = await harness.send(OWNER, "POST", "/cloud/launches", { ...request, launchId, ...source });
-      expect(await response.json()).toMatchObject({ error: { code: "key_required" } });
-    }
-    expect(harness.rows("select * from cloud_launches where launch_id = ?", launchId)).toHaveLength(0);
-  });
-
   it.each(["claude", "codex", "antigravity"])("checks %s key consent before allocating a computer", async provider => {
     const vendor = provider === "codex" ? "openai" : provider === "antigravity" ? "antigravity-gemini" : "anthropic";
     const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
@@ -116,8 +104,10 @@ describe("Claude CLI launch sign-in", () => {
   it.each([
     ["claude", "anthropic", "claude-opus-5", true],
     ["codex", "openai", "gpt-5.5", true],
+    ["grok", "xai", "xai/grok-4.7", true],
     ["antigravity", "antigravity-gemini", "gemini-3.1-pro", true],
     ["codex", "openai", "gpt-5.5", false],
+    ["grok", "xai", "xai/grok-4.7", false],
     ["antigravity", "antigravity-gemini", "gemini-3.1-pro", false],
   ] as const)("rechecks the reviewed %s Settings key (%s, %s) on retry with boot confirmation %s", async (provider, vendor, modelId, confirmed) => {
     const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
@@ -130,8 +120,12 @@ describe("Claude CLI launch sign-in", () => {
     });
     const unavailable = async (over = {}) => expect(await (await start(over)).json())
       .toMatchObject({ error: { code: "key_unavailable" } });
-    cloudKeyFixture(vendor, true, false, version, provider);
-    await unavailable();
+    // Grok has no per-harness connection preference. Its native key's
+    // scope, consent, rejection and version are checked below.
+    if (provider !== "grok") {
+      cloudKeyFixture(vendor, true, false, version, provider);
+      await unavailable();
+    }
     cloudKeyFixture("absent", true);
     await unavailable();
     cloudKeyFixture(vendor, false);
@@ -145,7 +139,7 @@ describe("Claude CLI launch sign-in", () => {
     cloudKeyFixture(vendor, true);
     for (const conflict of [
       { cloudKeyVersion: replacement }, { credentialId: "default" }, { instanceId: provider }, { presetId: "saved" },
-      { disableAutomaticApiKey: true }, { model: "different" }, { provider: "opencode" }, { inheritedUnattended: true },
+      { disableAutomaticApiKey: true }, { model: "different" }, { provider: "opencode" },
     ]) expect((await start({ launch: nested(conflict) })).status).toBe(400);
     for (const conflict of [
       { chat: { ...chat, credentialId: "default" } }, { chat: { ...chat, preferApiKey: true } },
@@ -961,7 +955,52 @@ describe("Claude CLI launch sign-in", () => {
     expect(seenHeaders.every((entry) => entry.machineKind === "cloud" && entry.vaultWhere === "1")).toBe(true);
   });
 
-  it.each(["claude", "codex", "antigravity"] as const)("checks the %s key and preserves explicit billing on a waiting chat switch", async provider => {
+  it.each([
+    ["grok", "xai", "xai/grok-4.7"],
+    ["antigravity", "antigravity-gemini", "gemini-3.1-pro"],
+  ] as const)("refuses retrying an unpinned unconfirmed %s automatic Cloud key instead of falling back to subscription sign-in", async (provider, vendor, modelId) => {
+    const launchId = "2d9e4f6a-1c73-4f2a-8e3c-5b8d4f1a9c32";
+    const url = "/cloud/launches/" + launchId;
+    const body = {
+      launchId, kind: "chat", sizeId: "medium", project: request.project,
+      lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "Unpinned retry" },
+      chat: { provider, modelId, permissions: "default", prompt: "Hi", messageId: launchId },
+    };
+    cloudKeyFixture(vendor, true);
+    const first = { id: "unpinned0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(first.id, first);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(first, 201) });
+    expect((await harness.send(OWNER, "POST", "/cloud/launches", body)).status).toBe(201);
+    expect((await (await harness.send(OWNER, "GET", url)).json())).toMatchObject({
+      request: { chat: { provider, modelId, cloudKeyVersion: version } },
+    });
+    expect((await harness.send(OWNER, "PUT", url + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
+    // Retry without boot confirmation (`selectedKey`) must fail closed rather than dropping the key and setting disableAutomaticApiKey.
+    const retryResponse = await harness.send(OWNER, "POST", "/cloud/launches", { ...body, retry: true });
+    expect(retryResponse.status).toBe(400);
+    expect(await retryResponse.json()).toMatchObject({ error: { code: "key_unavailable" } });
+    expect(await (await harness.send(OWNER, "GET", url)).json()).toMatchObject({ instanceId: first.id, state: "failed" });
+    // A true subscription launch (no key bound on attempt 1) still retries cleanly on subscription.
+    const subId = "3e0f5a7b-2d84-4a3b-9f4d-6c9e5a2b0d43";
+    const subUrl = "/cloud/launches/" + subId;
+    const subBody = { ...body, launchId: subId, chat: { ...body.chat, messageId: subId } };
+    cloudKeyFixture(vendor, false);
+    const subFirst = { id: "subretry0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
+    harness.net.instances.set(subFirst.id, subFirst);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(subFirst, 201) });
+    expect((await harness.send(OWNER, "POST", "/cloud/launches", subBody)).status).toBe(201);
+    expect((await harness.send(OWNER, "PUT", subUrl + "/stages", { state: "failed", error: "Clone failed" })).status).toBe(200);
+    cloudKeyFixture(vendor, true);
+    const subNext = { ...subFirst, id: "subretry0002" };
+    harness.net.instances.set(subNext.id, subNext);
+    harness.net.once.push({ match: /^POST .*\/instances$/, reply: harness.net.reply(subNext, 201) });
+    expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...subBody, retry: true })).status).toBe(201);
+    const subStatus = await (await harness.send(OWNER, "GET", subUrl)).json() as { instanceId: string; request: { disableAutomaticApiKey?: boolean; chat: Record<string, unknown> } };
+    expect(subStatus).toMatchObject({ instanceId: subNext.id, request: { disableAutomaticApiKey: true, chat: { provider, modelId } } });
+    expect(subStatus.request.chat).not.toHaveProperty("cloudKeyVersion");
+  });
+
+  it.each(["claude", "codex", "antigravity", "grok"] as const)("checks the %s key and preserves explicit billing on a waiting chat switch", async provider => {
     const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const chatPath = "/cloud/launches/" + chatId;
     const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
@@ -971,20 +1010,23 @@ describe("Claude CLI launch sign-in", () => {
       launchId: chatId, kind: "chat", sizeId: "medium",
       project: { origin: "https://github.com/Acme/Widgets.git" },
       lane: { id: "6e2f9b4d-3c5a-4f7b-8d8e-2a1c4b6f9d32", name: "Chat test" },
-      chat: { provider: "cursor", modelId: "cursor/composer-2", permissions: "default", prompt: "Hi" },
+      chat: { provider: "grok", modelId: "grok/grok-4.7", permissions: "default", prompt: "Hi" },
     });
     expect(start.status).toBe(201);
     const waiting = await harness.send(OWNER, "PUT", chatPath + "/stages", {
       state: "waiting_for_sign_in",
-      signIn: { provider: "cursor", kind: "api_key", expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
-      stages: [{ id: "sign_in", status: "running", detail: "Cursor" }],
+      signIn: { provider: "grok", kind: "api_key", expiresAt: clock + CLOUD_SIGN_IN_WAIT_MS },
+      stages: [{ id: "sign_in", status: "running", detail: "Grok Build" }],
     });
     expect(waiting.status).toBe(200);
-    const choice = { provider, modelId: provider === "codex" ? "gpt-5.4" : provider === "antigravity" ? "gemini-3.1-pro" : "claude-opus-5" };
+    const choice = {
+      provider,
+      modelId: provider === "codex" ? "gpt-5.4" : provider === "antigravity" ? "gemini-3.1-pro" : provider === "grok" ? "grok/grok-4.7" : "claude-opus-5",
+    };
     const change = (explicit = false, expectedCloudKeyVersion?: string) => harness.send(OWNER, "POST", chatPath + "/model",
       { ...choice, ...(explicit ? { credentialId: "default", expectedCloudKeyVersion } : {}) });
-    if (provider !== "antigravity") expect((await change()).status).toBe(400);
-    const vendor = provider === "codex" ? "openai" : provider === "antigravity" ? "antigravity-gemini" : "anthropic";
+    if (provider !== "antigravity" && provider !== "grok") expect((await change()).status).toBe(400);
+    const vendor = provider === "codex" ? "openai" : provider === "antigravity" ? "antigravity-gemini" : provider === "grok" ? "xai" : "anthropic";
     const rejectedAt = "2026-11-01T00:00:00.000Z";
     let keyRevision = "old";
     Object.assign(harness.env, {
@@ -1002,11 +1044,21 @@ describe("Claude CLI launch sign-in", () => {
     });
     expect((await change(true)).status).toBe(400);
     keyRevision = "b".repeat(64);
-    if (provider !== "antigravity") expect((await change()).status).toBe(400);
+    if (provider !== "antigravity" && provider !== "grok") expect((await change()).status).toBe(400);
     expect((await change(true, "vault:" + "a".repeat(64))).status).toBe(400);
     const switched = await change(true, "vault:" + keyRevision);
     expect(switched.status).toBe(200);
     expect(await switched.json()).toMatchObject({ request: { chat: { ...choice, credentialId: "default", cloudKeyVersion: "vault:" + keyRevision } } });
+    // Switching back from explicit key to subscription on the same model must clear key billing fields instead of short-circuiting as a no-op.
+    if (provider === "antigravity" || provider === "grok") {
+      const backToSub = await change(false);
+      expect(backToSub.status).toBe(200);
+      const bodyAfter = await backToSub.json() as { request: { chat: Record<string, unknown> } };
+      expect(bodyAfter.request.chat).toMatchObject(choice);
+      expect(bodyAfter.request.chat).not.toHaveProperty("credentialId");
+      expect(bodyAfter.request.chat).not.toHaveProperty("cloudKeyVersion");
+      expect(bodyAfter.request.chat).not.toHaveProperty("automaticCloudKey");
+    }
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {

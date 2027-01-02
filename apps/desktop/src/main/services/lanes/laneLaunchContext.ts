@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { createLaneService } from "./laneService";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -53,14 +54,13 @@ function refusal(message: string, cause: unknown): Error {
     : new Error(message, { cause });
 }
 
-export function resolveLaneLaunchContext(args: {
+type LaneRootRequest = {
   laneService: ReturnType<typeof createLaneService>;
   laneId: string;
-  requestedCwd?: string | null;
-  allowExternalCwd?: boolean;
-  projectRoot?: string | null;
   purpose: string;
-}): LaneLaunchContext {
+};
+
+function configuredLaneRoot(args: LaneRootRequest) {
   const laneId = String(args.laneId ?? "").trim();
   const purpose = args.purpose.trim() || "launch work";
   const lane = args.laneService.getLaneBaseAndBranch(laneId);
@@ -73,7 +73,34 @@ export function resolveLaneLaunchContext(args: {
 
   const unavailableMessage =
     `Lane '${laneId}' worktree is unavailable at '${configuredRoot}'. Restore or recreate the lane before trying to ${purpose}.`;
-  const laneRoot = ensureDirectoryExists(path.resolve(configuredRoot), unavailableMessage);
+  return { laneId, targetPath: path.resolve(configuredRoot), unavailableMessage };
+}
+
+/** Root only, for background Git reads. Launches with a requested cwd still go through resolveLaneLaunchContext. */
+export async function resolveLaneWorktreeRoot(args: LaneRootRequest): Promise<string> {
+  const { targetPath, unavailableMessage } = configuredLaneRoot(args);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(targetPath);
+  } catch (error) {
+    throw refusal(unavailableMessage, error);
+  }
+  if (!stat.isDirectory()) throw new AdeExpectedError(unavailableMessage, "user");
+  try {
+    // Match realpathSync's path spelling, including Windows junctions.
+    return await promisify(fs.realpath)(targetPath);
+  } catch (error) {
+    throw refusal(unavailableMessage, error);
+  }
+}
+
+export function resolveLaneLaunchContext(args: LaneRootRequest & {
+  requestedCwd?: string | null;
+  allowExternalCwd?: boolean;
+  projectRoot?: string | null;
+}): LaneLaunchContext {
+  const { laneId, targetPath, unavailableMessage } = configuredLaneRoot(args);
+  const laneRoot = ensureDirectoryExists(targetPath, unavailableMessage);
 
   const requestedCwd = typeof args.requestedCwd === "string" ? args.requestedCwd.trim() : "";
   if (!requestedCwd.length) {

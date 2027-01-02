@@ -655,29 +655,6 @@ import type {
   PiAuthStatusEvent,
   PiLoginMethod,
   PiLoginProvider,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
-  CursorSdkLoginResult,
-  CursorCloudAgentSummary,
-  CursorCloudArtifactDownload,
-  CursorCloudArtifactSummary,
-  CursorCloudCreateRunRequest,
-  CursorCloudCreateRunResult,
-  CursorCloudFollowUpRequest,
-  CursorCloudFollowUpResult,
-  CursorCloudListAgentsResult,
-  CursorCloudListRunsResult,
-  CursorCloudRepository,
-  CursorCloudOpenChatRequest,
-  CursorCloudOpenChatResult,
-  CursorCloudWatchMirrorRequest,
-  CursorCloudFleetResult,
-  CursorCloudFleetEvent,
-  CursorCloudPullIntoLaneResult,
-  CursorAgentUsage,
-  CursorAgentUsageRequest,
-  CursorCloudStreamRunRequest,
-  CursorCloudStreamRunResult,
   CloudAgentArchiveArgs,
   CloudAgentLaunchArgs,
   CloudAgentList,
@@ -1424,7 +1401,7 @@ import type { AppPackageChannel } from "../shared/packageChannel";
 import type {
   ProductAnalyticsCapture,
   ProductAnalyticsCaptureResult,
-  ProductAnalyticsReplayConfig,
+  ProductAnalyticsReplayConfigResult,
   ProductAnalyticsStatus,
 } from "../shared/types/productAnalytics";
 
@@ -1442,10 +1419,11 @@ declare global {
         /** This desktop app's in-app survey. Absent on the web client, which shows none. */
         surveys?: ProductSurveyBridge;
         /**
-         * Session replay settings for this desktop window, null while analytics
-         * is off. Absent on the web client, which records no replay.
+         * Session replay settings for this desktop window, `{ busy: true }` when
+         * consent is on but the state lock is briefly busy, or null while
+         * analytics is off. Absent on the web client, which records no replay.
          */
-        getReplayConfig?: () => Promise<ProductAnalyticsReplayConfig | null>;
+        getReplayConfig?: () => Promise<ProductAnalyticsReplayConfigResult>;
         /** Shares this desktop window's active PostHog replay `$session_id` with main-process events. */
         setReplaySessionId?: (sessionId: string | null) => Promise<void>;
       };
@@ -1775,7 +1753,7 @@ declare global {
         accountMetadata?: (id: string, patch: AccountProjectMetadata) => Promise<AccountProjectView>;
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
-        accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;
+        accountRemove?: (projectId: string, confirmHostedDeletion?: boolean) => Promise<AccountProjectChangeResult>;
         /** Publishes a DAEX-hosted project to GitHub through the account server, with no computer. Desktop only: on the web `github.publishCurrentProject` does it. */
         accountPublish?: (projectId: string, input: PublishProjectInput) => Promise<AccountProjectPublishAnswer>;
         findForRepo: (args: {
@@ -2086,7 +2064,8 @@ declare global {
        */
       bots: {
         list: () => Promise<AccountSettingsResult<BotRegistryParse>>;
-        registryWrite: (write: BotRegistryRequest) => Promise<AccountSettingsResult<true>>;
+        /** An edit can fail after the web adapter reads or saves a permanent tombstone. */
+        registryWrite: (write: BotRegistryRequest) => Promise<AccountSettingsResult<true> & { confirmedDeleted?: boolean }>;
         call: <T = unknown>(request: BotsCallRequest, target: BotMachineTarget) => Promise<T>;
         /**
          * Makes a plain chat a scout on the machine it lives on (`target`): the
@@ -2308,86 +2287,6 @@ declare global {
         }, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
         piLoginCancel: (args: { providerId: string }, pin?: OpenProjectBinding | null) => Promise<void>;
         onPiAuthStatus: (cb: (event: PiAuthStatusEvent) => void, pin?: OpenProjectBinding | null) => () => void;
-        cursorAuthStatus: (pin?: OpenProjectBinding | null) => Promise<CursorSdkAuthStatus>;
-        cursorAuthLogin: (pin?: OpenProjectBinding | null) => Promise<CursorSdkLoginResult>;
-        cursorAuthLogout: (pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
-        cursorAuthCancel: (pin?: OpenProjectBinding | null) => Promise<void>;
-        onCursorAuthStatus: (cb: (event: CursorSdkAuthEvent) => void, pin?: OpenProjectBinding | null) => () => void;
-        /** `refresh` skips the host's few-minute cache (Retry). */
-        cursorCloudListRepositories: (args: { refresh?: boolean } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudRepository[]>;
-        cursorCloudListAgents: (args: {
-          includeArchived?: boolean;
-          limit?: number;
-          cursor?: string | null;
-        } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudListAgentsResult>;
-        cursorCloudListRuns: (args: {
-          agentId: string;
-          limit?: number;
-          cursor?: string | null;
-        }, pin: OpenProjectBinding) => Promise<CursorCloudListRunsResult>;
-        cursorCloudCreateRun: (
-          args: CursorCloudCreateRunRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudCreateRunResult>;
-        cursorCloudGetLaneSecretNames: (laneId: string, pin: OpenProjectBinding) => Promise<string[]>;
-        cursorCloudArchiveAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudUnarchiveAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudDeleteAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudGetAgent: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudAgentSummary | null>;
-        cursorCloudGetUsage: (
-          args: CursorAgentUsageRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorAgentUsage>;
-        cursorCloudStreamRun: (
-          args: CursorCloudStreamRunRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudStreamRunResult>;
-        cursorCloudCancelRun: (args: {
-          agentId: string;
-          runId: string;
-        }, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudFollowUp: (
-          args: CursorCloudFollowUpRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudFollowUpResult>;
-        cursorCloudListArtifacts: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudArtifactSummary[]>;
-        cursorCloudDownloadArtifact: (args: {
-          agentId: string;
-          path: string;
-        }, pin?: OpenProjectBinding | null) => Promise<CursorCloudArtifactDownload>;
-        cursorCloudOpenChat: (
-          args: CursorCloudOpenChatRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudOpenChatResult>;
-        cursorCloudWatchMirror: (
-          args: CursorCloudWatchMirrorRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<void>;
-        cursorCloudFleet: (args: {
-          includeArchived?: boolean;
-          limit?: number;
-        } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudFleetResult>;
-        cursorCloudPullIntoLane: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudPullIntoLaneResult>;
-        cursorCloudResolveLane: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<{ laneId: string; laneName: string; created: boolean }>;
-        cursorCloudStopRun: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<{ stopped: boolean }>;
-        onCursorCloudFleetEvent: (
-          cb: (event: CursorCloudFleetEvent) => void,
-        ) => () => void;
       };
       transcription: {
         transcribe: (
@@ -2477,7 +2376,7 @@ declare global {
         getCloudRelayStatus: (pin?: OpenProjectBinding | null) => Promise<SyncCloudRelayStatus>;
         onEvent: (cb: (event: SyncStatusEventPayload) => void, pin?: OpenProjectBinding | null) => () => void;
       };
-      /** Devin Cloud sessions and Cursor Cloud agents, one contract for both panels. */
+      /** Devin Cloud sessions agents, one contract for both panels. */
       cloudAgents: {
         list: (args: CloudAgentListArgs, pin: OpenProjectBinding) => Promise<CloudAgentList>;
         open: (args: CloudAgentRef, pin: OpenProjectBinding) => Promise<CloudAgentOpenResult>;
@@ -3453,6 +3352,11 @@ declare global {
           args: AgentChatControlSubagentArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatControlSubagentResult>;
+        /** Release stale integrations only while idle, without starting a turn. */
+        refreshIntegrations: (
+          args: { sessionId: string },
+          pin: OpenProjectBinding,
+        ) => Promise<{ refreshed: boolean }>;
         /** Stop the provider process, keep the conversation; the next message starts fresh. */
         restartSession: (
           args: AgentChatRestartSessionArgs,
@@ -5824,7 +5728,7 @@ declare global {
          * project list), then signs out. Rejects with a sentence to show when
          * the account was not deleted.
          */
-        deleteAccount: () => Promise<AdeAccountStatus>;
+        deleteAccount: (expectedUserId?: string | null) => Promise<AdeAccountStatus>;
         listMachines: () => Promise<AdeAccountMachinesResult>;
         getMachineInventory?: (
           machineKey?: string,
@@ -6140,8 +6044,9 @@ declare global {
        * result and keep the machine-local copy.
        */
       accountSettings?: {
-        list: (args?: { scope?: string | null }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
-        get: (args: { scope: string; key: string }) => Promise<AccountSettingsResult<unknown>>;
+        /** Hosted web bypasses cached and already dispatched reads and rejects invalidated snapshots. */
+        list: (args?: { scope?: string | null; key?: string | null; fresh?: boolean }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
+        get: (args: { scope: string; key: string; fresh?: boolean }) => Promise<AccountSettingsResult<unknown>>;
         set: (
           args: { scope: string; key: string; value: unknown } & AccountSettingsWriteOptions,
         ) => Promise<AccountSettingsResult<null>>;

@@ -313,6 +313,76 @@ describe("Cloud boot sign-in wait contracts", () => {
     auth.invalidateAntigravityAuthCache();
   });
 
+  it("keeps Grok Build Cloud subscriptions independent of unselected or rejected xAI keys and strips ambient XAI_API_KEY", async () => {
+    const keys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
+    const harness = await import("../../../../desktop/src/main/services/chat/harnessPresetLaunch");
+    vi.spyOn(harness, "resolveLaunchBrain").mockReturnValue({ status: "ready", provider: "grok", instanceId: null, env: {} } as never);
+    const row = {
+      provider: "xai", credentialId: "default", label: "xAI",
+      source: "store" as const, createdAt: "", updatedAt: "", keyVersion: KEY_VERSION, useWhenSignedOut: true, useForCloudChats: false,
+    };
+    const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(row);
+    vi.spyOn(keys, "getApiCredentialKey").mockReturnValue("xai-computer-key");
+    const env = { HOME: dir, DAEX_CLOUD_INSTANCE_ID: "cloudbox01", XAI_API_KEY: "ambient-xai", GROK_CODE_XAI_API_KEY: "ambient-code" };
+    // Signed out on Cloud: ambient XAI_API_KEY and an opted-out stored key never mark Grok Build ready or fail-block.
+    const signedOutCloud = createProviderReady(async () => [{ type: "cli-subscription", cli: "grok", path: "/bin/grok", authenticated: false, verified: false }], env);
+    expect(await signedOutCloud("grok", { cli: false })).toBe("missing");
+    expect(await signedOutCloud("grok", { cli: true })).toBe("missing");
+    expect(env).toMatchObject({ XAI_API_KEY: "ambient-xai", GROK_CODE_XAI_API_KEY: "ambient-code" });
+
+    // Signed in with a Grok Build subscription: an unselected or rejected xAI key must NOT fail the subscription launch.
+    const signedInCloud = createProviderReady(
+      async () => [{ type: "cli-subscription", cli: "grok", path: "/bin/grok", authenticated: true, verified: true }],
+      env,
+      async () => [{ cli: "grok", authenticated: true, verified: true }],
+    );
+    const useStoredKey = vi.fn();
+    expect(await signedInCloud("grok", { cli: false, useStoredKey })).toBe("ready");
+    expect(useStoredKey).not.toHaveBeenCalled();
+
+    // Explicit selection works for valid key, fails for rejected key or mismatched cloudKeyVersion.
+    expect(await signedInCloud("grok", { cli: false, credentialId: "default", cloudKeyVersion: KEY_VERSION })).toBe("ready");
+    expect(await signedInCloud("grok", { cli: false, credentialId: "default", cloudKeyVersion: "b".repeat(32) })).toMatchObject({ kind: "failed" });
+    summary.mockReturnValue({ ...row, rejectedAt: new Date().toISOString() });
+    expect(await signedInCloud("grok", { cli: false, credentialId: "default" })).toMatchObject({ kind: "failed" });
+    // Rejected unselected key still does not break Grok Build subscription.
+    expect(await signedInCloud("grok", { cli: false, useStoredKey })).toBe("ready");
+    expect(useStoredKey).not.toHaveBeenCalled();
+
+    // Cloud chat opt-in selects the stored xAI key for Chat only, never CLI.
+    summary.mockReturnValue({ ...row, useForCloudChats: true, useWhenSignedOut: false });
+    expect(await signedInCloud("grok", { cli: true, useStoredKey })).toBe("ready");
+    expect(useStoredKey).not.toHaveBeenCalled();
+    expect(await signedInCloud("grok", { cli: false, useStoredKey })).toBe("ready");
+    expect(useStoredKey).toHaveBeenCalledWith("default");
+
+    // Windows case-insensitive env handling: lowercase xai_api_key is stripped on Cloud,
+    // recognized locally on win32, and ignored on POSIX (linux).
+    const originalPlatform = process.platform;
+    try {
+      Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+      const winCloud = createProviderReady(
+        async () => [{ type: "cli-subscription", cli: "grok", path: "C:\\grok.exe", authenticated: false, verified: false }],
+        { HOME: dir, DAEX_CLOUD_INSTANCE_ID: "cloudbox01", xai_api_key: "ambient-lower" },
+      );
+      expect(await winCloud("grok", { cli: true })).toBe("missing");
+      const winLocal = createProviderReady(
+        async () => [{ type: "cli-subscription", cli: "grok", path: "C:\\grok.exe", authenticated: false, verified: false }],
+        { HOME: dir, xai_api_key: "local-lower" },
+      );
+      expect(await winLocal("grok", { cli: true })).toBe("ready");
+
+      Object.defineProperty(process, "platform", { value: "linux", configurable: true });
+      const linuxLocal = createProviderReady(
+        async () => [{ type: "cli-subscription", cli: "grok", path: "/bin/grok", authenticated: false, verified: false }],
+        { HOME: dir, xai_api_key: "local-lower" },
+      );
+      expect(await linuxLocal("grok", { cli: true })).toBe("missing");
+    } finally {
+      Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+    }
+  });
+
   it("lets the chat attempt authentication when the initial Google keyring read is unknown", async () => {
     const show = vi.fn(async () => true);
     const start = vi.fn(async () => { throw new Error("unexpected sign-in"); });
@@ -720,7 +790,7 @@ describe("Cloud boot sign-in wait contracts", () => {
       sizeId: "small",
       project: { origin: "https://github.com/acme/app" },
       lane: { id: "lane-codex-2", name: "Fix" },
-      chat: { provider: "cursor", modelId: "cursor/composer-2", permissions: "default", prompt: "Fix it", messageId: "msg_2" },
+      chat: { provider: "grok", modelId: "grok/grok-4.7", permissions: "default", prompt: "Fix it", messageId: "msg_2" },
       launch: { kind: "chat", chat: { create: {}, message: { text: "Fix it" } } },
     };
     let currentClock = Date.now();
@@ -973,15 +1043,15 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
       return result;
     });
     if (scenario === "same") {
-      expect(started[0]?.cli).toMatchObject({ credentialId: "default", inheritedUnattended: true, cloudKeyVersion: KEY_VERSION });
+      expect(started[0]?.cli).toMatchObject({ credentialId: "default", cloudKeyVersion: KEY_VERSION });
     } else expect(started).toHaveLength(0);
   });
 
-  it.each(["claude", "codex", "antigravity"])("refuses a replacement %s key after automatic selection during setup", async provider => {
+  it.each(["claude", "codex", "antigravity", "grok"])("refuses a replacement %s key after automatic selection during setup", async provider => {
     const keys = await import("../../../../desktop/src/main/services/ai/apiKeyStore");
     const harness = await import("../../../../desktop/src/main/services/chat/harnessPresetLaunch");
     vi.spyOn(harness, "resolveLaunchBrain").mockReturnValue({ status: "ready", provider, instanceId: null, env: {} } as never);
-    const original = { provider: provider === "claude" ? "anthropic" : provider === "codex" ? "openai" : "antigravity-gemini",
+    const original = { provider: provider === "claude" ? "anthropic" : provider === "codex" ? "openai" : provider === "grok" ? "xai" : "antigravity-gemini",
       credentialId: "default", keyVersion: KEY_VERSION, useForCloudChats: true, source: "store" as const,
       label: "Key", createdAt: "", updatedAt: "" };
     const summary = vi.spyOn(keys, "getApiCredentialSummary").mockReturnValue(original);
@@ -1118,5 +1188,86 @@ describe("Cloud Chat subscription and key routes (the CLI-only rule)", () => {
     );
     expect(started).toEqual([]);
     expect(reports).toContainEqual(expect.objectContaining({ state: "failed", error: expect.stringMatching(/named Claude account/) }));
+  });
+
+  it.each([
+    { targetProvider: "grok", targetModel: "xai/grok-4.7", readyAfterSync: true },
+    { targetProvider: "grok", targetModel: "xai/grok-4.7", readyAfterSync: false },
+    { targetProvider: "antigravity", targetModel: "gemini-3.1-pro", readyAfterSync: true },
+  ] as const)("syncs logins and verifies explicit Cloud key after mid-sign-in switch to $targetProvider (ready: $readyAfterSync)", async ({ targetProvider, targetModel, readyAfterSync }) => {
+    let clock = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const syncedProviders: string[] = [];
+    const reports: Array<Record<string, any>> = [];
+    const createdArgs: unknown[] = [];
+    let switched = false;
+    let synced = false;
+    await runCloudBootLaunch({
+      launchId: LAUNCH,
+      joinCode: null,
+      instanceId: "bgswitch1234",
+      stateFile: path.join(dir, "cloud-launch.json"),
+      logger,
+      api: () => ({
+        launchStatus: async () => {
+          const base = chatRequest("kimi", { chat: { provider: "kimi", modelId: "kimi/k2", permissions: "default", prompt: "Fix it", messageId: "msg_switch_1" } });
+          const chat = switched
+            ? {
+                ...base.chat,
+                provider: targetProvider,
+                modelId: targetModel,
+                credentialId: "default" as const,
+                cloudKeyVersion: KEY_VERSION,
+                switchedFrom: { provider: "kimi", modelId: "kimi/k2" },
+              }
+            : base.chat;
+          return { launchId: LAUNCH, kind: "chat", state: switched ? "waiting_for_sign_in" : "joined", request: { ...base, chat }, stages: [] };
+        },
+        reportLaunchStages: async (_id: string, update: Record<string, any>) => {
+          reports.push(update);
+          if (update.state === "waiting_for_sign_in") switched = true;
+          return {};
+        },
+        launchMessages: async () => ({ messages: [] }),
+      }) as unknown as CloudApiClient,
+      account: signedInAccount,
+      approveHeadless: null,
+      waitForProviderLoginSync: async (provider) => {
+        syncedProviders.push(provider);
+        if (provider === targetProvider) synced = true;
+      },
+      providerReady: async (provider, route) => {
+        if (provider === "kimi") return "missing";
+        if (provider === targetProvider && route?.credentialId === "default" && route?.cloudKeyVersion === KEY_VERSION) {
+          return synced && readyAfterSync ? "ready" : "unknown";
+        }
+        return "missing";
+      },
+      setUpProject: async () => ({ projectId: "project-1", rootPath: dir }),
+      launches: async () => ({
+        start: async (args, beforeAgent) => {
+          const finalArgs = await beforeAgent?.(new AbortController().signal);
+          createdArgs.push(finalArgs ?? args);
+          return { launchId: LAUNCH, kind: "chat", phase: "completed", laneId: "lane-1", laneName: "Fix", sessionId: LAUNCH, sessionCreated: true, agentStarted: true, laneCreated: true, stages: [], error: null } as never;
+        },
+        get: async () => ({ launchId: LAUNCH, kind: "chat", phase: "completed", laneId: "lane-1", laneName: "Fix", sessionId: LAUNCH, sessionCreated: true, agentStarted: true, laneCreated: true, stages: [], error: null }) as never,
+        cancelKeepingLane: async () => {},
+        subscribe: () => () => {},
+      }),
+      sleep: async (ms) => { clock += Math.max(ms, 20_000); },
+    });
+    expect(syncedProviders).toContain(targetProvider);
+    if (readyAfterSync) {
+      expect(createdArgs).toHaveLength(1);
+      expect(createdArgs[0]).toMatchObject({
+        provider: targetProvider,
+        modelId: targetModel,
+        chat: { create: { provider: targetProvider, modelId: targetModel, credentialId: "default", cloudKeyVersion: KEY_VERSION } },
+      });
+      expect(reports).toContainEqual(expect.objectContaining({ state: "done" }));
+    } else {
+      expect(createdArgs).toHaveLength(0);
+      expect(reports.at(-1)).toMatchObject({ state: "failed", error: expect.stringContaining("Cloud API key is unavailable") });
+    }
   });
 });

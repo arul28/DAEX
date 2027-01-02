@@ -50,13 +50,6 @@ export const PROVIDER_REMEDIATION = {
     loginCommand: "codex login",
     docsUrl: "https://github.com/openai/codex",
   },
-  cursor: {
-    displayName: "Cursor",
-    // `cursor-agent` is the CLI name ADE launches; see
-    // `CURSOR_CLI_EXECUTABLES.authRecoveryRules` in `providerCliExecutables.ts`.
-    loginCommand: "cursor-agent login",
-    docsUrl: "https://cursor.com/dashboard/api",
-  },
   droid: {
     displayName: "Droid",
     // Factory has no non-interactive login subcommand. Running the CLI starts

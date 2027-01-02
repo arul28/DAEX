@@ -139,9 +139,11 @@ export function staysWithSpawner(session: Pick<TerminalSessionSummary, "spawnKin
 
 export { isChatToolType } from "./types/sessions";
 
-/** A chat with an agent behind it: every chat row but a read-only T3 Code copy. */
+/** A chat with an agent behind it: every chat row but read-only T3 Code and archived Cursor copies. */
 export function isLiveChatToolType(toolType: string | null | undefined): boolean {
-  return isChatToolType(toolType) && toolType !== "t3-chat";
+  if (!toolType || !isChatToolType(toolType)) return false;
+  const normalized = toolType.trim().toLowerCase();
+  return normalized !== "t3-chat" && normalized !== "cursor";
 }
 
 /** Agent chats and tracked agent CLIs; plain shells are not agents. */

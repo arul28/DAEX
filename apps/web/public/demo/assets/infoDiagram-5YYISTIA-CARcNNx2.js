@@ -1,0 +1,2 @@
+import{J2t as e,Q0t as t,d1t as n,l0t as r,q2t as i}from"./demo-shared-PU9a0WRH.js";var a={parse:i(async t=>{let r=await n(`info`,t);e.debug(r)},`parse`)},o={version:`11.15.0`},s={parser:a,db:{getVersion:i(()=>o.version,`getVersion`)},renderer:{draw:i((n,i,a)=>{e.debug(`rendering info diagram
+`+n);let o=r(i);t(o,100,400,!0),o.append(`g`).append(`text`).attr(`x`,100).attr(`y`,40).attr(`class`,`version`).attr(`font-size`,32).style(`text-anchor`,`middle`).text(`v${a}`)},`draw`)}};export{s as diagram};

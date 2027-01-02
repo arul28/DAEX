@@ -16,6 +16,7 @@ import {
   getChatLaunchLocalRecord,
   type ChatLaunchRowSource,
 } from "../../../state/chatLaunchStore";
+import { cloudLaunchPromptAttachments } from "./cloudLaunchAttachmentSources";
 
 /**
  * Stand-ins a pending chat launch renders before the host has created the
@@ -196,6 +197,9 @@ export function buildLaneSetupCardPayload(snapshot: ChatLaunchSnapshot, nowMs = 
 /** `user_message.metadata` key carrying a queued launch message's delivery failure. */
 export { LAUNCH_DELIVERY_ERROR_METADATA_KEY };
 
+/** `user_message.metadata` key of the stand-in opening prompt: true until the agent starts and gets it. */
+export const LAUNCH_PROMPT_PENDING_METADATA_KEY = "launchPromptPending";
+
 /**
  * Queued messages the thread shows. Before the agent starts, all of them.
  * After, the queue is only non-empty while the host delivers it; a message
@@ -372,6 +376,7 @@ export function buildChatLaunchThreadEvents(
     // An older host drops the opening message's issues; this window still has what it sent.
     const contextAttachments = snapshot.prompt.contextAttachments
       ?? getChatLaunchLocalRecord(snapshot.launchId)?.args.chat?.message.contextAttachments;
+    const attachments = cloudLaunchPromptAttachments(snapshot);
     out.push({
       sessionId,
       timestamp: snapshot.startedAt,
@@ -379,9 +384,10 @@ export function buildChatLaunchThreadEvents(
         type: "user_message",
         text: snapshot.prompt.text,
         ...(snapshot.prompt.displayText ? { displayText: snapshot.prompt.displayText } : {}),
-        ...(snapshot.prompt.attachments.length ? { attachments: snapshot.prompt.attachments } : {}),
+        ...(attachments.length ? { attachments } : {}),
         ...(contextAttachments?.length ? { contextAttachments } : {}),
         messageId: `launch-prompt:${snapshot.launchId}`,
+        metadata: { [LAUNCH_PROMPT_PENDING_METADATA_KEY]: !snapshot.agentStarted },
       },
     });
     if (syntheticCard) out.push(syntheticCard);

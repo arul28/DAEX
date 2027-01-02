@@ -78,7 +78,7 @@ a read refused as a write, or a failed load rendered as an empty state.
 change that treats them uniformly silently drops tiers for some providers.
 
 **Check:** Codex always queries the app-server for tiers (its `activateRuntime`
-is a no-op); Cursor/Droid gate tiers on `activateRuntime`; the CLI fast toggle
+is a no-op); Droid gate tiers on `activateRuntime`; the CLI fast toggle
 reads from the `models` surface. A change that routes
 all providers through one path, or that reads tiers before `activateRuntime` for
 a gating provider, is a correctness bug for the affected providers.
@@ -86,7 +86,7 @@ a gating provider, is a correctness bug for the affected providers.
 ## 6. Subagent / runtime capability gating
 
 **Class:** Per-runtime subagent capabilities are not uniform (Codex / Claude /
-OpenCode / Cursor / Droid differ; some worker APIs are mode-gated). A change that
+OpenCode / Grok Build / Droid differ; some worker APIs are mode-gated). A change that
 assumes a capability exists for all runtimes breaks the ones that lack it.
 
 **Check:** When a lane touches subagent/worker logic, verify the capability is
@@ -185,7 +185,7 @@ recorded?), or missed:
   from others is a finding.
 - **Clients:** desktop, hosted web, iOS. Logic duplicated into one client
   instead of the shared service/type layer is a finding.
-- **Providers:** Claude / Codex / Cursor / OpenCode / Droid. A provider-shaped
+- **Providers:** Claude / Codex / Grok Build / OpenCode / Droid. A provider-shaped
   feature needs a per-adapter decision; silence for an adapter is a finding,
   an explicit capability gate is not.
 - **Reverse states:** every new way in needs the way out and the way to see it

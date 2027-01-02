@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { PrSummary, SessionLifecycleSettings } from "../../../shared/types";
 import { captureError } from "../../../shared/sentry/capture";
-import { adeHomeDir } from "../skills/cursorAgentSkillShim";
+import { adeHomeDir } from "../skills/agentSkillShim";
 import { writeFileAtomic } from "../state/durableFile";
 import type { AdeDb } from "../state/kvDb";
 

@@ -1102,7 +1102,7 @@ describe("thread.setModel", () => {
   });
 
   it("refuses a mid-turn switch that would kill the turn silently", async () => {
-    // Every provider but Cursor tears the runtime down on a model switch, and
+    // Every provider tears the runtime down on a model switch, and
     // that teardown emits no `error` and no `done` — the consumer just sees
     // events stop. An SDK caller has no composer UI telling them a turn is
     // running, so this must not be the default outcome.
@@ -1456,18 +1456,18 @@ describe("host configuration capabilities", () => {
     expect(claude.settingSourcesCapability).toMatchObject({ level: "applied", value: "project" });
     expect(claude.permissionCapability).toMatchObject({ level: "enforced", residual: null });
 
-    const cursor = await client.threads.open("x", {
-      provider: "cursor",
+    const droid = await client.threads.open("x", {
+      provider: "droid",
       model: "m",
       instructions: "Be brief.",
       settingSources: "project",
       permissions: { fallback: "ask" },
     });
     // The honesty half: the same three options, three weaker answers.
-    expect(cursor.instructionsCapability!.level).toBe("best-effort");
-    expect(cursor.settingSourcesCapability!.level).toBe("ignored");
-    expect(cursor.permissionCapability!.level).toBe("unsupported");
-    expect(cursor.permissionCapability!.residual).toBeTruthy();
+    expect(droid.instructionsCapability!.level).toBe("best-effort");
+    expect(droid.settingSourcesCapability!.level).toBe("ignored");
+    expect(droid.permissionCapability!.level).toBe("unsupported");
+    expect(droid.permissionCapability!.residual).toBeTruthy();
   });
 
   it("reports null for a thread that requested none of them", async () => {

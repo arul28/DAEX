@@ -260,12 +260,17 @@ struct ProviderSignInSheet: View {
   @State private var readDone = false
   @State private var kimiRegion = "global"
   @State private var spin = false
+  @State private var addingKey = false
+  @StateObject private var accountKeys = AccountProviderKeysStore()
+  private let apiKeyHost: ProviderAccountsHost?
+  private let keyPlace: AccountProviderApiKeySheet.Place
 
   init(
     provider: String,
     machineName: String,
     host: ProviderAccountsHost?,
     instanceId: String? = nil,
+    keyPlace: AccountProviderApiKeySheet.Place? = nil,
     expected: String?,
     readAccount: @escaping () async -> String?,
     onDone: @escaping () -> Void
@@ -275,16 +280,27 @@ struct ProviderSignInSheet: View {
     self.expected = expected
     self.readAccount = readAccount
     self.onDone = onDone
+    self.apiKeyHost = host
+    self.keyPlace = keyPlace ?? settingsProviderKeyPlace(for: host, machineName: machineName)
     _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: instanceId))
   }
 
   #if DEBUG
-  init(fixture controller: WorkProviderSignInController, machineName: String, expected: String?, signedInAs: String? = nil) {
+  init(
+    fixture controller: WorkProviderSignInController,
+    machineName: String,
+    expected: String?,
+    signedInAs: String? = nil,
+    apiKeyHost: ProviderAccountsHost? = nil,
+    keyPlace: AccountProviderApiKeySheet.Place? = nil
+  ) {
     self.provider = controller.provider
     self.machineName = machineName
     self.expected = expected
     self.readAccount = { signedInAs }
     self.onDone = {}
+    self.apiKeyHost = apiKeyHost
+    self.keyPlace = keyPlace ?? settingsProviderKeyPlace(for: apiKeyHost, machineName: machineName)
     _controller = StateObject(wrappedValue: controller)
     _signedInAs = State(initialValue: signedInAs)
     _readDone = State(initialValue: signedInAs != nil)
@@ -292,6 +308,9 @@ struct ProviderSignInSheet: View {
   #endif
 
   private var label: String { workProviderSignInLabel(provider) }
+  private var supportsGrokKeySheet: Bool {
+    provider.lowercased() == "grok" && apiKeyHost != nil && controller.phase != .done
+  }
   private var wrongAccount: Bool {
     guard let expected, let signedInAs else { return false }
     return expected.caseInsensitiveCompare(signedInAs) != .orderedSame
@@ -325,14 +344,67 @@ struct ProviderSignInSheet: View {
           if let message = controller.message, controller.phase != .failed, !message.isEmpty {
             Text(message).font(.system(size: 12.5)).foregroundStyle(ADEColor.danger)
           }
+          if supportsGrokKeySheet {
+            Divider().overlay(ADEKit.rule)
+            Button {
+              addingKey = true
+            } label: {
+              HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                  .font(.system(size: 13, weight: .semibold))
+                Text(accountKeys.summary(for: .xai) == nil ? "Add xAI API key instead" : "Manage xAI API key")
+                  .font(.system(size: 14, weight: .medium))
+                Spacer(minLength: 0)
+                ADESettingsChevron()
+              }
+              .foregroundStyle(ADEColor.textSecondary)
+              .padding(.vertical, 6)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+          }
         }
         .padding(20)
       }
     }
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .task {
+      if supportsGrokKeySheet, let apiKeyHost {
+        await accountKeys.load(using: apiKeyHost)
+      }
       // Kimi asks for its region first; every other provider starts at once.
       if controller.phase == .idle && provider != "kimi" { await controller.start() }
+    }
+    .sheet(isPresented: $addingKey) {
+      if let apiKeyHost {
+        if !accountKeys.loaded && !accountKeys.unsupported && accountKeys.errorMessage == nil {
+          NavigationStack {
+            ADELoadingStateView(title: "Checking saved xAI API key…")
+              .navigationTitle("xAI API key")
+              .navigationBarTitleDisplayMode(.inline)
+              .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                  Button("Cancel") { addingKey = false }
+                }
+              }
+          }
+          .task { await accountKeys.load(using: apiKeyHost) }
+        } else {
+          AccountProviderApiKeySheet(
+            provider: .xai,
+            host: apiKeyHost,
+            place: keyPlace,
+            machineOptions: integrationMachineOptions(account: AccountService.shared, syncService: SyncMenuSafePublisher.shared.service),
+            store: accountKeys,
+            existing: accountKeys.summary(for: .xai),
+            onSaved: { _ in
+              controller.close()
+              onDone()
+              dismiss()
+            }
+          )
+        }
+      }
     }
     .onChange(of: controller.phase) { _, phase in
       guard phase == .done else { return }
@@ -357,37 +429,41 @@ struct ProviderSignInSheet: View {
   }
 
   private var banner: some View {
-    let brand = ADEBrand.provider(provider)
-    return ZStack(alignment: .topTrailing) {
-      LinearGradient(colors: brand.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
-        .frame(height: 96)
-      Button { dismiss() } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 12, weight: .bold))
-          .foregroundStyle(.white)
-          .frame(width: 30, height: 30)
-          .background(Color.black.opacity(0.25), in: Circle())
-      }
-      .padding(12)
-      .accessibilityLabel(controller.phase == .done ? "Close" : "Cancel the sign-in")
-    }
-    .overlay(alignment: .bottomLeading) {
-      HStack(spacing: 12) {
-        ADEBrandTile(brand: brand, size: 44)
+    let providerBrand = SettingsProviderBrand.of(provider)
+    let tileBrand = ADEBrand.provider(provider)
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack(alignment: .top, spacing: 14) {
+        ADEBrandTile(brand: tileBrand, size: 46)
           .rotationEffect(.degrees(spin ? 360 : 0))
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
           Text("Sign in to \(label)")
-            .font(.system(size: 18, weight: .semibold))
-            .foregroundStyle(ADEColor.textPrimary)
+            .font(.system(size: 19, weight: .semibold))
+            .foregroundStyle(providerBrand.ink)
+            .fixedSize(horizontal: false, vertical: true)
           Text("on \(machineName)")
-            .font(.system(size: 13))
-            .foregroundStyle(ADEColor.textSecondary)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(providerBrand.ink.opacity(0.82))
+            .lineLimit(1)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Button { dismiss() } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 12, weight: .bold))
+            .foregroundStyle(providerBrand.ink)
+            .frame(width: 30, height: 30)
+            .background(
+              providerBrand.lightBanner ? Color.black.opacity(0.10) : Color.white.opacity(0.18),
+              in: Circle()
+            )
+        }
+        .accessibilityLabel(controller.phase == .done ? "Close" : "Cancel the sign-in")
       }
       .padding(.horizontal, 20)
-      .offset(y: 34)
+      .padding(.top, 18)
+      .padding(.bottom, 18)
     }
-    .padding(.bottom, 40)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background { SettingsProviderBannerBackground(brand: providerBrand) }
   }
 
   @ViewBuilder

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createAccountVaultStore, type AccountVaultRelay } from "../../../../../ade-cli/src/services/account/accountVaultStore";
 import { createTestDirectoryLink } from "../../../test/symlinks";
-import { emptyAppliedState, readAppliedState, removeApplied, writeAppliedState, type AppliedEntry } from "./providerLoginApply";
+import { applyQwenKey, emptyAppliedState, readAppliedState, removeApplied, writeAppliedState, type AppliedEntry } from "./providerLoginApply";
 import { shortHash } from "./providerLoginPayload";
 import { createProviderLoginSync } from "./providerLoginSync";
 
@@ -104,6 +104,39 @@ describe("provider login retirement cleanup", () => {
     expect(fs.existsSync(linkedFile)).toBe(true);
     expect(fs.readFileSync(linkedFile, "utf8")).toBe(data);
     expect(readAppliedState(adeDir)?.applied.proxy).toBeUndefined();
+  });
+
+  it("cleans up only DAEX-owned Qwen settings after an interrupted key replacement", async () => {
+    const ctx = { env: { HOME: home }, homeDir: home, platform: process.platform, cloudComputer: true };
+    const state = emptyAppliedState(USER);
+    const persist = (entry: AppliedEntry) => {
+      state.applied.qwen = entry;
+      writeAppliedState(adeDir, state);
+      return true;
+    };
+    const first = applyQwenKey("key:qwen", "first", ctx, null, 1, persist);
+    if (!first.ok || !first.entry.qwen) throw new Error("Missing Qwen settings");
+    persist(first.entry);
+    const file = first.entry.qwen.path;
+    const before = fs.readFileSync(file, "utf8");
+    expect(applyQwenKey("key:qwen", "next", ctx, first.entry, 2, () => false).ok).toBe(false);
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+
+    // Simulate a restart between the settings rename and the final ownership save.
+    expect(applyQwenKey("key:qwen", "next", ctx, first.entry, 3, persist).ok).toBe(true);
+    const after = fs.readFileSync(file, "utf8");
+    expect(JSON.parse(after).env.DASHSCOPE_API_KEY).toBe("next");
+    const recovered = readAppliedState(adeDir)!.applied.qwen;
+    for (const settings of [after, before]) {
+      fs.writeFileSync(file, settings);
+      await removeApplied(recovered, home, adeDir);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).env?.DASHSCOPE_API_KEY).toBeUndefined();
+    }
+    const local = JSON.parse(after);
+    local.env.DASHSCOPE_API_KEY = "personal";
+    fs.writeFileSync(file, JSON.stringify(local));
+    await removeApplied(recovered, home, adeDir);
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(local);
   });
 
   it("restricts retired proxy deletion to direct regular auth JSON files under adeDir/proxy/auth", async () => {

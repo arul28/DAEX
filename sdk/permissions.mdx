@@ -24,7 +24,7 @@ It is not one behavior. `"default"` leaves each provider's own handling in place
 |---|---|
 | claude | DAEX installs no gate at all. The decision belongs to the Claude Agent SDK running non-interactively with no `canUseTool` callback and no terminal, which returns a refusal to the model as a tool error. You get no `approval_request`. |
 | codex | An approval request **parks the turn** until something answers it. Shell commands, file patches and MCP tool calls all do this. |
-| cursor · droid · opencode · pi | The provider's own non-interactive behavior. No DAEX gate. |
+| droid · opencode · pi | The provider's own non-interactive behavior. No DAEX gate. |
 
 If you want a gate you can actually see and answer, pass a policy.
 
@@ -134,7 +134,6 @@ A tool is never gated because of what its name contains. `mcp:studio:edit_clip` 
 | claude, `fallback: "deny"` | **enforced**, or best-effort when an allow entry names one MCP tool | The tool lists and the MCP scope, both applied up front. See [above](#what-fallback-deny-does-on-claude). |
 | claude, `fallback: "ask"` | best-effort | The same two lists, plus a `canUseTool` callback. Residual: the ask verdict needs the Agent SDK to call DAEX's gate. On 0.3.280 it does for MCP tools and for commands that change things, but not for a command that Claude Code classifies as read-only, which runs without an approval. A Claude setting loaded through `settingSources` (`permissions.allow`, or `permissions.defaultMode: auto`) can also approve an unlisted tool before the gate runs. |
 | codex | best-effort | `approvalPolicy: on-request` with a `workspace-write` sandbox. The policy governs sandbox **escapes** and **MCP tool calls**. An escape needs a `sandboxRoot` to be auto-accepted. An MCP tool call is judged on its tool name. See [below](#codex-mcp-tool-calls). |
-| cursor | unsupported | The Cursor SDK takes a mode preset, not a rule set. DAEX judges only MCP calls and Cursor's MCP resource tools by the policy. When the preset asks about another tool, `fallback: "deny"` refuses it unless `allowedTools` names it. |
 | droid | unsupported | The Factory SDK takes an autonomy level, not a rule set. |
 | opencode | unsupported | OpenCode takes an agent profile, not a rule set. |
 | pi | unsupported | The Pi SDK takes a tool policy DAEX derives from the session mode. |
@@ -244,7 +243,7 @@ Limits:
 permissions: "always-allow"
 ```
 
-Maps to each provider's full-auto create args: `bypassPermissions` on Claude, `approval_policy: never` with `danger-full-access` on Codex, `full-auto` on OpenCode, `auto-high` on Droid. Cursor and Pi carry it as the generic full-auto mode alone. Nothing asks, and nothing is contained. It is the right choice for a trusted internal tool and the wrong one for an app holding a user's credentials.
+Maps to each provider's full-auto create args: `bypassPermissions` on Claude, `approval_policy: never` with `danger-full-access` on Codex, `full-auto` on OpenCode, `auto-high` on Droid. Pi carries it as the generic full-auto mode alone. Nothing asks, and nothing is contained. It is the right choice for a trusted internal tool and the wrong one for an app holding a user's credentials.
 
 ## Next
 

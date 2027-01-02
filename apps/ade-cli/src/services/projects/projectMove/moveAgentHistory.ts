@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ProjectMoveAgentHistory } from "../../../../../desktop/src/shared/types/projectMove";
-import { cursorProjectSlug } from "../../../../../desktop/src/shared/cursorProjectSlug";
 import {
   claudeConfigHome,
   codexConfigHome,
@@ -48,7 +47,6 @@ const qwenSlug = claudeSlug;
 const droidSlug = (cwd: string) => `-${cwd.replace(/^\/+/u, "").replace(/\/+/gu, "-")}`;
 const piSlug = (cwd: string) => `--${cwd.replace(/^\/+/u, "").replace(/\/+/gu, "-")}--`;
 const grokSlug = (cwd: string) => encodeURIComponent(cwd);
-const cursorChatBucket = (cwd: string) => createHash("md5").update(cwd).digest("hex");
 const openCodeSnapshotName = (cwd: string) => createHash("sha1").update(cwd).digest("hex");
 
 function listDirs(dir: string): string[] {
@@ -186,8 +184,6 @@ export function planAgentHistoryRenames(args: {
       if (fs.existsSync(from)) add({ provider, label, adeOwned: false, from, to: path.join(dir, slug(newPath)) });
     }
   };
-  exactRenames("cursor", "Cursor", path.join(home, ".cursor", "projects"), cursorProjectSlug);
-  exactRenames("cursor", "Cursor", path.join(home, ".cursor", "chats"), cursorChatBucket);
   exactRenames("droid", "Droid", path.join(factoryConfigHome({ homeDir: home }), "sessions"), droidSlug);
   exactRenames("qwen", "Qwen Code", path.join(qwenConfigHome({ homeDir: home }), "projects"), qwenSlug);
 

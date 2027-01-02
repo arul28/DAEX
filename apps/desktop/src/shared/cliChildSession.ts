@@ -14,7 +14,6 @@ import {
 export const TRACKED_AGENT_CLI_TOOL_TYPES: readonly TrackedAgentCliToolType[] = [
   "claude",
   "codex",
-  "cursor-cli",
   "droid",
   "opencode",
   "pi",

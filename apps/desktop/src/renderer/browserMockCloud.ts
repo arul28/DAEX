@@ -1543,7 +1543,6 @@ export function applyBrowserMockCloud(ade: any, workRows: ReturnType<typeof save
         chats: [
           { chatId: "mock-restore-1", title: "Refresh tokens before they expire", provider: "claude", kind: "chat", history: "full" },
           { chatId: "mock-restore-2", title: "Review the session cookie", provider: "codex", kind: "chat", history: "full" },
-          { chatId: "mock-restore-3", title: "Try the redirect on staging", provider: "cursor", kind: "chat", history: "transcript" },
         ],
         ...(args.fromComputer ? {
           fromComputer: {

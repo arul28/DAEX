@@ -26,7 +26,8 @@ export type RailSelection = Exclude<RailEntry["kind"], "provider"> | `provider:$
 /** Programmatic rail target when another surface opens the Model Picker directly. */
 export type ModelPickerOpenTarget =
   | { kind: "provider"; rail: ProviderFamily }
-  | { kind: "smart" };
+  | { kind: "smart" }
+  | { kind: "tag"; query?: string };
 
 export type ModelPickerRailProps = {
   entries: readonly RailEntry[];
@@ -203,7 +204,7 @@ const RailButton = memo(function RailButton({
     ) : entry.kind === "apiKeys" ? (
       <Key size={20} weight={isSelected ? "fill" : "bold"} className="text-amber-400" />
     ) : (
-      <ProviderLogo family={entry.family} size={18} />
+      <ProviderLogo family={entry.family === "xai" ? "grok" : entry.family} size={18} />
     );
 
   const dotColor =

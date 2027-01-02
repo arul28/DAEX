@@ -12,6 +12,23 @@ import { runCliFastPath, type CliFastPathResult } from "./cliFastPath";
 export const BUNDLED_CLI_VERSION = BUNDLED_VERSION;
 
 const FAST_PATH_ATTEMPTED_KEY = Symbol.for("daex.cliFastPathAttempted");
+const EPIPE_GUARD_KEY = Symbol.for("daex.cliStdoutEpipeGuard");
+
+function installStdoutEpipeGuard(): void {
+  const g = globalThis as Record<symbol, boolean | undefined>;
+  if (g[EPIPE_GUARD_KEY]) return;
+  g[EPIPE_GUARD_KEY] = true;
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EPIPE" || error.code === "ECONNRESET" || error.code === "ENOTCONN" || error.code === "EOF" || error.code === "ERR_STREAM_DESTROYED") {
+      process.exit(0);
+    }
+    throw error;
+  });
+}
+
+if (isCliMainArgv(process.argv[1])) {
+  installStdoutEpipeGuard();
+}
 
 function applyFastPathResult(result: CliFastPathResult): boolean {
   if (!result.handled) return false;

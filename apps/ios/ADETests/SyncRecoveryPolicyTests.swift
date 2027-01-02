@@ -2563,8 +2563,6 @@ extension SyncRecoveryPolicyTests {
     XCTAssertTrue(syncCommandActionIsReadOnly(action: "lanes.list", policy: nil))
     XCTAssertTrue(syncCommandActionIsReadOnly(action: "lanes.refreshSnapshots", policy: nil))
     XCTAssertTrue(syncCommandActionIsReadOnly(action: "prs.refresh", policy: nil))
-    XCTAssertTrue(syncCommandActionIsReadOnly(action: "ai.cursorCloudFleet", policy: nil))
-    XCTAssertFalse(syncCommandActionIsReadOnly(action: "ai.getCursorAgentUsage", policy: nil))
     XCTAssertFalse(syncCommandActionIsReadOnly(action: "lanes.delete", policy: nil))
 
     // Only non-queueable writes (excluding chat.send) hold a late-result waiter.

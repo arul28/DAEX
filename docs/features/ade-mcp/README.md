@@ -720,7 +720,7 @@ does this in one call.
 
 What each provider and surface gives:
 
-| Signal | Chat (all 13 providers) | CLI (provider program in a terminal) |
+| Signal | Chat (all 12 providers) | CLI (provider program in a terminal) |
 |---|---|---|
 | `turn_ended` | Yes; DAEX sees every turn end. | Claude Code (hooks) and Codex (OSC 7501) report turn ends; others are guessed from output. No `trigger` and no reply, so the summary says only that the turn ended. |
 | `trigger` | Yes, from the message DAEX sent. | No. |

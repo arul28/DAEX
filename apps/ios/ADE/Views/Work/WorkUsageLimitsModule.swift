@@ -83,6 +83,7 @@ struct WorkUsageQuotaCompact: View {
             status: snapshot.providerStatus?[provider],
             spendControlReached: provider == "codex" && snapshot.spendControlReached == true,
             resetCredits: resetCreditAccounts(in: snapshot, provider: provider),
+            messages: snapshot.providerMessages ?? [],
             density: .compact
           )
         }
@@ -102,7 +103,7 @@ struct WorkUsageQuotaCompact: View {
 /// `SIGNED_OUT_GRACE_MS` and its extra providers (`usageLimitModel.ts`);
 /// Antigravity shows its read-elsewhere line there instead.
 private let adeUsageSignedOutGrace: TimeInterval = 7 * 24 * 60 * 60
-private let adeUsageSignedOutGraceProviders: Set<String> = ["cursor", "copilot", "grok", "opencode"]
+private let adeUsageSignedOutGraceProviders: Set<String> = ["copilot", "grok", "opencode"]
 
 /// Claude and Codex always show (they are the two ADE drives); anything else
 /// the host reports is appended rather than dropped. A provider whose sign-in
@@ -115,7 +116,12 @@ func adeUsageQuotaProviders(_ snapshot: MobileUsageQuotaSnapshot, now: Date = Da
     ordered.append(window.provider)
   }
   for (provider, status) in (snapshot.providerStatus ?? [:]).sorted(by: { $0.key < $1.key })
-  where !ordered.contains(provider) && status.state == "unauthed" && adeUsageSignedOutGraceProviders.contains(provider) {
+  where !ordered.contains(provider) && adeUsageSignedOutGraceProviders.contains(provider) {
+    // A failed first read still shows, with its message (desktop `extraQuotaVisible`).
+    guard status.state == "unauthed" else {
+      ordered.append(provider)
+      continue
+    }
     let lastShown = [status.lastSuccessAt, status.lastReadingAt].compactMap(adeUsageParseISODate).max()
     guard let lastShown, now.timeIntervalSince(lastShown) <= adeUsageSignedOutGrace else { continue }
     ordered.append(provider)
@@ -277,6 +283,8 @@ struct ADEUsageLimitsProviderSection: View {
   let status: MobileUsageProviderStatus?
   let spendControlReached: Bool
   var resetCredits: [MobileUsageAccount] = []
+  /// The provider's own lines; the first one shows, as on desktop.
+  var messages: [MobileUsageProviderMessage] = []
   var density: Density = .compact
 
   @Environment(\.openURL) private var openURL
@@ -305,6 +313,9 @@ struct ADEUsageLimitsProviderSection: View {
       }
       if let message = statusMessage {
         notice(message, color: ADEColor.warning)
+      }
+      if let message = messages.first(where: { $0.provider == provider }) {
+        notice(message.message, color: ADEColor.textMuted)
       }
 
       if rows.isEmpty && accountsWithoutWindows.isEmpty {
@@ -366,7 +377,7 @@ struct ADEUsageLimitsProviderSection: View {
   private func header(accountCount: Int) -> some View {
     HStack(spacing: 7) {
       if let assetName = providerAssetName(provider) {
-        // Tints the one-colour marks (Cursor, Grok, OpenCode…) so they read
+        // Tints the one-colour marks (Grok Build, OpenCode…) so they read
         // in light mode too.
         ADEProviderMark(assetName: assetName, size: 16)
           .accessibilityHidden(true)

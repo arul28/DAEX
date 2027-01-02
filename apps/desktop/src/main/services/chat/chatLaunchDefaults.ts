@@ -14,11 +14,16 @@ export function chatLaunchDefaultsPath(adeHome: string): string {
   return path.join(adeHome, FILE_NAME);
 }
 
+function isRetiredChatLaunchDefault(provider: string | null | undefined, modelId: string | null | undefined): boolean {
+  return (provider?.trim().toLowerCase() ?? "") === "cursor" || /^cursor\//i.test(modelId?.trim() ?? "");
+}
+
 function readChatLaunchDefaults(adeHome: string): AgentChatLaunchDefaults | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(chatLaunchDefaultsPath(adeHome), "utf8")) as Partial<AgentChatLaunchDefaults>;
     if (parsed?.version !== 1 || typeof parsed.modelId !== "string" || !parsed.modelId.trim()) return null;
     if (typeof parsed.provider !== "string" || typeof parsed.updatedAt !== "string") return null;
+    if (isRetiredChatLaunchDefault(parsed.provider, parsed.modelId)) return null;
     // Fast is opted into per chat, never carried into the next one. Files
     // written before that rule still hold `fastMode: true`, so strip it on the
     // way out: every client (desktop, iOS, web) reads through here, and
@@ -89,6 +94,7 @@ export function createChatLaunchDefaultsStore(machineAdeHome: string | null | un
 
 /** The launch defaults a session's current model and settings describe. */
 export function launchDefaultsFromSession(session: AgentChatSession, now = new Date()): AgentChatLaunchDefaults | null {
+  if (isRetiredChatLaunchDefault(session.provider, session.modelId ?? session.model)) return null;
   // An older session can carry only `model`; resolve it to the registry id
   // rather than persist a CLI short name.
   const fallback = !session.modelId?.trim() && session.model
@@ -97,7 +103,7 @@ export function launchDefaultsFromSession(session: AgentChatSession, now = new D
   // A short name can match another provider's model; only keep this one's.
   const modelId = session.modelId?.trim()
     || (fallback && resolveProviderGroupForModel(fallback) === session.provider ? fallback.id : undefined);
-  if (!modelId) return null;
+  if (!modelId || isRetiredChatLaunchDefault(session.provider, modelId)) return null;
   return {
     version: 1,
     provider: session.provider,
@@ -119,8 +125,6 @@ export function launchDefaultsFromSession(session: AgentChatSession, now = new D
     droidPermissionMode: session.droidPermissionMode ?? null,
     acpPermissionMode: session.acpPermissionMode ?? null,
     ...(session.provider === "devin" ? { devinPermissionMode: session.devinPermissionMode ?? null } : {}),
-    cursorModeId: session.cursorModeId ?? null,
-    cursorConfigValues: session.cursorConfigValues ?? null,
     updatedAt: now.toISOString(),
   };
 }

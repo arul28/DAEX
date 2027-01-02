@@ -47,6 +47,7 @@ const REOPEN_DELAY_MS = 700;
  * long, so this cannot spin forever on a wedged one.
  */
 const WATCH_POLL_MS = 2_000;
+const WATCH_MAX_RETRY_MS = 30_000;
 
 type DiagnosisState = ProjectRecoveryDiagnosis["state"];
 
@@ -420,40 +421,55 @@ export function ProjectRecoveryScreen() {
     if (phase !== "idle" || !watchedState || !rootPath) return;
     if (!isAdeAvailable(window.ade?.recovery?.diagnose)) return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
-      window.ade.recovery
-        .diagnose(rootPath)
-        .then((result) => {
-          if (cancelled) return;
-          if (result.state === "healthy") {
-            if (reopenStartedRef.current) return;
-            reopenStartedRef.current = true;
-            clearRestartStamp();
-            void switchProjectToPath(rootPath).catch(() => {
-              // The open failed for a new reason; the store has replaced the
-              // transition error and the diagnose effect above re-runs.
-              reopenStartedRef.current = false;
-            });
-            return;
-          }
-          if (watchedState === "background_blocked" && result.state !== "background_blocked" && result.canAutoRepair) {
-            // The switch is on but launchd has not started the agent by
-            // itself: one fix installs it again, now that macOS allows it.
-            setDiagnosis(result);
-            void runRepairRef.current();
-            return;
-          }
-          setDiagnosis(result);
-        })
-        .catch(() => {
-          // Keep polling; a failed diagnosis is not a verdict.
+    let inFlight = false;
+    let retryMs = WATCH_POLL_MS;
+    let skipTicks = 0;
+    const timer = window.setInterval(async () => {
+      if (cancelled || inFlight || repairInFlightRef.current) return;
+      if (skipTicks > 0) {
+        skipTicks--;
+        return;
+      }
+      inFlight = true;
+      let result: ProjectRecoveryDiagnosis;
+      try {
+        result = await window.ade.recovery.diagnose(rootPath);
+      } catch {
+        // A previously known folder may no longer be eligible for diagnosis.
+        // Retry once at the usual cadence, then space out repeated failures.
+        skipTicks = Math.ceil(retryMs / WATCH_POLL_MS) - 1;
+        retryMs = Math.min(retryMs * 2, WATCH_MAX_RETRY_MS);
+        return;
+      } finally {
+        inFlight = false;
+      }
+      if (cancelled || repairInFlightRef.current) return;
+      retryMs = WATCH_POLL_MS;
+      if (result.state === "healthy") {
+        if (reopenStartedRef.current) return;
+        reopenStartedRef.current = true;
+        clearRestartStamp();
+        void switchProjectToPath(rootPath).catch(() => {
+          // The open failed for a new reason; the store has replaced the
+          // transition error and the diagnose effect above re-runs.
+          reopenStartedRef.current = false;
         });
+        return;
+      }
+      if (watchedState === "background_blocked" && result.state !== "background_blocked" && result.canAutoRepair) {
+        // The switch is on but launchd has not started the agent by
+        // itself: one fix installs it again, now that macOS allows it.
+        setDiagnosis(result);
+        void runRepairRef.current();
+        return;
+      }
+      setDiagnosis(result);
     }, WATCH_POLL_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [phase, watchedState, rootPath, switchProjectToPath]);
+  }, [phase, watchedState, rootPath, projectTransitionError, switchProjectToPath]);
 
   // Once repaired, keep the success card up for a beat, then re-attempt the open.
   // A successful open clears the transition error and unmounts this surface.

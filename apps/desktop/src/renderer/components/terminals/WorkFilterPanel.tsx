@@ -234,7 +234,6 @@ const TOOL_LOGO_TYPE: Record<WorkToolFamily, Parameters<typeof ToolLogo>[0]["too
   claude: "claude",
   codex: "codex",
   muse: "muse",
-  cursor: "cursor",
   droid: "droid",
   opencode: "opencode",
   shell: "shell",

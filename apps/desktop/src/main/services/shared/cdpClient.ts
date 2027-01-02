@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events";
+import type { Readable, Writable } from "node:stream";
 import { WebSocket, type RawData } from "ws";
 
 /**
@@ -11,6 +13,8 @@ import { WebSocket, type RawData } from "ws";
  */
 
 const CDP_COMMAND_TIMEOUT_MS = 15_000;
+
+export class CdpTimeoutError extends Error {}
 
 type CdpPendingCommand = {
   resolve: (value: unknown) => void;
@@ -29,8 +33,46 @@ function sessionEventKey(sessionId: string, method: string): string {
   return `${sessionId}\u0000${method}`;
 }
 
+/** Chromium's private --remote-debugging-pipe frames JSON with NUL instead of WebSocket frames. */
+class CdpPipe extends EventEmitter {
+  readonly OPEN = WebSocket.OPEN;
+  readonly CLOSING = WebSocket.CLOSING;
+  readonly CLOSED = WebSocket.CLOSED;
+  readyState: number = WebSocket.OPEN;
+
+  constructor(private readonly input: Writable, private readonly output: Readable) {
+    super();
+    let partial = "";
+    output.setEncoding("utf8");
+    output.on("data", (chunk: string) => {
+      const messages = chunk.split("\0");
+      messages[0] = partial + messages[0];
+      partial = messages.pop()!;
+      for (const message of messages) this.emit("message", message);
+    });
+    for (const stream of [input, output]) {
+      stream.on("error", () => this.close());
+      stream.once("close", () => this.close());
+    }
+  }
+
+  send(payload: string, done: (error?: Error | null) => void): void {
+    this.input.write(payload + "\0", done);
+  }
+
+  close(): void {
+    if (this.readyState === this.CLOSED) return;
+    this.readyState = this.CLOSED;
+    this.input.destroy();
+    this.output.destroy();
+    this.emit("close");
+  }
+
+  terminate(): void { this.close(); }
+}
+
 export class CdpClient implements CdpCommandChannel {
-  private readonly ws: WebSocket;
+  private readonly ws: WebSocket | CdpPipe;
   private nextId = 1;
   private readonly pending = new Map<number, CdpPendingCommand>();
   private readonly methodListeners = new Map<string, Set<(params: unknown) => void>>();
@@ -38,7 +80,11 @@ export class CdpClient implements CdpCommandChannel {
   private closed = false;
   private readonly closeWaiters = new Set<() => void>();
 
-  private constructor(ws: WebSocket) {
+  static fromPipe(input: Writable, output: Readable): CdpClient {
+    return new CdpClient(new CdpPipe(input, output));
+  }
+
+  private constructor(ws: WebSocket | CdpPipe) {
     this.ws = ws;
     ws.on("message", (data: RawData) => {
       let message: Record<string, unknown>;
@@ -86,7 +132,7 @@ export class CdpClient implements CdpCommandChannel {
       }
       this.closeListeners.clear();
     });
-    ws.on("error", (error) => {
+    ws.on("error", (error: Error) => {
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer);
         pending.reject(error instanceof Error ? error : new Error(String(error)));
@@ -154,14 +200,14 @@ export class CdpClient implements CdpCommandChannel {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`CDP command ${method} timed out after ${CDP_COMMAND_TIMEOUT_MS}ms.`));
+        reject(new CdpTimeoutError(`CDP command ${method} timed out after ${CDP_COMMAND_TIMEOUT_MS}ms.`));
       }, CDP_COMMAND_TIMEOUT_MS);
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),
         reject,
         timer,
       });
-      this.ws.send(payload, (error) => {
+      this.ws.send(payload, (error?: Error | null) => {
         if (!error) return;
         this.pending.delete(id);
         clearTimeout(timer);

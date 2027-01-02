@@ -5,11 +5,9 @@ execution surface (an agent chat or a built-in action chain), an optional tool
 palette and output contract, and guardrails. They sit between the CTO
 (stateful, chat-driven) and raw cron (deterministic, no AI).
 
-Standalone unattended Automations, and their descendants, cannot use a Claude or
-ChatGPT/Codex subscription, on any computer. Choose an Anthropic or OpenAI API
-key, Bedrock, Vertex AI, a custom provider or another model provider. A Scout on
-the person's own computer follows Chat; a [Cloud Scout](../bots/README.md) needs
-the same kind of non-subscription route.
+An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
+plan included. DAEX Cloud is the exception, because plans run only in CLI
+sessions there: see [Models and sign-ins](./guardrails.md#models-and-sign-ins).
 
 There is no autonomous Linear intake: rules can react to Linear events or write
 to Linear as an action, but nothing auto-routes issues to agents.
@@ -36,7 +34,6 @@ brain's project scope, and by desktop main when it hosts a project):
 | `automationPrBranchLane.ts` | `laneMode: "pr-branch"`: the PR's linked lane fast-forwarded to the PR head, or a lane imported from the head branch; never another lane. |
 | `githubPollingService.ts` | Direct GitHub REST polling; idle unless an enabled rule has a `github.*` trigger. |
 | `linearAutomationDispatch.ts`, `linearIngressService.ts`, `linearRelayConfig.ts` | Linear events over the relay. |
-| `cursorCloudIngressService.ts` | Cursor Cloud status events, polled every 45 s only while a `cursor.*` rule exists. |
 | `automationSecretService.ts` | `${env:VAR}` secrets. |
 
 Shared: `apps/desktop/src/shared/automationLimits.ts`, `automationAvailability.ts`,
@@ -185,7 +182,7 @@ rule belongs to, with a stored title), `originRequest`, `oneShot`, `maxRuns`
 - `{ kind: "built-in", targetLaneId?, builtIn: { actions } }`: deterministic DAEX actions.
 
 Triggers are time-based (`schedule`, 5-field cron) or action-based (manual,
-git, GitHub, lane, file, session, webhook, Linear, Cursor). See
+git, GitHub, lane, file, session, webhook, Linear). See
 [triggers-and-actions.md](./triggers-and-actions.md).
 
 ## Execution surfaces

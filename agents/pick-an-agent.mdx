@@ -1,6 +1,6 @@
 ---
 title: "Pick an agent"
-description: "See the 13 coding agents DAEX runs, and connect the ones you already pay for with a sign-in or an API key."
+description: "See the 12 coding agents DAEX runs, and connect the ones you already pay for with a sign-in or an API key."
 icon: "robot"
 ---
 
@@ -10,20 +10,19 @@ You can start with none. DAEX Free Models and OpenCode Zen Free work right after
 
 Already have an API key or a local model server? [Connect your API provider](#connect-your-api-provider) from desktop, Web or iPhone.
 
-## The 13 agents
+## The 12 agents
 
 | Agent | Connect it with | Good for |
 |---|---|---|
 | [Claude Code](#claude-code) | Claude Pro or Max, Anthropic key or compatible API | Claude models, several accounts |
 | [Codex](#codex) | ChatGPT, OpenAI key or compatible API | OpenAI models, several accounts |
-| [Cursor](#cursor) | Cursor sign-in, or a Cursor API key | Cursor's models and Cloud Agents |
 | [Droid](#droid) | Factory login, or a Factory API key | Factory's Droid and its spec mode |
 | [OpenCode](#opencode) | Nothing for Zen Free, a Console key for Go or paid Zen, or another provider's account or key | Free models, paid plans, local models |
 | [Pi](#pi) | Any provider Pi signs in to | Many providers in one small agent |
 | [Muse Code](#muse-code) | Meta sign-in, or a Meta API key | Meta's Muse models |
 | [Qwen Code](#qwen-code) | An OpenAI-compatible API key, or a Qwen account | Qwen on DashScope, OpenRouter or your own server |
 | [Kimi Code](#kimi-code) | Kimi sign-in, or a Moonshot API key | Moonshot's Kimi models |
-| [Grok](#grok) | Grok login, or an xAI API key | xAI's Grok models |
+| [Grok Build](#grok-build) | Device sign-in, or an xAI API key | xAI's Grok models |
 | [GitHub Copilot](#github-copilot) | GitHub sign-in, GitHub token or compatible API in chat | Copilot with your plan or your own key |
 | [Devin](#devin) | Devin login, or a Windsurf API key | Cognition's Devin, in preview |
 | [Antigravity](#antigravity) | Google account on each computer, Gemini API key or Agent Platform | Google's Gemini models |
@@ -96,11 +95,7 @@ Anthropic's coding agent. Sign in with a Claude Pro or Max plan, or add an Anthr
 
 ## Codex
 
-OpenAI's coding agent. Sign in with ChatGPT on each computer, including each DAEX Cloud computer, or add an OpenAI API key. DAEX never copies your Codex login across computers or to DAEX Cloud. For unattended work, use an API key or another supported provider. On DAEX Cloud, a ChatGPT sign-in runs only in a Codex CLI session.
-
-## Cursor
-
-Cursor's coding agent. Sign in with Cursor in the browser, or add a Cursor API key from your Cursor dashboard. DAEX can also start Cursor's hosted Cloud Agents if your Cursor plan includes them.
+OpenAI's coding agent. Sign in with ChatGPT on each computer, including each DAEX Cloud computer, or add an OpenAI API key. DAEX never copies your Codex login across computers or to DAEX Cloud. On DAEX Cloud, a ChatGPT sign-in runs only in a Codex CLI session.
 
 ## Droid
 
@@ -142,9 +137,13 @@ Alibaba's open source agent. With a Qwen Plus or Pro subscription, click **Sign 
 
 Moonshot AI's coding agent. Click **Sign in** and choose a region: global (kimi.ai) or mainland-cn (kimi.com). Or add a Moonshot API key. Your Kimi plan must include Kimi Code, or the page says "Your plan doesn't include Kimi Code." On Windows, Kimi needs Git for Windows.
 
-## Grok
+## Grok Build
 
-xAI's coding agent. Click **Sign in** and enter the code Grok shows, or add an xAI API key. If both are set, the login wins.
+Chat and Terminal use the same Grok Build CLI. Chat connects through the Agent Client Protocol (ACP). Choose **Sign in** and follow the link. Enter a device code if Grok shows one. You can also add an xAI API key. A signed-in account takes priority.
+
+When starting a chat on a new DAEX Cloud computer, you can select Grok 5 Beta before signing in. Grok Build checks access on that computer. If it can’t confirm the model, DAEX keeps your message and attachments in the chat. Select **Choose model**, pick another model, then press **Retry**.
+
+Reasoning effort controls how much thinking the model does. Permissions control which actions need approval. Raising effort never grants extra permissions.
 
 ## GitHub Copilot
 

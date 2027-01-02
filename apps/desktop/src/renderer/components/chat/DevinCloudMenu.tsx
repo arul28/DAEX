@@ -17,9 +17,7 @@ export function devinCloudChipLabel(version: string, platform: string): string {
 
 /**
  * Devin Cloud's launch choices in one chip on the composer's launch shelf: the
- * model Devin runs this session on, and the operating system of its VM. Folds
- * the two native selects the shelf used to carry into one quiet popover, the
- * way Cursor Cloud's choices live in its Advanced menu.
+ * model Devin runs this session on and the operating system of its VM.
  */
 export function DevinCloudMenu({
   version,

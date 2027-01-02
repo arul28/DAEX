@@ -1406,6 +1406,7 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     editSteer: (args: unknown) => call<void>("editSteer", args),
     moveSteer: (args: unknown) => call<void>("moveSteer", args),
     dispatchSteer: acting((args: unknown) => call("dispatchSteer", args)),
+    refreshIntegrations: acting((args: unknown) => call("refreshIntegrations", args)),
     cancelDispatchedSteer: (args: unknown) => call("cancelDispatchedSteer", args),
     // No computer yet: nothing runs that Stop could end.
     interrupt: acting(async (args: AgentChatInterruptArgs) => (home.target

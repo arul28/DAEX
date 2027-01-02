@@ -438,6 +438,9 @@ struct WorkPendingQuestion: Identifiable, Hashable {
 
   var id: String { questionId }
   var acceptsText: Bool { allowsFreeform || options.isEmpty }
+  /// A value on DAEX's MCP server card: "Leave empty to add it later in Settings."
+  /// Ids from `mcpServerSecretQuestionId` (desktop `shared/mcpServerRequest.ts`).
+  var canStayEmpty: Bool { isSecret && questionId.hasPrefix("mcp_secret_") }
 
   func validSelections(_ selected: Set<String>) -> Set<String> {
     guard !selected.isEmpty else { return [] }
@@ -507,7 +510,7 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var cardHeadline: String? = nil
   var serverName: String? = nil
   var body: String? = nil
-  /// Provider/source that asked the question ("claude", "codex", "cursor"…),
+  /// Provider/source that asked the question ("claude", "codex", "copilot"…),
   /// threaded through from the approval/tool-call detail so the card header can
   /// render "{Provider} asks" and tint per-provider. Optional because some
   /// legacy `structured_question` envelopes don't carry it.
@@ -618,9 +621,9 @@ enum WorkQuestionAnswerBuilder {
 
 /// Shared provider-display-name mapping for chat-surface card headers, mirroring
 /// the desktop redesign's `chatSurfaceProviderName`:
-///   claude/anthropic → "Claude", codex/openai → "Codex", cursor → "Cursor",
+///   claude/anthropic → "Claude", codex/openai → "Codex", grok → "Grok Build",
 ///   droid/factory → "Droid", opencode → "OpenCode", pi → "Pi", else Title-case the source.
-/// Distinct from `providerLabel(_:)` (which says "Anthropic" / "Cursor Composer"
+/// Distinct from `providerLabel(_:)` (which says "Anthropic"
 /// / "OpenAI") so the question/plan header verbs read with the short brand name.
 /// The provider a card names (desktop `cardAskerFamily`). Every ACP agent
 /// (Grok, Qwen, Kimi, Devin, Antigravity) raises its cards under the one
@@ -641,14 +644,13 @@ func workChatSurfaceProviderName(_ source: String?) -> String {
   case "acp": return "Agent"
   case "claude", "anthropic": return "Claude"
   case "codex", "openai": return "Codex"
-  case "cursor": return "Cursor"
   case "droid", "factory": return "Droid"
   case "opencode": return "OpenCode"
   case "pi": return "Pi"
   case "muse": return "Muse"
   case "qwen": return "Qwen"
   case "kimi", "moonshot": return "Kimi"
-  case "grok", "xai": return "Grok"
+  case "grok", "xai": return "Grok Build"
   case "copilot", "github-copilot": return "Copilot"
   case "ade": return Brand.name
   default:
@@ -907,23 +909,13 @@ enum WorkActiveSendMode: String, Equatable {
 /// `src/shared/types/chat.ts` — iOS cannot import the TS table, so the two are
 /// kept in step by hand. Modes are in menu order; the first is the default.
 ///
-/// Claude folds a message into the live query, so it has all three. Codex takes
-/// the app-server's `turn/steer` request into the running turn, so it has "send
-/// during turn" — but no cancel-and-resend, so it stops there. Cursor has all
-/// three too since `@cursor/sdk` 1.0.31 added `Run.steer()`, but its interrupt
-/// keeps its own meaning — it cancels the run and resends on the same agent
-/// thread — so its button still says "continue". OpenCode 2.0 admits
-/// `delivery: "steer"` into the live agent loop, so it also has "send during
-/// turn" and no interrupt. Everything else is queue-only,
-/// which leaves nothing to pick between, so the picker stays hidden.
+/// Hosts with provider profiles use the wider mode table in forProfileHost.
 struct WorkActiveSendCapability: Equatable {
   let modes: [WorkActiveSendMode]
   let agentLabel: String
   let interruptContinues: Bool
   /// Hand mirror of desktop `activeTurnInlineCarriesAttachments`: false when the
-  /// provider's "send during turn" channel takes text only. Cursor's
-  /// `Run.steer(text)` does, so a Cursor message with attachments can only wait
-  /// for the turn or interrupt it.
+  /// provider only accepts text during an active turn.
   var inlineCarriesAttachments: Bool = true
 
   var defaultMode: WorkActiveSendMode { modes.first ?? .queue }
@@ -962,10 +954,6 @@ struct WorkActiveSendCapability: Equatable {
   /// - OpenCode on a host without the `openCodeInboxSteer` feature: an older
   ///   host only queues, and an inline send would fail.
   ///
-  /// A Cursor run in cloud keeps `.inline` (SDK 1.5.2 steers cloud runs; an
-  /// account without it, or an older brain, stages the message and says so),
-  /// matching the desktop pane. `runsInCloud` stays for callers that pass it.
-  ///
   /// `hostHasProviderProfiles`: the chat's brain reads its steer table from the
   /// provider profiles (`shared/providerCapabilities.ts`), so it takes every
   /// mode `forProfileHost` lists. Read as "the chat's machine advertises
@@ -991,7 +979,7 @@ struct WorkActiveSendCapability: Equatable {
 
   static func forProvider(_ provider: String) -> WorkActiveSendCapability {
     // Normalized through the same family collapse the rest of Work uses, so a
-    // session labelled "claude-code" or "cursor-agent" is not silently demoted
+    // session labelled "claude-code" is not silently demoted
     // to the queue-only default.
     switch providerFamilyKey(provider) {
     case "claude":
@@ -1000,23 +988,8 @@ struct WorkActiveSendCapability: Equatable {
       return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Codex", interruptContinues: false)
     case "muse":
       // `turn/steer` joins the live turn, `turn/start` with `ifBusy: queue`
-      // stages it, and interrupt is `turn/interrupt` then a fresh turn, so it
-      // continues the way Cursor's does.
+      // stages it. Interrupt cancels and starts a new turn on the same thread.
       return WorkActiveSendCapability(modes: [.inline, .queue, .interrupt], agentLabel: "Muse", interruptContinues: true)
-    case "cursor":
-      // Cursor gained `.inline` when `@cursor/sdk` 1.0.31 added `Run.steer()`.
-      // `interruptContinues` stays true: its interrupt still cancels the run and
-      // resends on the same thread, which Claude's does not.
-      //
-      // This arm is provider-keyed, matching desktop's table. The cloud
-      // carve-out is a SESSION fact, so it lives in `forSession` and is
-      // applied by the caller that knows the session.
-      return WorkActiveSendCapability(
-        modes: [.inline, .queue, .interrupt],
-        agentLabel: "Cursor",
-        interruptContinues: true,
-        inlineCarriesAttachments: false
-      )
     case "opencode":
       // Matches desktop's `ACTIVE_TURN_DISPATCH_MODES`: OpenCode 2.0 admits a
       // mid-turn message to its session inbox, delivered at the next step
@@ -1041,7 +1014,7 @@ struct WorkActiveSendCapability: Equatable {
     case "qwen":
       return WorkActiveSendCapability(modes: [.queue], agentLabel: "Qwen", interruptContinues: false)
     // Kimi adds an interrupt ADE runs itself: stop the turn, then send the
-    // message as the next one, so it continues the way Cursor's does.
+    // message as the next one.
     case "kimi":
       return WorkActiveSendCapability(modes: [.queue, .interrupt], agentLabel: "Kimi", interruptContinues: true)
     // Desktop's table gives Grok (`_x.ai/interject`) and Devin (mid-turn
@@ -1049,7 +1022,7 @@ struct WorkActiveSendCapability: Equatable {
     // before that change rejects an inline send for them, and no host feature
     // flag tells the phone which brain it has yet.
     case "grok":
-      return WorkActiveSendCapability(modes: [.queue], agentLabel: "Grok", interruptContinues: false)
+      return WorkActiveSendCapability(modes: [.queue], agentLabel: "Grok Build", interruptContinues: false)
     case "antigravity":
       return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Antigravity", interruptContinues: false)
     default:
@@ -1071,8 +1044,6 @@ struct WorkActiveSendCapability: Equatable {
     // as the next turn on the thread.
     case "codex":
       return WorkActiveSendCapability(modes: all, agentLabel: "Codex", interruptContinues: true)
-    case "cursor":
-      return WorkActiveSendCapability(modes: all, agentLabel: "Cursor", interruptContinues: true, inlineCarriesAttachments: false)
     // droid-sdk `addUserMessage` into the running loop (text only), and
     // `interruptSession` then the message as the next turn.
     case "droid", "factory":
@@ -1092,7 +1063,7 @@ struct WorkActiveSendCapability: Equatable {
       return WorkActiveSendCapability(modes: [.queue, .interrupt], agentLabel: "Kimi", interruptContinues: true)
     // `_x.ai/interject`, text only. No interrupt yet (checked on Kimi only).
     case "grok":
-      return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Grok", interruptContinues: false, inlineCarriesAttachments: false)
+      return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Grok Build", interruptContinues: false, inlineCarriesAttachments: false)
     case "copilot":
       return WorkActiveSendCapability(modes: all, agentLabel: "GitHub Copilot", interruptContinues: true)
     // A concurrent `session/prompt` folded into the running turn.
@@ -1171,11 +1142,10 @@ func workBoardColumnLabel(_ column: String) -> String {
 ///
 /// Deliberately separate from `WorkActiveSendCapability` above, exactly as it is
 /// on the desktop. That table governs the composer's staged-message menu; this
-/// is the CTO's own eligibility contract: Cursor qualifies through
-/// interrupt-and-resend, OpenCode through its inbox (an inline message lands
+/// is the CTO eligibility contract. OpenCode uses its inbox (an inline message lands
 /// at the next step) and Copilot through an immediate send. Pi and Muse steer in
 /// a plain chat but are not CTO providers until they pass the CTO's live check.
-let ctoLiveRedirectProviders: [String] = ["claude", "codex", "cursor", "opencode", "copilot", "antigravity"]
+let ctoLiveRedirectProviders: [String] = ["claude", "codex", "opencode", "copilot", "antigravity"]
 
 /// True when `provider` can redirect a turn already in flight, so it is allowed
 /// to be the CTO.
@@ -1244,7 +1214,6 @@ struct WorkChatStopCapability: Equatable {
     case "claude": return "Claude"
     case "codex": return "Codex"
     case "opencode": return "OpenCode"
-    case "cursor": return "Cursor"
     case "droid": return "Droid"
     case "pi": return "Pi"
     case "muse": return "Muse"
@@ -1257,7 +1226,7 @@ struct WorkChatStopCapability: Equatable {
 
   /// Mirrors desktop `providerStopModeSupport`. Background work: Claude,
   /// OpenCode, Codex, Muse, Copilot, Droid, Grok and Qwen can stop it. Keeping
-  /// the queue: every provider can (DAEX holds it for Cursor, Droid, Pi and
+  /// the queue: every provider can (DAEX holds it for Droid, Pi and
   /// the ACP agents). Child chats are ADE chats, so every provider can stop
   /// them. Nil reason means supported.
   static func unsupportedReason(provider: String?, mode: AgentChatStopMode) -> String? {
@@ -1265,7 +1234,7 @@ struct WorkChatStopCapability: Equatable {
     let name = providerLabel(provider)
     let canStopBackground = ["claude", "opencode", "codex", "muse", "copilot", "droid", "grok", "qwen"].contains(key)
     let keepsQueue = [
-      "claude", "opencode", "codex", "muse", "cursor", "droid", "copilot",
+      "claude", "opencode", "codex", "muse", "droid", "copilot",
       "pi", "qwen", "kimi", "grok", "devin", "antigravity",
     ].contains(key)
     if stopsBackground(mode) && !canStopBackground {

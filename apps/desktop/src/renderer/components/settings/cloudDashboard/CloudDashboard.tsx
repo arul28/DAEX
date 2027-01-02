@@ -566,9 +566,21 @@ function CloudHero({
       ? "Your bonus credits run your computers now. Once GitHub is connected, the free credits do too."
       : "Once GitHub is connected, cloud computers run on your free credits."
     : held
-    ? earned > 0
-      ? "Your bonus credits run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
-      : "Cloud computers wait until the free plan's check clears, or you pick a paid plan."
+    ? freePlan.state === "refused"
+      ? earned > 0
+        ? "Your bonus credits run your computers. Once they're used, cloud computers pause on this computer until you pick a paid plan."
+        : "Cloud computers pause on this computer until you pick a paid plan."
+      : freePlan.github?.state === "used"
+      ? earned > 0
+        ? "Your bonus credits run your computers. Once they're used, switch to another GitHub account or pick a paid plan to continue."
+        : "Switch to another GitHub account or pick a paid plan to use cloud computers."
+      : freePlan.github?.state === "checking"
+      ? earned > 0
+        ? "Your bonus credits run your computers. Once they're used, cloud computers wait until the GitHub check finishes."
+        : "Cloud computers wait until the GitHub check finishes."
+      : earned > 0
+        ? "Your bonus credits run your computers. Once they're used, cloud computers wait until your GitHub account is 30 days old, or you add a card / pick a paid plan."
+        : "Cloud computers wait until your GitHub account is 30 days old, or you add a card / pick a paid plan."
     : !smallFreeNow
     ? `When credits run out, cloud computers pause until the plan renews on ${formatCloudDate(account.billing.periodEnd)}.`
     : `When credits run out, bigger computers pause until the plan renews on ${formatCloudDate(account.billing.periodEnd)}. Small keeps working.`;

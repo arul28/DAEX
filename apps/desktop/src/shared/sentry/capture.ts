@@ -77,13 +77,17 @@ export const SENTRY_FEEDBACK_MAX_CHARS = 2_000;
 /** How long `confirmSentryDelivery` waits for the transport before it answers no. */
 const DELIVERY_TIMEOUT_MS = 10_000;
 
+type EventScope = SentryScope & Pick<SentryApi, "captureException">;
+
 let sentry: SentryApi | null = null;
+let createEventScope: (() => EventScope) | undefined;
 let packagedHost = false;
 let resolveUserId: (() => string | null | undefined) | null = null;
 
 /** Called once by the module that ran `Sentry.init` in this process. */
-export function connectSentry(api: SentryApi, options?: { packaged: boolean }): void {
+export function connectSentry(api: SentryApi, options?: { packaged: boolean; createEventScope?: () => EventScope }): void {
   sentry = api;
+  createEventScope = options?.createEventScope;
   packagedHost = options?.packaged === true;
 }
 
@@ -172,7 +176,8 @@ export function captureError(error: unknown, context?: CaptureContext): string |
   if (!api) return null;
   const value = error instanceof Error ? error : new Error(typeof error === "string" ? error : safeDescribe(error));
   let eventId: string | null = null;
-  api.withScope((scope) => {
+  const detached = createEventScope?.();
+  const capture = (scope: SentryScope) => {
     for (const [key, tag] of Object.entries(context?.tags ?? {})) {
       if (tag !== undefined && tag !== null) scope.setTag(key, String(tag));
     }
@@ -183,9 +188,11 @@ export function captureError(error: unknown, context?: CaptureContext): string |
     if (context?.extra) scope.setExtras(context.extra);
     if (context?.fingerprint?.length) scope.setFingerprint(context.fingerprint);
     if (context?.level) scope.setLevel(context.level);
-    const id = api.captureException(value, { mechanism: { type: "ade", handled: context?.handled ?? true } });
+    const id = (detached ?? api).captureException(value, { mechanism: { type: "ade", handled: context?.handled ?? true } });
     eventId = typeof id === "string" && id ? id : null;
-  });
+  };
+  if (detached) capture(detached);
+  else api.withScope(capture);
   return eventId;
 }
 

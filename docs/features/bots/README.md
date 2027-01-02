@@ -17,7 +17,8 @@ or ChatGPT/Codex subscription, which means an Anthropic or OpenAI API key, Bedro
 Vertex AI, a custom provider or another provider's model. On DAEX Cloud a
 subscription runs only in a CLI session, and a Scout is never a CLI session
 ([Claude and Codex subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only)).
-See the [unattended run checks](../automations/guardrails.md#unattended-claude-and-codex-runs).
+Chats and CLI sessions a Scout starts follow the computer they run on
+([Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
 
 The code name is `bot`/`bots`: types, files, IPC channels, routes, setting
 keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
@@ -432,7 +433,7 @@ decide. Lane, Git, PR and test commands are refused with the scout's way (start
 a lane in the project with `createLane`).
 
 Every scout runs on the CTO's providers (`CTO_LIVE_REDIRECT_PROVIDERS`:
-Claude, Codex, Cursor, OpenCode, Copilot and Antigravity, the ones whose chat takes a new
+Claude, Codex, OpenCode, Copilot and Antigravity, the ones whose chat takes a new
 message mid-turn), wherever it runs: a project's CTO in its project runtime
 and every scout in the bots scope alike. OpenCode in the bots scope was
 checked live on 2026-12-03: the scope admits a scout's own commands only by

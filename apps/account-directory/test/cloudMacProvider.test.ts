@@ -276,6 +276,40 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     expect(computer(harness, MAC)).toMatchObject({ status: "starting", mac_state: "queued", mac_start_failed: null });
   });
 
+  it("a superseded start's holdStart never overwrites the newer start's wait in cloud_macs", async () => {
+    setting("mac_template_drive_stable", "adem:template:stable");
+    seedMac({ ...HELD, mac_start_failed: null, mac_state_at: NOW });
+    // While the tick's start waits on NoMac, the person's Start takes the row and is held for a full line.
+    provider.during.start = async () => {
+      provider.startRefusal = "queue_full";
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${MAC}/start`)).status).toBe(200);
+      expect(waitRow()).toMatchObject({ queue_reason: "queue_full" });
+      provider.startRefusal = "label_busy";
+    };
+    await runMacTick(harness.env, clock);
+    expect(provider.starts).toHaveLength(2);
+    expect(waitRow()).toEqual({ queue_reason: "queue_full", drive_saving_until: null, queue_expires_at: NOW + HOUR });
+  });
+
+  it("a same-ms transition into starting clears an older wait, and a stop blocks concurrent wait writes", async () => {
+    // (a) queued -> starting in the same ms with no drive save clears the queued wait.
+    seedMac({ ...STARTING, mac_state: "queued", mac_state_at: NOW });
+    harness.insert("cloud_macs", { computer_id: MAC, wait_since: NOW, queue_reason: "drive_saving", queue_expires_at: NOW + HOUR, updated_at: NOW });
+    Object.assign(session, { state: "starting", ready_at: null, drive: {} });
+    await runMacTick(harness.env, clock);
+    expect(computer(harness, MAC).mac_state).toBe("starting");
+    expect(waitRow()).toEqual({ queue_reason: null, drive_saving_until: null, queue_expires_at: null });
+    expect(await message()).not.toContain(SAVING);
+
+    // (b) a concurrent stop marking mac_stopped_session_id blocks syncMac from writing a drive_saving wait.
+    Object.assign(session, { state: "starting", ready_at: null, drive: { waiting_for_save: { eta_seconds: 90 } } });
+    provider.during.read = async () => {
+      harness.exec("update cloud_computers set mac_stopped_session_id = 'ses_mac' where instance_id = ?", MAC);
+    };
+    await runMacTick(harness.env, clock);
+    expect(waitRow()).toEqual({ queue_reason: null, drive_saving_until: null, queue_expires_at: null });
+  });
+
   it("a Mac's cloud_macs row follows its reservation's id and goes with the computer", async () => {
     seedMac({ ...HELD, instance_id: "pending:1" });
     harness.insert("cloud_macs", { computer_id: "pending:1", updated_at: NOW });
@@ -304,7 +338,8 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
   // `mac.ending_soon` names its session by id and label alone.
   it.each([["time_limit", 1, []], ["spend_cap", 0, ["nomac_mac_ending_spend_cap"]], ["credit", 0, ["nomac_mac_ending_credit"]]])(
     "NoMac about to stop a Mac for its %s: extended %i times, or the owner is told", async (reason, extensions, alerts) => {
-      seedMac({ mac_hard_deadline_at: NOW + 10 * MINUTE });
+      seedMac({ mac_hard_deadline_at: NOW + 10 * MINUTE, last_active_at: NOW });
+      harness.insert("cloud_computer_activity", { instance_id: MAC, busy: 1, running_agents: 1, reported_at: NOW });
       session.activity = { hard_deadline_at: NOW + 10 * MINUTE };
       for (const id of ["evt_a", "evt_b"]) {
         await afterAnswer(() => provider.deliverRaw("mac.ending_soon", { session: { id: "ses_mac", label: `adem:${MAC}` }, reason, seconds_left: 600 }, id));
@@ -360,10 +395,17 @@ describe("NoMac's deliveries and bills for a DAEX Cloud Mac", () => {
     }
   });
 
-  it("an upkeep session ready before DAEX kept its id is stopped all the same", async () => {
-    seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_last_session_at: NOW - 26 * DAY, created_at: NOW - 60 * DAY });
+  it("an upkeep session ready before DAEX kept its id is stopped all the same; imminent-delete Macs skip upkeep while Paid held Macs keep it", async () => {
+    // Free warned (even held) Mac skips upkeep; unheld Paid Mac with imminent delete also skips upkeep.
+    seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_last_session_at: NOW - 26 * DAY, created_at: NOW - 60 * DAY, idle_warned_at: NOW - HOUR, idle_deletes_at: NOW + DAY, idle_held_at: NOW - DAY });
+    expect(await runMacDriveUpkeep(harness.env, clock)).toBe(0);
+    harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = ?", OWNER);
+    harness.exec("update cloud_computers set idle_held_at = null where instance_id = ?", MAC);
+    expect(await runMacDriveUpkeep(harness.env, clock)).toBe(0);
+    // Paid held Mac keeps upkeep so NoMac's 30-day TTL never wipes held work.
+    harness.exec("update cloud_computers set idle_held_at = ? where instance_id = ?", NOW - DAY, MAC);
     provider.readyAfterStart = true;
-    await runMacDriveUpkeep(harness.env, clock);
+    expect(await runMacDriveUpkeep(harness.env, clock)).toBe(1);
     expect([session.state, upkeepRow().end_reason]).toEqual(["ended", "upkeep"]);
     expect(computer(harness, MAC).mac_last_session_at).toBe(NOW);
   });

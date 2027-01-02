@@ -66,8 +66,8 @@ export function LaneMachineMarker({ marker, named = false }: { marker: CrossMach
  * the header names that cloud the way it would name another Mac. Sky, not
  * amber — it is a cloud, not one of your machines.
  */
-export function LaneCloudMarker({ provider }: { provider: "devin" | "cursor" }) {
-  const name = provider === "devin" ? "Devin Cloud" : "Cursor Cloud";
+export function LaneCloudMarker({ provider }: { provider: "devin" }) {
+  const name = "Devin Cloud";
   return (
     <SmartTooltip
       forceEnabled

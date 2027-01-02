@@ -572,9 +572,8 @@ column < ?`, so digit epochs and `''` defaults are not "born expired".
 
 `RETAINED_EVENT_LOG_TABLES`: `linear_sync_events`, `linear_workflow_run_events`,
 `worker_agent_cost_events` (on `created_at`, **not** the backdatable
-`occurred_at`), `pack_events`. Exempt: `linear_ingress_events` and
-`cursor_cloud_ingress_events` (webhook replay guards), `cto_session_logs`
-(dormant CRR), `worker_agent_runs` (live references).
+`occurred_at`), `pack_events`. Exempt: `linear_ingress_events` (webhook replay
+guard), `cto_session_logs` (dormant CRR), `worker_agent_runs` (live references).
 
 ### Maintenance journal, diagnostics, and runtime health
 
@@ -709,7 +708,7 @@ failure code):
 redacted collection, writes `context.md` and `PLAYBOOK.md`
 ([docs/triage/PLAYBOOK.md](../../triage/PLAYBOOK.md), fetched from `main` with
 the local copy as fallback) into a fresh temp folder, and launches the first
-DAEX-pinned agent on disk (`claude`, `codex`, `cursor-agent`, `opencode`,
+DAEX-pinned agent on disk (`claude`, `codex`, `opencode`,
 `droid`, `muse`; never a PATH CLI, never a download). Every collector may fail
 into a section; the whole document is redacted; with no agent the files are the
 deliverable (exit 0). CLI only: the other clients need the brain it repairs.

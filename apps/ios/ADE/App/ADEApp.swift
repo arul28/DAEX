@@ -181,6 +181,7 @@ struct ADEApp: App {
             // The first keychain read can take seconds; start it now, off the
             // main thread, so the first connection finds the key ready.
             Task { await DpopKeyService.shared.warmKey() }
+            syncService.warmLocalSiteId()
             lastActivationSyncAt = Date()
             await PushNotificationService.shared.clearAppBadge()
             PushNotificationService.shared.sendMachineRemovals()

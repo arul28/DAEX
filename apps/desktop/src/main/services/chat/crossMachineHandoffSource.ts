@@ -572,7 +572,6 @@ export type CrossMachineBatchChatState = {
     githubUserId?: number;
     openCodeSelection?: CrossMachineBatchChat["openCodeSelection"];
     instanceId?: string | null;
-    inheritedUnattended?: true;
     crossMachineOrigin?: AgentChatCrossMachineHandoffOrigin | null;
     crossMachineArrival?: AgentChatCrossMachineArrival | null;
   } | null;
@@ -650,7 +649,6 @@ export function createCrossMachineBatchSource(deps: {
         openCodeSelection: lineage?.openCodeSelection,
         githubUserId: lineage?.provider === "copilot" ? lineage.githubUserId : undefined,
         instanceId: lineage?.instanceId,
-        inheritedUnattended: lineage?.inheritedUnattended,
         title: row.title ?? null,
         crossMachineOrigin: lineage?.crossMachineOrigin ?? null,
         crossMachineArrival: lineage?.crossMachineArrival ?? null,

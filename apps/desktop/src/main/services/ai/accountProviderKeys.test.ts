@@ -110,13 +110,13 @@ describe("dedicated Cloud provider keys", () => {
       expect.objectContaining({ where: { mode: "everywhere", machines: [] }, expectedRevision: "absent" })));
   });
 
-  it.each(["openai", "antigravity-gemini", "copilot"] as const)("replaces only the reviewed %s Cloud slot and resets automatic billing", async provider => {
+  it.each(["openai", "antigravity-gemini", "copilot", "xai"] as const)("replaces only the reviewed %s Cloud slot and resets automatic billing", async provider => {
     const store = await import("./apiKeyStore");
     const keys = await import("./accountProviderKeys");
     const dedicated = provider + "#ade-cloud";
     const primaryMeta = "native-key-summary-" + provider;
     const meta = primaryMeta + "#ade-cloud";
-    const legacy = provider === "openai" ? "cloud-key-codex" : provider === "copilot" ? "cloud-key-copilot" : "cloud-key-antigravity";
+    const legacy = provider === "openai" ? "cloud-key-codex" : provider === "copilot" ? "cloud-key-copilot" : provider === "xai" ? "cloud-key-grok" : "cloud-key-antigravity";
     const previous = JSON.stringify({ useForCloudChats: true, keyVersion: "previous" });
     const values = new Map([[provider, "personal-key"], [primaryMeta, previous], [dedicated, "old-cloud-key"], [meta, previous], [legacy, "old-copy"]]);
     let owner = "owner";
@@ -198,7 +198,7 @@ describe("dedicated Cloud provider keys", () => {
     expect((await keys.listAccountProviderApiKeys())[0].cloudReplacementId).toBeUndefined();
   });
 
-  it.each(["openai", "antigravity-gemini", "copilot"] as const)("uses and rejects only the selected %s Cloud generation, then honors revocation", async provider => {
+  it.each(["openai", "antigravity-gemini", "copilot", "xai"] as const)("uses and rejects only the selected %s Cloud generation, then honors revocation", async provider => {
     vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "1234abc567");
     const store = await import("./apiKeyStore");
     const keys = await import("./accountProviderKeys");

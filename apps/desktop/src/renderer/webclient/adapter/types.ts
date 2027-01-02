@@ -13,7 +13,6 @@ import type {
   RebaseEventPayload,
   SyncStatusEventPayload,
   TerminalSessionChangedEvent,
-  CursorCloudFleetEvent,
   ChatLaunchEvent,
 } from "../../../shared/types";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
@@ -43,7 +42,6 @@ export type AdapterEvents = {
   chatsInvalidated: InvalidationEvent;
   agentChatEvent: SyncChatEventPayload;
   chatLaunchEvent: ChatLaunchEvent;
-  cursorCloudFleetEvent: CursorCloudFleetEvent;
   ptyData: PtyDataEvent;
   ptyExit: PtyExitEvent;
   prsInvalidated: InvalidationEvent;

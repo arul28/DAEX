@@ -502,7 +502,8 @@ async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: Lan
         if (ancestor === true) return { read: branch, folder, staged, leftOut: null, ancestorCheckout: true };
         reason = ancestor === null ? "branch_ancestry_unknown" : "two_branches";
       }
-      return { read, folder, staged, leftOut: new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged", reason, base.remoteHeads) };
+      const phase = reason === "branch_unchecked" || reason === "branch_base_unverified" || reason === "branch_ancestry_unknown" ? "read" : "branch_diverged";
+      return { read, folder, staged, leftOut: new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", phase, reason, base.remoteHeads) };
     }
   }
   for (const save of setAside) {

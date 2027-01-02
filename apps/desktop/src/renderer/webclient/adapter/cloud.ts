@@ -234,7 +234,7 @@ async function webMachineAction(api: CloudApiClient, args: CloudMachineActionArg
     const result = await runCloudMachineLifecycleAction({
       computer: (id) => api.computer(id),
       sleep: async (id) => (await api.sleep(id)).status,
-      wake: async (id, origin) => (await api.wake(id, origin)).status,
+      wake: async (id, origin) => (await api.wake(id, { ...(origin ? { origin } : {}), wakeReason: origin ? "agent_work" : "manual_wake", clientSurface: "web" })).status,
       resize: async (id, resources, computerIdle, origin) => (await api.resize(id, { ...resources, ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) })).status,
       backup: (id) => api.backup(id),
       update: (id) => api.update(id),
@@ -927,7 +927,9 @@ export function createWebCloudNamespace(
       // This browser is the web surface: its own Gravity placements.
       return api.sponsoredAd({ ...input, surface: "web" })
         .then((answer) => {
-          if (input.turnId !== "probe:adblock") clearAdBlockDetected();
+          // Clear browser ad-origin detection once the endpoint returns any valid non-unavailable answer
+          // (live ad, no_fill, too_soon, etc.); beacon blocks remain gated inside clearAdBlockDetected().
+          if (input.turnId !== "probe:adblock" && answer.reason !== "unavailable") clearAdBlockDetected();
           return answer;
         })
         .catch((error: unknown) => {

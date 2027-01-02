@@ -1,3 +1,4 @@
+import { DEFERRED_ASK_PREFIX } from "./adPrice";
 import { ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX, TIMED_KEY_PREFIX, type CloudSponsoredAd, type CloudSponsoredAdAnswer, type CloudSponsoredFormat, type CloudSponsoredNoAdReason } from "./contract";
 import type { GravityEnv } from "./gravity";
 import { reportCloudFailure } from "./store";
@@ -30,6 +31,17 @@ const PENDING_RETRY = "pending_retry";
  * reader takes it as no card.
  */
 const SEND_NO_FILL = "no_fill_send";
+/** Same as `SEND_NO_FILL`, for a brand-new Free Models chat whose Send preceded first inference (`verifiedChat === false`). */
+const SEND_NO_FILL_DEFERRED = "no_fill_send_deferred";
+/**
+ * Partner failure (`askGravity` returned `null`: timeout or 5xx) saved as the turn's terminal or retryable
+ * no-card row. Distinct from confirmed Gravity `no_fill` so partner outages never count toward zero-fill
+ * restrictions (`adPriceZeroFillReason` / `noFillCooldownRemainingMs`), while preserving identical client
+ * dedup and reply-end retry semantics.
+ */
+const PARTNER_UNAVAILABLE = "partner_unavailable";
+const SEND_PARTNER_UNAVAILABLE = "no_fill_send_unavailable";
+const SEND_PARTNER_UNAVAILABLE_DEFERRED = "no_fill_send_deferred_unavailable";
 /**
  * A filled `phase: "send"` card saved before a brand-new DAEX Free Models chat
  * had its first server-recorded inference (`verifiedChat === false`): target
@@ -102,6 +114,8 @@ export type StoredTurn = {
   shownElsewhere?: boolean;
   /** True when a Free Models Send card intentionally deferred target verification before first inference. */
   deferredSendTargets?: boolean;
+  /** True when a retryable Send row came from a partner failure (`askGravity === null`) rather than confirmed `no_fill`. */
+  partnerUnavailable?: boolean;
 };
 
 /**
@@ -126,8 +140,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   const noFill: CloudSponsoredAdAnswer = { ad: null, reason: "no_fill" };
   const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
   const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
-  const isDeferredSend = row.reason === SEND_DEFERRED_TARGETS;
+  const isDeferredSend = row.reason === SEND_DEFERRED_TARGETS || row.reason === SEND_NO_FILL_DEFERRED || row.reason === SEND_PARTNER_UNAVAILABLE_DEFERRED;
   const deferredMeta = isDeferredSend ? { deferredSendTargets: true as const } : {};
+  const isPartnerUnavailable = row.reason === PARTNER_UNAVAILABLE || row.reason === SEND_PARTNER_UNAVAILABLE || row.reason === SEND_PARTNER_UNAVAILABLE_DEFERRED;
+  const partnerUnavailableMeta = isPartnerUnavailable ? { partnerUnavailable: true as const } : {};
   if (row.hidden_at != null) {
     // Hidden prefetched rows authorize proof only for the placement that actually claimed display ownership (`shown_by === placementId`),
     // never for an unshown prefetch (`shown_by === ''`) or another placement. Deferred-target Free Models Send rows stay owner-scoped too.
@@ -138,9 +154,12 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   }
   if (!row.ad_json && row.reason === PENDING_TURN) return { answer: noFill, state: "pending", claimedAt };
   if (!row.ad_json && row.reason === PENDING_RETRY) return { answer: noFill, state: "retrying", claimedAt };
-  if (!row.ad_json && row.reason === SEND_NO_FILL) return { answer: noFill, state: "send_no_fill", claimedAt };
+  if (!row.ad_json && (row.reason === SEND_NO_FILL || row.reason === SEND_NO_FILL_DEFERRED || row.reason === SEND_PARTNER_UNAVAILABLE || row.reason === SEND_PARTNER_UNAVAILABLE_DEFERRED)) {
+    return { answer: noFill, state: "send_no_fill", claimedAt, ...deferredMeta, ...partnerUnavailableMeta };
+  }
   const here = row.placement_id === placementId;
   if (!row.ad_json) {
+    if (row.reason === PARTNER_UNAVAILABLE) return { answer: noFill, state: "answer", claimedAt };
     return { answer: here ? { ad: null, reason: (row.reason || "no_fill") as CloudSponsoredNoAdReason } : noFill, state: "answer", claimedAt };
   }
   // Shown on another surface: seen once already (preserve prefetch & deferred-Send ownership so non-owners skip proof/meter effects).
@@ -247,10 +266,14 @@ export async function cardRequestOut(env: GravityEnv, userId: string, chatId: st
  * `withIt`: writes in the answer's own transaction, each only while the guard
  * it is given holds (this claim saved the answer).
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, deferredSendTargets = false, prefetchTargets, sessionChatId, freeModels = false, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; deferredSendTargets?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; freeModels?: boolean; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, deferredSendTargets = false, partnerUnavailable = false, prefetchTargets, sessionChatId, freeModels = false, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; deferredSendTargets?: boolean; partnerUnavailable?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; freeModels?: boolean; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
   const reason = answer.ad
     ? (fromPrefetch ? encodePrefetchReason(prefetchTargets, freeModels) : fromSend && deferredSendTargets ? SEND_DEFERRED_TARGETS : freeModels ? FREE_MODELS_AD : null)
-    : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
+    : partnerUnavailable
+      ? (fromSend ? (deferredSendTargets ? SEND_PARTNER_UNAVAILABLE_DEFERRED : SEND_PARTNER_UNAVAILABLE) : PARTNER_UNAVAILABLE)
+      : fromSend && (answer.reason ?? "no_fill") === "no_fill"
+        ? (deferredSendTargets ? SEND_NO_FILL_DEFERRED : SEND_NO_FILL)
+        : answer.reason ?? "no_fill";
   const save = env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?, session_chat_id = ?
     where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and ad_json is null and reason in (?, ?)
@@ -276,11 +299,13 @@ export async function claimRetry(env: GravityEnv, userId: string, chatId: string
   const claim = await env.DB.prepare(`
     update cloud_sponsored_turns set reason = ?, created_at = ?, format = ?, placement_id = ?, hidden_at = null, shown_by = ''
     where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null
-      and ${from === "send_no_fill" ? "reason = ?" : "reason = ? and created_at < ?"}
+      and ${from === "send_no_fill" ? "reason in (?, ?, ?, ?)" : "reason = ? and created_at < ?"}
   `).bind(
     PENDING_RETRY, now, format, placementId,
     userId, chatId, turnId,
-    ...(from === "send_no_fill" ? [SEND_NO_FILL] : [PENDING_TURN, now - STALE_CLAIM_MS]),
+    ...(from === "send_no_fill"
+      ? [SEND_NO_FILL, SEND_NO_FILL_DEFERRED, SEND_PARTNER_UNAVAILABLE, SEND_PARTNER_UNAVAILABLE_DEFERRED]
+      : [PENDING_TURN, now - STALE_CLAIM_MS]),
   ).run();
   return (claim.meta?.changes ?? 0) === 1;
 }
@@ -302,11 +327,14 @@ export async function releaseTurn(env: GravityEnv, userId: string, chatId: strin
  * retry (`claimRetry` from `send_no_fill`) could not fill, so the later
  * visible reply open still retains its one Gravity retry.
  */
-export async function restoreSendNoFill(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, sendAt: number): Promise<void> {
+export async function restoreSendNoFill(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, sendAt: number, deferredSendTargets = false, partnerUnavailable = false): Promise<void> {
+  const restoredReason = partnerUnavailable
+    ? (deferredSendTargets ? SEND_PARTNER_UNAVAILABLE_DEFERRED : SEND_PARTNER_UNAVAILABLE)
+    : (deferredSendTargets ? SEND_NO_FILL_DEFERRED : SEND_NO_FILL);
   await env.DB.prepare(`
     update cloud_sponsored_turns set reason = ?, created_at = ?, ad_json = null
     where user_id = ? and chat_id = ? and turn_id = ? and reason = ? and created_at = ? and ad_json is null
-  `).bind(SEND_NO_FILL, sendAt, userId, chatId, turnId, PENDING_RETRY, claimedAt).run();
+  `).bind(restoredReason, sendAt, userId, chatId, turnId, PENDING_RETRY, claimedAt).run();
 }
 
 /**
@@ -397,8 +425,9 @@ export async function claimPrefetchedLatest(
   const formatMatchSql = "(coalesce(format, 'below_reply') = ? or (? <> 'inline' and coalesce(format, 'below_reply') <> 'inline'))";
   // Never promote an expired unshown card (Gravity rejects impressions past 1h) or an older reply's `prefetch:latest` onto a newer reply whose send happened after `prefetch:latest` was created.
   const minCreatedAt = Math.max(now - UNSHOWN_AD_TTL_MS, sendAt ?? 0);
-  const notOlderThanAskSql = "not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id = ? and kind = 'reply' and at > cloud_sponsored_turns.created_at)";
+  const notOlderThanAskSql = "not exists (select 1 from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?) and kind = 'reply' and at > cloud_sponsored_turns.created_at)";
   const askTurnId = `ask:${turnId}`;
+  const deferredAskTurnId = `${DEFERRED_ASK_PREFIX}${turnId}`;
   const promoteStmt = env.DB.prepare(`
     update cloud_sponsored_turns set turn_id = ?
     where user_id = ? and chat_id = ? and turn_id = ?
@@ -410,14 +439,14 @@ export async function claimPrefetchedLatest(
     turnId,
     userId, chatId, PREFETCH_LATEST_TURN_ID,
     minCreatedAt, format, format,
-    userId, chatId, askTurnId,
+    userId, chatId, askTurnId, deferredAskTurnId,
     userId, chatId, turnId,
   );
   let changes = 0;
   if (replaceSendNoFill) {
     const clearSendNoFillStmt = env.DB.prepare(`
       delete from cloud_sponsored_turns
-      where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null and reason = ?
+      where user_id = ? and chat_id = ? and turn_id = ? and ad_json is null and reason in (?, ?, ?, ?)
         and exists (
           select 1 from cloud_sponsored_turns as p
           where p.user_id = ? and p.chat_id = ? and p.turn_id = ?
@@ -426,7 +455,7 @@ export async function claimPrefetchedLatest(
             and (coalesce(p.format, 'below_reply') = ? or (? <> 'inline' and coalesce(p.format, 'below_reply') <> 'inline'))
         )
     `).bind(
-      userId, chatId, turnId, SEND_NO_FILL,
+      userId, chatId, turnId, SEND_NO_FILL, SEND_NO_FILL_DEFERRED, SEND_PARTNER_UNAVAILABLE, SEND_PARTNER_UNAVAILABLE_DEFERRED,
       userId, chatId, PREFETCH_LATEST_TURN_ID, minCreatedAt, format, format,
     );
     const [, promoted] = await env.DB.batch([clearSendNoFillStmt, promoteStmt]);

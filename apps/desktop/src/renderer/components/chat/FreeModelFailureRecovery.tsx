@@ -1,4 +1,4 @@
-import { useMemo, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { ArrowsLeftRight, Plus } from "@phosphor-icons/react";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloud/binding";
 import {
@@ -92,6 +92,7 @@ export function FreeModelFailureRecovery({
   mark,
   daexDayUsed = false,
   planRequired = false,
+  stillOnAdeFreeModel,
   onTurnAdsOn,
   docked = false,
   resetAtMs,
@@ -113,6 +114,8 @@ export function FreeModelFailureRecovery({
   daexDayUsed?: boolean;
   /** A Free account attempted to run a paid-plan DAEX Free Model (`free_models_plan_required`). */
   planRequired?: boolean;
+  /** True while the composer is still on a DAEX Free Model (for restoring Retry once the person switches away). */
+  stillOnAdeFreeModel?: boolean;
   /**
    * Set when ads are off for the account, which is why nothing ran
    * (`presentation` says so): the first step turns them on and sends the
@@ -130,6 +133,7 @@ export function FreeModelFailureRecovery({
   onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onRetry?: () => Promise<string | null>;
 }) {
+  const [modelSwitched, setModelSwitched] = useState(false);
   const adsOff = onTurnAdsOn != null;
   const routineId = !adsOff && typeof event?.errorInfo === "object" ? event.errorInfo?.scheduledRoutineId : undefined;
   const scope = useChatRuntimeScope();
@@ -237,13 +241,27 @@ export function FreeModelFailureRecovery({
         onClick: () => onSelectFreeModel(model.id),
       }));
     }
+    if ("kind" in info && info.kind === "request_too_large") {
+      return onOpenModelPicker ? [{
+        label: "Switch model",
+        testId: "free-model-change-model",
+        disabled,
+        onClick: () => {
+          setModelSwitched(true);
+          onOpenModelPicker({ kind: "smart" });
+        },
+      }] : [];
+    }
     return onTryAnotherFreeModel ? [{
       label: "Try another free model",
       testId: "free-model-try-another",
       disabled,
-      onClick: onTryAnotherFreeModel,
+      onClick: () => {
+        setModelSwitched(true);
+        onTryAnotherFreeModel();
+      },
     }] : [];
-  }, [routineId, onOpenModelPicker, onTurnAdsOn, docked, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
+  }, [routineId, onOpenModelPicker, onTurnAdsOn, docked, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, info, onSelectFreeModel, onTryAnotherFreeModel]);
 
   const openProvidersSettings = (desktopEntryId = "agents.providers") => {
     const binding = scope?.homeBinding ?? scope?.binding ?? null;
@@ -268,12 +286,18 @@ export function FreeModelFailureRecovery({
   };
 
   const handleProviderClick = (provider: (typeof OWN_PROVIDERS)[number]) => {
+    setModelSwitched(true);
     if (onOpenModelPicker) {
       onOpenModelPicker({ kind: "provider", rail: provider.rail });
       return;
     }
     openProvidersSettings(provider.desktopEntryId);
   };
+
+  const hideRetry = "kind" in info && (
+    (info.kind === "request_too_large" && stillOnAdeFreeModel !== false && !modelSwitched)
+    || (info.kind === "context_too_long" && !modelSwitched)
+  );
 
   return (
     <TurnFailureCard
@@ -289,7 +313,7 @@ export function FreeModelFailureRecovery({
       disabled={disabled}
       actions={actions}
       retryLabel={routineId ? "Run now" : undefined}
-      onRetry={routineId ? (onRunRoutine ? () => onRunRoutine(routineId) : undefined) : onRetry}
+      onRetry={hideRetry ? undefined : routineId ? (onRunRoutine ? () => onRunRoutine(routineId) : undefined) : onRetry}
       retryTestId="free-model-retry"
       footer={docked ? undefined : (
         <>

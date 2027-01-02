@@ -1,5 +1,6 @@
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
+import { accountBlocked, BlockLookupUnavailable, isCloudBlockedForRequest } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { readClerkUser, type ClerkUserFacts } from "../cloud/email";
 import { logGithubApp } from "../logging";
@@ -43,7 +44,7 @@ import {
   type GithubSignInApp,
 } from "./grants";
 import { recordGithubAccountCreated } from "../cloud/freePlanGithub";
-import { reportOutage } from "../cloud/store";
+import { reportCloudFailure, reportOutage, type CloudEnv } from "../cloud/store";
 import { captureGithubAppConnect, captureUpstreamTask, type GithubAppConnectEvent } from "../cloud/analytics";
 import { checkToken, countUserInstallations, deleteToken, exchangeCode, readGithubUser, refreshTokens, type GithubTokenResult, type GithubTokens, type GithubUser } from "./oauth";
 import { finishAccountAuthCallback, handleAccountAuthRedeem, handleAccountAuthStart } from "./accountAuthRoutes";
@@ -162,7 +163,7 @@ export async function handleGithubAppRequest(request: Request, env: GithubAppEnv
   const app = callbackApp(path);
   if (app) {
     // Not HEAD: the GET spends the state and exchanges the code.
-    if (request.method === "GET") return handleCallback(env, app, url, waitUntil);
+    if (request.method === "GET") return handleCallback(request, env, app, url, waitUntil);
     if (request.method === "POST") return handleConfirm(request, env, app, waitUntil);
     return notFound();
   }
@@ -223,6 +224,20 @@ async function routeRequest(request: Request, env: GithubAppEnv, route: Route | 
   // want a token issued after the account's latest removal.
   const signedOut = await refuseSignedOutMachine(request, caller.userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
   if (signedOut) return signedOut;
+  // Keep status reads and self-disconnect open; block credential minting and OAuth flows for blocked accounts.
+  if (route.kind !== "status" && route.kind !== "grant") {
+    try {
+      if (await isCloudBlockedForRequest(env as GithubAppEnv & CloudEnv, caller.userId, request)) {
+        return accountBlocked();
+      }
+    } catch (error) {
+      if (error instanceof BlockLookupUnavailable) {
+        reportCloudFailure("github_app.block_lookup_unavailable", { surface: "worker", component: "github-app" });
+        return fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
+      }
+      throw error;
+    }
+  }
   const rt = await githubAppRuntime(env);
   if (!rt) return notConfigured();
   const userId = caller.userId;
@@ -232,7 +247,7 @@ async function routeRequest(request: Request, env: GithubAppEnv, route: Route | 
     case "signInRead": return handleSignInRead(rt, userId, route.id, now);
     case "token": return handleToken(request, rt, userId, now);
     case "status": return handleStatus(rt, userId);
-    case "grant": return handleDisconnect(rt, userId);
+    case "grant": return handleDisconnect(rt, userId, now);
     case "adopt": return handleAdopt(request, rt, userId, now, waitUntil);
     case "retire": return handleRetire(request, rt, userId, now);
     default: return notFound();
@@ -292,14 +307,15 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
   // a `redirect_uri`. A Worker that names it (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`,
   // any of its hostnames: they share this database) expects the callback there;
   // a Worker that doesn't (a dev Worker sharing the App) only signs in.
+  const pickAccount = body.pickAccount === true;
   const installCallback = installCallbackOrigin(env);
-  const connectMode: GithubAppConnectMode = !installCallback || requested === "authorize"
+  const connectMode: GithubAppConnectMode = pickAccount || !installCallback || requested === "authorize"
     ? "oauth_reauth"
     : requested === "install" ? "install_and_auth" : await autoConnectMode(rt, userId, now);
 
   // The callback this sign-in expects: the install page's is the App's first callback URL.
   const callbackOrigin = connectMode === "install_and_auth" && installCallback ? installCallback : new URL(request.url).origin;
-  const response: GithubAppSignInStartResponse = await openSignIn(rt, { userId, client, returnTo, connectMode, requested, callbackOrigin, now });
+  const response: GithubAppSignInStartResponse = await openSignIn(rt, { userId, client, returnTo, connectMode, requested, pickAccount, callbackOrigin, now });
   captureGithubAppConnect(env, waitUntil, userId, { step: "started", client, connectMode }, response.signInId, now);
   return json(response, 201);
 }
@@ -465,7 +481,7 @@ function installElsewherePage(setupAction: GithubAppSetupAction | null): Respons
  * Clerk has no verified GitHub, can't be asked, or names another id, nor when
  * the account is connected to a different GitHub user now: that swap is asked.
  */
-async function handleCallback(env: GithubAppEnv, app: GithubSignInApp, url: URL, waitUntil?: WaitUntil): Promise<Response> {
+async function handleCallback(request: Request, env: GithubAppEnv, app: GithubSignInApp, url: URL, waitUntil?: WaitUntil): Promise<Response> {
   const rt = await githubAppRuntime(env, app);
   if (!rt) return failurePage("not_configured");
   const state = url.searchParams.get("state") ?? "";
@@ -666,7 +682,7 @@ async function handleCallback(env: GithubAppEnv, app: GithubSignInApp, url: URL,
   const replacesOther = previous != null && previous.github_user_id !== user.user.id;
   if (account?.githubAccount?.id === user.user.id && !replacesOther) {
     if (!await claimConfirm(rt, row.id)) return failurePage("used");
-    return saveSignIn(env, rt, row, user.user, exchanged.tokens, { confirmedBy: "clerk_match", account, redirectStatus: 302 }, waitUntil);
+    return saveSignIn(request, env, rt, row, user.user, exchanged.tokens, { confirmedBy: "clerk_match", account, redirectStatus: 302 }, waitUntil);
   }
   return confirmPage({
     identity: { githubLogin: user.user.login, adeAccount: maskEmail(account?.emails[0]) },
@@ -766,7 +782,7 @@ async function handleConfirm(request: Request, env: GithubAppEnv, app: GithubSig
   }
 
   const user: GithubUser = { id: row.github_user_id, login: row.github_login };
-  return saveSignIn(env, rt, row, user, tokens, { confirmedBy: "page", redirectStatus: 303 }, waitUntil);
+  return saveSignIn(request, env, rt, row, user, tokens, { confirmedBy: "page", redirectStatus: 303 }, waitUntil);
 }
 
 /**
@@ -774,6 +790,7 @@ async function handleConfirm(request: Request, env: GithubAppEnv, app: GithubSig
  * sends the person back. The row is `exchanging`: its caller claimed it.
  */
 async function saveSignIn(
+  request: Request,
   env: GithubAppEnv,
   rt: GithubAppRuntime,
   row: SignInRow,
@@ -783,6 +800,33 @@ async function saveSignIn(
   how: { confirmedBy: "page" | "clerk_match"; account?: ClerkUserFacts | null; redirectStatus: 302 | 303 },
   waitUntil?: WaitUntil,
 ): Promise<Response> {
+  // Recheck account/identity block status at completion so an account blocked
+  // while OAuth was in flight cannot save a new grant or replace an old one.
+  let blocked = false;
+  let lookupUnavailable = false;
+  try {
+    blocked = await isCloudBlockedForRequest(env as GithubAppEnv & CloudEnv, row.user_id, request);
+  } catch (error) {
+    if (error instanceof BlockLookupUnavailable) {
+      reportCloudFailure("github_app.block_lookup_unavailable", { surface: "worker", component: "github-app" });
+      lookupUnavailable = true;
+    } else {
+      throw error;
+    }
+  }
+  if (blocked || lookupUnavailable) {
+    const dropped = deleteToken(rt.config, tokens.accessToken);
+    if (waitUntil) waitUntil(dropped); else await dropped;
+    await finishSignIn(rt, row, "failed", "error");
+    logSignInApp(rt, {
+      event: "github_app.sign_in_refused",
+      userId: row.user_id,
+      code: blocked ? "account_blocked" : "block_lookup_unavailable",
+      client: row.client_kind,
+      connectMode: row.connect_mode,
+    });
+    return failureResponse(row, blocked ? "refused" : "error", how.redirectStatus);
+  }
   const { saved, previous } = await saveGrant(rt, row.user_id, user, tokens, "web_flow", Date.now());
   if (!saved) {
     await finishSignIn(rt, row, "failed", "error");
@@ -813,7 +857,38 @@ async function saveSignIn(
   const location = clientReturn(row, "ok");
   if (location) return redirect(location, how.redirectStatus);
   const account = how.account !== undefined ? how.account : await clerkUserOrNull(env, row.user_id);
-  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.emails[0]) }, replacedLogin, row.setup_action === "request", rt.app.name);
+  let freePlanNote: string | null = null;
+  if (rt.app.name === "app") {
+    const conflict = await rt.db.prepare(`
+      select c.user_id as holder,
+        (select a.free_card_unlocked_at from cloud_accounts a where a.user_id = ?2 limit 1) as card_unlocked_at,
+        (select a.stripe_subscription_id from cloud_accounts a where a.user_id = ?2 limit 1) as stripe_subscription_id
+      from cloud_free_github_claims c
+      where c.github_user_id = ?1
+        and c.user_id <> ?2
+        and not exists (select 1 from cloud_free_github_claims own where own.user_id = ?2)
+        and not exists (
+          select 1 from cloud_accounts a
+          where a.user_id = ?2
+            and (
+              (a.plan = 'paid' and coalesce(a.stripe_status, '') <> 'past_due')
+              or a.comp_plan is not null
+              or a.free_github_exempt = 1
+              or (a.stripe_subscription_id is not null and coalesce(a.stripe_status, '') <> 'past_due')
+            )
+        )
+      limit 1
+    `).bind(user.id, row.user_id).first<{ holder: string; card_unlocked_at: number | null; stripe_subscription_id: string | null }>().catch((error: unknown) => {
+      logSignInApp(rt, { event: "github_app.free_claim_check_failed", userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
+      return null;
+    });
+    if (conflict) {
+      freePlanNote = conflict.card_unlocked_at != null || conflict.stripe_subscription_id != null
+        ? `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free cloud credits here. Switch to a different GitHub account in DAEX or pick a paid plan.`
+        : `Note: GitHub @${user.login} already unlocked a free plan on another DAEX account, so it won't unlock free credits or DAEX Free Models here. Switch to a different GitHub account in DAEX or pick a paid plan.`;
+    }
+  }
+  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.emails[0]) }, replacedLogin, row.setup_action === "request", rt.app.name, freePlanNote);
 }
 
 // ---------------------------------------------------------------------------
@@ -875,7 +950,16 @@ async function handleStatus(rt: GithubAppRuntime, userId: string): Promise<Respo
   return json(response);
 }
 
-export async function handleDisconnect(rt: GithubAppRuntime, userId: string): Promise<Response> {
+export async function handleDisconnect(
+  rt: GithubAppRuntime,
+  userId: string,
+  now = Date.now(),
+  beforeRemove?: () => Promise<void>,
+): Promise<Response> {
+  const bucket = rt.app.name === "upstream" ? "upstream_disconnect" : "disconnect";
+  const wait = await overLimit(rt.db, userId, bucket, 20, 60 * 60_000, now);
+  if (wait) return rateLimited(wait);
+  if (beforeRemove) await beforeRemove();
   const { existed, deletedAtGitHub } = await removeGrant(rt, userId);
   if (existed) logSignInApp(rt, { event: "github_app.disconnected", userId, deletedAtGitHub });
   const response: GithubAppDisconnectResponse = { ok: true, deletedAtGitHub, revokeAtGitHubUrl: rt.app.revokeUrl(rt.config.clientId) };

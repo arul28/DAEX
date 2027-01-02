@@ -70,8 +70,6 @@ function targetFromSummary(summary: AgentChatSessionSummary): AgentChatCrossMach
     ...(summary.opencodePermissionMode ? { opencodePermissionMode: summary.opencodePermissionMode } : {}),
     ...(summary.droidPermissionMode ? { droidPermissionMode: summary.droidPermissionMode } : {}),
     ...(summary.permissionMode ? { permissionMode: summary.permissionMode } : {}),
-    ...(summary.cursorModeId !== undefined ? { cursorModeId: summary.cursorModeId } : {}),
-    ...(summary.cursorConfigValues !== undefined ? { cursorConfigValues: summary.cursorConfigValues } : {}),
     ...(summary.acpPermissionMode ? { acpPermissionMode: summary.acpPermissionMode } : {}),
     ...(summary.acpConfigSnapshot !== undefined ? { acpConfigSnapshot: summary.acpConfigSnapshot } : {}),
   };

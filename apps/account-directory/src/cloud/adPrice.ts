@@ -110,6 +110,8 @@ export type AdContext = {
   adsReach: boolean;
   /** Free's Small rule may charge it (`freeRuleCharges`). */
   freeRule: boolean;
+  /** Free account currently on a GitHub hold (never gets ad-price windows, even from prior `fm_proof_at`). */
+  freeHeld?: boolean;
   /**
    * A counted proof holds the price with ads: no no on record. Which requests
    * count one (a yes with the notice seen, or no answer yet where ads start
@@ -204,6 +206,7 @@ const outsideHolds = (target: DecisionTarget | null, now: number): boolean =>
  * an older app, its look), or nulls with none.
  */
 function adWindow(target: DecisionTarget | null, ctx: AdContext, smallLook: boolean): { proof: number | null; until: number | null } {
+  if (ctx.freeHeld) return { proof: null, until: null };
   const ads = ctx.adsOn && ctx.adsReach;
   const proof = Math.max(ads ? target?.proof_at ?? -Infinity : -Infinity, target?.fm_proof_at ?? -Infinity);
   const until = Math.max(Number.isFinite(proof) ? proof + ctx.windowMs : -Infinity, smallLook && ads ? ctx.smallLookUntil ?? -Infinity : -Infinity);
@@ -318,15 +321,19 @@ export async function markNoticeShown(env: GravityEnv, userId: string, now: numb
 type ContextConsent = Pick<ConsentRow, "consent" | "notice_seen_at" | "looked_at">;
 
 function contextOf(switches: PricingSwitches, account: FreeRuleAccount, tester: boolean, consent: ContextConsent | null): AdContext {
+  const freeRule = freeRuleCharges(account);
+  const heldFree = freeRule && account.free_github_hold != null
+    && (account.free_github_hold === "github_used" || (account.free_card_unlocked_at == null && account.stripe_subscription_id == null));
   return {
     v3: reaches(switches.mode, tester),
     adsReach: reaches(switches.adsMode, tester),
-    freeRule: freeRuleCharges(account),
-    adsOn: consent?.consent !== "declined",
+    freeRule,
+    freeHeld: heldFree,
+    adsOn: !heldFree && consent?.consent !== "declined",
     discountPct: switches.discountPct,
     windowMs: switches.windowMs,
     windowChangedAt: switches.windowChangedAt,
-    smallLookUntil: freeRuleCharges(account) ? smallLookUntil(consent) : null,
+    smallLookUntil: freeRule && !heldFree ? smallLookUntil(consent) : null,
   };
 }
 
@@ -564,7 +571,7 @@ async function contextsFor(env: GravityEnv, switches: PricingSwitches, userIds: 
   if (userIds.length === 0) return new Map();
   const json = JSON.stringify(userIds);
   const [accounts, consents, testers] = await Promise.all([
-    env.DB.prepare("select user_id, plan, paid_plan, comp_plan, test_plan from cloud_accounts where user_id in (select value from json_each(?))").bind(json).all<FreeRuleAccount & { user_id: string }>(),
+    env.DB.prepare("select user_id, plan, paid_plan, comp_plan, test_plan, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id in (select value from json_each(?))").bind(json).all<FreeRuleAccount & { user_id: string }>(),
     env.DB.prepare("select user_id, consent, notice_seen_at, looked_at from cloud_sponsored_consent where user_id in (select value from json_each(?))").bind(json).all<{ user_id: string; consent: ConsentRow["consent"]; notice_seen_at: number | null; looked_at: number | null }>(),
     testersAmong(env, userIds),
   ]);
@@ -852,6 +859,12 @@ const REFUSED_PREFIX = "ref:";
 const REFUSED_WAITS_MS = MESSAGE_COVER_MS;
 /** The mark of a card request asked with a turn's message (`phase: "send"`, kind `reply`): backs its targets, never a proof. */
 const ASK_PREFIX = "ask:";
+/**
+ * Non-backing target marker written when `phase: "send"` is deferred under zero-fill refusal (`dsk:<turn>`):
+ * records the turn's server-verified targets so a later timed card or reply-end live fill can recover the turn,
+ * without backing `/sent` messages, clearing openings, repairing refused messages, or granting any ad-price window.
+ */
+export const DEFERRED_ASK_PREFIX = "dsk:";
 /** A first message released from a computer that ran at the price with ads (`releaseFirstProof`): it still opened a window, and holds none. */
 const RELEASED_PREFIX = "rel:";
 /** A DAEX Free Models meter's start over for one turn (`startMeterOverOnce`): no target, never a proof. */
@@ -862,7 +875,7 @@ const METER_PREFIX = "fmr:";
  * person's act (idle sleep, a free's wake rule, a repeat, the windows) leaves
  * them out (`notMarkerSql`).
  */
-const MARKER_PREFIXES = [REFUSED_PREFIX, ASK_PREFIX, RELEASED_PREFIX, METER_PREFIX] as const;
+const MARKER_PREFIXES = [REFUSED_PREFIX, ASK_PREFIX, DEFERRED_ASK_PREFIX, RELEASED_PREFIX, METER_PREFIX] as const;
 const MARKER_LIST = MARKER_PREFIXES.map((prefix) => `'${prefix}'`).join(", ");
 /** SQL: the row (`table`: its alias's prefix) is no marker (`MARKER_PREFIXES`). */
 export const notMarkerSql = (table = ""): string => `substr(${table}turn_id, 1, 4) not in (${MARKER_LIST})`;
@@ -943,13 +956,14 @@ export { TIMED_KEY_PREFIX, ROUTED_KEY_PREFIX, SIDEBAR_KEY_PREFIX };
 
 const NOT_SIDEBAR = `substr(turn_id, 1, ${SIDEBAR_KEY_PREFIX.length}) <> '${SIDEBAR_KEY_PREFIX}'`;
 const NOT_NOTICE = `substr(turn_id, 1, ${NOTICE_KEY_PREFIX.length}) <> '${NOTICE_KEY_PREFIX}'`;
+const NOT_DEFERRED_ASK = `substr(turn_id, 1, ${DEFERRED_ASK_PREFIX.length}) <> '${DEFERRED_ASK_PREFIX}'`;
 
 /**
- * A routed, sidebar, or notice-only proof (`sponsoredCards.ts` / `gravity.ts`, keys
- * `routed:<ms>`, `sidebar:<ms>`, `notice:<turnId>`, matched case-exactly): one window
- * and nothing more. No Gravity card request went for it, so it backs no message and clears no opening.
+ * A routed, sidebar, notice-only, or zero-fill-deferred Send marker (`sponsoredCards.ts` / `gravity.ts`, keys
+ * `routed:<ms>`, `sidebar:<ms>`, `notice:<turnId>`, `dsk:<turnId>`, matched case-exactly): never backs
+ * `/sent` messages or clears message openings.
  */
-const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and ${NOT_SIDEBAR} and ${NOT_NOTICE})`;
+const NOT_ROUTED = `(substr(turn_id, 1, ${ROUTED_KEY_PREFIX.length}) <> '${ROUTED_KEY_PREFIX}' and ${NOT_SIDEBAR} and ${NOT_NOTICE} and ${NOT_DEFERRED_ASK})`;
 
 /** The newest card request (kind `reply`: a reply's proof, a timed card's, or a send's mark; never a routed card's) on computer `id`, or on any of the account's phone sessions; 0 with none. */
 const lastCardSql = (userId: string, column: TargetColumn, id: string | null): Sql => (column === "instance_id"
@@ -962,9 +976,9 @@ function backedSql(userId: string, column: TargetColumn, id: string, now: number
   return { sql: `${last.sql} >= ?`, binds: [...last.binds, now - CARD_BACKS_MS] };
 }
 
-/** Rule 2: a proof that covers, counted on this target in the last `MESSAGE_COVER_MS`. Sidebar proofs open only their own window and never cover later messages. */
+/** Rule 2: a proof that covers, counted on this target in the last `MESSAGE_COVER_MS`. Sidebar and notice-only proofs open only their own window and never cover later messages. */
 const coveredSql = (userId: string, column: TargetColumn, id: string, now: number): Sql => ({
-  sql: `exists (select 1 from cloud_ad_proofs where user_id = ? and ${column} = ? and at >= ? and ${COVERS_ROW} and ${NOT_SIDEBAR})`,
+  sql: `exists (select 1 from cloud_ad_proofs where user_id = ? and ${column} = ? and at >= ? and ${COVERS_ROW} and ${NOT_SIDEBAR} and ${NOT_NOTICE})`,
   binds: [userId, id, now - MESSAGE_COVER_MS],
 });
 
@@ -1220,8 +1234,25 @@ function settleProof(env: GravityEnv, userId: string, proof: { kind: "reply" | "
       const guard = there(row);
       return env.DB.prepare(raiseTargetSql(column, `select ?, ?, ?, ? where ${guard.sql}`)).bind(key, userId, row.targetAt, now, ...guard.binds);
     })),
-    // A person's message is use, on a computer a timer woke too (`timerIdle.ts`).
-    ...(proof.kind === "sent" && all.instanceId ? [usedStatement(env, all.instanceId, { sql: `user_id = ? and (${anyThere.sql})`, binds: [userId, ...anyThere.binds] })] : []),
+    // A person's message/start proof is genuine human use: clear timer-idle clock, advance
+    // `last_active_at`, and reset timed-wake/zero-work wake guards so an interactive human session
+    // recovers immediately after any earlier timed-wake cap.
+    ...(proof.kind === "sent" && all.instanceId ? [
+      usedStatement(env, all.instanceId, { sql: `user_id = ? and (${anyThere.sql})`, binds: [userId, ...anyThere.binds] }),
+      env.DB.prepare(`
+        update cloud_computers set last_active_at = max(coalesce(last_active_at, 0), ?)
+        where instance_id = ? and user_id = ? and deleted_at is null and (${anyThere.sql})
+      `).bind(now, all.instanceId, userId, ...anyThere.binds),
+      env.DB.prepare(`
+        insert into cloud_wake_guards (instance_id, guard_active_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start, timed_wake_last_at, updated_at)
+        select ?, ?, 0, null, 0, null, null, null, ? where ${anyThere.sql}
+        on conflict (instance_id) do update set
+          guard_active_at = max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at),
+          zero_work_wake_streak = 0, wake_guard_until = null,
+          timed_wake_streak = 0, timed_wake_streak_active_at = null, timed_wake_window_start = null, timed_wake_last_at = null,
+          updated_at = excluded.updated_at
+      `).bind(all.instanceId, now, now, ...anyThere.binds),
+    ] : []),
     // The first one starts the hours an unanswered notice's proofs count for (`UNANSWERED_PROOF_MS`).
     ...(proof.freeModel ? [] : [env.DB.prepare(`update cloud_accounts set ad_first_proof_at = ? where user_id = ? and ad_first_proof_at is null and (${anyThere.sql})`).bind(now, userId, ...anyThere.binds)]),
   ]);
@@ -1404,15 +1435,34 @@ async function repairRefusedMessage(env: GravityEnv, account: AccountRow, ask: {
 }
 
 /**
- * The targets a turn's own card request named: its send's mark (`ask:`) or
+ * Records a zero-fill-deferred Send's server-verified targets (`dsk:<turn>`, kind `reply`) so a later timed
+ * card or reply-end live fill can recover the turn without backing `/sent` messages, clearing openings, or
+ * repairing refused messages. Never fails the ask.
+ */
+export async function noteDeferredSendTargets(env: GravityEnv, account: AccountRow, ask: { chatId: string; turnId: string } & ProofTargets, now: number): Promise<void> {
+  if (!ask.instanceId && !ask.phoneId) return;
+  try {
+    const day = underProofDaySql(account.user_id, now);
+    await env.DB.prepare(`
+      insert into cloud_ad_proofs (user_id, chat_id, turn_id, kind, instance_id, phone_id, at, target_at)
+      select ?, ?, ?, 'reply', ?, ?, ?, null where ${day.sql}
+      on conflict (user_id, chat_id, turn_id) do nothing
+    `).bind(account.user_id, ask.chatId, `${DEFERRED_ASK_PREFIX}${ask.turnId}`, ask.instanceId, ask.phoneId, now, ...day.binds).run();
+  } catch (error) {
+    reportCloudFailure("cloud.ad_price.deferred_send_mark_failed", { message: error instanceof Error ? error.message : "unknown" });
+  }
+}
+
+/**
+ * The targets a turn's own card request named: its send's mark (`ask:` or `dsk:`) or
  * its reply's proof, of those this ask names (`targets`). A reply's end that
  * reads the turn's kept answer backs only these, never a computer or phone
  * the turn's request didn't name (one attached later). Null only if neither
  * row exists, as when Send preceded the first Free Models inference.
  */
 export async function turnRequestTargets(env: GravityEnv, userId: string, chatId: string, turnId: string, targets: ProofTargets): Promise<ProofTargets | null> {
-  const rows = await env.DB.prepare(`select instance_id, phone_id from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?) and kind = 'reply'`)
-    .bind(userId, chatId, `${ASK_PREFIX}${turnId}`, turnId).all<{ instance_id: string | null; phone_id: string | null }>();
+  const rows = await env.DB.prepare(`select instance_id, phone_id from cloud_ad_proofs where user_id = ? and chat_id = ? and turn_id in (?, ?, ?) and kind = 'reply'`)
+    .bind(userId, chatId, `${ASK_PREFIX}${turnId}`, `${DEFERRED_ASK_PREFIX}${turnId}`, turnId).all<{ instance_id: string | null; phone_id: string | null }>();
   const named = rows.results ?? [];
   if (!named.length) return null;
   return {
@@ -1714,6 +1764,8 @@ export async function noteActivityReport(env: GravityEnv, computer: ComputerRow,
     const keep = work.length > 0 && (await v3Reaches(env, computer.user_id));
     const turnBegan = report.runningAgents > 0;
     const turnEnded = !turnBegan && work.length === 0;
+    // Clamp client-reported time to server `now` so a skewed future clock can never clear an outside-agent full-price hold early.
+    const reportedAt = Math.min(report.reportedAt, now);
     const statements = [
       keep
         ? env.DB.prepare(`
@@ -1724,9 +1776,9 @@ export async function noteActivityReport(env: GravityEnv, computer: ComputerRow,
         : env.DB.prepare("update cloud_ad_targets set full_work = '[]', full_work_at = ?, updated_at = ? where target = ? and coalesce(full_work, '[]') <> '[]'")
           .bind(now, now, computer.instance_id),
       ...(turnBegan
-        ? [env.DB.prepare("update cloud_ad_targets set outside_busy_at = ? where target = ? and outside_at <= ? and outside_busy_at is null").bind(now, computer.instance_id, report.reportedAt)]
+        ? [env.DB.prepare("update cloud_ad_targets set outside_busy_at = ? where target = ? and outside_at <= ? and outside_busy_at is null").bind(now, computer.instance_id, reportedAt)]
         : turnEnded
-          ? [env.DB.prepare("update cloud_ad_targets set outside_at = null, outside_busy_at = null, updated_at = ? where target = ? and outside_at <= ? and outside_busy_at is not null").bind(now, computer.instance_id, report.reportedAt)]
+          ? [env.DB.prepare("update cloud_ad_targets set outside_at = null, outside_busy_at = null, updated_at = ? where target = ? and outside_at <= ? and outside_busy_at is not null").bind(now, computer.instance_id, reportedAt)]
           : []),
     ];
     const [worked, turned] = await env.DB.batch(statements);
@@ -1855,7 +1907,7 @@ export async function wakeRateMilli(env: GravityEnv, account: AccountRow, comput
  * `out_of_hours` refusal, which have no request. Only the settings read at `off`.
  */
 export async function freeSmallWayOut(env: GravityEnv, account: AccountRow): Promise<"ads_on" | "ads_off" | null> {
-  if (!freeRuleCharges(account)) return null;
+  if (!freeRuleCharges(account) || (account.free_github_hold != null && (account.free_github_hold === "github_used" || (account.free_card_unlocked_at == null && account.stripe_subscription_id == null)))) return null;
   const settings = await readCloudSettings(env);
   if ((await pricingV3Mode(env, settings)) === "off") return null;
   const { ctx, consent } = await adContextFor(env, account, await pricingSwitches(env, settings));
@@ -1897,8 +1949,9 @@ export async function pricingAccountState(
   available: boolean,
   knowsV3: boolean,
   now: number,
+  preloadedSettings?: CloudSettings,
 ): Promise<{ state: CloudPricingState; catalog: V3CatalogTerms } | undefined> {
-  const settings = await readCloudSettings(env);
+  const settings = preloadedSettings ?? await readCloudSettings(env);
   if ((await pricingV3Mode(env, settings)) === "off") return undefined;
   const { ctx, consent } = await adContextFor(env, account, await pricingSwitches(env, settings));
   if (!ctx.v3) return undefined;
@@ -2013,7 +2066,12 @@ export type AdPriceProductReport = {
  * of the replies that asked for an ad. So the owner sets `ad_discount_pct`
  * from data.
  */
-export async function adPriceReport(env: GravityEnv, now: number, days: number) {
+export async function adPriceReport(
+  env: GravityEnv,
+  now: number,
+  days: number,
+  opts?: { prefetchedIncomeMicros?: number | null },
+) {
   const since = utcDay(now - (days - 1) * 24 * 60 * 60_000);
   const until = utcDay(now);
   const sinceMs = Date.parse(`${since}T00:00:00Z`);
@@ -2029,7 +2087,9 @@ export async function adPriceReport(env: GravityEnv, now: number, days: number) 
     readCloudSettings(env),
   ]);
   const count = new Map((counts.results ?? []).map((row) => [row.kind, row.total]));
-  const income = await gravityIncomeMicros(env, since, until);
+  const income = opts && "prefetchedIncomeMicros" in opts
+    ? (opts.prefetchedIncomeMicros ?? null)
+    : await gravityIncomeMicros(env, since, until);
   const hours = (ms: number) => Math.round((ms / 3_600_000) * 10) / 10;
   const products = ["linux", "phone", "free_model"];
   const replies = products.reduce((sum, product) => sum + (count.get(`proof:${product}`) ?? 0), 0);
@@ -2066,8 +2126,17 @@ async function gravityIncomeMicros(env: GravityEnv, from: string, to: string): P
 }
 
 /** The daily report's line: yesterday's ad price by product. Empty while Pricing v3 is off and nothing was counted. */
-export async function adPriceReportLines(env: GravityEnv, day: string): Promise<string[]> {
-  const report = await adPriceReport(env, Date.parse(`${day}T12:00:00Z`), 1);
+export async function adPriceReportLines(
+  env: GravityEnv,
+  day: string,
+  opts?: { prefetchedIncomeMicros?: number | null },
+): Promise<string[]> {
+  const report = await adPriceReport(env, Date.parse(`${day}T12:00:00Z`), 1, opts);
+  return formatAdPriceReportLines(report);
+}
+
+/** Formats an already-computed `adPriceReport` into its daily email line. */
+export function formatAdPriceReportLines(report: Awaited<ReturnType<typeof adPriceReport>>): string[] {
   const any = report.products.some((row) => row.replies + row.messages + row.starts + row.discountMilli > 0);
   if (report.mode === "off" && !any) return [];
   const money = (micros: number | null) => (micros == null ? "unknown" : `$${(micros / 1_000_000).toFixed(2)}`);

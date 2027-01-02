@@ -20,7 +20,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import type { BufferedEvent } from "../../eventBuffer";
-import { defaultUnattendedModelId } from "../../../../desktop/src/shared/unattendedModel";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { defaultBackgroundModelId } from "../../../../desktop/src/shared/backgroundModel";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { reportScoutHosted, reportScoutRecovery } from "../../../../desktop/src/main/services/analytics/ctoHomeProductAnalytics";
 import {
@@ -633,7 +634,7 @@ export class BotsScope implements BotsScopeHandle {
         return null;
       }
     })();
-    const modelId = bot.brain?.modelId ?? (prefs ? undefined : defaultUnattendedModelId());
+    const modelId = bot.brain?.modelId ?? (prefs ? undefined : defaultBackgroundModelId(isAdeCloudComputer()));
     const launchModelId = modelId ?? prefs?.modelId ?? null;
     const prefsModelId = prefs?.modelId?.trim() || null;
     // Identity preferences win when they name this launch's model: a registry

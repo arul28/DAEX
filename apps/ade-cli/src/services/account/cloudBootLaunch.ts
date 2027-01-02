@@ -70,7 +70,7 @@ import { joinCloudBootLaunch } from "./cloudBootJoin";
 import type { CloudProvider } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudGrantReportMode, readCloudParentGrant } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
 import { withAgentMadeLead, withoutLeadConfig } from "../../../../desktop/src/shared/lead";
-import { cloudLaunchIsUnattended, unattendedCloudCliRefusal } from "../../../../desktop/src/shared/cloudSignIns";
+import { cloudLaunchIsAutomated } from "../../../../desktop/src/shared/cloudSignIns";
 import { rememberChildWakeToken, rememberExternalChat } from "../../../../desktop/src/main/services/chat/externalChats";
 import { parseChatLaunchArgs } from "../../../../desktop/src/main/services/chat/chatLaunchArgs";
 import { isProviderSlashCommandInput } from "../../../../desktop/src/shared/chatSlashCommands";
@@ -769,7 +769,6 @@ function launchPayloadOf(
       && (rawCreatedBy as { kind?: unknown }).kind === "person");
   const allowLead = request.madeBy?.kind === "person" && createdByAllowed;
   const createdByKind = createdByAllowed ? null : (rawCreatedBy as { kind?: unknown }).kind;
-  const unattended = cloudLaunchIsUnattended(request);
   const agentLead = !allowLead
     && ((request.madeBy?.kind === "agent" && request.madeBy.agent !== "automation") || request.madeBy?.kind === "person")
     && (createdByAllowed || createdByKind === "agent" || createdByKind === "cli");
@@ -819,10 +818,9 @@ function launchPayloadOf(
         chat: {
           create: {
             ...keptBaseCreate,
-            ...(unattended ? { inheritedUnattended: true as const } : {}),
             // The readiness gate already resolved the key. A change to account
             // defaults while setup ran must not change billing on first send.
-            ...(!chat.automaticCloudKey && (["claude", "codex", "antigravity"].includes(chat.provider) || request.disableAutomaticApiKey
+            ...(!chat.automaticCloudKey && (["claude", "codex", "antigravity", "grok"].includes(chat.provider) || request.disableAutomaticApiKey
               || (request.madeBy && request.madeBy.kind !== "person")) ? { disableAutomaticApiKey: true } : {}),
             ...(chatCredentialId ? { credentialId: chatCredentialId } : {}),
             ...((chat.automaticCloudKey || chatCredentialId === "default") && isCloudKeyVersion(chat.cloudKeyVersion)
@@ -851,13 +849,12 @@ function launchPayloadOf(
       modelId: request.cli.modelId,
       // A provider switch keeps the permission ceiling, never a preset,
       // credential, or native flags from the previous provider.
-      ...(request.cli.switchedFrom || request.cli.cloudKeyVersion || options.storedKey || unattended ? { cli: {
+      ...(request.cli.switchedFrom || request.cli.cloudKeyVersion || options.storedKey ? { cli: {
         ...(!request.cli.switchedFrom ? baseCli : {
           automationId: baseCli?.automationId,
           automationRunId: baseCli?.automationRunId,
           surface: baseCli?.surface,
         }),
-        ...(unattended ? { inheritedUnattended: true as const } : {}),
         cloudKeyVersion: request.cli.cloudKeyVersion,
         ...(options.storedKey ? { credentialId: options.storedKey } : {}),
         permissionMode: baseCli?.permissionMode,
@@ -972,12 +969,7 @@ function beginLaunchSignIn(
     // Project setup binds the scoped connection store. Validate the shape
     // now, and run the fresh check in ready() after that binding exists.
     if (cloudLaunchConnection(request)) return;
-    const unattended = cloudLaunchIsUnattended(request);
-    if (unattended && request.cli) {
-      const refusal = unattendedCloudCliRefusal(target.provider, target.switchedFrom ? undefined : launch?.cli);
-      if (refusal) throw new Error(refusal);
-    }
-    const allowNewKey = !unattended && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
+    const allowNewKey = !cloudLaunchIsAutomated(request) && !cliRoute && !existing && !target.switchedFrom && !request.launch?.parentGrant
       && !request.disableAutomaticApiKey && !launch?.chat?.create?.disableAutomaticApiKey
       && !request.continueChat && (!request.madeBy || request.madeBy.kind === "person");
     // Scheduled launches have no account bearer at provisioning. Capture the
@@ -1098,10 +1090,6 @@ function beginLaunchSignIn(
       // Every provider choice shares the original wait deadline.
       for (let switches = 0; switches <= 6; switches++) {
         const controls = target.switchedFrom ? undefined : request.cli ? launch?.cli : launch?.chat?.create;
-        if (unattended && request.cli && switches) {
-          const refusal = unattendedCloudCliRefusal(target.provider, controls);
-          if (refusal) throw new Error(refusal);
-        }
         // A continued CLI or Gemini chat can need an interactive sign-in.
         // Probe the saved route before offering one, without copying a key
         // choice onto a switched model. Restore reads the authoritative row.
@@ -1156,11 +1144,13 @@ function beginLaunchSignIn(
         target.modelId = outcome.model;
         if (request.cli) delete request.cli.cloudKeyVersion;
         if (request.chat) {
+          delete request.chat.automaticCloudKey;
           request.chat.credentialId = outcome.credentialId;
           request.chat.cloudKeyVersion = outcome.cloudKeyVersion;
           request.chat.effort = null;
           request.chat.fast = false;
-          if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex")) {
+          if (request.continueChat?.kind !== "cli" && (target.provider === "claude" || target.provider === "codex"
+            || (outcome.credentialId === "default" && (target.provider === "antigravity" || target.provider === "grok")))) {
             storedKey = undefined;
             await syncLogin();
             const nextState = await providerReady(target.provider, {
@@ -1175,7 +1165,11 @@ function beginLaunchSignIn(
               await signInReport({ state: "joined", stages: [doneStage(SIGN_IN_STAGE, target.provider)] });
               return;
             }
-            const refusal = typeof nextState === "object" ? nextState.error : cliOnlySubscriptionSentence(target.provider);
+            const refusal = typeof nextState === "object"
+              ? nextState.error
+              : target.provider === "claude" || target.provider === "codex"
+                ? cliOnlySubscriptionSentence(target.provider)
+                : "The selected Cloud API key is unavailable.";
             throw new Error(refusal);
           }
         }
@@ -1197,7 +1191,7 @@ function beginLaunchSignIn(
   const start = (expiresAt?: number | null, current = attempt) => check(current, expiresAt)
     .then(async () => {
       if (storedKey !== "default" || !request.chat || request.chat.credentialId || current.signal.aborted
-        || !["claude", "codex", "antigravity"].includes(request.chat.provider)) return;
+        || !["claude", "codex", "antigravity", "grok"].includes(request.chat.provider)) return;
       const api = deps.api();
       if (!api) throw new Error("Could not save the selected Cloud key.");
       const { provider, modelId, cloudKeyVersion } = request.chat;
@@ -1285,7 +1279,7 @@ function beginLaunchSignIn(
       }
       // The clone can outlive the first key check. A default credential id
       // alone does not identify the key that the person agreed to use.
-      if (!target || request.continueChat || !["claude", "codex", "antigravity"].includes(target.provider)) return;
+      if (!target || request.continueChat || !["claude", "codex", "antigravity", "grok"].includes(target.provider)) return;
       const controls = target.switchedFrom ? undefined : request.cli ? launch?.cli : launch?.chat?.create;
       if ((request.chat?.credentialId ?? controls?.credentialId) !== "default" || controls?.presetId) return;
       if (!isCloudKeyVersion(target.cloudKeyVersion)) throw new Error("Start a new launch to confirm the selected Cloud key.");
@@ -1880,7 +1874,7 @@ function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, ack
           // reserved ID was the launch ID until the host reported the real lane.
           || (request.lane.id !== laneId && !(resumed && request.checkoutMode === "primary" && request.lane.id === launchId))
           || request.chat || request.continueChat || (request.madeBy && request.madeBy.kind !== "person")
-          || cloudLaunchIsUnattended(request) || launch?.parentGrant || launch?.chat
+          || cloudLaunchIsAutomated(request) || launch?.parentGrant || launch?.chat
           || (launch?.kind != null && launch.kind !== "cli") || (launch?.provider != null && launch.provider !== provider)
           || !cli || cli.provider !== provider || cli.switchedFrom || cli.modelId !== snapshot.modelId
           || cli.prompt !== serverPrompt || (cli.messageId ?? launchId) !== messageId
@@ -1892,7 +1886,7 @@ function retainedCliSignInHost(deps: CloudBootLaunchDeps, projectId: string, ack
           const controls = source as Record<string, unknown>;
           if ((controls.instanceId != null && controls.instanceId !== providerInstanceId)
             || ["credentialId", "presetId", "presetSnapshot", "cloudKeyVersion", "connectionKeyVersion", "keyVersion",
-              "openCodeSelection", "connection", "preferApiKey", "automationId", "inheritedUnattended",
+              "openCodeSelection", "connection", "preferApiKey", "automationId",
               "orchestrationParentSessionId", "launchedBySessionId"].some(key => controls[key] != null)) throw changed();
         }
         const original = parseChatLaunchArgs(launchPayloadOf(launchId, row, request, [], []));

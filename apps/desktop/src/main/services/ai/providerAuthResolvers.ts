@@ -18,7 +18,6 @@ import { resolvePiInstallation } from "./piInstallation";
 import type { ShippedProvider } from "../../../shared/providers";
 import { shouldIsolateEmbeddedProviderLogins } from "../../../shared/providerLoginIsolation";
 import { getCachedCliAuthStatuses, parseJsonAuthStatus } from "./authDetector";
-import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
 import { inspectMuseCredentials } from "./museAuth";
 import { readClaudeFileLogin, readCodexCredentials } from "./providerCredentialSources";
 import { codexConfigHome } from "../shared/providerConfigHomes";
@@ -198,24 +197,6 @@ export const DEFAULT_AUTH: Record<ShippedProvider, ProviderAuthResolver> = {
       return await askCliForAuthStatus(install.binaryPath, ["login", "status"], context);
     }
     return { authenticated: false, authMethod: null };
-  },
-  cursor: async (context) => {
-    const isolated = shouldIsolateEmbeddedProviderLogins(context.env.ADE_RUNTIME_PROFILE, context.env);
-    try {
-      const snapshot = await getCursorSdkAuthSnapshot();
-      if (!isolated && (snapshot.credentialSource === "cursor-oauth" || snapshot.sdkLoggedIn)) {
-        return { authenticated: true, authMethod: "oauth" };
-      }
-      if (snapshot.adeKeyPresent || snapshot.envKeyPresent || snapshot.adminEnvKeyPresent) {
-        return { authenticated: true, authMethod: "api-key" };
-      }
-      return { authenticated: false, authMethod: null };
-    } catch {
-      if (envKeyPresent(context.env, "CURSOR_API_KEY", "CURSOR_ADMIN_API_KEY")) {
-        return { authenticated: true, authMethod: "api-key" };
-      }
-      return { authenticated: false, authMethod: null };
-    }
   },
   droid: async (context) => {
     if (envKeyPresent(context.env, "FACTORY_API_KEY")) {

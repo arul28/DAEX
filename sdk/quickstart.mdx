@@ -31,7 +31,7 @@ const status = await ade.providers.status();
 
 `providers.status()` returns a map of provider id to `{ installed, binaryPath, version, authenticated, installCommand, loginCommand, source, … }`. **Read `source` first.** `"probed"` means the runtime resolved the binary and read the credential files, so those fields are measurements; `"derived"` means the runtime is older than the probe RPC and everything comes from the model catalog, so a UI should say "not detected" rather than "not installed". `providers.refresh()` bypasses the runtime's 60-second probe cache: that is the "I just installed it" button.
 
-Provider credentials live in the provider's own config (`~/.claude`, `~/.codex`, `~/.cursor`, …), not under `home`.
+Provider credentials live in the provider's own config (`~/.claude`, `~/.codex`, …), not under `home`.
 
 ## Permissions
 

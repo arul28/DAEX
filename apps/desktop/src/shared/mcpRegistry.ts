@@ -243,6 +243,11 @@ export function mcpRegistrationSlot(server: McpVaultOwner): string {
   return typeof server === "string" ? server : server.connectionId ? `_${server.connectionId}` : server.name;
 }
 
+/** True for a legacy server name or a documented `_<connectionId>` registration slot. */
+export function isValidMcpRegistrationSlot(slot: string): boolean {
+  return isValidMcpRegistryName(slot.startsWith("_") ? slot.slice(1) : slot);
+}
+
 export function mcpSecretVaultKeyPrefix(server: McpVaultOwner): string {
   return `mcp/${mcpRegistrationSlot(server)}/`;
 }

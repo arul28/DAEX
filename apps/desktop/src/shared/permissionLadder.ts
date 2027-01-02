@@ -57,14 +57,7 @@ export const PERMISSION_LEVELS = ["plan", "ask", "auto-edit", "auto", "full-auto
 export type PermissionLevel = (typeof PERMISSION_LEVELS)[number];
 
 export type PermissionLadderFamily =
-  | "claude"
-  | "codex"
-  | "opencode"
-  | "droid"
-  | "copilot"
-  | "acp"
-  | "cursor"
-  | "muse";
+  "claude" | "codex" | "opencode" | "droid" | "copilot" | "acp" | "muse";
 
 export function permissionLevelRank(level: PermissionLevel): number {
   return PERMISSION_LEVELS.indexOf(level);
@@ -136,14 +129,6 @@ const KIMI_ACP_BY_LEVEL: Record<PermissionLevel, AgentChatAcpPermissionMode | nu
   "full-auto": "yolo",
 };
 
-const CURSOR_BY_LEVEL: Record<PermissionLevel, string | null> = {
-  "plan": "ask",
-  "ask": "agent",
-  // Cursor's `agent` covers asking, auto-editing and its own reviewer.
-  "auto-edit": null,
-  "auto": null,
-  "full-auto": "full-auto",
-};
 
 /**
  * Muse's own approval modes. Plan has no Muse mode of its own: `denyUnmatched`
@@ -261,15 +246,6 @@ export function permissionLevelForMuse(mode: AgentChatMusePermissionMode): Permi
   }
 }
 
-/** The level a Cursor mode id represents, for carrying a level away from Cursor. */
-export function permissionLevelForCursorMode(modeId: string | null | undefined): PermissionLevel {
-  if (modeId === "ask") return "plan";
-  if (modeId === "full-auto") return "full-auto";
-  // Cursor's `agent` spans ask and auto-edit; the cautious rung is the honest
-  // reading, because rounding up is what this module forbids.
-  return "ask";
-}
-
 /** The concrete permission controls a chat surface holds for every family. */
 export type PermissionLadderControls = {
   claudePermissionMode: AgentChatClaudePermissionMode;
@@ -277,7 +253,6 @@ export type PermissionLadderControls = {
   codexSandbox: AgentChatCodexSandbox;
   opencodePermissionMode: AgentChatOpenCodePermissionMode;
   droidPermissionMode: AgentChatDroidPermissionMode;
-  cursorModeId: string | null | undefined;
   /** Optional so surfaces that never show Muse keep compiling; absent reads as Muse's default. */
   musePermissionMode?: AgentChatMusePermissionMode | null;
   copilotPermissionMode?: AgentChatCopilotPermissionMode | null;
@@ -295,7 +270,6 @@ export function permissionLevelForFamily(family: PermissionLadderFamily, control
     case "acp": return permissionLevelForOpenCode(controls.opencodePermissionMode);
     case "droid": return permissionLevelForDroid(controls.droidPermissionMode);
     case "copilot": return permissionLevelForCopilot(controls.copilotPermissionMode);
-    case "cursor": return permissionLevelForCursorMode(controls.cursorModeId);
     case "muse": return permissionLevelForMuse(controls.musePermissionMode ?? "onRequest");
   }
 }
@@ -335,20 +309,18 @@ export type ResolvedPermission = {
   opencodePermissionMode: AgentChatOpenCodePermissionMode;
   droidPermissionMode: AgentChatDroidPermissionMode;
   acpPermissionMode: AgentChatAcpPermissionMode;
-  cursorModeId: string;
   musePermissionMode: AgentChatMusePermissionMode;
 };
 
 /** Map one level onto every provider, applying the nearest-lower rule. */
 export function resolvePermissionLevel(level: PermissionLevel, family?: PermissionLadderFamily): ResolvedPermission {
   const opencode = nearestSupported(OPENCODE_BY_LEVEL, level);
-  const cursor = nearestSupported(CURSOR_BY_LEVEL, level);
   const codex = nearestSupported(CODEX_BY_LEVEL, level);
   const droid = nearestSupported(DROID_BY_LEVEL, level);
 
   // Only the family being switched TO can be downgraded; the other tables are
   // filled in for whatever the surface reads.
-  const downgradable: Partial<Record<PermissionLadderFamily, { level: PermissionLevel }>> = { opencode, cursor, codex, droid };
+  const downgradable: Partial<Record<PermissionLadderFamily, { level: PermissionLevel }>> = { opencode, codex, droid };
   const appliedLevel = (family ? downgradable[family]?.level : undefined) ?? level;
   const downgraded = appliedLevel !== level;
 
@@ -361,7 +333,6 @@ export function resolvePermissionLevel(level: PermissionLevel, family?: Permissi
     opencodePermissionMode: opencode.value,
     droidPermissionMode: droid.value,
     acpPermissionMode: ACP_BY_LEVEL[level],
-    cursorModeId: cursor.value,
     musePermissionMode: MUSE_BY_LEVEL[level],
   };
 }
@@ -391,7 +362,6 @@ export type SessionPermissionFields = {
   copilotPermissionMode?: AgentChatCopilotPermissionMode | null;
   acpPermissionMode?: AgentChatAcpPermissionMode | null;
   devinPermissionMode?: AgentChatDevinPermissionMode | null;
-  cursorModeId?: string | null;
   musePermissionMode?: AgentChatMusePermissionMode | null;
   interactionMode?: string | null;
 };
@@ -403,7 +373,7 @@ export type SessionPermissionFields = {
 export const SESSION_PERMISSION_FIELDS = [
   "permissionMode", "interactionMode", "claudePermissionMode", "codexApprovalPolicy", "codexSandbox", "codexConfigSource",
   "opencodePermissionMode", "droidPermissionMode", "copilotPermissionMode", "acpPermissionMode", "devinPermissionMode",
-  "musePermissionMode", "cursorModeId",
+  "musePermissionMode",
 ] as const satisfies ReadonlyArray<Exclude<keyof SessionPermissionFields, "provider">>;
 
 const ACP_LADDER_PROVIDERS: ReadonlySet<string> = new Set(ACP_PROVIDER_IDS);
@@ -446,19 +416,6 @@ export function sessionPermissionLevel(
       return permissionLevelForCodex(fields.codexSandbox, fields.codexApprovalPolicy);
     }
     return levelForGenericMode(fields.permissionMode) ?? unknown;
-  }
-  if (provider === "cursor") {
-    const mode = fields.cursorModeId?.trim().toLowerCase();
-    if (mode === "full-auto") return "full-auto";
-    if (mode === "ask" || mode === "plan") return "plan";
-    if (fields.permissionMode === "full-auto" && !mode) return "full-auto";
-    if (fields.permissionMode === "plan" && !mode) return "plan";
-    // Cursor's terminal has its own Auto (`--auto-review`); its chat's is Agent.
-    if (fields.permissionMode === "auto" && options.surface === "terminal") return "auto";
-    // `agent` reads as `ask` on both sides: it is what the ceiling writes for
-    // `ask` (CURSOR_BY_LEVEL), so a clamped Cursor child must read back at the
-    // level it was clamped to, or every later check would refuse it.
-    return "ask";
   }
   if (provider === "droid") {
     return fields.droidPermissionMode ? permissionLevelForDroid(fields.droidPermissionMode) : unknown;
@@ -529,7 +486,6 @@ export function providerFieldsNameAccess(fields: SessionPermissionFields): boole
   switch (provider) {
     case "claude": return has(fields.claudePermissionMode);
     case "codex": return has(fields.codexSandbox) && has(fields.codexApprovalPolicy) && fields.codexConfigSource !== "config-toml";
-    case "cursor": return has(fields.cursorModeId);
     case "droid": return has(fields.droidPermissionMode);
     case "copilot": return has(fields.copilotPermissionMode);
     case "opencode": return has(fields.opencodePermissionMode) && fields.opencodePermissionMode !== "config-toml";
@@ -569,7 +525,6 @@ export type PermissionFieldsPatch = {
   copilotPermissionMode?: AgentChatCopilotPermissionMode;
   acpPermissionMode?: AgentChatAcpPermissionMode;
   devinPermissionMode?: AgentChatDevinPermissionMode;
-  cursorModeId?: string;
   musePermissionMode?: AgentChatMusePermissionMode;
   interactionMode?: "plan" | "default";
 };
@@ -580,7 +535,7 @@ export type PermissionFieldsPatch = {
  * express every level.
  */
 export function downgradeFamilyForProvider(provider: string | null | undefined): PermissionLadderFamily | undefined {
-  return provider === "opencode" || provider === "cursor" || provider === "codex" ? provider : undefined;
+  return provider === "opencode" || provider === "codex" ? provider : undefined;
 }
 
 /**
@@ -603,8 +558,6 @@ export function permissionFieldsForLevel(
       };
     case "codex":
       return { codexApprovalPolicy: resolved.codexApprovalPolicy, codexSandbox: resolved.codexSandbox, codexConfigSource: "flags" };
-    case "cursor":
-      return { cursorModeId: resolved.cursorModeId, permissionMode: GENERIC_BY_LEVEL[resolved.level] };
     case "droid":
       return { droidPermissionMode: resolved.droidPermissionMode, interactionMode: level === "plan" ? "plan" : "default" };
     case "copilot":
@@ -651,16 +604,12 @@ export function capPermissionsForProviderSwitch(session: SessionPermissionFields
 
 /**
  * The level a chat may give the chats it starts. The same as its own, except
- * where its everyday mode already has a reviewer that the ladder rounds down:
- * Cursor's Agent and Muse's Auto. Those may start Auto chats, or their workers
- * stop on prompts nobody sees. Only for a chat a person started: an agent's
- * child at `ask` runs Cursor's Agent too, and must not climb back to Auto.
+ * for a person-started Muse chat that already has a reviewer.
  */
 export function sessionGrantLevel(fields: SessionPermissionFields, startedByPerson: boolean): PermissionLevel {
   const level = sessionPermissionLevel(fields, "ask");
   if (!startedByPerson || fields.interactionMode === "plan") return level;
-  const ownReviewer = fields.provider === "cursor" ? level === "ask"
-    : fields.provider === "muse" && (fields.musePermissionMode ?? "onRequest") === "onRequest" && level === "auto-edit";
+  const ownReviewer = (fields.provider === "muse" && (fields.musePermissionMode ?? "onRequest") === "onRequest" && level === "auto-edit");
   return ownReviewer ? "auto" : level;
 }
 
@@ -747,8 +696,6 @@ export function clampGenericPermissionMode<T extends string>(
   return permissionLevelRank(level) <= permissionLevelRank(ceiling) ? mode : GENERIC_BY_LEVEL[ceiling];
 }
 
-const CURSOR_MODE_IDS: ReadonlySet<string> = new Set(["agent", "default", "ask", "plan", "full-auto"]);
-
 /**
  * Whether the session carries the field its provider's runtime picks its mode
  * from. Where it does not (a session from an older brain, a mode left to a
@@ -758,11 +705,6 @@ export function runtimePermissionFieldsPresent(session: SessionPermissionFields)
   switch (session.provider) {
     case "claude": return Boolean(session.claudePermissionMode);
     case "codex": return Boolean(session.codexSandbox && session.codexApprovalPolicy);
-    case "cursor": {
-      // With no mode of its own, Cursor reads the generic word, else the OpenCode one.
-      const mode = session.cursorModeId?.trim().toLowerCase();
-      return mode ? CURSOR_MODE_IDS.has(mode) : session.permissionMode != null;
-    }
     case "droid": return Boolean(session.droidPermissionMode);
     case "copilot": return Boolean(session.copilotPermissionMode);
     case "opencode": return Boolean(session.opencodePermissionMode) && session.opencodePermissionMode !== "config-toml";

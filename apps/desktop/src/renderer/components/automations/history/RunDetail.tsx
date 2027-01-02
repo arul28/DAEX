@@ -11,6 +11,8 @@ import { eventLabel } from "../triggerCatalog";
 import { readTestRunInfo, summarizeTestRun, testRunLabel } from "./testRunInfo";
 import { STATE_HALO, STATE_TEXT, StatusGlyph, durationLabel, messageTone, runState, statusWord } from "./runPresentation";
 import { BRAND } from "../../../../shared/brand";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
+import { openCloudPlanSettings } from "../../remoteTargets/openCloudPlanSettings";
 
 function stepLabel(actionType: string): string {
   if (actionType === "lane-setup") return "Set up the lane";
@@ -176,6 +178,25 @@ export function RunDetail({
             {message ? (
               <p className={cn("mt-4 text-sm leading-relaxed", messageTone(state))}>{message}</p>
             ) : null}
+            {state === "failed" && message ? (() => {
+              const needsGithub = /connect (?:a )?github|github account|unverified accounts/i.test(message);
+              const needsPlan = /out of (?:cloud )?credits|free plan|upgrade (?:your |to )?(?:daex|ade|plus|pro|max|plan)|see plans|cloud hours/i.test(message);
+              if (!needsGithub && !needsPlan) return null;
+              return (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {needsGithub ? (
+                    <Button variant="outline" size="sm" casing="sentence" onClick={() => connectGithubForCloud("tool_gate", { waitingToast: true })}>
+                      Connect GitHub
+                    </Button>
+                  ) : null}
+                  {needsPlan ? (
+                    <Button variant="outline" size="sm" casing="sentence" onClick={openCloudPlanSettings}>
+                      See plans
+                    </Button>
+                  ) : null}
+                </div>
+              );
+            })() : null}
             {(laneId || prUrl || verifyBeforePublish) ? (
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 {verifyBeforePublish ? <span className="kit-tag" data-tone="warn">Verify before publish</span> : null}

@@ -2,7 +2,7 @@ import { captureCloudPromo, type CloudWaitUntil } from "./analytics";
 import { CLOUD_PROMO_REASON, CLOUD_REFERRAL_ENTER_DAYS, type CloudInviteRefusalReason, type CloudPromoUse } from "./contract";
 import { fail, json } from "./http";
 import { parseCloudCode } from "./inviteCode";
-import { GRANT_LANDED_SQL, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type CloudEnv } from "./store";
+import { GRANT_LANDED_SQL, accountRules, loadAccount, logCloud, readableAccountCreatedAt, reportCloudFailure, type CloudEnv } from "./store";
 
 /**
  * Promo codes (README, "Referrals and the free plan"): one per ad theme, each
@@ -181,7 +181,8 @@ export async function payPromoIfDue(env: CloudEnv, userId: string, ctx: Ctx): Pr
   `).bind(userId, userId, userId, userId).first<{ code: string; milli: number }>();
   if (!due) return "none";
   const account = await loadAccount(env, userId, ctx.now);
-  if (account.deleted_at != null) return "none";
+  // Burst-held or GitHub-held Free accounts keep their accepted code pending until the hold clears (or they upgrade).
+  if (account.deleted_at != null || (accountRules(account) === "free" && account.free_github_hold != null)) return "none";
   const token = crypto.randomUUID();
   const mine = "exists (select 1 from cloud_promo_redemptions where user_id = ? and pay_token = ?)";
   await env.DB.batch([

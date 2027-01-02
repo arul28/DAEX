@@ -138,7 +138,7 @@ one rule for the shelf, headers, board, Focus grid, palette and iOS.
 ### Rows from other machines
 
 - The list is the cross-machine union. It gets the unfiltered local roster, so a session never shows twice. Foreign lane keys are `<machineId>:<laneId>`.
-- Rows never name their machine; the hover card, the open chat's composer and the Start on picker do. A Devin or Cursor Cloud lane shows a cloud mark.
+- Rows never name their machine; the hover card, the open chat's composer and the Start on picker do. A Devin Cloud lane shows a cloud mark.
 - Every foreign row carries its `OpenProjectBinding`, and context actions pass it.
 - A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects; a list left empty names the computer and offers Reconnect. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
 - Union reads stop while the window is hidden: chats every 10 s, lanes every 30 s (each costs a git status on that machine).
@@ -205,7 +205,7 @@ session's summary.
   mark. The top bar shows the phone only when no mark on screen
   claims it (`useCloudPhoneMarkShown`, counted with an IntersectionObserver).
   `cloudPhoneLive` is an account-owned cache.
-- **A wrong mark is worse than none.** Kimi, Grok, Devin and Antigravity chats
+- **A wrong mark is worse than none.** Kimi, Grok Build, Devin and Antigravity chats
   share one agent process per lane and login (`acpSessionPool.ts`), and a tool
   call from that process carries the chat id of whichever chat started it. So
   while two or more such chats of one provider are open on one lane, none of
@@ -263,7 +263,7 @@ Plain shells get none.
 
 - `@` mentions expand on the host into the same `<ade-mention>` block a chat send uses; `/` lists the provider's commands.
 - Every send goes through a queue (`cliInputBoxState.ts`, in local storage) and `agentChat.typeIntoCli` on the CLI's machine (`runtimePin`). The host types only at a free prompt (`typeIntoAgentCliWhenFree`); a busy CLI answers `deferred`, and the queue asks again with backoff.
-- DAEX reads the free prompt only for Claude, Codex, Cursor, Droid, OpenCode, Pi and Muse (`agentCliReadsFreePrompt`). For Qwen, Kimi, Grok, Copilot, Antigravity and Devin the host types at once (`typedAtOnce`). The same rule applies to wakes, scheduled prompts and `daex chat send`.
+- DAEX reads the free prompt only for Claude, Codex, Droid, OpenCode, Pi and Muse (`agentCliReadsFreePrompt`). For Qwen, Kimi, Grok Build, Copilot, Antigravity and Devin the host types at once (`typedAtOnce`). The same rule applies to wakes, scheduled prompts and `daex chat send`.
 - A send whose connection dropped mid-way retries once with the same id; still unconfirmed, it waits for **Send again** or **Remove**. Waiting texts move to the continue box when the CLI ends.
 - When a live roster shows the CLI again, the original queue resumes with its send IDs, attachments and delivery states. Windows coordinate claims through Web Locks. Editing the continuation replaces those rows with an unsent draft.
 
@@ -383,7 +383,7 @@ uses it too.
 
 - `buildTrackedCliLaunchCommand` returns explicit argv, so `ptyService.create` never types a launch line into a shell. Each provider maps the permission mode in its own `permissionModeTo*Flags`; `auto` is Claude only, `config-toml` Codex and OpenCode only.
 - Guidance: Claude through `--append-system-prompt`, others as a leading prompt or initial input; OpenCode gets the slim chat base prompt on its session.
-- An initial prompt goes into argv for Claude, Droid and OpenCode; Codex interactive and Cursor use `initialInput` after the PTY is ready.
+- An initial prompt goes into argv for Claude, Droid and OpenCode; Codex interactive uses `initialInput` after the PTY is ready.
 - Grok takes its first prompt as `grok -- [PROMPT]` on every platform, fresh and resume (`--` so a prompt starting with `-` is not a flag); it waits behind Grok's own folder-trust dialog. Grok writes any `-m` model into `$GROK_HOME/config.toml` as the new default, so every launch also sets a `GROK_CONFIG` overlay (`grokSessionConfigEnv`) naming the same model and effort, which keeps the person's default unchanged.
 - OpenCode launches attach to DAEX's shared server (`attachOpenCodeTerminal`); see [OpenCode CLI](README.md#opencode-cli-attach-to-ades-server).
 - Resume rebuilds a structured descriptor from `TerminalResumeMetadata` (`buildTrackedCliResumeLaunchCommand`), so Windows argv never passes through PowerShell quoting.

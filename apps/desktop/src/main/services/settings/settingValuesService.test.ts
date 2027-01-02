@@ -119,7 +119,7 @@ const EVERYDAY: ReadonlyArray<readonly [phrase: string, ...cards: string[]]> = [
   ["free up space", "storage.usage"],
   ["disk full", "storage.usage"],
   ["sign out", "account.sign-out"],
-  ["delete my account", "account.sign-out"],
+  ["delete my account", "account.profile"],
   ["rename computer", "machines.list"],
   ["forget computer", "machines.list"],
   ["do not disturb", "notifications.quiet-hours"],

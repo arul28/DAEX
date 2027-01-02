@@ -50,6 +50,7 @@ function stallCapableDrive(): { drive: string; id: string } {
 it("lists a project on a mount that never answers, with its saved origin, and never reads its folder on the event loop", async () => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ade-hung-list-")));
   vi.stubEnv("ADE_HOME", path.join(root, "home"));
+  const giveUp: Array<() => void> = [];
   try {
     const hung = path.join(root, "hung");
     fs.mkdirSync(path.join(hung, ".git"), { recursive: true });
@@ -71,7 +72,6 @@ it("lists a project on a mount that never answers, with its saved origin, and ne
     const inHung = (target: unknown): boolean => typeof target === "string" && target.startsWith(hung);
     // Enough such reads take every thread of the pool: the project list's own file waits behind them too.
     const waits = (target: unknown): boolean => inHung(target) || String(target).endsWith("projects.json");
-    const giveUp: Array<() => void> = [];
     for (const name of ["stat", "lstat", "readFile", "readdir", "realpath"] as const) {
       const real = fs.promises[name] as (...args: unknown[]) => Promise<unknown>;
       vi.spyOn(fs.promises, name).mockImplementation(((...args: unknown[]) => {
@@ -111,6 +111,9 @@ it("lists a project on a mount that never answers, with its saved origin, and ne
     expect(await list()).toMatchObject([{ projectId, exists: true, folderState: "unknown" }]);
     expect(heldTheBrain).toEqual([]);
   } finally {
+    // The last retry still owns a per-drive probe slot.
+    for (const end of giveUp.splice(0)) end();
+    await new Promise((resolve) => setImmediate(resolve));
     vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllEnvs();

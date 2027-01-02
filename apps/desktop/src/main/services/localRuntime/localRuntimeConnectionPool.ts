@@ -119,7 +119,7 @@ import {
   localRuntimeActionTimeoutMs,
   localRuntimeSourceCliStartupConnectMaxMs,
 } from "./localRuntimeTimeoutPolicy";
-import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
+import { callerReportsFailureParam, isInCapturedIpcCall, markSyncReadPhase } from "../../sentry/ipcCallScope";
 import { subscribeMachineEvents } from "../bots/machineEventSubscription";
 import { addSentryBreadcrumb, captureError } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
@@ -2693,12 +2693,15 @@ export class LocalRuntimeConnectionPool {
   private async withRegisteredProject<T>(
     rootPath: string,
     call: (project: RemoteRuntimeProjectRecord) => Promise<T>,
+    syncMethod?: string,
   ): Promise<T> {
+    if (syncMethod) markSyncReadPhase(syncMethod, "register");
     const project = await this.ensureProject(rootPath);
     try {
       return await call(project);
     } catch (error) {
       if (!this.dropStaleProjectRecord(rootPath, project, error)) throw error;
+      if (syncMethod) markSyncReadPhase(syncMethod, "register");
       const fresh = await this.ensureProject(rootPath);
       // The id the brain hands out now. A different one from the id that was
       // refused means the folder's id changed; the same one means the brain
@@ -2910,7 +2913,9 @@ export class LocalRuntimeConnectionPool {
     params: Record<string, unknown> = {},
     options: { timeoutMs?: number } = {},
   ): Promise<T> {
+    markSyncReadPhase(method, "connect");
     const entry = await this.connect();
+    markSyncReadPhase(method, "request");
     return await entry.client.call(method, params, options) as T;
   }
 
@@ -3314,13 +3319,15 @@ export class LocalRuntimeConnectionPool {
     options: { timeoutMs?: number } = {},
   ): Promise<T> {
     return await this.withRegisteredProject(rootPath, async (project) => {
+      markSyncReadPhase(method, "connect");
       const entry = await this.connect();
       // The transport clock starts here, after registration and connect.
+      markSyncReadPhase(method, "request");
       return await entry.client.call(method, {
         ...params,
         projectId: project.projectId,
       }, { timeoutMs: options.timeoutMs ?? LOCAL_RUNTIME_SYNC_TIMEOUT_MS }) as T;
-    });
+    }, method);
   }
 
   /**

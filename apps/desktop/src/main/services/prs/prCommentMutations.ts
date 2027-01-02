@@ -290,9 +290,13 @@ export function createPrCommentMutations(args: {
     repo: GitHubRepoRef,
     raw: string,
   ): Promise<{ id: number; source: GithubCommentSource | null } | null> => {
-    const numeric = positiveGithubId(raw);
-    if (numeric != null) return { id: numeric, source: null };
-    const nodeId = raw.trim();
+    const trimmed = raw.trim();
+    const prefixMatch = /^(issue|review):(.+)$/i.exec(trimmed);
+    const hintedSource = prefixMatch ? (prefixMatch[1]!.toLowerCase() as GithubCommentSource) : null;
+    const stripped = (prefixMatch ? prefixMatch[2]! : trimmed).trim();
+    const numeric = positiveGithubId(stripped);
+    if (numeric != null) return { id: numeric, source: hintedSource };
+    const nodeId = stripped;
     if (!/^[A-Za-z0-9_=-]{4,128}$/.test(nodeId)) return null;
     const { data } = await args.githubService.apiRequest<{
       data?: { node?: { __typename?: unknown; databaseId?: unknown } | null } | null;
@@ -310,7 +314,7 @@ export function createPrCommentMutations(args: {
     const node = data?.data?.node;
     const id = positiveGithubId(node?.databaseId);
     if (id == null) return null;
-    return { id, source: COMMENT_SOURCE_BY_TYPENAME[asString(node?.__typename)] ?? null };
+    return { id, source: COMMENT_SOURCE_BY_TYPENAME[asString(node?.__typename)] ?? hintedSource };
   };
 
   const updateGithubCommentByCoords = async (updateArgs: {

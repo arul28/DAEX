@@ -377,7 +377,7 @@ private func workNewestReactionByKey(
 }
 
 /// Steer ids whose NEWEST `user_message` row is `queued`. A steer's newest row
-/// decides whether its bubble shows: a Cursor or OpenCode steer is shown as
+/// decides whether its bubble shows: an OpenCode steer is shown as
 /// `accepted` while the live turn decides, and goes back to `queued` when the
 /// turn refuses it; its earlier bubble would then duplicate the queued card
 /// until it is sent. Reads only user messages (sparse rows).
@@ -1970,7 +1970,7 @@ func pruneResolvedQueuedSteerEnvelopes(_ transcript: [WorkChatEnvelope]) -> [Wor
         // single queued id) so duplicate prompts don't clear multiple pending
         // steers at once.
         if steerId != nil, !isSettledSteerDeliveryState(deliveryState) {
-          // Not final: a refused Cursor/OpenCode inline steer comes back as
+          // Not final: a refused OpenCode inline steer comes back as
           // `queued` on the same steerId, and that row must survive.
           continue
         }
@@ -2365,7 +2365,6 @@ private func workOffersSingleUse(_ request: [String: Any], metadata: [String: An
   }
   switch source {
   case "claude", "pi": return values.contains("allow")
-  case "cursor": return values.contains("allow_once")
   case "copilot": return values.contains("approve-once")
   case "droid": return values.contains("proceed_once")
   case "opencode": return values.contains("once")

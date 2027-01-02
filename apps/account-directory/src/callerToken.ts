@@ -183,6 +183,8 @@ async function verifyCallerTokenPayload(token: string, env: CallerTokenEnv): Pro
     issuer,
     algorithms: ["RS256"],
     clockTolerance: 5,
+    // `sub` is validated right below so missing `sub` retains its classified `"missing token subject"` error.
+    requiredClaims: ["exp"],
   });
   if (typeof payload.sub !== "string" || !payload.sub.trim()) {
     throw new CallerTokenValidationError("missing token subject");
@@ -236,7 +238,7 @@ function callerTokenFailureReason(error: unknown): CallerTokenFailureReason {
   if (error instanceof CallerTokenValidationError) return error.reason;
   if (error instanceof errors.JWTExpired) return "token expired";
   if (error instanceof errors.JWTClaimValidationFailed) {
-    if (error.claim === "exp") return "token expired";
+    if (error.claim === "exp" && error.reason === "check_failed") return "token expired";
     if (error.claim === "iss") return "invalid issuer";
     if (error.claim === "aud") return "invalid audience";
   }

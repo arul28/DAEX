@@ -10,8 +10,6 @@
  *   POST /codex/start               { signInId, url }   open `url` in the browser
  *   POST /codex/complete            { signInId, callbackUrl }   the address the browser ended on
  *   POST /codex/import              { credential }   a sign-in made on the user's device
- *   POST /cursor/start              { signInId, url }   open `url`; the server waits
- *   GET  /cursor/status?signInId=   { state: "pending" | "done" | "failed" }
  *   POST /{provider}/sign-out
  *   GET  /models?provider=
  *   POST /respond                   a `ConnectBrowserRequest`
@@ -25,7 +23,6 @@
 
 import { createConnectAI, type ConnectAI, type ConnectResponse } from "./ai.js";
 import { callbackParams, completeCodexSignIn, CODEX_SIGN_IN_TTL_MS, startCodexSignIn, type CodexPendingSignIn } from "./codexAuth.js";
-import { createCursorSignIns } from "./cursorSignIns.js";
 import { ConnectError } from "./errors.js";
 import { parseConnectCredential, signInStatus } from "./credentials.js";
 import { CONNECT_PROVIDER_IDS, CONNECT_PROVIDERS, isConnectProviderId, unknownProviderError } from "./providers.js";
@@ -37,7 +34,7 @@ export type ConnectHandlerOptions = {
   vault: ConnectVault;
   /** Reuse an existing `createConnectAI`; one is made from the vault otherwise. */
   ai?: ConnectAI;
-  /** Shown on the provider's consent screen and as the Cursor key's name. */
+  /** Shown on the provider's consent screen. */
   appName: string;
   /** This server's stable host ID (`newCodexHostId()`, generated once and kept). */
   hostId: string;
@@ -48,10 +45,9 @@ export type ConnectHandlerOptions = {
   codexRedirectUri?: string;
   /**
    * Shape every `/respond` call before it runs: set the model, effort, format,
-   * raw `codex` fields, tools or Cursor agent options yourself, add your own
+   * raw `codex` fields or tools yourself, add your own
    * instructions, or throw a `ConnectError` to refuse. Gets the request built
-   * from the body (a `ConnectBrowserRequest`: no `codex`, `cursor.agent` or
-   * `cursor.send`) and the raw body, so it can pass any of those on.
+   * from the body (a `ConnectBrowserRequest`: no `codex`) and the raw body, so it can pass any of those on.
    */
   prepareRequest?(
     request: ConnectRequest,
@@ -137,13 +133,6 @@ function text(value: unknown): string | undefined {
 function requestFromBody(input: Record<string, unknown>, signal: AbortSignal): ConnectRequest {
   if (!isConnectProviderId(input.provider)) throw unknownProviderError();
   const format = record(input.responseFormat);
-  const rawParams = record(input.cursor)?.params;
-  const params = Array.isArray(rawParams)
-    ? rawParams
-        .map((param) => record(param))
-        .filter((param): param is Record<string, unknown> => typeof param?.id === "string" && typeof param?.value === "string")
-        .map((param) => ({ id: param.id as string, value: param.value as string }))
-    : undefined;
   return {
     provider: input.provider,
     ...(text(input.model) ? { model: text(input.model) } : {}),
@@ -153,7 +142,6 @@ function requestFromBody(input: Record<string, unknown>, signal: AbortSignal): C
     ...(text(input.effort) ? { effort: text(input.effort) } : {}),
     ...(format && typeof format.type === "string" ? { responseFormat: format as ConnectRequest["responseFormat"] } : {}),
     ...(input.rawEvents === true ? { rawEvents: true } : {}),
-    ...(params ? { cursor: { params } } : {}),
     signal,
   };
 }
@@ -227,7 +215,6 @@ async function respondStream(reply: ConnectResponse, exposeDetails: boolean, sto
 export function createConnectHandler(options: ConnectHandlerOptions): ConnectHandler {
   const basePath = (options.basePath ?? "/connect").replace(/\/$/, "");
   const ai = options.ai ?? createConnectAI({ vault: options.vault, fetch: options.fetch });
-  const cursorSignIns = createCursorSignIns({ vault: options.vault, appName: options.appName });
   const exposeDetails = options.exposeProviderDetails === true;
 
   const routes: Record<string, Route> = {
@@ -281,14 +268,6 @@ export function createConnectHandler(options: ConnectHandlerOptions): ConnectHan
       return json({ status: signInStatus(credential, "codex") });
     },
 
-    "POST /cursor/start": async ({ userId }) => json(await cursorSignIns.start(userId)),
-
-    "GET /cursor/status": async ({ userId, url }) => {
-      const state = await cursorSignIns.status(userId, url.searchParams.get("signInId") ?? "");
-      if (!state) return json({ state: "failed", error: { code: "sign_in_failed", message: "Unknown sign-in." } }, 404);
-      return json(state);
-    },
-
     "GET /models": async ({ userId, url }) => {
       const provider = url.searchParams.get("provider");
       if (!isConnectProviderId(provider)) throw unknownProviderError();
@@ -316,7 +295,6 @@ export function createConnectHandler(options: ConnectHandlerOptions): ConnectHan
       CONNECT_PROVIDER_IDS.map((provider): [string, Route] => [
         `POST /${provider}/sign-out`,
         async ({ userId }) => {
-          if (provider === "cursor") await cursorSignIns.cancel(userId);
           const { revoked } = await options.vault.remove(userId, provider);
           return json({ ok: true, revoked });
         },

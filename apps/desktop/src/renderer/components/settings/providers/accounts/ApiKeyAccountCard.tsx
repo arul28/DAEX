@@ -15,9 +15,8 @@ import { AddApiKeySheet, type ApiKeyDraft } from "../keys/AddApiKeySheet";
 import { KeyTestStatus, TestConnectionButton, useKeyConnectionTest } from "../keys/KeyConnectionTest";
 import { ApiKeySheetView, useSameTarget } from "../keys/ProviderApiKeySheet";
 import { endpointHost, providerKeySpec, resolveKeyEnvVar } from "../keys/providerKeySpecs";
-import { keyStartsChats, keyWhereLabel, ONLY_CLOUD, rejectionText, sameWhere, savedKeyIsHere, useKeySuggestionDismissed, whereWith, type ProviderKeyState } from "../keys/useAccountProviderKeys";
+import { keyStartsChats, keyWhereLabel, ONLY_CLOUD, rejectionText, sameWhere, savedKeyIsHere, useKeySuggestionDismissed, whereWith, type NativeKeySettingsProvider, type ProviderKeyState } from "../keys/useAccountProviderKeys";
 import { providerActionMessage } from "../providerErrorMessage";
-import type { MachineFirstSettingsProvider } from "../providerPageModel";
 import { defaultNeedsConfirm, keyConnectionId } from "./connectionChoices";
 import { ConnectionOffNote, ConnectionSwitch } from "./connectionParts";
 import type { HarnessConnections } from "./useHarnessConnections";
@@ -167,24 +166,30 @@ export function ApiKeyAccountCard({ keys, connections, inUse, blockedReason = nu
   const test = useKeyConnectionTest(keys);
   const { saved, place } = keys;
   // The GitHub token belongs to Copilot sign-in, separate from its billable API keys.
+  // Grok Build uses its xAI key directly rather than through harness connections.
   const copilot = keys.provider === "copilot";
-  if (!saved?.here || (!copilot && !connections)) return null;
+  const grok = keys.provider === "grok";
+  const standalone = copilot || grok;
+  if (!saved?.here || (!standalone && !connections)) return null;
   const rejected = saved.rejectedAt !== null;
   const id = keyConnectionId(keys.spec.store);
-  const on = copilot || !!connections?.enabled(id);
+  const on = standalone || !!connections?.enabled(id);
   const chosen = inUse && !rejected;
   const onCloud = place.kind !== "computer";
   // On DAEX Cloud the key's own setting is the consent, and it has its own version check.
-  const savedDefault = copilot ? null : connections?.savedDefault;
+  const savedDefault = standalone ? null : connections?.savedDefault;
   const unconfirmed = !onCloud && chosen && savedDefault?.id === id && defaultNeedsConfirm(savedDefault, keys.storedKeyVersion);
   const conflict = !onCloud && chosen && !!savedDefault && savedDefault.id !== id;
   const active = chosen && on && !unconfirmed && !conflict;
   const confirm = (unconfirmed || conflict) && on && !!keys.storedKeyVersion;
-  const select = onCloud || copilot ? null : confirm && connections ? () => void connections.makeDefault({
+  const select = onCloud || standalone ? null : confirm && connections ? () => void connections.makeDefault({
     source: keys.spec.store, id, keyVersion: keys.storedKeyVersion!,
   }) : chosen ? null : onSelect;
-  const manual = !copilot && !onCloud && !rejected && !chosen && on && !saved.useWhenSignedOut && !saved.endpoint;
+  const manual = !standalone && !onCloud && !rejected && !chosen && on && !saved.useWhenSignedOut && !saved.endpoint;
   const line = copilot ? ((onCloud ? saved.useForCloudChats : saved.useWhenSignedOut) ? note ?? "Uses your Copilot plan" : "Used only when you choose it")
+    : grok ? (onCloud
+      ? (chosen ? "Bills xAI API credit" : "New Cloud chats don't start on it")
+      : (saved.useWhenSignedOut ? note ?? "Bills xAI API credit" : "Automatic use is off"))
     : manual ? "Used only when you choose it"
     : !onCloud ? note ?? "Billed per use"
       : chosen ? `Billed per use to your ${keys.spec.billing}` : "New Cloud chats don't start on it";
@@ -197,6 +202,7 @@ export function ApiKeyAccountCard({ keys, connections, inUse, blockedReason = nu
       muted={!on}
       badge={rejected ? (copilot ? "Token rejected" : "Key rejected")
         : copilot ? (active ? "New chats" : null)
+        : grok ? (onCloud ? (active ? "New Cloud chats" : "Available") : (saved.useWhenSignedOut ? "When signed out" : "Off"))
         : active ? (onCloud ? "New Cloud chats" : "Default") : chosen ? (on ? "Confirm default" : "Default is off") : manual ? "Manual only" : onCloud && on ? "Available" : null}
       badgeTone={rejected || (chosen && !active) ? "warning" : active ? "accent" : "neutral"}
       busy={busy || connections?.saving}
@@ -222,7 +228,7 @@ export function ApiKeyAccountCard({ keys, connections, inUse, blockedReason = nu
       )}
       actions={(
         <>
-          {!copilot && connections ? <ConnectionSwitch connections={connections} id={id} name={saved.label} /> : null}
+          {!standalone && connections ? <ConnectionSwitch connections={connections} id={id} name={saved.label} /> : null}
           <button type="button" className="kit-btn" data-size="sm" aria-label={`Manage ${saved.label}`} onClick={onManage}>Manage</button>
         </>
       )}
@@ -241,7 +247,7 @@ export function ApiKeyAccountCard({ keys, connections, inUse, blockedReason = nu
 }
 
 /** Whether a place offers the account's key: it doesn't have it, and nobody hid the offer. `placeId`: a machine id, or the cloud. */
-export function useKeySuggestion(keys: ProviderKeyState | null, provider: MachineFirstSettingsProvider, placeId: string) {
+export function useKeySuggestion(keys: ProviderKeyState | null, provider: NativeKeySettingsProvider, placeId: string) {
   const { dismissed, dismiss } = useKeySuggestionDismissed(provider, placeId);
   const saved = keys?.saved;
   return { shown: Boolean(saved && !saved.here && saved.where) && !dismissed && keys?.place.kind !== "cloud-computer", dismiss };
@@ -340,13 +346,13 @@ export function EnvironmentKeyCard({ name, envVar, tail, inUse, off = false, con
 /** Another key this computer holds: one with its own endpoint, or a second key from an earlier version. */
 export function ExtraKeyCards({ keys, connections, placeName, onChanged }: { keys: ProviderKeyState; connections?: HarnessConnections; placeName: string; onChanged?: () => void }) {
   const [error, setError] = useState<string | null>(null);
-  const copilot = keys.provider === "copilot";
-  if (!copilot && !connections) return null;
+  const standalone = keys.provider === "copilot" || keys.provider === "grok";
+  if (!standalone && !connections) return null;
   return (
     <>
       {keys.extra.map((entry) => {
         const id = keyConnectionId(keys.spec.store, entry.credentialId);
-        const on = copilot || !!connections?.enabled(id);
+        const on = standalone || !!connections?.enabled(id);
         return (
         <SignInCard key={entry.credentialId} name={entry.label} tail={entry.maskedTail} icon={<Key size={14} aria-hidden />} muted={!on}
           badge={entry.rejectedAt ? "Key rejected" : null} badgeTone="warning"
@@ -358,7 +364,7 @@ export function ExtraKeyCards({ keys, connections, placeName, onChanged }: { key
           )}
           actions={(
             <>
-            {!copilot && connections ? <ConnectionSwitch connections={connections} id={id} name={entry.label} /> : null}
+            {!standalone && connections ? <ConnectionSwitch connections={connections} id={id} name={entry.label} /> : null}
             <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" data-tone="crit" aria-label={`Delete ${entry.label}`}
               onClick={() => void confirmDialog({
                 title: "Delete this key?",

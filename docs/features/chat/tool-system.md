@@ -35,7 +35,7 @@ DAEX's `ask_user` and approval-gated built-ins.
   (`prGetChecks`, …) are not tools. Do not "fix" a snake_case name.
 - **Ask-user shapes differ per provider.** Claude's `AskUserQuestion` input is
   coerced to `AskUserToolInput` in `agentChatService`. MCP elicitations from
-  Claude, Codex, Copilot, Cursor and ACP agents share `mcpElicitation.ts` for the card
+  Claude, Codex, Copilot, ACP agents share `mcpElicitation.ts` for the card
   and the answer; only the request envelopes differ.
 
 ## Structured SDK tool results
@@ -148,11 +148,11 @@ belong to an agent it starts). `gitGuard` / `conflictGuard` turn the throw into
 - **Codex:** `refreshCodexDynamicTools` registers every set as dynamic tools
   under its namespace. It clears the map before rebuilding, so every set must
   register in that one function. Un-namespaced calls fall back by bare name.
-- **Cursor, Droid, OpenCode, Pi, Muse, Copilot:** HTTP MCP leases.
+- **Droid, OpenCode, Pi, Muse, Copilot:** HTTP MCP leases.
   `ensureHttpMcpLeases(managed)` returns `{ serverName, url, config }` per lease
   (one server per tool set, cached in `managed.httpMcpServers`); each call site
   shapes its SDK's config. `closeHttpMcpServers` drops them all.
-- ACP providers (Qwen, Kimi, Grok, Devin, Antigravity) get no CTO tool set.
+- ACP providers (Qwen, Kimi, Grok Build, Devin, Antigravity) get no CTO tool set.
 - Old transcripts use `ade-cto` / `ade_cto`: renderers take the last namespace
   segment, Codex falls back by bare name, and `mcpServerNameAliases` treats
   `ade-cto` as an alias.
@@ -170,7 +170,7 @@ DAEX does. Every transport runs tools through `executeAdeTool` →
   check before retrying. The work keeps running.
 - Transport cap `ADE_MCP_TRANSPORT_TIMEOUT_MS` (65 min) is set on the Claude SDK
   server and OpenCode's `remote` entry. Codex dynamic tools have no cap.
-  Cursor's and Droid's MCP configs have no timeout field, so their client
+  Droid's MCP config has no timeout field, so its client
   defaults can end a call first.
 
 ## Standalone-chat restriction

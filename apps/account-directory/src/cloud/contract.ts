@@ -439,6 +439,13 @@ export const CLOUD_PATHS = {
 } as const;
 
 /**
+ * An ADE model registry id, as the desktop sends it: OpenCode and Pi ids carry
+ * the provider's own model name `encodeURIComponent`-escaped
+ * (`opencode/openrouter/anthropic%2Fclaude-…`), so that alphabet too.
+ */
+export const CLOUD_MODEL_ID = /^[A-Za-z0-9_.:/%!~*'()-]{1,300}$/;
+
+/**
  * The query field a client sends on `GET /cloud/models` when it knows free
  * models (their Free page, the DAEX Free Models consent): `?freeModels=1`.
  * Without it the list has no free rows, as for an app released before them.
@@ -1003,6 +1010,13 @@ export type CloudComputerActivityReport = {
   idleSince: number | null;
   sleepsAt: number | null;
   runningAgents: number;
+  /**
+   * True when the brain sees genuine work running (agents, active shell command
+   * producing output, dev server, git/setup/backup), as opposed to idle or
+   * passive holds (`in_use`, `schedule`, `waiting_on_person`, `unknown`).
+   * An older brain leaves it out.
+   */
+  activeWork?: boolean;
   reportedAt: number;
   /**
    * Pricing v3: the kinds of full-price work running on the computer now
@@ -1181,6 +1195,8 @@ export type CloudIdleCleanupEntry = {
   borrowed?: string | null;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
+  /** True on Free-plan warnings where deletion proceeds at `deletesAt` even if an automatic save couldn't finish. */
+  deleteEvenIfUnsaved?: true;
   /**
    * Kept because its save failed; ADE tries again at `retryAt` (an older server
    * leaves it out: use `deletesAt`). `kind` is what the person can do about it,
@@ -1723,16 +1739,23 @@ export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud
  * names no number of credits (`plusCreditsWords`); `plusIncludedMilli` is kept
  * for callers that still pass it.
  */
-export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
+export function cloudFreeGithubSentence(
+  state: CloudFreePlanGithubState,
+  facts: { oldEnoughAt: number | null; plusIncludedMilli: number; githubLogin?: string | null; purpose?: "computers" | "build" | "phone" | "project" },
+): string | null {
+  const login = facts.githubLogin?.trim() ? `@${facts.githubLogin.trim().replace(/^@/, "")}` : null;
   switch (state) {
     case "no_github":
+      if (facts.purpose === "build") return "Connect GitHub or add a card to start a cloud build.";
+      if (facts.purpose === "phone") return "Connect GitHub or add a card to start a cloud iPhone.";
+      if (facts.purpose === "project") return "Connect GitHub or add a card to create a project.";
       return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return facts.oldEnoughAt != null
-        ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`
-        : "Your GitHub account is new, so free credits start when it is 30 days old. Add a card (no charge) to start now.";
+        ? `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now, or switch to another GitHub account.`
+        : `${login ? `GitHub account ${login}` : "Your GitHub account"} is under 30 days old, so free credits start when it is 30 days old. Add a card (no charge) to start now, or switch to another GitHub account.`;
     case "used":
-      return `This GitHub account already has a free plan on another DAEX account. ${plusCreditsWords(facts.plusIncludedMilli, null)}`;
+      return `${login ? `GitHub account ${login}` : "This GitHub account"} already unlocked a free plan on another DAEX account. Switch to a different GitHub account (at least 30 days old) or pick a paid plan.`;
     case "checking":
       return "DAEX couldn't check your GitHub account just now. It tries again in a few minutes.";
     default:
@@ -2478,13 +2501,12 @@ export const CLOUD_CHAT_MESSAGE_CONTROL_TEXT = [
   "musePermissionMode",
   "acpPermissionMode",
   "devinPermissionMode",
-  "cursorModeId",
 ] as const;
 
 export type CloudChatMessageControlText = (typeof CLOUD_CHAT_MESSAGE_CONTROL_TEXT)[number];
 
 /** The controls whose chat field takes null as a value of its own ("none"); any other control is a word or left out. */
-const CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS = ["interactionMode", "copilotAutoTier", "cursorModeId"] as const satisfies readonly CloudChatMessageControlText[];
+const CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS = ["interactionMode", "copilotAutoTier"] as const satisfies readonly CloudChatMessageControlText[];
 type CloudChatMessageNullableControl = (typeof CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS)[number];
 
 /** The text settings a saved chat row carries: each a short plain word or id. */
@@ -2494,7 +2516,6 @@ const CLOUD_CHAT_ROW_TEXT_SETTINGS = [
   "reasoningEffort",
   "executionMode",
   ...CLOUD_CHAT_MESSAGE_CONTROL_TEXT,
-  "cursorCloudServiceTier",
 ] as const;
 
 type CloudChatRowTextSetting = (typeof CLOUD_CHAT_ROW_TEXT_SETTINGS)[number];
@@ -2511,8 +2532,6 @@ export type CloudChatRowSettings = Partial<Record<CloudChatRowTextSetting, strin
   credentialId?: "default" | null;
   /** A device-only key must be reselected on the destination. */
   requiresLocalKey?: true;
-  /** A restore must not turn automation work into a personal subscription chat. */
-  inheritedUnattended?: true;
   fastMode?: boolean;
   fastTier?: "ultrafast" | null;
 };
@@ -2539,9 +2558,6 @@ export function cloudChatRowSettingsOf(value: unknown, row?: { provider?: unknow
   const provider = row?.provider ?? record.provider;
   const model = row?.model ?? record.model;
   const directId = typeof record.presetId === "string" && isConnectionRoute(record.presetId) ? record.presetId : undefined;
-  if (record.inheritedUnattended === true || record.surface === "automation" || record.automationId || record.automationRunId) {
-    settings.inheritedUnattended = true;
-  }
   if (record.credentialId === "default" || record.credentialId === null) settings.credentialId = record.credentialId;
   if (record.requiresLocalKey === true || (typeof record.credentialId === "string"
     && record.credentialId !== "default" && record.credentialId.trim())) settings.requiresLocalKey = true;
@@ -2786,6 +2802,10 @@ export const CLOUD_REFUSAL_CODES = {
   computer_busy: 409,
   creates_paused: 503,
   rate_limited: 429,
+  github_required: 403,
+  free_github_hold: 403,
+  free_plan_refused: 403,
+  unverified_ip_rate_limited: 429,
   needs_paid_plan: 403,
   disk_limit: 403,
   over_plan_limits: 403,
@@ -2809,6 +2829,8 @@ export const CLOUD_REFUSAL_CODES = {
   mac_unsupported: 409,
   /** No DAEX Cloud Mac can start right now (the provider's line is full, or it refused). Try again later. */
   mac_busy: 503,
+  /** Repeated automatic wakes with zero active work between idle sleeps; explicit user Start or message bypasses. */
+  cloud_wake_thrash_guard: 429,
   /**
    * The computer exists but DAEX can't wake or use it now (a kind of computer
    * the account can no longer use). Its lane, work and chats are kept; nothing
@@ -2836,9 +2858,10 @@ export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer 
 /**
  * The GET routes a blocked account still reads (`readOnly`): everything it
  * can look at, nothing that wakes, makes or sends. A path matches when it is
- * one of these or starts with one plus `/`. The Linear and Jira reads are
- * POST routes that use the account's own credentials, so a blocked account
- * can not use them.
+ * one of these or starts with one plus `/`, except launch attachment downloads
+ * (`GET /cloud/launches/:id/files/:file`), which stay blocked while launch
+ * status metadata remains readable. The Linear and Jira reads are POST routes
+ * that use the account's own credentials, so a blocked account can not use them.
  */
 export const CLOUD_BLOCKED_READ_ROUTES = [
   "/cloud/account",
@@ -2928,8 +2951,6 @@ export type CloudChatMessageState = "queued" | "sending" | "waiting_for_sign_in"
 /** A file sent with a message: uploaded first to a draft launch (`PUT /cloud/launches/:launch/files/:file`). */
 export type CloudChatMessageAttachment = CloudLaunchAttachment & { launchId: string };
 
-/** Most Cursor config values one message carries. */
-const CONTROL_CURSOR_VALUES_MAX = 32;
 
 /**
  * The agent's own controls picked with a queued message: its access (the
@@ -2937,10 +2958,7 @@ const CONTROL_CURSOR_VALUES_MAX = 32;
  * that agent. The same fields as the chat's `updateSession`.
  */
 export type CloudChatMessageControls = Partial<Record<Exclude<CloudChatMessageControlText, CloudChatMessageNullableControl>, string>>
-  & Partial<Record<CloudChatMessageNullableControl, string | null>> & {
-  /** Null clears the chat's Cursor values. */
-  cursorConfigValues?: Record<string, string | number | boolean> | null;
-};
+  & Partial<Record<CloudChatMessageNullableControl, string | null>>;
 
 /**
  * A chat's settings the person picked before a queued message: the computer
@@ -2978,8 +2996,6 @@ export type CloudChatMessageSettings = {
 
 const SETTING_TEXT = /^[A-Za-z0-9._:/-]{1,120}$/;
 const PRESET_ID_TEXT = /^[A-Za-z0-9._:/-]+$/;
-/** A Cursor config key: a short plain word. */
-const CURSOR_CONFIG_KEY = /^[A-Za-z0-9._:/-]{1,80}$/;
 
 function isNullableControl(key: CloudChatMessageControlText): key is CloudChatMessageNullableControl {
   return (CLOUD_CHAT_MESSAGE_NULLABLE_CONTROLS as readonly string[]).includes(key);
@@ -2993,17 +3009,6 @@ function cloudChatMessageControlsOf(value: unknown): CloudChatMessageControls | 
     const entry = record[key];
     if (entry === null && isNullableControl(key)) controls[key] = null;
     else if (typeof entry === "string" && SETTING_TEXT.test(entry)) controls[key] = entry;
-  }
-  const cursor = record.cursorConfigValues;
-  if (cursor === null) controls.cursorConfigValues = null;
-  else if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) {
-    const values: Record<string, string | number | boolean> = {};
-    for (const [key, entry] of Object.entries(cursor as Record<string, unknown>).slice(0, CONTROL_CURSOR_VALUES_MAX)) {
-      if (!CURSOR_CONFIG_KEY.test(key)) continue;
-      if (typeof entry === "boolean" || (typeof entry === "number" && Number.isFinite(entry))) values[key] = entry;
-      else if (typeof entry === "string" && entry.length <= 200 && !/\p{C}/u.test(entry)) values[key] = entry;
-    }
-    controls.cursorConfigValues = values;
   }
   return Object.keys(controls).length > 0 ? controls : null;
 }
@@ -3023,11 +3028,7 @@ export function cloudChatMessageRequiredControlsKept(raw: unknown, checked: Clou
   const kept: Record<string, unknown> = checked.controls ?? {};
   return Object.entries(sent).every(([key, value]) => {
     if (value === undefined) return true;
-    if (!(key in kept)) return false;
-    // Cursor's values: each one sent must be kept (a value past the cap, or one this server can't read, is not).
-    if (key !== "cursorConfigValues" || !value || typeof value !== "object") return true;
-    const keptValues = kept.cursorConfigValues;
-    return Boolean(keptValues) && Object.keys(value).every((entry) => entry in (keptValues as Record<string, unknown>));
+    return key in kept;
   });
 }
 
@@ -3243,14 +3244,18 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * /cloud/instances/:id/use`), so a timer's wakes can be left out of the idle
  * cleanup's clock without missing the person (`timerIdle.ts`). `scout_move`: it
  * can hand its Scouts over to another computer of a move, and take them
- * (`ade cloud adopt-scouts`).
+ * (`ade cloud adopt-scouts`). `snapshot_deps`: it reads verified npm dependency
+ * inventories under `.git/daex-snapshot-deps` and validates `ADE_SNAPSHOT_LOCKFILE_HASH`
+ * against the inventory SHA-256; older images without it keep lockfile-only
+ * fingerprints so they never loop on snapshot refresh during rollout.
  * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
 /** This reader verifies a direct connection before launching or delivering a message. */
 export const CLOUD_CONNECTION_FEATURE = "direct_connections";
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE] as const;
+export const CLOUD_SNAPSHOT_DEPS_FEATURE = "snapshot_deps";
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move", CLOUD_CONNECTION_FEATURE, CLOUD_SNAPSHOT_DEPS_FEATURE] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -5000,7 +5005,7 @@ export type CloudCopyList = { copies: CloudCopyRecord[] };
  * What a launch waiting on a provider sign-in shows (`waiting_for_sign_in`).
  * By `kind` (`CloudRemoteSignInKind`):
  * - `terminal`: open Claude Code's private sign-in terminal on this computer. No link or code travels here.
- * - `device`: open `url` and enter `userCode`; the computer sees it finish.
+ * - `device`: open `url` and enter `userCode` if supplied; the computer sees it finish.
  * - `url_paste`: open `url`, then paste the code the page shows with
  *   `POST /cloud/instances/:instanceId/sign-ins/:jobId/code` (`{ code }`).
  * - `api_key`: save the key with `PUT /cloud/sign-ins/:signInId`; the
@@ -5204,7 +5209,7 @@ export type CloudLaunchStagesUpdate = {
 export const CLOUD_REMOTE_SIGN_IN_KINDS = ["device", "url_paste", "terminal", "api_key", "desktop"] as const;
 export type CloudRemoteSignInKind = (typeof CLOUD_REMOTE_SIGN_IN_KINDS)[number];
 /** The sign-ins the account vault keeps for ADE Cloud (the desktop's `CloudSignInId`). OpenRouter's key serves OpenCode and Pi. */
-export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "cursor" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
+export type CloudAccountSignInId = "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 export type CloudRemoteSignInRow = {
   provider: string;
   label: string;
@@ -5332,13 +5337,12 @@ export const CLOUD_REMOTE_SIGN_IN_ELSEWHERE = "Sign in from DAEX desktop; it rea
 export const CLOUD_REMOTE_SIGN_IN: readonly CloudRemoteSignInRow[] = [
   { provider: "codex", label: "Codex", remoteSignIn: "terminal", reason: "Codex requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: "codex" },
   { provider: "copilot", label: "GitHub Copilot", remoteSignIn: "device", reason: null, accountSignIn: "copilot" },
-  { provider: "grok", label: "Grok", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
+  { provider: "grok", label: "Grok Build", remoteSignIn: "device", reason: null, accountSignIn: "grok" },
   { provider: "kimi", label: "Kimi Code", remoteSignIn: "device", reason: null, accountSignIn: null },
   { provider: "muse", label: "Muse", remoteSignIn: "device", reason: null, accountSignIn: "muse" },
   { provider: "droid", label: "Droid", remoteSignIn: "device", reason: null, accountSignIn: "droid" },
   { provider: "devin", label: "Devin", remoteSignIn: "url_paste", reason: null, accountSignIn: "devin" },
   { provider: "claude", label: "Claude", remoteSignIn: "terminal", reason: "Claude requires an interactive sign-in. Open DAEX's private sign-in terminal on the cloud computer.", accountSignIn: null },
-  { provider: "cursor", label: "Cursor", remoteSignIn: "api_key", reason: "Cursor on DAEX Cloud uses your Cursor API key: add it in DAEX Cloud's sign-ins.", accountSignIn: "cursor" },
   { provider: "opencode", label: "OpenCode", remoteSignIn: "api_key", reason: "Add an OpenRouter key or choose a model from an API connection shared with DAEX Cloud in Settings → Providers.", accountSignIn: "openrouter" },
   { provider: "pi", label: "Pi", remoteSignIn: "api_key", reason: "Pi on DAEX Cloud uses your OpenRouter key: add it in DAEX Cloud's sign-ins.", accountSignIn: "openrouter" },
   { provider: "antigravity", label: "Antigravity", remoteSignIn: "url_paste", reason: null, accountSignIn: "antigravity" },
@@ -6794,6 +6798,11 @@ export type CloudFreeModelsState = {
   test: boolean;
   /** Absent: unlocked. */
   locked?: CloudFreeModelsLock;
+  /**
+   * Optional pre-send hold notice (sustained zero ad fill or crowded unverified network) so
+   * composers and pickers can warn before sending. Absent on older servers or when clear.
+   */
+  hold?: CloudFreeModelsHold;
   /** Absent: running normally. */
   throttle?: CloudFreeModelsThrottle;
   /**
@@ -6851,6 +6860,10 @@ export type CloudFreeModelsLock = {
  */
 export type CloudFreeModelsThrottle = "slowed" | "paused";
 export type CloudFreeModelsThrottleReason = "no_cards" | "background";
+export type CloudFreeModelsHold = {
+  reason: "no_ads" | "no_ads_slowed" | "network";
+  sentence: string;
+};
 /** `PUT /cloud/free-models/consent`. */
 export type CloudFreeModelsConsentRequest = {
   consent: CloudSponsoredConsent;

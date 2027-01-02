@@ -1023,7 +1023,7 @@ struct WorkQueuedSteerStrip: View {
             await onCancel(steer.id)
           },
           onSave: { text in await onSaveEdit(steer.id, text) },
-          // A row the live turn cannot take (Cursor with attachments) is not
+          // A row the live turn cannot take is not
           // offered "Send now": pressing it could only re-queue the message.
           onDispatchInline: capability.inlineAttachmentBlockReason(
             attachmentTypes: (steer.attachments ?? []).map(\.type)
@@ -2099,10 +2099,14 @@ struct WorkStructuredQuestionCard: View {
     return q.acceptsText && !freeform.isEmpty
   }
 
+  private func needsAnswer(_ q: WorkPendingQuestion) -> Bool {
+    !q.canStayEmpty && !isQuestionAnswered(q)
+  }
+
   /// The first question without an answer, once the person is on the last one.
   private var skippedPage: Int? {
     guard isPaged, currentPage == question.questions.count - 1 else { return nil }
-    return question.questions.firstIndex { !isQuestionAnswered($0) && $0.questionId != activeQuestion.questionId }
+    return question.questions.firstIndex { needsAnswer($0) && $0.questionId != activeQuestion.questionId }
   }
 
   private func show(_ page: Int) {
@@ -2221,7 +2225,7 @@ struct WorkStructuredQuestionCard: View {
         .accessibilityLabel("Next question")
       } else if let skippedPage {
         // Short, so the row stays one row.
-        let left = question.questions.filter { !isQuestionAnswered($0) }.count
+        let left = question.questions.filter(needsAnswer).count
         Button("\(left) left") { show(skippedPage) }
           .buttonStyle(WorkPromptButtonStyle(kind: .primary, wide: wide))
           .disabled(busy)
@@ -2287,7 +2291,9 @@ struct WorkStructuredQuestionCard: View {
       sharedFreeform: isPaged ? "" : (freeformByQuestion[question.questionId] ?? ""),
       isPaged: isPaged
     )
-    guard payload.answers.count == questions.count || (!isPaged && payload.sharedFreeform != nil) else { return nil }
+    guard Set(questions.map(\.questionId)).count == questions.count else { return nil }
+    let complete = questions.allSatisfy { $0.canStayEmpty || payload.answers[$0.questionId] != nil }
+    guard (complete && !payload.answers.isEmpty) || (!isPaged && payload.sharedFreeform != nil) else { return nil }
     return payload
   }
 
@@ -2390,6 +2396,7 @@ struct WorkModelSelectionPendingCard: View {
   let catalogProject: SyncCatalogProject?
   let cloudCatalog: CloudModelCatalog?
   let restingCloudChatId: String?
+  let existingCloudChat: Bool
   let onConfirm: @MainActor (String) async -> Void
   let onCancel: @MainActor () async -> Void
 
@@ -2411,6 +2418,7 @@ struct WorkModelSelectionPendingCard: View {
     catalogProject: SyncCatalogProject? = nil,
     cloudCatalog: CloudModelCatalog? = nil,
     restingCloudChatId: String? = nil,
+    existingCloudChat: Bool = false,
     onConfirm: @escaping @MainActor (String) async -> Void,
     onCancel: @escaping @MainActor () async -> Void
   ) {
@@ -2424,6 +2432,7 @@ struct WorkModelSelectionPendingCard: View {
     self.catalogProject = catalogProject
     self.cloudCatalog = cloudCatalog
     self.restingCloudChatId = restingCloudChatId
+    self.existingCloudChat = existingCloudChat
     self.onConfirm = onConfirm
     self.onCancel = onCancel
     let saved = draft?.model?.request == request ? draft?.model : nil
@@ -2467,6 +2476,7 @@ struct WorkModelSelectionPendingCard: View {
         restingCloudChatId: restingCloudChatId,
         freeModelsMachine: catalogMachine,
         catalogMachine: catalogMachine,
+        existingCloudChat: existingCloudChat,
         onSelect: { option, pickedReasoning, provider, pickedFastMode in
           draft?.model = (request, option, provider, pickedReasoning ?? "", pickedFastMode)
           selectedModel = option

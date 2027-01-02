@@ -1259,28 +1259,79 @@ async function routeAppUpload(env: CloudEnv, workspace: WorkspaceRow, app: strin
     // Only a brain that sends the `.zip` says so (`archive: "zip"`); an older one's `.tar.gz` keeps its single session
     // (Revyl refuses to register it, and that brain hands the app back through a runner), never a multipart one it can't read.
     const zip = args.archive === "zip";
-    const answer = zip && size > APP_MULTIPART_BYTES
-      ? await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/multipart-upload/start`, { query: { source: APP_UPLOAD_SOURCE }, body: { version, file_name: "app.zip", file_size: size } })
-      : await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/upload-session`, { query: { source: APP_UPLOAD_SOURCE }, body: { version, file_name: zip ? "app.zip" : "app.tar.gz" } });
+    const undoAppUploadSession = async (): Promise<void> => {
+      try {
+        await env.DB.batch([
+          env.DB.prepare("delete from cloud_phone_app_uploads where user_id = ? and day = ? and digest = ? and sessions <= 1 and upload_id is null")
+            .bind(workspace.user_id, day, digest),
+          env.DB.prepare("update cloud_phone_app_uploads set sessions = max(0, sessions - 1) where user_id = ? and day = ? and digest = ? and sessions > 1")
+            .bind(workspace.user_id, day, digest),
+        ]);
+      } catch {
+        reportCloudFailure("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_upload" });
+      }
+    };
+    let answer: { status: number; body: Record<string, unknown> | null };
+    try {
+      answer = zip && size > APP_MULTIPART_BYTES
+        ? await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/multipart-upload/start`, { query: { source: APP_UPLOAD_SOURCE }, body: { version, file_name: "app.zip", file_size: size } })
+        : await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds/upload-session`, { query: { source: APP_UPLOAD_SOURCE }, body: { version, file_name: zip ? "app.zip" : "app.tar.gz" } });
+    } catch (error) {
+      await undoAppUploadSession();
+      throw error;
+    }
     // The session is this app's: only it registers, under this digest.
     const session = answer.body?.upload_id;
     if (answer.status < 300 && typeof session === "string" && UUID.test(session)) {
       await env.DB.prepare("update cloud_phone_app_uploads set upload_id = ? where user_id = ? and day = ? and digest = ?").bind(session, workspace.user_id, day, digest).run();
-    } else if (answer.status < 300) {
-      reportRevylFailure("upload", "app_upload", "invalid_response");
+    } else {
+      if (answer.status >= 500 || answer.status < 300) await undoAppUploadSession();
+      if (answer.status < 300) reportRevylFailure("upload", "app_upload", "invalid_response");
     }
     return passed(answer);
   }
   if (action !== "build.app_register") return fail("bad_request", `${action} isn't a cloud iPhone action.`, 400);
   const upload = stringArg(args.upload_id);
   if (!upload || !UUID.test(upload)) return fail("bad_request", "upload_id is the id build.app_upload answered.", 400);
-  // Only the session `build.app_upload` gave this app: a build is never made under another app's digest.
-  const claimed = await env.DB.prepare("select 1 as claimed from cloud_phone_app_uploads where user_id = ? and digest = ? and upload_id = ?").bind(workspace.user_id, digest, upload).first<{ claimed: number }>();
-  if (!claimed) return fail("bad_request", "upload_id is the id build.app_upload answered for this app.", 400);
-  const created = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds`, {
-    body: { upload_id: upload, version, metadata: { source: APP_UPLOAD_SOURCE, platform: "ios" } },
-    timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
-  });
+  // Atomically claim the session `build.app_upload` gave this app with a per-registration
+  // marker (not a UUID, so no replay can match it) so overlapping uploads/registrations for
+  // the same digest can never overwrite each other's slot on transient restore.
+  const claimToken = `reg:${crypto.randomUUID()}`;
+  const consumed = await env.DB.prepare(
+    "update cloud_phone_app_uploads set upload_id = ? where user_id = ? and digest = ? and upload_id = ? returning day",
+  ).bind(claimToken, workspace.user_id, digest, upload).first<{ day: string }>();
+  if (!consumed) return fail("bad_request", "upload_id is the id build.app_upload answered for this app.", 400);
+  const restoreUploadId = async (): Promise<void> => {
+    try {
+      await env.DB.prepare(
+        "update cloud_phone_app_uploads set upload_id = ? where user_id = ? and day = ? and digest = ? and upload_id = ?",
+      ).bind(upload, workspace.user_id, consumed.day, digest, claimToken).run();
+    } catch {
+      reportCloudFailure("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register" });
+    }
+  };
+  const clearClaimToken = async (): Promise<void> => {
+    try {
+      await env.DB.prepare(
+        "update cloud_phone_app_uploads set upload_id = null where user_id = ? and day = ? and digest = ? and upload_id = ?",
+      ).bind(workspace.user_id, consumed.day, digest, claimToken).run();
+    } catch {
+      reportCloudFailure("cloud.phone_revyl_app_upload_rollback_failed", { userId: workspace.user_id, action: "build.app_register_clear" });
+    }
+  };
+  let created: { status: number; body: Record<string, unknown> | null };
+  try {
+    created = await workspaceJson(env, workspace, "POST", `/apps/${encodeURIComponent(app)}/builds`, {
+      body: { upload_id: upload, version, metadata: { source: APP_UPLOAD_SOURCE, platform: "ios" } },
+      timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+    });
+  } catch (error) {
+    // Restore upload_id on transient network/timeout failure only while this registration still owns the slot.
+    await restoreUploadId();
+    throw error;
+  }
+  if (created.status >= 500 || created.status === 429) await restoreUploadId();
+  else await clearClaimToken();
   if (created.status >= 300) return passed(created);
   const id = created.body?.id;
   if (typeof id !== "string" || !UUID.test(id)) {

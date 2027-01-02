@@ -18,9 +18,8 @@ func workProviderSignInLabel(_ provider: String) -> String {
   switch provider.lowercased() {
   case "claude": return "Claude Code"
   case "codex": return "Codex"
-  case "cursor": return "Cursor"
   case "copilot": return "GitHub Copilot"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "kimi": return "Kimi Code"
   case "droid": return "Droid"
   case "muse": return "Muse Code"
@@ -41,7 +40,7 @@ private func workProviderSignInVia(_ provider: String) -> String? {
   case "claude": return "Claude"
   case "codex": return nil
   case "copilot": return "GitHub"
-  case "grok": return "xAI"
+  case "grok": return "Grok Build"
   case "kimi": return "Kimi"
   case "droid": return "Factory"
   case "muse": return "Meta"
@@ -109,8 +108,18 @@ struct WorkCloudBillingHold: Equatable {
       let cli = provider == "codex" ? "Codex CLI" : "Claude Code CLI"
       return "On \(Brand.cloudName), this subscription needs \(cli). Start a CLI session or switch models."
     }
-    if reason == .missingKey { return "This API key isn’t available on \(Brand.cloudName). Check Provider settings or switch models." }
-    if onKey { return "API key rejected. Test or replace it in Provider settings, or switch models." }
+    if reason == .missingKey {
+      if provider == "grok", onKey {
+        return "This xAI API key isn’t available on \(Brand.cloudName). Check Provider settings, use Grok Build sign-in, or switch models."
+      }
+      return "This API key isn’t available on \(Brand.cloudName). Check Provider settings or switch models."
+    }
+    if onKey {
+      if provider == "grok" {
+        return "xAI API key rejected. Test or replace it in Provider settings, use Grok Build sign-in, or switch models."
+      }
+      return "API key rejected. Test or replace it in Provider settings, or switch models."
+    }
     return "API key rejected. Choose a different model or use a subscription in a CLI session."
   }
 
@@ -119,13 +128,13 @@ struct WorkCloudBillingHold: Equatable {
   static func latest(
     in transcript: [WorkChatEnvelope], sessionId: String, provider: String, onKey: Bool
   ) -> Self? {
-    guard provider == "codex" || provider == "claude" || (provider == "antigravity" && onKey) else { return nil }
+    guard provider == "codex" || provider == "claude" || ((provider == "antigravity" || provider == "grok") && onKey) else { return nil }
     for envelope in transcript.suffix(80).reversed() where envelope.sessionId == sessionId {
       if envelope.event.startsNewProviderContext { return nil }
       switch envelope.event {
       case .error(_, _, let category, _, _, _):
         guard let reason = WorkBillingFailure(rawValue: category) else { return nil }
-        if reason == .subscription && (onKey || provider == "antigravity") { return nil }
+        if reason == .subscription && (onKey || provider == "antigravity" || provider == "grok") { return nil }
         return Self(sessionId: sessionId, provider: provider, failureId: envelope.id, reason: reason, onKey: onKey)
       case .assistantText, .userMessage, .toolCall, .toolResult, .command:
         return nil
@@ -388,6 +397,7 @@ final class WorkProviderSignInController: ObservableObject {
     case .cli:
       var args: [String: Any] = ["provider": provider]
       if provider == "kimi" { args["kimiRegion"] = kimiRegion }
+      if provider == "grok" { args["deviceAuth"] = true }
       let raw = try await host.runProviderAccountsCommand("ai.cliLoginStart", args: args)
       guard current == attempt else { return false }
       applyCli(raw)
@@ -649,7 +659,10 @@ struct WorkProviderSignInCard: View {
   @State private var wakingCloud = false
   @State private var wakeFailed = false
   @State private var savedClaudeKey = false
+  @State private var savedGrokKey = false
   @State private var addingKey = false
+  @StateObject private var accountKeys = AccountProviderKeysStore()
+  private let keyPlace: AccountProviderApiKeySheet.Place
   @StateObject private var controller: WorkProviderSignInController
   @Environment(\.scenePhase) private var scenePhase
   @State private var code = ""
@@ -662,6 +675,7 @@ struct WorkProviderSignInCard: View {
     host: ProviderAccountsHost?,
     instanceId: String?,
     cloudInstanceId: String? = nil,
+    keyPlace: AccountProviderApiKeySheet.Place,
     reason: WorkProviderSignInReason = .failedTurn,
     onSignedIn: @escaping () -> Void,
     onDismiss: @escaping () -> Void,
@@ -676,6 +690,7 @@ struct WorkProviderSignInCard: View {
     authHost = host
     authInstanceId = instanceId
     self.cloudInstanceId = cloudInstanceId
+    self.keyPlace = keyPlace
     _controller = StateObject(wrappedValue: WorkProviderSignInController(provider: provider, host: host, instanceId: instanceId))
   }
 
@@ -786,7 +801,9 @@ struct WorkProviderSignInCard: View {
         .accessibilityLabel("Not now")
       }
 
-      Text(reason == .noLogin
+      Text(savedGrokKey && provider == "grok"
+        ? "xAI key saved. Choose it for a new chat, or sign in to continue this one."
+        : reason == .noLogin
         ? "\(label) isn't signed in on \(machineName) yet."
         : controller.kind == .settings
           ? "\(label) isn't signed in on \(machineName). Sign it in from Settings › Providers on that computer, then send."
@@ -811,9 +828,14 @@ struct WorkProviderSignInCard: View {
         }
       }
 
-      if signInHost != nil, ProviderSignInKeySheet.supports(provider), controller.phase != .done, !wakingCloud, sleepingCloudId == nil {
-        Button("Use API key instead") { addingKey = true }
-          .font(.caption).foregroundStyle(.secondary)
+      if signInHost != nil, provider == "grok" || ProviderSignInKeySheet.supports(provider), controller.phase != .done, !wakingCloud, sleepingCloudId == nil {
+        Button(provider == "grok"
+          ? (accountKeys.summary(for: .xai) == nil ? "Add API key" : "Manage API key")
+          : "Use API key instead") { addingKey = true }
+          .font(.footnote.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.vertical, 6)
+          .contentShape(Rectangle())
       }
 
       if let onUseFreeModel, !controller.signingIn, controller.phase != .done {
@@ -830,9 +852,40 @@ struct WorkProviderSignInCard: View {
     .padding(14)
     .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(tint.opacity(0.35), lineWidth: 1))
+    .task(id: provider == "grok" ? signInHost.map { "\(ObjectIdentifier($0))|\($0.providerAccountsConnected)" } : nil) {
+      guard provider == "grok", let signInHost else { return }
+      await accountKeys.load(using: signInHost)
+    }
     // On the card, not on its button: a dropped link must not close it.
     .sheet(isPresented: $addingKey) {
-      if let signInHost {
+      if let signInHost, provider == "grok" {
+        if !accountKeys.loaded && !accountKeys.unsupported && accountKeys.errorMessage == nil {
+          NavigationStack {
+            ADELoadingStateView(title: "Checking saved xAI API key…")
+              .navigationTitle("xAI API key")
+              .navigationBarTitleDisplayMode(.inline)
+              .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                  Button("Cancel") { addingKey = false }
+                }
+              }
+          }
+          .task { await accountKeys.load(using: signInHost) }
+        } else {
+          AccountProviderApiKeySheet(
+            provider: .xai,
+            host: signInHost,
+            place: keyPlace,
+            machineOptions: integrationMachineOptions(account: AccountService.shared, syncService: SyncMenuSafePublisher.shared.service),
+            store: accountKeys,
+            existing: accountKeys.summary(for: .xai),
+            onSaved: { _ in
+              // Saving a key does not authorize replaying a subscription turn.
+              savedGrokKey = true
+            }
+          )
+        }
+      } else if let signInHost {
         ProviderSignInKeySheet(provider: provider, host: signInHost, onSaved: {
           controller.close()
           // Antigravity's sheet also connects it with the key, so it can run now.

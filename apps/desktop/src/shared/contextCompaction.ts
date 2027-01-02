@@ -33,7 +33,7 @@ export function providerSupportsManualCompact(provider: string | null | undefine
 
 /**
  * Providers whose `/compact` exists only on some chats, so each chat reports
- * whether it has one: Cursor runs it on local chats but not Cursor Cloud.
+ * whether it has one.
  * OpenCode is not one: its compaction is a server call every chat has.
  */
 export function manualCompactDependsOnChat(provider: string | null | undefined): boolean {

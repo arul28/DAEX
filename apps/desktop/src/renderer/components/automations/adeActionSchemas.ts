@@ -847,8 +847,6 @@ export const ADE_ACTION_SCHEMAS: readonly AdeActionSchema[] = [
       { name: "codexSandbox", type: "enum", enumValues: ["read-only", "workspace-write", "danger-full-access"] },
       { name: "codexConfigSource", type: "enum", enumValues: ["flags", "config-toml"] },
       { name: "opencodePermissionMode", type: "enum", enumValues: ["plan", "edit", "auto", "full-auto", "config-toml"] },
-      { name: "cursorModeId", type: "string" },
-      { name: "cursorConfigValues", type: "json" },
       { name: "identityKey", type: "string", description: "cto or agent:<id>." },
       { name: "surface", type: "enum", enumValues: ["work", "automation"] },
       { name: "automationId", type: "string" },

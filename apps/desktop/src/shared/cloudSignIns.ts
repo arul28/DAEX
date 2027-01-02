@@ -19,8 +19,8 @@ export function isCloudSubscriptionRefusal(text: string): boolean {
     || /subscriptions on (?:DAEX|ADE) Cloud can only run in a CLI session/i.test(text);
 }
 
-/** Carry work restrictions across the Cloud boundary independently of who may approve a computer. */
-export function cloudLaunchIsUnattended(request: {
+/** An automation runs on the key its rule names. It never adopts the saved default key, which costs money per use. */
+export function cloudLaunchIsAutomated(request: {
   madeBy?: { kind: string; agent?: string };
   launch?: Record<string, unknown>;
 }): boolean {
@@ -28,32 +28,13 @@ export function cloudLaunchIsUnattended(request: {
   if (madeBy?.kind === "automation" || (madeBy?.kind === "agent" && madeBy.agent === "automation")) return true;
   if ((launch?.createdBy as { kind?: unknown } | undefined)?.kind === "automation") return true;
   const controls = (launch?.cli ?? (launch?.chat as { create?: unknown } | undefined)?.create) as
-    { inheritedUnattended?: unknown; automationId?: unknown; automationRunId?: unknown; surface?: unknown } | undefined;
-  return controls?.inheritedUnattended === true || controls?.surface === "automation"
-    || Boolean(controls?.automationId || controls?.automationRunId);
-}
-
-/** A new computer cannot use an interactive subscription to run an unattended helper. */
-export function unattendedCloudCliRefusal(provider: unknown, controls?: unknown): string | null {
-  if (provider !== "claude" && provider !== "codex") return null;
-  const route = controls as { presetId?: unknown; credentialId?: unknown } | undefined;
-  if ([route?.presetId, route?.credentialId].some(id => typeof id === "string" && id.trim())) return null;
-  return "Automations can't use a Claude or ChatGPT subscription, even in a CLI session. Choose an API key or another model before starting this worker.";
+    { automationId?: unknown; automationRunId?: unknown; surface?: unknown } | undefined;
+  return controls?.surface === "automation" || Boolean(controls?.automationId || controls?.automationRunId);
 }
 
 /** Cloud key ids, plus "claude" for legacy refusal and removal only. */
 export type CloudSignInId =
-  | "claude"
-  | "codex"
-  | "antigravity"
-  | "cursor"
-  | "droid"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "muse"
-  | "qwen"
-  | "openrouter";
+  "claude" | "codex" | "antigravity" | "droid" | "grok" | "copilot" | "devin" | "muse" | "qwen" | "openrouter";
 
 export type CloudSignInSpec = {
   id: CloudSignInId;
@@ -96,16 +77,6 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
     note: "Billed to your Gemini API account. Google account sign-ins stay on each computer and take priority.",
   },
   {
-    id: "cursor",
-    label: "Cursor",
-    providers: ["cursor"],
-    method: "key",
-    env: "CURSOR_API_KEY",
-    keyName: "Cursor API key",
-    keyUrl: "https://cursor.com/dashboard/api",
-    note: "Make a User API key in your Cursor dashboard.",
-  },
-  {
     id: "droid",
     label: "Droid",
     providers: ["droid"],
@@ -117,13 +88,13 @@ export const CLOUD_SIGN_INS: readonly CloudSignInSpec[] = [
   },
   {
     id: "grok",
-    label: "Grok",
+    label: "Grok Build",
     providers: ["grok"],
     method: "key",
     env: "XAI_API_KEY",
     keyName: "xAI API key",
     keyUrl: "https://console.x.ai",
-    note: "Billed to your xAI API account.",
+    note: "Bills xAI API credit. Turn on use for new Cloud chats to use this key instead of the Grok Build login.",
   },
   {
     id: "copilot",
@@ -260,7 +231,6 @@ export const CLOUD_KEY_API_STORE_KIND = "provider_api_key";
 export const CLOUD_KEY_API_PROVIDER: Readonly<Record<string, string>> = {
   codex: "openai",
   antigravity: "antigravity-gemini",
-  cursor: "cursor",
   grok: "xai",
   openrouter: "openrouter",
   droid: "factory",
@@ -271,11 +241,11 @@ export const CLOUD_KEY_API_PROVIDER: Readonly<Record<string, string>> = {
 };
 
 /**
- * New Gemini and Copilot Cloud saves always leave the computer default alone.
+ * New Gemini, Grok Build and Copilot Cloud saves always leave the computer default alone.
  * Always replace the dedicated row so removing it cannot uncover an older Cloud key.
  */
 export function cloudKeyUsesDedicatedRow(id: string): boolean {
-  return id === "antigravity" || id === "copilot";
+  return id === "antigravity" || id === "copilot" || id === "grok";
 }
 
 /** Older Cloud saves copied the PAT into an empty default without a scope.

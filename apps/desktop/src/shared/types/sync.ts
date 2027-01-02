@@ -1508,7 +1508,6 @@ export type SyncRosterChat = {
   sideChatAnswering?: boolean | null;
   title?: string | null;
   openCodeRecovery?: import("./chat").OpenCodeRecovery;
-  inheritedUnattended?: true;
   provider?: string | null;
   model?: string | null;
   toolType?: string | null; // distinguishes chat vs CLI rows
@@ -3378,20 +3377,7 @@ export type SyncRunShellBlockArgs = {
 };
 
 export type SyncCliLaunchProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity"
-  | "shell";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | "shell";
 
 export type SyncStartCliSessionArgs = {
   disableAutomaticApiKey?: boolean;
@@ -3799,6 +3785,7 @@ export type SyncRemoteCommandAction =
   | "chat.stopTask"
   | "chat.backgroundCommand"
   | "chat.restartSession"
+  | "chat.refreshIntegrations"
   | "chat.recoverCodexTurn"
   | "chat.recoverTurn"
   | "chat.resolveUnprocessedMessage"
@@ -4049,24 +4036,6 @@ export type SyncRemoteCommandAction =
   | "ai.copilotAccountsSetDefault"
   | "ai.pinnedToolStatus"
   | "ai.pinnedToolDownload"
-  | "ai.listCursorCloudRepositories"
-  | "ai.listCursorCloudAgents"
-  | "ai.listCursorCloudRuns"
-  | "ai.createCursorCloudRun"
-  | "ai.getCursorCloudLaneSecretNames"
-  | "ai.archiveCursorCloudAgent"
-  | "ai.unarchiveCursorCloudAgent"
-  | "ai.deleteCursorCloudAgent"
-  | "ai.getCursorCloudAgent"
-  | "ai.getCursorAgentUsage"
-  | "ai.listCursorCloudArtifacts"
-  | "ai.downloadCursorCloudArtifact"
-  | "ai.cursorCloudStreamRun"
-  | "ai.cancelCursorCloudRun"
-  | "ai.cursorCloudFollowUp"
-  | "ai.openCursorCloudChat"
-  | "ai.watchCursorCloudMirror"
-  | "ai.cursorCloudFleet"
   | "cloud.read"
   | "cloud.write"
   | "cloud.previewKeptLaneRestore"
@@ -4116,10 +4085,6 @@ export type SyncRemoteCommandAction =
   | "cloudPhone.keepAlive"
   | "cloudPhone.screenshot"
   | "cloudPhone.record"
-  | "ai.getCursorCloudFleet"
-  | "ai.cursorCloudResolveLane"
-  | "ai.cursorCloudPullIntoLane"
-  | "ai.cursorCloudStopRun"
   | "ai.listCloudAgents"
   | "ai.openCloudAgent"
   | "ai.stopCloudAgent"

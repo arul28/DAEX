@@ -290,10 +290,15 @@ export function createGithubAccountAppWebMethods(
     startAccountAppSignIn: async (args?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> => {
       try {
         const mode = args?.mode === "auto" || args?.mode === "install" || args?.mode === "authorize" ? args.mode : undefined;
+        const pickAccount = args?.pickAccount === true;
         // Back to the page the connect started on: Home lands on its cloud-launch
         // card, a chat's draft or Settings restore as they were.
         const returnTo = `${window.location.origin}${window.location.pathname}${window.location.search}`;
-        const answer = await send({ method: "POST", path: "/github/app/sign-in", body: { client: "web", returnTo, ...(mode ? { mode } : {}) } });
+        const answer = await send({
+          method: "POST",
+          path: "/github/app/sign-in",
+          body: { client: "web", returnTo, ...(mode ? { mode } : {}), ...(pickAccount ? { pickAccount: true } : {}) },
+        });
         const body = record(answer.body);
         const signInId = text(body.signInId);
         const authorizeUrl = text(body.authorizeUrl);

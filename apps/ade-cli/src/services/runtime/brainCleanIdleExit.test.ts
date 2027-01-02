@@ -172,6 +172,7 @@ describe("brain clean idle exit", () => {
       presence: () => ({ desktopClients: 0, remoteClients: 0, desktopQuitNotedAtMs: -BRAIN_CLEAN_IDLE_EXIT_GRACE_MS * 2, wakeHoldLeftMs: 0 }),
       openConnections: () => false,
       bootedRuntimes: async () => [],
+      readyProjectRuntimes: () => [],
       readActivity: async () => ({ idle: true, activeAgentCliSessions: 0, nextScheduledWakeAtMs: null }) as never,
       activeRemoteRuns: () => 0,
       commandIdle: () => true,
@@ -185,6 +186,21 @@ describe("brain clean idle exit", () => {
     // A paired phone holds it already: the account directory is never asked.
     const held = await readBrainCleanIdleExitFacts(sources({ pairedDevices: 1 }));
     expect(decideBrainCleanIdleExit(held)).toMatchObject({ exit: false, blocker: "paired_devices" });
+    expect(accountOtherMachines).not.toHaveBeenCalled();
+    // A project that opened during the activity read already has a pending wake.
+    const idle = sources({});
+    let ready = false;
+    const opened = await readBrainCleanIdleExitFacts({
+      ...idle,
+      readActivity: async () => {
+        ready = true;
+        return idle.readActivity();
+      },
+      readyProjectRuntimes: () => ready
+        ? [{ automationService: { eventWaits: { hasActive: () => true }, list: () => [] } } as never]
+        : [],
+    });
+    expect(decideBrainCleanIdleExit(opened)).toMatchObject({ exit: false, blocker: "scheduled_wake" });
     expect(accountOtherMachines).not.toHaveBeenCalled();
     // Everything else clear: asked once, and alone on the account it exits.
     expect(decideBrainCleanIdleExit(await readBrainCleanIdleExitFacts(sources({})))).toEqual({ exit: true });

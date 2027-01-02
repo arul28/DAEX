@@ -30,8 +30,9 @@ function needsRoutes(fields: Fields | null, cli = false, fallbackProvider?: unkn
     || fields.connection !== undefined
     || fields.connectionKeyVersion !== undefined
     || fields.openCodeSelection !== undefined
-    // Explicit GitHub sign-in needs a host that knows the account choice.
-    || (fields.disableAutomaticApiKey === true && (provider === "copilot" || (cli && provider === "antigravity")))
+    // Explicit GitHub or Grok Build sign-in, and explicit Antigravity CLI
+    // sign-in, need a host that honors the account choice without falling back.
+    || (fields.disableAutomaticApiKey === true && (provider === "copilot" || provider === "grok" || (cli && provider === "antigravity")))
     // Explicit Cloud chat billing predates this feature. Versioned CLI keys do not.
     || (cli && fields.cloudKeyVersion !== undefined);
 }

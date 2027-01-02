@@ -625,12 +625,12 @@ describe("DAEX Free Models on DAEX's own key", () => {
       message: expect.any(String),
     }]);
     expect([(await chat()).status, (await chat({ model: "ade-free/glm-5.3-flash" })).status]).toEqual([200, 200]);
-    // Too many such accounts on one network in a day: the same models stop, whatever the account spent itself.
+    // Too many unverified accounts on one network in a day: all Free Models require GitHub or a card, whatever the account spent itself.
     spent(0);
     for (let other = 0; other < 20; other += 1) harness.exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, created_at from cloud_unverified_ip_accounts where user_id = ?", `other-${other}`, OWNER);
-    expect([await code(await chat(MINIMAX)), (await chat()).status, ownKeyCalls]).toEqual(["free_models_connect_github", 200, 0]);
+    expect([await code(await chat(MINIMAX)), await code(await chat()), ownKeyCalls]).toEqual(["free_models_connect_github", "free_models_connect_github", 0]);
     harness.insert("cloud_free_github_claims", { github_user_id: 501, user_id: OWNER, claimed_at: NOW });
-    expect([(await chat(MINIMAX)).status, ownKeyCalls]).toEqual([200, 1]);
+    expect([(await chat(MINIMAX)).status, (await chat()).status, ownKeyCalls]).toEqual([200, 200, 1]);
   });
 
   it("the month's cost, and the free part the owner's cap reads, count what DAEX's own key spent, a deleted account's too", async () => {

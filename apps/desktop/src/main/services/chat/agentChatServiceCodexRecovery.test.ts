@@ -812,23 +812,22 @@ describe("createAgentChatService", () => {
       await expect(second.service.resolveUnprocessedMessage({ sessionId, steerId: "read", action: "run_next" })).rejects.toThrow(/no longer/);
     });
 
-    // A Cursor / OpenCode / Pi row reads `accepted` only while this process
-    // awaits the provider. A crash in that window leaves it "Steering…" for
-    // good unless the next load fails it.
+    // An OpenCode / Pi row reads `accepted` only while this process awaits the
+    // provider. A crash in that window leaves it "Steering…" for good unless
+    // the next load fails it.
     it.each([
-      { label: "fails a Cursor steer a crash left accepted", provider: "cursor", swept: true },
+      { label: "fails an OpenCode steer a crash left accepted", provider: "opencode", swept: true },
       { label: "leaves a Codex accepted steer to its own hydration", provider: "codex", swept: false },
-      { label: "leaves a Cursor steer that is still on the restored queue", provider: "cursor", swept: false, onQueue: true },
-      { label: "leaves a Cursor steer another ADE home's brain owns", provider: "cursor", swept: false, foreignOwner: true },
+      { label: "leaves an OpenCode steer that is still on the restored queue", provider: "opencode", swept: false, onQueue: true },
+      { label: "leaves an OpenCode steer another ADE home's brain owns", provider: "opencode", swept: false, foreignOwner: true },
     ] as const)("on load, $label", async ({ provider, swept, ...fixture }) => {
       installRealTranscriptParser();
-      process.env.CURSOR_API_KEY = "cursor-test-key";
       const first = createService();
       const session = await first.service.createSession({
         laneId: "lane-1",
         provider,
-        model: provider === "codex" ? "gpt-5.5" : "composer-2",
-        ...(provider === "cursor" ? { modelId: "cursor/composer-2" } : {}),
+        model: provider === "codex" ? "gpt-5.5" : "",
+        ...(provider === "opencode" ? { modelId: "opencode/openai/gpt-5.4" } : {}),
       });
       const transcriptPath = String(first.sessionService.get(session.id)?.transcriptPath);
       first.service.forceDisposeAll();

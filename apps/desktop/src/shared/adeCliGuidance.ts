@@ -84,14 +84,7 @@ export function adeAdvertisedAgentSkillNames(options?: { codeHostKind?: CodeHost
  * list when the user settles them or when their PR merges. Keep this guidance
  * pointed at note/ask; do not re-add settle instructions.
  */
-// NOTE: the Work-board status rule deliberately does NOT live here. This
-// constant is emitted whole inside the Cursor SDK prompt's hard 3 KB budget,
-// which truncates from the END, so every byte added here comes out of the
-// subagent routing contract and the project rules below it. The details (the
-// 72-character cut (MAX_STATUS_NOTE_CHARACTERS), how a question clears, a
-// subagent's report, settling, the other rename commands) live in the "Board
-// and status" section of the ade-cli-control-plane skill. The 2026-11-16
-// discovery bench found agents still find note, ask and rename from this line.
+// Keep shared guidance short. The CLI control-plane skill covers Work board status in detail.
 export const ADE_SESSION_STATUS_PROTOCOL_GUIDANCE = `Work row: \`daex chat note "<${STATUS_NOTE_GUIDELINE_WORDS} words>"\` sets your status, also when done. Need the person? Use your question tool (a card) if you have one; else say it in your reply and run \`daex chat ask "<what>"\` (flags Needs you, no card). Rename: \`daex chat update --title\`.`;
 
 /**
@@ -437,6 +430,9 @@ export function buildAdeBootstrapGuidance(
     ...(options.computerUseDirectiveIncluded
       ? []
       : ["`mcp__computer_use` drives the user's real screen: use it only on request, after `daex-computer-use`; never substitute `@oai/sky` via `node_repl`."]),
+    ...(options.terminal ? [] : [
+      "If a requested MCP tool is missing, check `daex mcp servers --text` and `daex actions run mcp_registry.chatStatus --arg chatSessionId=\"$DAEX_CHAT_SESSION_ID\"` (PowerShell uses `chatSessionId=$env:DAEX_CHAT_SESSION_ID`). Only when that server is missing or changed, explain and put [[refresh-chat]] alone on the last line of your reply. The button refreshes this chat without sending a message. Tools load on the next idle turn.",
+    ]),
     // Without this line an agent that needed Linear asked for the API key in
     // chat, where it stays in the transcript. Each command shows a card only
     // the user can answer, and the value never reaches the agent.
@@ -449,7 +445,7 @@ export function buildAdeBootstrapGuidance(
     // `ade drafts` and `ade settings find` stay named here: without them the
     // 2026-11-16 discovery bench lost both features.
     `Providers: ${CHAT_PROVIDER_IDS.join(", ")}. For Cloud helpers check \`daex providers status --json\` on the target (authMethod, cloudWorker). Claude and ChatGPT subscriptions require \`daex new cli --provider <p> --model <id> --prompt "…"\` on DAEX Cloud. Add \`--machine cloud\` only for a new computer. An interactive key default never authorizes a worker. For invalid_api_key, test or replace the key. Signing in again won't help.`,
-    `Stay in this chat and lane unless asked or a part needs separate code.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. Asked about a DAEX setting: run \`daex settings find <words>\` yourself before you answer, never guess, and reply with its link. Stop processes you start; \`daex help <command>\` shows usage.`,
+    `Stay in this chat and lane unless asked or a part needs separate code.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, on an external/Linear/webhook event `daex chat wait-event`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, on a workflow/Linear/webhook event `daex chat wait-event`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. Asked about a DAEX setting: run \`daex settings find <words>\` yourself before you answer, never guess, and reply with its link. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
     ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
   ].join("\n");

@@ -53,7 +53,7 @@ import { demoTrackRegistry } from "../../desktop/src/main/services/demoVideo/dem
 import { DIRTY_WORKTREE_PREFIX } from "../../desktop/src/main/services/prs/prService";
 import { githubAuthFailureKindOf } from "../../desktop/src/main/services/github/githubRateLimit";
 import { createHash, randomUUID } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import {
@@ -177,7 +177,7 @@ import { crossMachineMoveRelation, withoutCrossMachineCallerFields } from "../..
 import { isOwnStatusAction, withOwnStatusCaller } from "../../desktop/src/main/services/adeActions/ownStatusReport";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
-import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
+import { isPathInside, pathKey } from "../../desktop/src/main/services/shared/pathCompare";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
@@ -219,6 +219,7 @@ import { forwardLogToSentry } from "../../desktop/src/shared/sentry/logBridge";
 import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expectedError";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { brainStackFrames } from "../../desktop/src/shared/runtimeActionReplyError";
+import { readUsageStatsPhase } from "../../desktop/src/shared/usageStatsTimeout";
 import {
   ADE_AGENT_SKILLS_DIRS_ENV,
   joinAdeAgentSkillRoots,
@@ -750,7 +751,7 @@ const TOOL_SPECS: ToolSpec[] = [
       additionalProperties: false,
       properties: {
         laneId: { type: "string", minLength: 1 },
-        provider: { type: "string", enum: ["claude", "codex", "muse", "cursor", "droid", "opencode", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity", "shell"] },
+        provider: { type: "string", enum: ["claude", "codex", "muse", "droid", "opencode", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity", "shell"] },
         permissionMode: { type: "string", enum: [...AGENT_CHAT_PERMISSION_MODE_VALUES], default: "default" },
         droidPermissionMode: { type: "string", enum: [...AGENT_CHAT_DROID_PERMISSION_MODE_VALUES] },
         musePermissionMode: { type: "string", enum: [...AGENT_CHAT_MUSE_PERMISSION_MODE_VALUES] },
@@ -781,7 +782,7 @@ const TOOL_SPECS: ToolSpec[] = [
         // A stored API key, for a model chosen from a provider key.
         credentialId: { type: "string", minLength: 1 },
         cloudKeyVersion: { type: "string", minLength: 1, maxLength: 70 },
-        disableAutomaticApiKey: { type: "boolean", description: "Keep an Antigravity or Copilot terminal on Google or GitHub sign-in." },
+        disableAutomaticApiKey: { type: "boolean", description: "Keep an Antigravity, Copilot, or Grok Build terminal on its account sign-in." },
         connectionKeyVersion: { type: "string", minLength: 1, maxLength: 256 },
         openCodeSelection: {
           type: "object", required: ["source", "id"], additionalProperties: false,
@@ -1536,6 +1537,11 @@ const TOOL_SPECS: ToolSpec[] = [
           type: "boolean",
           default: false,
           description: "Create the PR even when the lane has uncommitted or untracked files. The PR is made from the lane's commits only.",
+        },
+        bodyFilePath: {
+          type: "string",
+          minLength: 1,
+          description: "Optional explicit --body-file path to exclude from the dirty-worktree check.",
         },
       }
     }
@@ -2766,7 +2772,7 @@ function reportFailedAction(
   error: unknown,
   session: SessionState,
   callerReportsFailure: boolean,
-): void {
+): "desktop" | void {
   if (isMovedAwayChatError(error)) return;
   // The action reported it itself (the ADE Cloud iPhone's domain): one issue, not two.
   if (wasReportedToSentry(error)) return;
@@ -2784,7 +2790,7 @@ function reportFailedAction(
   // Calls the desktop's main process makes on its own carry no flag.
   if (callerReportsFailure && mayUseUserOnlyActions(session)) {
     logOnly("desktop");
-    return;
+    return "desktop";
   }
   // An agent driving `ade` is answered with the error and fixes its call: a
   // closed tab, a device another lane owns, a note too long. Only a defect
@@ -2828,7 +2834,7 @@ function parseCliSessionProvider(value: unknown): LaunchProfile {
   if (!isLaunchProfile(provider)) {
     throw new JsonRpcError(
       JsonRpcErrorCode.invalidParams,
-      "provider must be one of claude, codex, muse, cursor, droid, opencode, pi, qwen, kimi, grok, copilot, devin, antigravity, or shell",
+      "provider must be one of claude, codex, muse, droid, opencode, pi, qwen, kimi, grok, copilot, devin, antigravity, or shell",
     );
   }
   return provider;
@@ -4614,10 +4620,23 @@ function closestLanesForRef(
     .map((entry) => entry.lane);
 }
 
-async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<string> {
+async function resolveLaneRefForTool(
+  runtime: AdeRuntime,
+  ref: string,
+  options?: { includeArchived?: boolean },
+): Promise<string> {
   const trimmed = ref.trim();
   if (LANE_ID_SHAPE.test(trimmed)) return trimmed;
-  const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => null);
+  const lanes = await runtime.laneService.list({
+    includeArchived: options?.includeArchived === true,
+    includeStatus: false,
+  }).catch((error) => {
+    runtime.logger?.warn?.("lane.resolve_ref_list_failed", {
+      ref: trimmed,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  });
   if (lanes === null) return trimmed;
   if (lanes.some((lane) => lane.id === trimmed)) return trimmed;
   const needle = trimmed.toLowerCase();
@@ -4643,6 +4662,19 @@ async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<
       );
     }
   }
+  // Only match unique lane-id prefixes of at least 6 hex/UUID characters on
+  // active (non-archived) lanes so short/mistyped `--lane` refs never hit an
+  // unintended or archived lane.
+  if (needle.length >= 6 && /^[0-9a-f-]+$/i.test(needle)) {
+    const byPrefix = lanes.filter((lane) => !lane.archivedAt && lane.id.toLowerCase().startsWith(needle));
+    if (byPrefix.length === 1) return byPrefix[0]!.id;
+    if (byPrefix.length > 1) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        `${byPrefix.length} lanes match id prefix "${trimmed}": ${byPrefix.map((lane) => `${lane.name || lane.id} (${lane.id})`).join(", ")}. Pass a longer id prefix or full lane id.`,
+      );
+    }
+  }
   if (lanes.length === 0) {
     throw new JsonRpcError(
       JsonRpcErrorCode.invalidParams,
@@ -4661,6 +4693,69 @@ async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<
     JsonRpcErrorCode.invalidParams,
     `No lane matches "${trimmed}". ${closest.length ? "Closest" : "Active"} lane(s): ${summary}. Pass --lane <id|name|branch>, or run \`daex lanes list --text\`.`,
   );
+}
+
+function normalizeComparablePath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  const realpath = fs.realpathSync.native ?? fs.realpathSync;
+  const trailing: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const canonical = realpath(current);
+      return pathKey(trailing.length > 0 ? path.join(canonical, ...trailing.reverse()) : canonical);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return pathKey(resolved);
+      trailing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Returns true when `worktreePath` has dirty/untracked entries and every single
+ * one of them is the explicit `--body-file` path passed to `prs create`.
+ */
+async function isWorktreeDirtyOnlyByPath(worktreePath: string, excludedPath: string): Promise<boolean> {
+  try {
+    const stdout = await new Promise<string | null>((resolve) => {
+      execFile(
+        "git",
+        ["-C", worktreePath, "status", "--porcelain", "-z", "--untracked-files=all"],
+        { encoding: "utf8", timeout: 5_000, windowsHide: true },
+        (error, out) => {
+          if (error || typeof out !== "string") {
+            resolve(null);
+            return;
+          }
+          resolve(out);
+        },
+      );
+    });
+    if (stdout === null) return false;
+    const tokens = stdout.split("\0");
+    const dirtyPaths: string[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const entryPath = entry.slice(3);
+      if (entryPath) dirtyPaths.push(path.resolve(worktreePath, entryPath));
+      if (xy.includes("R") || xy.includes("C")) {
+        const origPath = tokens[i + 1];
+        if (origPath) dirtyPaths.push(path.resolve(worktreePath, origPath));
+        i += 1;
+      }
+    }
+    if (!dirtyPaths.length) return false;
+    const excluded = normalizeComparablePath(
+      path.isAbsolute(excludedPath) ? excludedPath : path.resolve(worktreePath, excludedPath),
+    );
+    return dirtyPaths.every((dirtyPath) => normalizeComparablePath(dirtyPath) === excluded);
+  } catch {
+    return false;
+  }
 }
 
 async function defaultPrTitleForLane(runtime: AdeRuntime, laneId: string, baseBranch?: string | null): Promise<string> {
@@ -4906,26 +5001,58 @@ function ensurePtyCreateAuthorized(
   }
 }
 
+/**
+ * Returns `true` when authorized to dispatch the PTY call, or `false` when
+ * `pty.dispose` targets a `ptyId` that is no longer running (already exited)
+ * so the caller can return a clean no-op instead of a scope denial.
+ */
 function ensurePtyTargetAuthorized(
   runtime: AdeRuntime,
   session: SessionState,
   method: string,
   ptyArgs: Record<string, unknown>,
-): void {
-  if (callerHasRoleAtLeast(session.identity.role, "cto")) return;
+): boolean {
+  if (callerHasRoleAtLeast(session.identity.role, "cto")) return true;
   const ptyId = asOptionalTrimmedString(ptyArgs.ptyId);
   const sessionId = asOptionalTrimmedString(ptyArgs.sessionId);
+  const isDispose = method === "pty.dispose" || method === "run_ade_action:pty.dispose";
   // Every id the caller names must be one it may use: services resolve the
   // two in different orders, so authorizing only the first would let an
   // allowed pty id carry someone else's terminal id.
   const running = findPtySessionByPtyId(runtime, ptyId);
+  const sessionTarget = sessionId ? getPtySessionForAuthorization(runtime, sessionId) : null;
+  if (sessionId && (!sessionTarget || !isPtySessionAuthorized(runtime, session, sessionTarget))) {
+    ptyAccessDenied(method, session, running ? null : ptyId);
+  }
+  if (ptyId && !running && isDispose) {
+    // If an exited/closed session still records this ptyId and belongs to another
+    // caller, keep refusing; otherwise the PTY has already exited (or is still
+    // tearing down in `stoppingPtys`). Never return a silent already-exited
+    // success if `sessionId` still points to a live terminal, or when
+    // `confirmProcessExit` needs `disposeWithExitReceipt`.
+    const exited = listPtySessionsForAuthorization(runtime, { openOnly: false, limit: null })
+      .find((entry) => entry.ptyId === ptyId) ?? null;
+    if (exited && !isPtySessionAuthorized(runtime, session, exited)) {
+      ptyAccessDenied(method, session);
+    }
+    const sessionStillLive = Boolean(
+      sessionTarget?.ptyId && findPtySessionByPtyId(runtime, sessionTarget.ptyId),
+    );
+    if (sessionStillLive) {
+      // Do not falsely claim the live session closed; forward to `ptyService`
+      // so the caller's authorized live session is handled authoritatively.
+      return true;
+    }
+    return ptyArgs.confirmProcessExit === true;
+  }
   const targets = [
     ...(ptyId ? [running] : []),
-    ...(sessionId ? [getPtySessionForAuthorization(runtime, sessionId)] : []),
+    ...(sessionId ? [sessionTarget] : []),
   ];
   if (targets.length === 0 || targets.some((target) => !target || !isPtySessionAuthorized(runtime, session, target))) {
     ptyAccessDenied(method, session, running ? null : ptyId);
   }
+  return true;
 }
 
 function listAuthorizedPtySessions(
@@ -4975,19 +5102,18 @@ function authorizePtyAdeActionInvocation(
   session: SessionState,
   action: string,
   ptyArgs: Record<string, unknown>,
-): void {
+): boolean {
   const method = `run_ade_action:pty.${action}`;
   switch (action) {
     case "create":
       ensurePtyCreateAuthorized(runtime, session, method, ptyArgs);
-      return;
+      return true;
     case "sendToSession":
     case "resumeSession":
     case "write":
     case "resize":
     case "dispose":
-      ensurePtyTargetAuthorized(runtime, session, method, ptyArgs);
-      return;
+      return ensurePtyTargetAuthorized(runtime, session, method, ptyArgs);
     default:
       ptyAccessDenied(method, session);
   }
@@ -5397,6 +5523,7 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["controlSubagent", "mesh"],
   // Tears down the target's runtime after its turn (or at once with stopFirst).
   ["restartSession", "mesh"],
+  ["refreshIntegrations", "self"],
   ["holdBackgroundWork", "mesh"],
   ["restoreCancelledQueue", "mesh"],
   ["sendMessage", "self"],
@@ -5547,15 +5674,29 @@ function stampChatRuntimeActor(
 ): Record<string, unknown> {
   const stamp = (target: Record<string, unknown>): Record<string, unknown> => {
     const { runtimeActor: _callerValue, ...rest } = target;
+    // Only the automation service says a side chat's message is a rule's.
+    if (action === "startSideChat") delete rest.automationRun;
     return actor ? { ...rest, runtimeActor: actor } : rest;
   };
   if (action === "createSessionAndSend") {
     return isRecord(args.create) ? { ...args, create: stamp(args.create) } : args;
   }
   if (action !== "startLaunch") return stamp(args);
+  // A CLI launch names its provider beside `cli`, which may be missing.
+  if (args.kind === "cli") args = { ...args, cli: withoutImplicitGrokKey(args.provider, isRecord(args.cli) ? args.cli : {}, actor) };
   const chat = isRecord(args.chat) ? args.chat : null;
   const create = chat && isRecord(chat.create) ? chat.create : null;
   return chat && create ? { ...args, chat: { ...chat, create: stamp(create) } } : args;
+}
+
+/**
+ * A signed-out Grok CLI can start on the saved xAI key, which costs money per
+ * use. Only the person's own launch may: one an agent or a Scout makes names
+ * its key, or stays on the account sign-in.
+ */
+function withoutImplicitGrokKey(provider: unknown, launch: Record<string, unknown>, actor: AgentChatRuntimeActor | null): Record<string, unknown> {
+  const namesItsSignIn = launch.presetId || launch.credentialId || launch.instanceId || launch.connectionKeyVersion || launch.cloudKeyVersion;
+  return actor && asOptionalTrimmedString(provider) === "grok" && !namesItsSignIn ? { ...launch, disableAutomaticApiKey: true } : launch;
 }
 
 function chatUpdateSessionMutatesSpawnKind(chatArgs: Record<string, unknown>): boolean {
@@ -7402,16 +7543,11 @@ async function callerRuntimeActor(
   isUserClient: boolean,
 ): Promise<AgentChatRuntimeActor | null> {
   if (isUserClient && !session.identity.remoteMcpConnectionId) return null;
-  if (await callerIsTrustedCto(runtime, session)) return { kind: "cto" };
+  if (await callerIsTrustedCto(runtime, session)) {
+    return session.identity.remoteMcpConnectionId && !session.identity.chatSessionId
+      ? { kind: "cto", remoteMcp: true } : { kind: "cto" };
+  }
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
-}
-
-// Only the authenticated actor determines this. A detached child has no
-// reporting link, but it still inherits the automation's billing rules.
-function unattendedCliCaller(runtime: AdeRuntime, actor: AgentChatRuntimeActor | null): boolean {
-  return actor?.kind === "cto" || Boolean(actor?.chatSessionId
-    && (externalChatContext(actor.chatSessionId)?.inheritedUnattended
-      || runtime.agentChatService?.isUnattendedCaller?.(actor.chatSessionId)));
 }
 
 /**
@@ -9073,7 +9209,10 @@ async function runTool(args: {
           return isRecord(value) ? { ...value, workCopy: prepared.workCopy } : value;
         };
       } else {
-        authorizePtyAdeActionInvocation(runtime, session, action, scopedObjectArgs);
+        if (!authorizePtyAdeActionInvocation(runtime, session, action, scopedObjectArgs)) {
+          result = { disposed: true, alreadyExited: true };
+          scopedResultHandled = true;
+        }
       }
     } else if (callerIsCto && domain === "terminal" && action === "watch") {
       // Even local CTO/person callers may never smuggle a remoteWatcher slot.
@@ -9605,11 +9744,6 @@ async function runTool(args: {
       }
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
-      if (action === "startLaunch" && isRecord(scopedObjectArgs.cli) && unattendedCliCaller(runtime, actor)) {
-        scopedObjectArgs = { ...scopedObjectArgs, cli: { ...scopedObjectArgs.cli, inheritedUnattended: true } };
-      } else if (action === "launchCli" && unattendedCliCaller(runtime, actor)) {
-        scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
-      }
       if (nonDesktopLeadCreate) {
         const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
         const byAutomation = callerChatSessionId != null && await chatRunsInAutomation(runtime, callerChatSessionId);
@@ -9653,9 +9787,27 @@ async function runTool(args: {
         }
       }
     }
-    if (domain === "pty" && action === "create" && unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClient))) {
-      requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
-      scopedObjectArgs = { ...scopedObjectArgs, inheritedUnattended: true };
+    if (
+      ((domain === "lane" && action === "delete") || domain === "git")
+      && !argsList
+      && !hasScalarArg
+      && typeof scopedObjectArgs.laneId === "string"
+      && scopedObjectArgs.laneId.trim()
+      && !LANE_ID_SHAPE.test(scopedObjectArgs.laneId.trim())
+    ) {
+      scopedObjectArgs = {
+        ...scopedObjectArgs,
+        laneId: await resolveLaneRefForTool(runtime, scopedObjectArgs.laneId, {
+          includeArchived: domain === "lane" && action === "delete",
+        }),
+      };
+    }
+    if (domain === "pty" && action === "create") {
+      const actor = await callerRuntimeActor(runtime, session, isUserClient);
+      if (actor) requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
+      if (isRecord(scopedObjectArgs.runtimeCliLaunch)) {
+        scopedObjectArgs = { ...scopedObjectArgs, runtimeCliLaunch: withoutImplicitGrokKey(scopedObjectArgs.runtimeCliLaunch.provider, scopedObjectArgs.runtimeCliLaunch, actor) };
+      }
     }
     if ((domain === "ios_simulator" || domain === "android_emulator") && action === "deviceLease" && !argsList && !hasScalarArg) {
       // Set here, never taken from the caller: a killed `ade apple lease
@@ -10274,7 +10426,7 @@ async function runTool(args: {
       const codexComputerUse = provider === "codex"
         ? await resolveCodexComputerUseMcpConfig()
         : null;
-      const disableAutomaticApiKey = (provider === "antigravity" || provider === "copilot") && toolArgs.disableAutomaticApiKey === true;
+      const disableAutomaticApiKey = (provider === "antigravity" || provider === "copilot" || provider === "grok") && toolArgs.disableAutomaticApiKey === true;
       const selection = { provider, presetId, credentialId, instanceId, model, cloudKeyVersion, connectionKeyVersion, openCodeSelection, disableAutomaticApiKey };
       const trackedPreset = await prepareTrackedCliPreset(selection);
       assertCliModelAllowed(trackedPreset?.model);
@@ -10395,7 +10547,6 @@ async function runTool(args: {
         : null;
       connectionAdmission?.recheck();
       created = await ptyService.create({
-        ...(isCliProvider(provider) && unattendedCliCaller(runtime, callerActor) ? { inheritedUnattended: true } : {}),
         ...(preassignedSessionId ? { sessionId: preassignedSessionId } : {}),
         ...(preassignedSessionId ? { allowNewSessionId: true } : {}),
         laneId,
@@ -12007,7 +12158,10 @@ async function runTool(args: {
   }
 
   if (name === "git_push") {
-    const laneId = requireLaneIdForTool(runtime, session, toolArgs, "git_push");
+    const laneId = await resolveLaneRefForTool(
+      runtime,
+      requireLaneIdForTool(runtime, session, toolArgs, "git_push"),
+    );
     const force = asBoolean(toolArgs.forceWithLease, asBoolean(toolArgs.force, false));
     const action = await pushAndRefreshPulls(runtime, { laneId, forceWithLease: force });
     return { laneId, action };
@@ -12183,6 +12337,7 @@ async function runTool(args: {
     if (body == null) body = "";
     const draft = asBoolean(toolArgs.draft, false);
     const allowDirtyWorktree = asBoolean(toolArgs.allowDirtyWorktree, false);
+    const bodyFilePath = asOptionalTrimmedString(toolArgs.bodyFilePath);
     const includeAdeLink = typeof toolArgs.includeAdeLink === "boolean" ? toolArgs.includeAdeLink : undefined;
     const labels = [...new Set((Array.isArray(toolArgs.labels) ? toolArgs.labels : [])
       .map((label) => (typeof label === "string" ? label.trim() : ""))
@@ -12192,18 +12347,30 @@ async function runTool(args: {
     // fall back to the tool argument when the caller has no chat identity.
     const sessionId = asOptionalTrimmedString(session.identity.chatSessionId)
       ?? asOptionalTrimmedString(toolArgs.sessionId);
-    const pr = await prSvc.createFromLane({
+    const createPrArgs = {
       laneId,
       title,
       body,
       draft,
-      source: "agent",
+      source: "agent" as const,
       ...(sessionId ? { sessionId } : {}),
       ...(baseBranch ? { baseBranch } : {}),
       ...(closeLinearIssueOnMerge ? { closeLinearIssueOnMerge } : {}),
       ...(allowDirtyWorktree ? { allowDirtyWorktree } : {}),
       ...(includeAdeLink !== undefined ? { includeAdeLink } : {}),
-    }).catch((error: unknown) => {
+    };
+    const pr = await prSvc.createFromLane(createPrArgs).catch(async (error: unknown) => {
+      if (!allowDirtyWorktree && bodyFilePath && error instanceof Error && error.message.includes(DIRTY_WORKTREE_PREFIX)) {
+        const laneSummary = runtime.laneService.getSummary
+          ? await runtime.laneService.getSummary(laneId, { includeStatus: false }).catch(() => null)
+          : null;
+        const worktreePath = laneSummary?.worktreePath
+          ?? runtime.laneService.getLaneWorktreePath?.(laneId)
+          ?? null;
+        if (worktreePath && await isWorktreeDirtyOnlyByPath(worktreePath, bodyFilePath)) {
+          return await prSvc.createFromLane({ ...createPrArgs, allowDirtyWorktree: true });
+        }
+      }
       // The service's "explicitly continue anyway" is a button in the
       // desktop; an agent needs the flag that does it.
       if (error instanceof Error && error.message.includes(DIRTY_WORKTREE_PREFIX)) {
@@ -12547,7 +12714,6 @@ async function runTool(args: {
     Object.assign(workerEnv, providerSelfUpdateEnv(provider));
 
     const created = await runtime.ptyService.create({
-      ...(unattendedCliCaller(runtime, await callerRuntimeActor(runtime, session, isUserClientSession(session))) ? { inheritedUnattended: true } : {}),
       laneId,
       cols: DEFAULT_PTY_COLS,
       rows: DEFAULT_PTY_ROWS,
@@ -12930,7 +13096,7 @@ export function createAdeRpcRequestHandler(args: {
         const actor = await callerRuntimeActor(runtime, session, isUserClientSession(session));
         const result = await runtime.ptyService.create({
           ...ptyArgs,
-          ...(unattendedCliCaller(runtime, actor) ? { inheritedUnattended: true } : {}),
+          ...(isRecord(ptyArgs.runtimeCliLaunch) ? { runtimeCliLaunch: withoutImplicitGrokKey(ptyArgs.runtimeCliLaunch.provider, ptyArgs.runtimeCliLaunch, actor) } : {}),
         } as Parameters<typeof runtime.ptyService.create>[0]);
         return {
           ...result,
@@ -12978,7 +13144,9 @@ export function createAdeRpcRequestHandler(args: {
         return null;
       }
       if (method === "pty.dispose") {
-        ensurePtyTargetAuthorized(runtime, session, method, ptyArgs);
+        if (!ensurePtyTargetAuthorized(runtime, session, method, ptyArgs)) {
+          return { disposed: true, alreadyExited: true };
+        }
         const args = ptyArgs as import("../../desktop/src/shared/types").PtyDisposeArgs;
         return args.confirmProcessExit === true
           ? runtime.ptyService.disposeWithExitReceipt(args)
@@ -13063,7 +13231,7 @@ export function createAdeRpcRequestHandler(args: {
         const reportedAction = actionName === "run_ade_action" && domain && domainAction
           ? `${domain}.${domainAction}`
           : actionName;
-        reportFailedAction(reportedAction, error, session, params.callerReportsFailure === true);
+        const reporter = reportFailedAction(reportedAction, error, session, params.callerReportsFailure === true);
         const reported = wasReportedToSentry(error);
         // An ADE coded error (a definitive cross-machine return refusal, …)
         // keeps its code across the wire so the caller can tell it apart;
@@ -13090,6 +13258,10 @@ export function createAdeRpcRequestHandler(args: {
         // the error it rebuilds has no stack of the brain's. Additive; older
         // callers ignore it.
         const frames = !expected && !reported && !movedAway && !(error instanceof JsonRpcError) ? brainStackFrames(error) : [];
+        const usageStatsPhase = reporter === "desktop" && actionName === "run_ade_action"
+          && domain === "usage" && domainAction === "getAdeUsageStats"
+          && !expected && !reported && !adeCode && error instanceof Error && !(error instanceof JsonRpcError)
+          ? readUsageStatsPhase(error) : undefined;
         const isDuplicateProof = error instanceof ProofDuplicateError
           || (adeCode === PROOF_DUPLICATE_CODE && isRecord(error));
         const duplicateExistingId = isDuplicateProof
@@ -13115,6 +13287,7 @@ export function createAdeRpcRequestHandler(args: {
             ...(expected ? { expected } : {}),
             ...(reported ? { reported: true } : {}),
             ...(frames.length ? { frames } : {}),
+            ...(usageStatsPhase ? { usageStatsPhase } : {}),
             ...(movedAway ? {
               sessionId: error.sessionId,
               destinationSessionId: error.targetSessionId,

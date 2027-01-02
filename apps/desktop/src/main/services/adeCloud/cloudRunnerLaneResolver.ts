@@ -69,9 +69,9 @@ function isRunnerChatRow(row: CloudRunnerLaneSessionRow): boolean {
     || (row.tracked === true && isTrackedAgentCliToolType(row.toolType));
 }
 
-function runtimeScopeOf(runtime: CloudRunnerLaneRuntime): CloudRunnerLaneScope {
-  const root = typeof runtime.projectRoot === "string" ? runtime.projectRoot.trim() : "";
-  if (!root) throw new Error("Couldn't confirm the workspace of this chat.");
+export function runnerScopeOfProjectRoot(projectRoot: string | null | undefined): CloudRunnerLaneScope {
+  const root = typeof projectRoot === "string" ? projectRoot.trim() : "";
+  if (!root) return "project";
   const stateRoot = path.resolve(root);
   const home = path.dirname(path.dirname(stateRoot));
   const activeHome = process.env.ADE_HOME?.trim() || resolveDefaultAdeHome(null);
@@ -80,6 +80,12 @@ function runtimeScopeOf(runtime: CloudRunnerLaneRuntime): CloudRunnerLaneScope {
     if (pathsEqual(stateRoot, path.join(home, "bots", "state"))) return "bots";
   }
   return "project";
+}
+
+function runtimeScopeOf(runtime: CloudRunnerLaneRuntime): CloudRunnerLaneScope {
+  const root = typeof runtime.projectRoot === "string" ? runtime.projectRoot.trim() : "";
+  if (!root) throw new Error("Couldn't confirm the workspace of this chat.");
+  return runnerScopeOfProjectRoot(root);
 }
 
 async function laneIdFromRow(

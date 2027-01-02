@@ -84,8 +84,6 @@ export const CROSS_MACHINE_PERMISSION_FIELDS = [
   "droidPermissionMode",
   "acpPermissionMode",
   "devinPermissionMode",
-  "cursorModeId",
-  "cursorConfigValues",
 ] as const satisfies ReadonlyArray<keyof AgentChatCrossMachineTargetConfig>;
 
 /**
@@ -110,8 +108,6 @@ const CROSS_MACHINE_TARGET_CONFIG_FIELDS: Record<keyof AgentChatCrossMachineTarg
   musePermissionMode: true,
   devinPermissionMode: true,
   permissionMode: true,
-  cursorModeId: true,
-  cursorConfigValues: true,
   acpPermissionMode: true,
   acpConfigSnapshot: true,
 };
@@ -701,7 +697,6 @@ export function decodeCrossMachineDestinationPreflightArgs(value: unknown): Agen
   }
   return {
     ...crossMachinePreflightRoute({ presetId, credentialId, connectionKeyVersion: keyVersion, githubUserId, account: value.targetAccount === true }),
-    ...(value.inheritedUnattended === true ? { inheritedUnattended: true as const } : {}),
     targetModelId: requireArgString(
       value.targetModelId,
       "The destination preflight requires targetModelId.",

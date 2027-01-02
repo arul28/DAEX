@@ -430,7 +430,7 @@ function QuickPromptPopup() {
   // Never a guess: with no machine recorded, Open is not offered.
   // One host per project: a launch keeps the host of the project it was sent
   // from, so one that answers after the box moved to another project (a
-  // Cursor Cloud start takes seconds) never replaces that project's box. It
+  // cloud launch takes seconds) never replaces that project's box. It
   // says where it started in a notice instead, naming its project.
   const popupHost = useMemo<QuickPromptDraftHost>(() => ({
     onDraftLaunched: (launch) => {

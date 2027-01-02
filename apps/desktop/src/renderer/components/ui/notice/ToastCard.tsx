@@ -61,6 +61,10 @@ export type ToastCardModel = {
    * logs error toasts to Sentry when they are shown.)
    */
   report?: NoticeReport | false;
+  /** Custom full-bleed header replacing the default icon/title strip (e.g. live step panels). */
+  header?: ReactNode;
+  /** Override ARIA live-region role when announcement urgency differs from visual tone (e.g. mixed running + failed panel). */
+  role?: "alert" | "status";
   /** Default true. */
   dismissible?: boolean;
   /** Accessible name for the close button, defaults to `Dismiss: <title>`. */
@@ -95,6 +99,7 @@ export function ToastCard({
   const tokens = noticeTone(model.tone);
   const titleText = typeof model.title === "string" ? model.title : "notification";
   const hasHead = Boolean(model.badge || model.eyebrow);
+  const customHeader = model.header != null;
   const failure = useNoticeFailure({
     report: model.report,
     tone: model.tone,
@@ -131,15 +136,16 @@ export function ToastCard({
 
   return (
     <div
-      role={model.tone === "error" ? "alert" : "status"}
+      role={model.role ?? (model.tone === "error" ? "alert" : "status")}
       data-notice-tone={model.tone}
+      data-failed={model.tone === "error" ? "" : undefined}
       data-testid={testId}
       data-ph-unmask=""
       {...FLOATS_OVER_BROWSER_PROPS}
       className={className}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
-      style={{
+      style={customHeader ? undefined : {
         ...NOTICE_FLOAT_SURFACE,
         pointerEvents: "auto",
         overflow: "hidden",
@@ -150,7 +156,16 @@ export function ToastCard({
         color: "var(--color-fg)",
       }}
     >
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+      {customHeader ? (
+        <>
+          <div data-ph-mask={model.replayMask?.title ? "" : undefined} style={{ display: "contents" }}>
+            {model.header}
+          </div>
+          {model.content ? <div data-ph-mask="" style={{ minWidth: 0 }}>{model.content}</div> : null}
+        </>
+      ) : (
+        <>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
         <NoticeIcon tone={model.tone} icon={model.icon} busy={model.busy} size="md" />
         <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 5 }}>
           <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
@@ -261,6 +276,8 @@ export function ToastCard({
           {renderFooter(2)}
         </div>
       ) : null}
+        </>
+      )}
     </div>
   );
 }

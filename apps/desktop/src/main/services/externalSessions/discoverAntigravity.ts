@@ -193,31 +193,47 @@ type CachedAntigravityLog = {
   };
 };
 
-const logCache = createFileRecordCache<CachedAntigravityLog>(4_000);
+const logCache = createFileRecordCache<CachedAntigravityLog | "no_steps">(4_000);
 
 type AntigravityReadArgs = Pick<ExternalSessionDiscoveryArgs, "logger" | "scanStats">;
 
-/** One conversation's log, opened at most once: the message window comes from the same handle as the metadata. */
+/** Without a filter, read only ancestor metadata. Apply the caller's filter even to a cached message window. */
 function readConversationLog(
   candidate: AntigravityCandidate,
   args: AntigravityReadArgs,
-  wantsDetails: (meta: AntigravityConversationMeta) => boolean = () => false,
+  accepts?: (meta: AntigravityConversationMeta) => boolean,
 ): CachedAntigravityLog | null {
   const stats = args.scanStats;
   const hit = logCache.get(candidate.file, candidate.size, candidate.mtimeMs);
-  if (hit && (hit.details || !wantsDetails(hit.meta))) return hit;
+  if (hit === "no_steps") return null;
+  if (hit) {
+    if (accepts && !accepts(hit.meta)) return null;
+    if (!accepts || hit.details) return hit;
+  }
+  // A verified child can still be recovered from its opening message if the
+  // subsequent detail read fails. Never cache a failed read as an empty log.
+  let childFallback = hit?.meta.isSubagent ? hit : null;
   const db = openExternalSessionDb(candidate.file, args.logger);
   if (!db) {
     if (stats) stats.unreadable += 1;
-    return null;
+    return childFallback;
   }
   if (stats) stats.filesRead += 1;
   try {
     db.exec("PRAGMA busy_timeout = 50");
-    if (!hasTable(db, "steps")) return null;
+    if (!hasTable(db, "steps")) {
+      // Cache only a successful schema read. A database or WAL change invalidates it.
+      logCache.set(candidate.file, candidate.size, candidate.mtimeMs, "no_steps");
+      return null;
+    }
     const meta = hit?.meta ?? antigravityMetaFromDb(db);
     const entry: CachedAntigravityLog = { meta };
-    if (wantsDetails(meta)) {
+    if (accepts) {
+      if (!hit && !accepts(meta)) {
+        logCache.set(candidate.file, candidate.size, candidate.mtimeMs, entry);
+        return null;
+      }
+      if (meta.isSubagent) childFallback = entry;
       const window = antigravityWindowFromDb(db);
       entry.details = {
         userMessageCount: window.userMessageCount,
@@ -229,7 +245,7 @@ function readConversationLog(
     return entry;
   } catch {
     if (stats) stats.unreadable += 1;
-    return null;
+    return childFallback;
   } finally {
     closeExternalSessionDb(db);
   }
@@ -272,14 +288,12 @@ function conversationRecord(
   });
 }
 
-/** The conversation as a row, or null when `accepts` refuses it or it holds no prompt. */
+/** Build a row from an accepted log without reopening the conversation database. */
 function buildAntigravityRecord(
   candidate: AntigravityCandidate,
-  args: AntigravityReadArgs,
-  accepts: (meta: AntigravityConversationMeta) => boolean,
+  log: CachedAntigravityLog,
 ): ExternalSessionDiscoveryRecord | null {
-  const log = readConversationLog(candidate, args, accepts);
-  if (!log?.details || log.details.summary.messageCount === 0 || !accepts(log.meta)) return null;
+  if (!log.details || log.details.summary.messageCount === 0) return null;
   const { summary, userMessageCount, launch } = log.details;
   return conversationRecord(candidate, log.meta, summary, userMessageCount, launch);
 }
@@ -328,12 +342,15 @@ async function recoverAntigravitySessions(
     if (args.recovery?.isHeld?.(candidate.id)) continue;
     const y = yielder.maybeYield();
     if (y) await y;
-    const meta = readConversationLog(candidate, args)?.meta;
-    if (!meta || !cwdIsInScope(conversationCwd(candidate, meta), args.scopeRoots)) continue;
-    if (!lookupId && (parentId ? meta.parentConversationId !== parentId : meta.isSubagent)) continue;
-    if (meta.isSubagent && !meta.parentConversationId) continue;
-    if (!daexStarted(meta)) continue;
-    const record = buildAntigravityRecord(candidate, args, () => true)
+    const log = readConversationLog(candidate, args, (meta) => {
+      if (!cwdIsInScope(conversationCwd(candidate, meta), args.scopeRoots)) return false;
+      if (!lookupId && (parentId ? meta.parentConversationId !== parentId : meta.isSubagent)) return false;
+      if (meta.isSubagent && !meta.parentConversationId) return false;
+      return daexStarted(meta);
+    });
+    if (!log) continue;
+    const { meta } = log;
+    const record = buildAntigravityRecord(candidate, log)
       ?? (meta.isSubagent ? antigravityChildRecord(candidate, meta) : null);
     if (record) records.push({ ...record, recoveryOrigin: { startedBy: "daex", parentSessionId: meta.parentConversationId } });
   }
@@ -357,11 +374,13 @@ export async function discoverAntigravitySessions(
       if (records.length >= limit) break;
       const y = yielder.maybeYield();
       if (y) await y;
-      const record = buildAntigravityRecord(candidate, args, (meta) => (
+      const log = readConversationLog(candidate, args, (meta) => (
         !meta.isSubagent
         && (args.includeAdeOwned === true || !startsWithAdeGuidance(meta.systemPrompt))
         && cwdIsInScope(conversationCwd(candidate, meta), args.scopeRoots)
       ));
+      if (!log) continue;
+      const record = buildAntigravityRecord(candidate, log);
       if (record) records.push(record);
     }
     return sortDiscoveryRecords(records, limit);

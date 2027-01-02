@@ -116,7 +116,6 @@ export function transcriptEventDrawsNothing(
       if (event.noticeKind === "info" && event.status === "subagent_spawned") return isInlineCardSpawnNotice(event);
       if (event.status === "model_switched") return false;
       if (event.noticeKind === "info" && SYSTEM_NOTICE_STATUSES_WITH_OWN_ROW.has(event.status ?? "")) return false;
-      if (event.noticeKind === "info" && event.message === "Promoted to Cursor Cloud") return true;
       if (isHostSleepNoticeEvent(event)) return false;
       if (event.detail && typeof event.detail === "object" && (event.detail as { kind?: unknown }).kind === "continuity_recovery") {
         return false;

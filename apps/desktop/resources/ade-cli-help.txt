@@ -129,8 +129,6 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -229,12 +227,12 @@ DAEX Triage
     --agent                Launch nothing; print contextPath, playbookPath,
                            playbookSource, suggestedPrompt and the detected
                            agent CLIs. Use this from inside an agent session.
-    --provider <name>      claude | codex | cursor-agent | opencode | droid | muse.
+    --provider <name>      claude | codex | opencode | droid | muse.
     --text                 Human-readable output.
     --json                 Structured JSON output (default).
 
   Notes:
-    Detection order is claude, codex, cursor-agent, opencode, droid, muse. With no
+    Detection order is claude, codex, opencode, droid, muse. With no
     agent CLI installed, triage prints the --agent output and exits 0 — the
     files are the deliverable, the launch is a convenience.
     When an agent is launched the terminal belongs to it: the file paths are
@@ -394,10 +392,12 @@ Git
     $ daex git redo --lane <lane>                   Restore the last undone HEAD
     $ daex git sync --lane <lane> --rebase --base main
                                                     Sync the lane with its base branch
-    $ daex git stage --lane <lane> src/file.ts      Stage one file
+    $ daex git stage --lane <lane> <file> [file ...] Stage one or more files (infers session lane if omitted)
     $ daex git stage-all --lane <lane>              Stage all current changes
     $ daex git unstage --lane <lane> src/file.ts    Unstage one file
-    $ daex git commit --lane <lane> -m <message>    Commit, adding Refs <issue-id> on linked Linear lanes
+    $ daex git commit --lane <lane> -m <message>    Stage all changes by default and commit (adds Refs <issue-id> on linked Linear lanes)
+    $ daex git commit --lane <lane> --no-stage-all -m <message>
+                                                    Commit only already-staged files (disable default stage-all)
     $ daex git push --lane <lane> --set-upstream    Push through DAEX
     $ daex git push --lane <lane> --force-with-lease Force-push through DAEX with lease
     $ daex git branches --lane <lane> --text        List branches with last-commit metadata
@@ -854,10 +854,8 @@ Work chats
     $ daex chat steer <session> --text "context" --dispatch interrupt
                                                     Deliver into the running turn: inline | interrupt.
                                                     Omit --dispatch to stage for the next turn.
-                                                    Claude and Cursor take inline and interrupt; Codex and
-                                                    OpenCode take inline only. Cursor's interrupt cancels
-                                                    and resends in the same chat, and a Cursor cloud run
-                                                    declines inline and stages instead. Other providers
+                                                    Claude takes inline and interrupt; Codex and
+                                                    OpenCode take inline only. Other providers
                                                     reject the flag outright and nothing is sent; omit
                                                     --dispatch to stage the message.
     $ daex chat wait <session> --for idle --timeout 10m  (or --timeout-ms 600000)
@@ -995,7 +993,7 @@ Work chats
                             its first line break: send multi-line text this way.
 
   Create flags:
-    --provider <name>       claude | codex | cursor | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
+    --provider <name>       claude | codex | droid | opencode | pi | muse | qwen | kimi | grok | copilot | devin | antigravity.
     --model <id>            Required. The model id (daex chat models --provider <p> --text).
     --reasoning-effort <v>  Reasoning tier when the selected model supports it.
                             Common tiers: minimal, low, medium, high, xhigh, ultra, ultracode.
@@ -1185,8 +1183,6 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -1328,10 +1324,10 @@ Automations
   Agents: create one only when the person asks for it. A saved automation runs
   without asking and can start cloud computers.
 
-  Billing guard: an automation, including one run with --cloud, can't use a Claude
-  or ChatGPT/Codex subscription. Its run is refused and names the fix. Give the rule
-  a model on an API key or another provider (daex harness routes --text), and check
-  a subscription's limits with daex usage limits --text.
+  An automation uses the sign-in of the computer it runs on, a Claude or ChatGPT
+  plan included. Check a plan's limits with daex usage limits --text. On DAEX Cloud
+  an automation runs in a chat, and plans work only in CLI sessions there, so
+  give a rule run with --cloud an API key or another provider's model.
 
     $ daex automations list [--json]                List automation rules
     $ daex automations show <id> [--json]           Inspect a rule
@@ -1530,8 +1526,6 @@ Agent-focused command-line interface for DAEX.
     $ daex update                                   Update DAEX on this machine and restart its brain
     $ daex tools status | ensure | gc               Inspect and populate the pinned agent-CLI cache
     $ daex actions list | describe | run | status | wait  Escape hatch for every DAEX service action
-    $ daex cursor cloud agents | runs | artifacts | repos | models | me
-                                                    Drive Cursor Cloud agents via @cursor/sdk
 
   Global options:
     --project-root <path>   DAEX project root. Inside a lane worktree, this resolves to the parent project.
@@ -1722,8 +1716,8 @@ DAEX secrets
     $ daex secrets list --text                      List secret names and metadata
     $ daex secrets exec -- npm run deploy           Run a command with the secrets in its env
     $ daex secrets exec --env STRIPE_API_KEY -- sh -c 'stripe login --api-key "$STRIPE_API_KEY"'
-    $ daex secrets exec --stdin -- node -           Forward piped text locally (up to 1,000,000 UTF-8 bytes)
-                                                    Automatic for regular files or a standalone - in the command
+    $ cat x | daex secrets exec --stdin -- cmd      Forward piped stdin locally (up to 1,000,000 UTF-8 bytes);
+                                                    pass --stdin for piped commands (automatic for redirected files or standalone -)
     $ daex secrets exec --raw --cwd apps/web -- npm run print-config   Masked stdout only. Relative --cwd paths start in your current working directory.
     $ daex secrets set STRIPE_API_KEY --value sk_... Save for this project, on every computer
     $ daex secrets set TOKEN --value local --storage device  This computer only
@@ -2657,6 +2651,7 @@ DAEX browser
     $ daex browser observe --tab <tab-id> --map
     $ daex browser trace --tab <tab-id> --text
     $ daex browser click --tab <tab-id> --x 120 --y 420
+    $ daex browser right-click --tab <tab-id> --selector <css>  Right-click (same as click --button right)
     $ daex browser click --tab <tab-id> --selector "button[type=submit]"
     $ daex browser click --tab <tab-id> --text-match "Sign in"
     $ daex browser click --tab <tab-id> --handle obs-...:e:1
@@ -2913,25 +2908,3 @@ DAEX actions
     $ daex actions run <domain.action> --input-json '{"key":"value"}'
     $ daex actions run <domain> <action> --input-json '{"key":"value"}'
     $ daex actions status --text                    Runtime action availability
-
-## daex cursor --help
-Cursor Cloud (via @cursor/sdk)
-
-  Two DAEX entry points are mirrored here:
-    1. "Send to Cursor Cloud"      daex cursor cloud agents create --repo ... --prompt ...
-    2. "Open existing cloud chat"  daex cursor cloud agents resume --agent <id> --prompt ...
-
-    $ daex cursor cloud agents list | create | resume | show | archive | unarchive | delete | cancel
-    $ daex cursor cloud runs list | show | cancel
-    $ daex cursor cloud artifacts list | download
-    $ daex cursor cloud repos list
-    $ daex cursor cloud models list
-    $ daex cursor cloud me
-
-  Auth:
-    --api-key <key>        Cursor API key. Falls back to CURSOR_API_KEY env var.
-
-  Output:
-    --json                 Machine-readable JSON (default).
-    --text                 Compact human-readable summary.
-    --compact              Single-line JSON (with --json).

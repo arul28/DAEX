@@ -87,7 +87,6 @@ const GENERIC_AGENT_TYPES = new Set([
   "self",
   "claude",
   "codex",
-  "cursor",
   "droid",
   "opencode",
   "pi",
@@ -117,7 +116,7 @@ export function subagentRoleIcon(agentType?: string | null): Icon | null {
 
 /**
  * Resolve a provider string (or chat/CLI tool type like `"claude-chat"`,
- * `"cursor-cli"`, `"codex-orchestrated"`) to a known provider with a real logo.
+ * `"grok-chat"`, `"codex-orchestrated"`) to a known provider with a real logo.
  * Returns `null` for custom or unknown providers so callers never fall back to
  * `chatToolTypeForProvider`'s `"opencode-chat"` default and draw the wrong logo.
  */

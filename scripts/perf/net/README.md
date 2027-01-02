@@ -22,7 +22,7 @@ type, and (with the same proxy) a remote desktop. Results and ceilings live in
 | `no-agents-stand-in.cjs` | What `no-agents.cjs` runs instead of a provider's program: prints `[no-agents] blocked …` and exits 1. |
 | `rig-guard-kit.cjs` | What the preloads share: the `child_process` wrap (`no-github`, `no-agents`, `slow-git`), one launch reader (`launchesOf`: what a launch starts, read through `cmd /c`, PowerShell `-Command`/`-EncodedCommand`/`&`, `sh -c`, `wsl`, `shell: true`), one Electron `webRequest` filter for every guard's blocked URLs, and the report line each guard writes. |
 | `scratch-path-guard.cjs` | Where `rig.mjs` (`RIG_DIR`), `measure-brain.mjs` (`--dir`) and `make-real-load-copy.mts` (`--out`) may delete and write: never the real home, a channel's ADE home (`~/.ade`, `~/.ade-alpha`, `~/.ade-beta`, and any other `~/.ade*` folder on disk), the caller's `ADE_HOME`, a project registered in one of them, or the repo. Checked before the first removal. |
-| `guard-self-check.cjs` | `node scripts/perf/net/guard-self-check.cjs`: the launches each guard must block (all 13 providers' programs, `gh`, through every shell form) and ones both must pass. Classifies only; exits 1 on a miss. Run it after changing a guard. |
+| `guard-self-check.cjs` | `node scripts/perf/net/guard-self-check.cjs`: the launches each guard must block (all 12 providers' programs, `gh`, through every shell form) and ones both must pass. Classifies only; exits 1 on a miss. Run it after changing a guard. |
 | `process-identity.mjs` | A pid's start time and command line. `rig.mjs` and `measure-brain.mjs` record it beside every pid they start, and stop nothing whose identity no longer matches or cannot be read (a pid the OS reused). |
 | `guard-sync-port.cjs` | Preload that keeps a measurement brain from touching the machine (below). |
 | `sql-trace.cjs` | Preload that times every SQLite statement and transaction in a measurement brain, with its thread (`brain-db-steps.bench.mts`). |
@@ -180,7 +180,7 @@ Four layers, all on by default:
   `continue-after-restart.json` with `continueAfterRestart: false` (DAEX's own "Continue chats after
   restarts" setting) before every start, and sets `ADE_DISABLE_AUTOMATIONS=1`.
 - **The guard**: `no-agents.cjs` in every brain, rig app and their Node children (`NODE_OPTIONS`). A launch
-  of any of the 13 providers' programs (directly, through a shell line or `.cmd` shim, through node-pty, or
+  of any of the 12 providers' programs (directly, through a shell line or `.cmd` shim, through node-pty, or
   DAEX's provider SDK workers) runs a stand-in that prints `[no-agents] blocked …` and exits 1; connections
   to model APIs and to local model servers' loopback ports fail. Every attempt is a line in
   `<dir>/no-agents-<n>.jsonl` (`no-agents-app.jsonl` for the rig app).

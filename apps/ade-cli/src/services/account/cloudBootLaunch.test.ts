@@ -515,7 +515,6 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       expect((await runWith({ kind: "automation", ruleId: "rule-1" })).chat.create.lead).toBeUndefined();
       const automated = (await runWith({ kind: "agent", agent: "automation", chatSessionId: "c1" })).chat.create;
       expect(automated.lead).toBeUndefined();
-      expect(automated.inheritedUnattended).toBe(true);
       expect(automated).toMatchObject({ runtimeActor: { kind: "agent", chatSessionId: null }, noParent: true });
       expect((await runWith(undefined)).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toMatchObject(plainLead);

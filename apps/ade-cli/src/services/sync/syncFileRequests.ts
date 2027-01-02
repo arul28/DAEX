@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 import { readArtifactByteRange } from "../../../../desktop/src/main/services/computerUse/artifactByteRange";
 import type { createFileService } from "../../../../desktop/src/main/services/files/fileService";
 import { hasNullByte, normalizeRelative, resolvePathWithinRoot, toOptionalString } from "../../../../desktop/src/main/services/shared/utils";
-import { CURSOR_CLOUD_ARTIFACT_MAX_BYTES } from "../../../../desktop/src/shared/cursorCloudArtifactLimits";
 import type {
   FileContent,
   FilesWorkspace,
@@ -206,7 +205,7 @@ export function fileContentToBlob(filePath: string, content: FileContent): SyncF
 }
 
 /** The largest proof file one whole-file `readArtifact` returns; larger ones are read in slices. */
-const MAX_SYNC_ARTIFACT_BYTES = CURSOR_CLOUD_ARTIFACT_MAX_BYTES;
+const MAX_SYNC_ARTIFACT_BYTES = 8 * 1024 * 1024;
 
 function createBlobFromBuffer(filePath: string, buf: Buffer): SyncFileBlob {
   const mimeType = inferMimeType(filePath);

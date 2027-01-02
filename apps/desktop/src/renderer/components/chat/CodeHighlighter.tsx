@@ -8,7 +8,7 @@ import { codeThemeFingerprint, shikiThemeData, shikiThemeName, usesStockChatCode
 import { useActiveResolvedTheme } from "../../theme/useActiveTheme";
 import { captureError } from "../../../shared/sentry/capture";
 import { attachWorkerErrorHandlers, isOpaqueWorkerLoadError } from "../../lib/workerErrors";
-import { isExpectedChunkReloadError } from "../../lib/staleChunkReload";
+import { isExpectedWebChunkNoise } from "../../lib/staleChunkReload";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { createShikiHighlightEngine } from "./codeHighlighterEngine";
 import type { CodeHighlightWorkerRequest, CodeHighlightWorkerResponse } from "./codeHighlighter.worker";
@@ -52,7 +52,9 @@ function getFallbackEngine() {
   if (!fallbackEngine) {
     fallbackEngine = createShikiHighlightEngine({
       onGrammarLoadError: (error, lang) => {
-        captureError(error, { fingerprint: ["code-highlighter", "grammar-load"], tags: { lang }, level: "warning", handled: true });
+        if (!isExpectedWebChunkNoise(error)) {
+          captureError(error, { fingerprint: ["code-highlighter", "grammar-load"], tags: { lang }, level: "warning", handled: true });
+        }
       },
     });
   }
@@ -101,7 +103,7 @@ function failHighlightWorker(error?: unknown): void {
     firstFailure
     && error !== undefined
     && !(isWebClientMode() && isOpaqueWorkerLoadError(error))
-    && !isExpectedChunkReloadError(error)
+    && !isExpectedWebChunkNoise(error)
   ) {
     captureError(error, {
       fingerprint: ["code-highlighter", "worker-init"],

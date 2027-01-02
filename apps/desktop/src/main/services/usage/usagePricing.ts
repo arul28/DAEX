@@ -105,7 +105,7 @@ export function tokenPrice(inputPer1M: number, outputPer1M: number, cacheReadPer
  * price: every `claude-4.6-sonnet` spelling used to resolve to `claude-sonnet-5`
  * and was billed at 2/10 where the rate list prices Sonnet 4.6 at 3/15. Alias a
  * name to the model it actually names; use a *different* model's key only when
- * the name is a genuine "pick one for me" (`auto`, Cursor's `composer-*`).
+ * the name is a genuine "pick one for me" (`auto`).
  */
 const BUILTIN_PRICING_ALIASES: Record<string, string> = {
   auto: "claude-sonnet-5",
@@ -128,8 +128,6 @@ const BUILTIN_PRICING_ALIASES: Record<string, string> = {
   "claude-opus-4.7": "claude-opus-4-7",
   "claude-opus-4.6": "claude-opus-4-6",
   "claude-opus-4.5": "claude-opus-4-5",
-  "cursor-auto": "claude-sonnet-4-5",
-  "cursor-agent-auto": "claude-sonnet-4-5",
   "copilot-auto": "claude-sonnet-4-5",
   "copilot-openai-auto": "gpt-5.3-codex",
   "copilot-anthropic-auto": "claude-sonnet-4-5",
@@ -190,7 +188,7 @@ const BUILTIN_PRICING_ALIASES: Record<string, string> = {
   "gemini-3.1-flash-lite": "gemini-3.1-flash-lite-preview",
 };
 
-const CURSOR_VARIANT_SUFFIXES = [
+const MODEL_VARIANT_SUFFIXES = [
   "-high-thinking",
   "-medium-thinking",
   "-low-thinking",
@@ -249,7 +247,7 @@ function resolveAlias(model: string): string {
 }
 
 function stripKnownVariantSuffix(model: string): string | null {
-  for (const suffix of CURSOR_VARIANT_SUFFIXES) {
+  for (const suffix of MODEL_VARIANT_SUFFIXES) {
     if (model.endsWith(suffix) && model.length > suffix.length) {
       return model.slice(0, -suffix.length);
     }

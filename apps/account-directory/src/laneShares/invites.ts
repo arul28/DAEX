@@ -1,5 +1,5 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
-import { sendLaneShareInviteEmail } from "../cloud/email";
+import { deliverLaneShareInviteEmail } from "../cloud/email";
 import { clerkUserIdsFor } from "../cloud/phoneBeta";
 import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import { logLaneShare } from "../logging";
@@ -115,22 +115,27 @@ async function deliverInvite(
   const claimed = await env.DB.prepare(`
     update lane_shares set invite_email_count = invite_email_count + 1, last_invite_email_at = ?
     where id = ? and state = 'pending' and invite_email_count < ? and (last_invite_email_at is null or last_invite_email_at <= ?)
-  `).bind(now, row.id, LANE_SHARE_MAX_EMAILS_PER_INVITE, now - LANE_SHARE_RESEND_INTERVAL_MS).run();
-  if ((claimed.meta?.changes ?? 0) !== 1) {
+    returning invite_email_count
+  `).bind(now, row.id, LANE_SHARE_MAX_EMAILS_PER_INVITE, now - LANE_SHARE_RESEND_INTERVAL_MS).first<{ invite_email_count: number }>();
+  if (!claimed) {
     await giveBackGiver();
     await giveBackShared();
     return { sent: false, reason: "rate_limited" };
   }
   // No project or lane label: they are the giver's free text, and an email
   // to an address the giver typed must not carry the giver's words.
-  const outcome = await sendLaneShareInviteEmail(env, {
+  const outcome = await deliverLaneShareInviteEmail(env, {
     to: row.receiver_email,
     giverLabel: row.giver_label,
     link: laneShareInviteLink(row.id),
+    idempotencyKey: `lane-share-invite:${row.id}:${claimed.invite_email_count}`,
   });
   if (outcome === "sent") return { sent: true, reason: null };
-  // Roll back the email counter/cooldown and budgets on delivery failure so a
-  // transient Resend 5xx does not lock out resends for 10 minutes.
+  // Keep the cooldown and budget spent on quota exhaustion or 4xx recipient
+  // rejections so callers cannot loop failed Resend requests without throttling.
+  if (outcome === "refused") return { sent: false, reason: "failed" };
+  // Roll back the email counter/cooldown and budgets on transient 5xx/network
+  // failure so a brief Resend blip does not lock out resends for 10 minutes.
   await env.DB.prepare(`
     update lane_shares
     set invite_email_count = case when invite_email_count > 0 then invite_email_count - 1 else 0 end,

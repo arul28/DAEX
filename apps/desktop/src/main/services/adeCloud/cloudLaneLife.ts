@@ -502,7 +502,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       if (instance?.status === "failed") throw new Error(`${BRAND.CLOUD_NAME} couldn't start the computer again.`);
       // A resize leaves it asleep on some sizes: wake it, as a send would.
       if (instance && (instance.status === "sleeping" || instance.status === "stopped")) {
-        await client.startInstance(instanceId).catch((error: unknown) => {
+        await client.startInstance(instanceId, { wakeReason: "manual_wake", clientSurface: "desktop" }).catch((error: unknown) => {
           logger.warn?.("cloud.lane_job_wake_failed", { jobId: record.job.jobId, instanceId, error: getErrorMessage(error) });
         });
       }

@@ -7,7 +7,6 @@ import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
   AgentChatCodexSandbox,
-  AgentChatCursorConfigValue,
   AgentChatDevinPermissionMode,
   AgentChatDroidPermissionMode,
   AgentChatInteractionMode,
@@ -33,7 +32,6 @@ import {
   getModelById,
   getRuntimeModelRefForDescriptor,
   modelSupportsFastMode,
-  resolveCursorCliModelVariant,
   resolveProviderGroupForModel,
   type ModelDescriptor,
 } from "../../shared/modelRegistry";
@@ -429,14 +427,9 @@ export function resolveCliLaunchProviderAndModel(
     return { provider: "opencode", model: modelId };
   }
   const group = resolveProviderGroupForModel(descriptor);
-  const model = group === "cursor"
-    ? resolveCursorCliModelVariant(descriptor, {
-        reasoningEffort: options?.reasoningEffort,
-        fastMode: options?.fastMode,
-      })
-    : group === "opencode"
+  const model = (group === "opencode"
       ? modelId
-      : getRuntimeModelRefForDescriptor(descriptor, group);
+      : getRuntimeModelRefForDescriptor(descriptor, group));
   return { provider: group as AgentChatCliLaunchProvider, model };
 }
 
@@ -522,8 +515,6 @@ export type BatchLaunchDeps = {
     codexConfigSource?: AgentChatCodexConfigSource;
     opencodePermissionMode?: AgentChatOpenCodePermissionMode;
     droidPermissionMode?: AgentChatDroidPermissionMode;
-    cursorModeId?: string | null;
-    cursorConfigValues?: Record<string, AgentChatCursorConfigValue> | null;
     kickoffText: string;
     contextAttachments: AgentChatContextAttachment[];
   }) => Promise<{ id: string }>;
@@ -712,6 +703,7 @@ export function issueAdeCloudLaunchArgs(
   };
   if (config.laneOnly) return { ...common, kind: "lane", prompt: "" };
   if ((config.payer?.chosen && config.payer.chosen.machineKey !== DAEX_CLOUD_WHERE_KEY)
+    || (config.payer?.grokMachineKey !== undefined && config.payer.grokMachineKey !== DAEX_CLOUD_WHERE_KEY)
     || config.payer?.brain.credentialId) {
     throw new Error("Choose the account or key on DAEX Cloud before launching.");
   }
@@ -812,7 +804,10 @@ export async function runBatchLaunch(
     let createdLane = false;
     try {
       const chosen = config.payer?.chosen;
-      if (!config.laneOnly && chosen && (!options.machineKey || chosen.machineKey !== options.machineKey)) {
+      const grokMachineKey = config.payer?.grokMachineKey;
+      if (!config.laneOnly && ((chosen && (!options.machineKey || chosen.machineKey !== options.machineKey))
+        || (grokMachineKey !== undefined && (!options.machineKey || grokMachineKey !== options.machineKey))
+        || ((config.payer?.automaticCloudKey || config.payer?.cloudKey) && options.machineKey !== DAEX_CLOUD_WHERE_KEY))) {
         throw new Error("Choose the account or key on this computer before launching.");
       }
       // Validate and freeze the payer and model before creating a worktree.

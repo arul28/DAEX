@@ -120,7 +120,7 @@ export function UsageLimitsBand({
   }, [snapshot?.windows, visibleProviders]);
 
   const extraUsage = useMemo(
-    () => (snapshot?.extraUsage ?? []).filter((extra) => extra.provider !== "cursor"),
+    () => (snapshot?.extraUsage ?? []).filter((extra) => true),
     [snapshot?.extraUsage],
   );
 
@@ -309,7 +309,6 @@ function ExtraUsageCard({
   reducedMotion: boolean;
 }) {
   if (!extra.isEnabled) return null;
-  if (extra.provider === "cursor") return null;
 
   const providerLabel = humanizeProvider(extra.provider);
   const tone = providerColor(extra.provider, theme);

@@ -337,8 +337,14 @@ struct RemoteProjectAddSheet: View {
                 .buttonStyle(ADEKitButtonStyle(wide: true, adaptive: true))
                 .disabled(isSubmitting)
                 .accessibilityIdentifier("Project.Create.CheckRepository")
-              } else if screen == .create, needsVerification, !accountGitHub.state.isConnected {
-                GitHubAuthRecoveryControls(connectAccessibilityIdentifier: "Project.Create.ConnectGitHub")
+              } else if screen == .create, needsVerification,
+                        !accountGitHub.state.isConnected
+                          || AccountCloudStore.shared.account?.hasSwitchableGitHubHold == true
+                          || (AccountCloudStore.shared.account?.freePlan?.github?.oldEnoughAt != nil) {
+                GitHubAuthRecoveryControls(
+                  forCloudLaunch: true,
+                  connectAccessibilityIdentifier: "Project.Create.ConnectGitHub"
+                )
                   .frame(maxWidth: .infinity, alignment: .leading)
               }
             }
@@ -755,14 +761,20 @@ struct RemoteProjectAddSheet: View {
       actionError = nil
       finish(ProjectAddOutcome(kind: .added, name: project.name, accountProject: project))
     } catch {
-      if (error as? AccountProjectsClient.ChangeError)?.code == "verification_required" {
+      let change = error as? AccountProjectsClient.ChangeError
+      let code = change?.code
+      let mentionsGitHub = change?.message.localizedCaseInsensitiveContains("github") == true
+      let isDeviceCreditRefusal = code == "verification_required" && (
+        change?.message.localizedCaseInsensitiveContains("already used another account") == true
+        || (!mentionsGitHub && AccountCloudStore.shared.account?.freePlan?.state == "refused")
+      )
+      if (code == "verification_required" && !isDeviceCreditRefusal) || code == "unverified_ip_rate_limited" {
         needsVerification = true
         // Connecting GitHub must not turn this private project into a published one.
         publishEdited = true
       }
       // The approval has its own card; its message holds a bare address.
       gitHubApproval = ProjectGitHubApproval(error)
-      let change = error as? AccountProjectsClient.ChangeError
       // 422: GitHub has a repository with this name.
       offersExistingRepository = publishOnCreate && (existingEmptyRepo || change?.status == 422)
       actionError = gitHubApproval == nil ? changeMessage(error) : existingEmptyRepo ? change?.message : nil
@@ -846,7 +858,30 @@ struct RemoteProjectAddSheet: View {
   }
 
   private func changeMessage(_ error: Error) -> String {
-    (error as? AccountProjectsClient.ChangeError)?.message ?? SyncUserFacingError.message(for: error)
+    if let change = error as? AccountProjectsClient.ChangeError {
+      if change.code == "verification_required" {
+        let account = AccountCloudStore.shared.account
+        let mentionsGitHub = change.message.localizedCaseInsensitiveContains("github")
+        if change.message.localizedCaseInsensitiveContains("already used another account")
+          || (!mentionsGitHub && account?.freePlan?.state == "refused") {
+          return cloudPhoneWords(change.message)
+            ?? "This computer already used another account's free plan."
+        }
+        return cloudPhoneWords(change.message)
+          ?? account.flatMap(cloudFreeGithubHoldLine)
+          ?? "Connect a GitHub account (at least 30 days old) before creating a project."
+      }
+      if change.code == "unverified_ip_rate_limited" {
+        return cloudPhoneWords(change.message)
+          ?? "This network has reached its limit for unverified accounts. Connect a GitHub account (at least 30 days old) to continue."
+      }
+      // Only sanitize server-originated responses; keep locally built GitHub/repo validation errors intact.
+      if change.status != nil {
+        return cloudPhoneWords(change.message) ?? "\(Brand.name) couldn't complete that right now."
+      }
+      return change.message
+    }
+    return SyncUserFacingError.message(for: error)
   }
 
   // MARK: Success

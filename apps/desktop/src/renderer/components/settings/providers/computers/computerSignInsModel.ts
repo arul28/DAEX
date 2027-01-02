@@ -193,8 +193,8 @@ function signInName(signIn: Pick<ProviderLoginSignIn, "provider" | "slot" | "acc
   const email = signIn.account?.email?.trim();
   if (email) return email;
   const id = signIn.account?.id?.trim();
-  // Codex's id is a workspace id, not something a person knows.
-  return id && signIn.provider !== "codex" ? id : null;
+  // Codex's id is a workspace id and Grok Build's a number, not something a person knows.
+  return id && signIn.provider !== "codex" && signIn.provider !== "grok" ? id : null;
 }
 
 /** The same account has one id on every computer, and so do the sign-ins that name nobody. */

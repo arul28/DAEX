@@ -215,7 +215,6 @@ describe("ADE Cloud agent actions: approvals", () => {
     await untrusted.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
     expect(untrusted.cards).toHaveLength(1);
     expect(untrusted.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
-    expect(untrusted.starts[0]!.args.chat?.create).toMatchObject({ inheritedUnattended: true });
 
     // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -236,19 +235,18 @@ describe("ADE Cloud agent actions: approvals", () => {
     }
   });
 
-  it("keeps a Cloud CLI helper's billing restriction without a parent and respects the caller's access", async () => {
+  it("starts an automation's Cloud CLI helper on the plan or a chosen key, and respects the caller's access", async () => {
     const helper = (provider: string, extra = {}) => ({
       ...laneLaunchArgs, approval: agent,
       launch: { ...laneLaunchArgs.launch, kind: "cli", provider, cli: { noParent: true, ...extra } },
     });
     const automated = setup({ level: "full-auto", answer: "yes", untrustedAutomation: true });
     for (const provider of ["claude", "codex"]) {
-      await expect(automated.actions.lane_launch!(helper(provider) as never)).rejects.toThrow(/subscription/i);
+      await automated.actions.lane_launch!(helper(provider) as never);
+      expect((automated.starts.at(-1)!.args as { cli?: object }).cli).not.toHaveProperty("credentialId");
     }
-    expect(automated.starts).toHaveLength(0);
-    expect(automated.cards).toHaveLength(0);
     await automated.actions.lane_launch!(helper("codex", { credentialId: "default" }) as never);
-    expect(automated.starts[0]!.args).toMatchObject({ cli: { inheritedUnattended: true, credentialId: "default" } });
+    expect(automated.starts.at(-1)!.args).toMatchObject({ cli: { credentialId: "default" } });
     const limited = setup({ level: "ask", answer: "yes" });
     await limited.actions.lane_launch!(helper("claude", { permissionMode: "full-auto" }) as never);
     expect(limited.starts[0]!.args).toMatchObject({ cli: { permissionMode: "default" } });

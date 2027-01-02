@@ -38,11 +38,10 @@ import * as harnessLaunch from "./harnessPresetLaunch";
 // regression still fails the assertion, just later.
 describe("durable chat metadata and transcript continuity", () => {
   it("continues from the source transcript in another CLI without writing to the chat or another lane", async () => {
-    vi.stubEnv("CURSOR_API_KEY", "cursor-test-key");
     const { service } = createService();
     try {
       const source = await service.createSession({
-        laneId: "lane-1", provider: "cursor", model: "composer-2", modelId: "cursor/composer-2",
+        laneId: "lane-1", provider: "grok", model: "grok-4.6", modelId: "xai/grok-4-6",
       });
       await service.sendMessage({ sessionId: source.id, text: "Original user turn 732" }, { awaitDispatch: true });
       await vi.waitFor(() => { expect(source.status).toBe("idle"); });
@@ -50,7 +49,7 @@ describe("durable chat metadata and transcript continuity", () => {
       const replay = service.resolveCliChatHistory(query);
       expect(replay).toContain("Original user turn 732");
       expect(() => service.resolveCliChatHistory({ ...query, laneId: "other" })).toThrow();
-      expect(source.provider).toBe("cursor");
+      expect(source.provider).toBe("grok");
       expect(source.status).toBe("idle");
     } finally {
       service.forceDisposeAll();

@@ -289,6 +289,7 @@ struct ChatThreadFrame: @unchecked Sendable {
   let isStreamingTurn: Bool
   let streamingAssistantMessageId: String?
   let activityPresentation: WorkActivityIndicator.Presentation?
+  var activeTurnStartTimestamp: String? = nil
   let claudeGoal: AgentChatClaudeGoal?
   /// The shared goal record in force (transcript events over the summary).
   var chatGoal: ChatGoal? = nil

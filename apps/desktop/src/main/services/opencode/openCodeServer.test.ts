@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import type { OpenCodeClient } from "@opencode/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as onDemandTools from "../../../../../ade-cli/src/services/tools/onDemand";
-import type * as OffThreadSpawn from "../shared/offThreadSpawn";
+import * as OffThreadSpawn from "../shared/offThreadSpawn";
 import type * as BinaryManager from "./openCodeBinaryManager";
 import { loadNodeSqlite } from "../projects/readOnlySqlite";
 import { createModelRegistryStore } from "../router/modelRegistryStore";
@@ -59,6 +59,7 @@ vi.mock("node:child_process", () => ({
 // Answer it from the same fake, as the worker's child process would.
 vi.mock("../shared/offThreadSpawn", async (importOriginal) => ({
   ...(await importOriginal<typeof OffThreadSpawn>()),
+  spawnOffThread: vi.fn(),
   execFileOffThread: async (command: string, args: readonly string[], options: { maxBuffer?: number }) => {
     const result = spawnSyncMock(command, args, { encoding: "utf8", windowsHide: true, maxBuffer: options.maxBuffer });
     return { exitCode: result.status ?? null, stdout: String(result.stdout ?? ""), stderr: "", error: result.error ?? null };
@@ -131,6 +132,7 @@ function mockWindowsProcesses() {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   if (previousAdeHome === undefined) delete process.env.ADE_HOME;
   else process.env.ADE_HOME = previousAdeHome;
@@ -203,8 +205,36 @@ describe("OpenCode server diagnostics", () => {
     expect(fs.existsSync(path.join(paths.runtimeDir, "servers", "42426.json"))).toBe(false);
   });
 
+  function recordLaunchReports() {
+    const captured: Array<{ error: unknown; tags: Record<string, string>; fingerprint: string[] }> = [];
+    let activeScope: { tags: Record<string, string>; fingerprint: string[] } | null = null;
+    connectSentry({
+      withScope(fn) {
+        activeScope = { tags: {}, fingerprint: [] };
+        try {
+          fn({
+            setTag: (key, value) => { activeScope!.tags[key] = value; },
+            setExtras: () => {},
+            setFingerprint: (fp) => { activeScope!.fingerprint = fp; },
+            setLevel: () => {},
+          });
+        } finally {
+          activeScope = null;
+        }
+      },
+      captureException(error) {
+        captured.push({ error, tags: { ...activeScope?.tags }, fingerprint: [...(activeScope?.fingerprint ?? [])] });
+        return "evt-1";
+      },
+      addBreadcrumb: () => {},
+      logger: { warn: () => {}, error: () => {} },
+    });
+    return captured;
+  }
+
   it("starts a direct Windows .exe without process listing, keeps its registry record until exit, and reports actionable launch errors once to Sentry", async () => {
     const paths = resolveAdeOpenCodeIsolationPaths();
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "1");
     // Run one orphan pass up front so subsequent launch does not invoke PowerShell.
     await recoverManagedOpenCodeOrphans({ force: true, activePorts: () => new Set() });
     spawnSyncMock.mockClear();
@@ -237,29 +267,7 @@ describe("OpenCode server diagnostics", () => {
     child.emit("exit", 0, null);
     expect(fs.existsSync(recordPath)).toBe(false);
 
-    const captured: Array<{ error: unknown; tags: Record<string, string>; fingerprint: string[] }> = [];
-    let activeScope: { tags: Record<string, string>; fingerprint: string[] } | null = null;
-    connectSentry({
-      withScope(fn) {
-        activeScope = { tags: {}, fingerprint: [] };
-        try {
-          fn({
-            setTag: (key, value) => { activeScope!.tags[key] = value; },
-            setExtras: () => {},
-            setFingerprint: (fp) => { activeScope!.fingerprint = fp; },
-            setLevel: () => {},
-          });
-        } finally {
-          activeScope = null;
-        }
-      },
-      captureException(error) {
-        captured.push({ error, tags: { ...activeScope?.tags }, fingerprint: [...(activeScope?.fingerprint ?? [])] });
-        return "evt-1";
-      },
-      addBreadcrumb: () => {},
-      logger: { warn: () => {}, error: () => {} },
-    });
+    const captured = recordLaunchReports();
     try {
       vi.mocked(spawn).mockImplementationOnce((() => {
         const broken = Object.assign(new EventEmitter(), {
@@ -287,6 +295,8 @@ describe("OpenCode server diagnostics", () => {
       expect(captured).toHaveLength(1);
       expect(captured[0]!.fingerprint).toEqual(["opencode", "server_launch", "unknown", "win32"]);
       expect(captured[0]!.tags["opencode.diagnostic"]).toBe("unknown");
+      expect(captured[0]!.tags).not.toHaveProperty(["opencode.first_timeout_stage"]);
+      expect(captured[0]!.tags).not.toHaveProperty(["opencode.final_timeout_stage"]);
 
       // Expected missing binary must not create a Sentry issue.
       resolveOpenCodeBinaryPathMock.mockReturnValue(null);
@@ -301,6 +311,155 @@ describe("OpenCode server diagnostics", () => {
       expect(captured).toHaveLength(1);
     } finally {
       connectSentry(null as unknown as SentryApi);
+    }
+  });
+
+  it("stops a pending Windows launch before its PID arrives and invalidates the retry on worker loss", async () => {
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "0");
+    const registry = path.join(resolveAdeOpenCodeIsolationPaths().runtimeDir, "servers");
+    const kill = vi.fn(() => true);
+    const first = new OffThreadSpawn.OffThreadChild(kill, 1, () => {});
+    const retry = new OffThreadSpawn.OffThreadChild(() => true, 2, () => {});
+    let started!: () => void;
+    const pending = new Promise<void>((resolve) => { started = resolve; });
+    let configFile = "";
+    vi.mocked(OffThreadSpawn.spawnOffThread).mockImplementationOnce((_command, _args, options) => {
+      configFile = options?.env?.OPENCODE_CONFIG ?? "";
+      started();
+      return first;
+    }).mockImplementationOnce((_command, args) => {
+      const port = args.join(" ").match(/--port=(\d+)/)?.[1];
+      queueMicrotask(() => {
+        retry.handle({ type: "spawned", id: 2, pid: 51518 });
+        retry.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
+      });
+      return retry;
+    });
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const profile = { key: "worker-retry", isolated: false, shared: false };
+      const acquiring = acquireOpenCodeServer({ profile, ownerKind: "chat" });
+      await pending;
+      await vi.advanceTimersByTimeAsync(20_000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(kill).toHaveBeenCalledWith("SIGKILL", true);
+      first.handle({ type: "spawned", id: 1, pid: 51517 });
+      expect(fs.existsSync(path.join(registry, "51517.json"))).toBe(true);
+      first.handle({ type: "exit", id: 1, code: null, signal: "SIGKILL" });
+      const lease = await acquiring;
+      expect(fs.existsSync(path.join(registry, "51517.json"))).toBe(false);
+      expect(fs.existsSync(configFile)).toBe(true);
+      expect(lease.isAlive()).toBe(true);
+
+      // A lost worker cannot confirm exit. Keep the record for orphan recovery.
+      retry.handle({ type: "error", id: 2, code: null, message: "worker stopped" });
+      expect(lease.isAlive()).toBe(false);
+      expect(openCodeServer.peekOpenCodeServerUrl(profile)).toBeNull();
+      expect(fs.existsSync(configFile)).toBe(false);
+      expect(fs.existsSync(path.join(registry, "51518.json"))).toBe(true);
+      lease.release();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports both deadlines once even if the first Windows PID arrives during cleanup", async () => {
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "0");
+    const first = new OffThreadSpawn.OffThreadChild(() => true, 1, () => {});
+    const retry = new OffThreadSpawn.OffThreadChild(() => true, 2, () => {});
+    const launching = Promise.withResolvers<void>();
+    const retrying = Promise.withResolvers<void>();
+    vi.mocked(OffThreadSpawn.spawnOffThread).mockImplementationOnce(() => {
+      launching.resolve();
+      return first;
+    }).mockImplementationOnce(() => {
+      retrying.resolve();
+      return retry;
+    });
+
+    const captured = recordLaunchReports();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const profile = { key: "worker-timeouts", isolated: false, shared: false };
+      const result = acquireOpenCodeServer({ profile, ownerKind: "chat" }).catch((error: unknown) => error);
+      await launching.promise;
+      await vi.advanceTimersByTimeAsync(20_000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(first.killed).toBe(true);
+      expect(captured).toHaveLength(0);
+      first.handle({ type: "spawned", id: 1, pid: 51519 });
+      first.handle({ type: "exit", id: 1, code: null, signal: "SIGKILL" });
+
+      await retrying.promise;
+      retry.handle({ type: "spawned", id: 2, pid: 51520 });
+      await vi.advanceTimersByTimeAsync(45_000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const error = await result;
+      expect(error).toBeInstanceOf(OpenCodeLaunchError);
+      expect(wasReportedToSentry(error)).toBe(true);
+      expect(captured).toHaveLength(1);
+      expect(captured[0]!.fingerprint).toEqual(["opencode", "server_launch", "launch-timeout", "win32"]);
+      expect(captured[0]!.tags).toMatchObject({
+        "opencode.first_timeout_stage": "worker_pending",
+        "opencode.final_timeout_stage": "worker_started",
+      });
+    } finally {
+      retry.handle({ type: "exit", id: 2, code: null, signal: "SIGKILL" });
+      vi.useRealTimers();
+      connectSentry(null as unknown as SentryApi);
+    }
+  });
+
+  it.each(["exit", "timeout"])("waits for Windows tree kills through %s, including a closing lease and a spawn without a PID", async (result) => {
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "0");
+    const closingKill = vi.fn(() => true);
+    const startingKill = vi.fn(() => true);
+    const closing = new OffThreadSpawn.OffThreadChild(closingKill, 1, () => {});
+    const starting = new OffThreadSpawn.OffThreadChild(startingKill, 2, () => {});
+    let started!: () => void;
+    const spawning = new Promise<void>((resolve) => { started = resolve; });
+    vi.mocked(OffThreadSpawn.spawnOffThread).mockImplementationOnce((_command, args) => {
+      const port = args.join(" ").match(/--port=(\d+)/)?.[1];
+      queueMicrotask(() => {
+        closing.handle({ type: "spawned", id: 1, pid: 51519 });
+        closing.stdout.write(`server listening on http://127.0.0.1:${port}\n`);
+      });
+      return closing;
+    }).mockImplementationOnce(() => {
+      started();
+      return starting;
+    });
+    const acquire = (key: string) => acquireOpenCodeServer({
+      profile: { key, isolated: false, shared: false }, ownerKind: "chat",
+    });
+    const lease = await acquire("worker-closing");
+    lease.release({ stopIfUnused: true });
+    expect(closingKill).toHaveBeenCalledWith("SIGKILL", true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const acquisition = expect(acquire("worker-starting")).rejects.toThrow();
+      await spawning;
+      const drained = vi.fn();
+      const stopping = openCodeServer.shutdownOpenCodeServers().then(drained);
+      expect(startingKill).toHaveBeenCalledWith("SIGKILL", true);
+      expect(closingKill).toHaveBeenCalledTimes(1);
+      starting.handle({ type: "close", id: 2, code: null, signal: "SIGKILL" });
+      await acquisition;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(drained).not.toHaveBeenCalled();
+      if (result === "timeout") {
+        await vi.advanceTimersByTimeAsync(1_000);
+        const registry = path.join(resolveAdeOpenCodeIsolationPaths().runtimeDir, "servers");
+        expect(fs.existsSync(path.join(registry, "51519.json"))).toBe(true);
+      } else {
+        closing.handle({ type: "exit", id: 1, code: null, signal: "SIGKILL" });
+      }
+      await stopping;
+      expect(drained).toHaveBeenCalledTimes(1);
+    } finally {
+      closing.handle({ type: "exit", id: 1, code: null, signal: "SIGKILL" });
+      vi.useRealTimers();
     }
   });
 
@@ -340,6 +499,7 @@ describe("OpenCode server profiles and idle window", () => {
   });
 
   const mockServerStart = () => {
+    vi.stubEnv("ADE_DISABLE_OFF_THREAD_SPAWN", "1");
     vi.mocked(spawn).mockImplementationOnce(((_command: string, args: string[]) => {
       const stdout = new PassThrough();
       const port = args.join(" ").match(/--port=(\d+)/)?.[1];

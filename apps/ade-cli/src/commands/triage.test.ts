@@ -565,7 +565,6 @@ describe("detectTriageProviders", () => {
   });
 
   it("rejects an unknown --provider and accepts the documented aliases", () => {
-    expect(parseTriageProviderName("cursor")).toBe("cursor-agent");
     expect(parseTriageProviderName("Claude-Code")).toBe("claude");
     expect(() => parseTriageProviderName("gemini")).toThrow(TriageUsageError);
   });
@@ -734,7 +733,7 @@ describe("runTriageCommand", () => {
       dependencies({
         detectProviders: () => [
           { ...TRIAGE_PROVIDERS[1]!, path: "/fake/bin/codex" },
-          { ...TRIAGE_PROVIDERS[4]!, path: "/fake/bin/droid" },
+          { ...TRIAGE_PROVIDERS.find((p) => p.name === "droid")!, path: "/fake/bin/droid" },
         ] as DetectedTriageProvider[],
         spawnAgent: async (plan: TriageLaunchPlan) => {
           plans.push(plan);
@@ -782,7 +781,7 @@ describe("runTriageCommand", () => {
       { agent: false, provider: "opencode" },
       dependencies({
         detectProviders: () => [
-          { ...TRIAGE_PROVIDERS[3]!, path: "/fake/bin/opencode" },
+          { ...TRIAGE_PROVIDERS.find((p) => p.name === "opencode")!, path: "/fake/bin/opencode" },
         ] as DetectedTriageProvider[],
         spawnAgent: async () => 0,
         writeNotice: (text: string) => notices.push(text),

@@ -129,7 +129,6 @@ export function RuleBuilder({
   onTest,
   onRunNow,
   onIngressChanged,
-  cursorCloudConnected = false,
   runtimePin = null,
   cloudHome = false,
   machineField = null,
@@ -161,7 +160,6 @@ export function RuleBuilder({
   machineField?: ReactNode;
   /** Save stays disabled with this reason (e.g. no machine chosen yet). */
   saveBlockedReason?: string | null;
-  cursorCloudConnected?: boolean;
   saving: boolean;
   /** Why Test is unavailable now (a new automation that is not saved yet). */
   testBlockedReason?: string | null;
@@ -355,7 +353,6 @@ export function RuleBuilder({
               ingressStatus={ingressStatus}
               onChange={setTrigger}
               onIngressChanged={onIngressChanged}
-              cursorCloudConnected={cursorCloudConnected}
               runtimePin={runtimePin}
               agentPrompt={steps.find((step) => step.kind === "agent-session")?.prompt ?? null}
               onUsePrompt={(prompt) => {

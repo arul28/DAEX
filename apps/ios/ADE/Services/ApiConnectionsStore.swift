@@ -191,7 +191,8 @@ struct ChatSessionConnection: Codable, Equatable, Sendable {
     guard ConnectionSelection.validId(id) else { return false }
     if id.hasPrefix("account:") { return keyVersion == nil }
     guard let keyVersion, ConnectionSelection.validKeyVersion(keyVersion) else { return false }
-    return ConnectionHarness.nativeKeyProviders.contains { id == "key:\($0.rawValue):default" }
+    return id == "key:\(NativeApiKeyProvider.xai.rawValue):default"
+      || ConnectionHarness.nativeKeyProviders.contains { id == "key:\($0.rawValue):default" }
   }
 }
 
@@ -233,6 +234,11 @@ extension AgentChatUpdateSessionRequest {
     let mismatch = NSError(domain: "ADE", code: 46, userInfo: [
       NSLocalizedDescriptionKey: "This computer couldn’t confirm the selected model and key. Your message wasn’t sent."
     ])
+    // A mid-turn switch queued with `queueIfBusy: true` keeps the active turn's
+    // current payer until the turn settles, so validate the queued receipt here
+    // (session ID, provider, and `pendingAccountSwitch.targetId`) before running
+    // immediate-payer and revision guards.
+    if try confirmQueuedConnection(in: session, target: target, mismatch: mismatch) { return }
     // An Antigravity reply without a key can also mean Agent Platform.
     // Only an explicit Google receipt confirms a switch to that sign-in.
     if connection?.id == "account:google" {
@@ -249,7 +255,11 @@ extension AgentChatUpdateSessionRequest {
             (session.modelId ?? session.model).utf8.elementsEqual(modelId.utf8) else { throw mismatch }
       return
     }
-    if connection != nil, target?.rawValue != session.provider { throw mismatch }
+    if let connection {
+      let expectedProvider = target?.rawValue
+        ?? (connection.id == "key:xai:default" || connection.id == "account:grok" ? "grok" : nil)
+      guard expectedProvider == session.provider else { throw mismatch }
+    }
     try confirmConnection(in: session)
     if ConnectionRoute.isConnectionRoute(session.presetId), session.connectionKeyVersion != nil { throw mismatch }
     if let version = connection?.keyVersion ?? cloudKeyVersion {
@@ -851,6 +861,28 @@ struct NewChatConnectionLaunch: Equatable {
       return choice == nil && cloudKeyVersion == nil ? nil : mismatch
     }
     guard let harness = ConnectionHarness(rawValue: provider) else {
+      if provider == "grok" {
+        guard choice == nil, !direct, instanceId == nil else { return mismatch }
+        let isCloud = machineKey == IntegrationWhereScope.cloudKey
+        if credentialId == nil, let rawVersion = cloudKeyVersion {
+          guard isCloud, !cli, !disableAutomaticApiKey,
+                let reviewed = CloudKeyVersion(rawVersion),
+                cloudSignIns?.launchKeyState("grok") == .automatic,
+                cloudSignIns?.launchKeyVersion("grok") == reviewed else { return mismatch }
+          return nil
+        }
+        if let credentialId {
+          guard credentialId == "default" else { return cloudKeyVersion == nil ? nil : mismatch }
+          if isCloud || cloudKeyVersion != nil {
+            guard isCloud, !cli, !disableAutomaticApiKey,
+                  let version = CloudKeyVersion(cloudKeyVersion),
+                  cloudSignIns?.launchKeyVersion("grok") == version else { return mismatch }
+          }
+          return nil
+        }
+        if isCloud && !cli && !disableAutomaticApiKey { return mismatch }
+        return nil
+      }
       return choice == nil && !direct && cloudKeyVersion == nil ? nil : mismatch
     }
     let target = ConnectionTarget(machineKey: machineKey ?? "", harness: harness)

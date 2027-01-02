@@ -49,6 +49,11 @@ enum CrashReporting {
     guard let dsn = resolvedDSN(environment: environment) else { return }
 
     didStart = true
+    // Pre-compile the scrubber's ICU regexes off the main thread so the first
+    // launch breadcrumb never compiles them synchronously inside `beforeBreadcrumb`.
+    DispatchQueue.global(qos: .utility).async {
+      ADECrashScrubber.warmPatterns()
+    }
     // Made now, so that its clock starts with the process and not with the first publish.
     _ = ADEHangContext.shared
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
@@ -252,7 +257,19 @@ enum CrashReporting {
         context["category"] = "no_answer"
       }
       context["code"] = change.code
-      expected = change.status == nil || change.code == "verification_required"
+      let expectedCodes: Set<String> = [
+        "verification_required",
+        "unverified_ip_rate_limited",
+        "account_blocked",
+        "rate_limited",
+        "hosted_daily_limit",
+        "hosted_storage_quota_exceeded",
+        "too_many_projects",
+        "free_plan_refused",
+        "github_required",
+        "free_github_hold",
+      ]
+      expected = change.status == nil || change.code.map(expectedCodes.contains) == true
     } else if let copy = error as? PhoneCopyFailure {
       context["category"] = copy.isRefusal ? "refused" : "copy_stopped"
       expected = copy.isRefusal
@@ -802,30 +819,95 @@ enum ADECrashScrubber {
     return event
   }
 
+  static let maxBreadcrumbStringLength = 512
+
+  /// Touches lazy `NSRegularExpression` tables off the main thread at launch so
+  /// the first breadcrumb never pays ICU regex compilation on the main thread.
+  static func warmPatterns() {
+    _ = secretRules
+    _ = relayPathPatterns
+    _ = secretKeyPattern
+  }
+
+  /// Strips SwiftUI generic specialization noise (`UIHostingController<ModifiedContent<...>>`)
+  /// from Sentry `ui.lifecycle` screen names before scrubbing or JSON serialization.
+  static func normalizedLifecycleScreen(_ screen: String) -> String {
+    guard let genericStart = screen.firstIndex(of: "<") else { return screen }
+    let base = screen[..<genericStart]
+    return base.isEmpty ? screen : String(base)
+  }
+
+  private static func truncateBreadcrumbString(_ input: String) -> String {
+    guard input.count > maxBreadcrumbStringLength else { return input }
+    return String(input.prefix(maxBreadcrumbStringLength - 1)) + "…"
+  }
+
   static func scrub(_ crumb: Sentry.Breadcrumb) -> Sentry.Breadcrumb? {
     if let message = crumb.message {
-      crumb.message = scrubString(message)
+      crumb.message = truncateBreadcrumbString(scrubString(message))
     }
-    if let data = crumb.data {
-      crumb.data = scrubDictionary(data)
+    if var data = crumb.data {
+      if crumb.category == "ui.lifecycle", let screen = data["screen"] as? String {
+        data["screen"] = normalizedLifecycleScreen(screen)
+      }
+      crumb.data = scrubBreadcrumbMap(data, depth: 0)
     }
     return crumb
   }
 
   static func scrubString(_ input: String) -> String {
+    guard !input.isEmpty else { return input }
+    var hasSlash = false
+    var hasEqOrColon = false
+    var hasUnderscore = false
+    var hasDash = false
+    var hasDot = false
+    var hasAt = false
+    var hasWhitespace = false
+    var hasUpperA = false
+    for byte in input.utf8 {
+      switch byte {
+      case UInt8(ascii: "/"): hasSlash = true
+      case UInt8(ascii: "="), UInt8(ascii: ":"): hasEqOrColon = true
+      case UInt8(ascii: "_"): hasUnderscore = true
+      case UInt8(ascii: "-"): hasDash = true
+      case UInt8(ascii: "."): hasDot = true
+      case UInt8(ascii: "@"): hasAt = true
+      case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"), 0x0B, 0x0C:
+        hasWhitespace = true
+      case UInt8(ascii: "A"): hasUpperA = true
+      default:
+        if byte >= 0x80 { hasWhitespace = true }
+      }
+    }
+    if !hasSlash && !hasEqOrColon && !hasUnderscore && !hasDash && !hasDot && !hasAt && !hasWhitespace && !hasUpperA {
+      return input
+    }
+    let flags = ScrubScanFlags(
+      hasSlash: hasSlash,
+      hasEqOrColon: hasEqOrColon,
+      hasUnderscore: hasUnderscore,
+      hasDash: hasDash,
+      hasDot: hasDot,
+      hasAt: hasAt,
+      hasWhitespace: hasWhitespace,
+      hasUpperA: hasUpperA
+    )
     var output = input
-    for pattern in secretPatterns {
+    for rule in secretRules where rule.mayMatch(output, flags) {
       let range = NSRange(output.startIndex..<output.endIndex, in: output)
-      output = pattern.stringByReplacingMatches(
+      output = rule.pattern.stringByReplacingMatches(
         in: output,
         options: [],
         range: range,
         withTemplate: "[redacted]"
       )
     }
-    for (pattern, template) in relayPathPatterns {
-      let range = NSRange(output.startIndex..<output.endIndex, in: output)
-      output = pattern.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+    if hasSlash {
+      for (pattern, template) in relayPathPatterns {
+        let range = NSRange(output.startIndex..<output.endIndex, in: output)
+        output = pattern.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+      }
     }
     return output
   }
@@ -844,28 +926,75 @@ enum ADECrashScrubber {
 
   // MARK: - Private
 
+  private struct ScrubScanFlags {
+    let hasSlash: Bool
+    let hasEqOrColon: Bool
+    let hasUnderscore: Bool
+    let hasDash: Bool
+    let hasDot: Bool
+    let hasAt: Bool
+    let hasWhitespace: Bool
+    let hasUpperA: Bool
+  }
+
+  private struct SecretRule {
+    let pattern: NSRegularExpression
+    let mayMatch: (String, ScrubScanFlags) -> Bool
+  }
+
+  /// Code-unit literal substring check (immune to Swift extended grapheme
+  /// cluster boundaries like `"/\u{0301}"` that diverge from `NSRegularExpression`).
+  private static func containsLiteral(_ string: String, _ needle: String) -> Bool {
+    string.range(of: needle, options: .literal) != nil
+  }
+
+  private static func makeSecretRule(
+    _ pattern: String,
+    _ mayMatch: @escaping (String, ScrubScanFlags) -> Bool
+  ) -> SecretRule? {
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+    return SecretRule(pattern: regex, mayMatch: mayMatch)
+  }
+
   /// The secret shapes of `apps/desktop/src/shared/sentry/scrub.ts` (keep the
   /// two lists in step), plus PostHog keys, home-directory paths, and
-  /// `code`/`pin` assignments (pairing codes).
-  private static let secretPatterns: [NSRegularExpression] = [
-    #"sk-[A-Za-z0-9_-]{16,}"#,
-    #"(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]+"#,
-    #"xox[abprs]-[A-Za-z0-9-]+"#,
-    #"AKIA[0-9A-Z]{16}"#,
-    #"AIza[0-9A-Za-z_-]{35}"#,
-    #"lin_(?:api|oauth)_[A-Za-z0-9]{20,}"#,
-    #"sntrys_[A-Za-z0-9_=-]{20,}"#,
-    #"(?:xai-|gsk_|hf_|npm_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}"#,
-    #"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#,
-    #"ya29\.[A-Za-z0-9._-]{20,}"#,
-    #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
-    #"(?i)(?:Bearer|Basic)\s+\S+"#,
-    #"(?i)(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"#,
-    #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
-    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|(?:__clerk_)?ticket)"?\s*[:=]\s*(?:"[^"\n]*"|[^\s&#",;}]+)"#,
-    #"phc_[A-Za-z0-9_-]{8,}"#,
-    #"/Users/[^/\s]+"#,
-  ].compactMap { try? NSRegularExpression(pattern: $0) }
+  /// `code`/`pin` assignments (pairing codes). Each entry pairs its regex with
+  /// a mathematically necessary precondition so ordinary breadcrumb strings
+  /// skip ICU regex execution on the main thread.
+  private static let secretRules: [SecretRule] = [
+    makeSecretRule(#"sk-[A-Za-z0-9_-]{16,}"#) { s, f in f.hasDash && s.utf8.count >= 19 && containsLiteral(s, "sk-") },
+    makeSecretRule(#"(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]+"#) { s, f in
+      f.hasUnderscore && (containsLiteral(s, "gh") || containsLiteral(s, "github_pat_"))
+    },
+    makeSecretRule(#"xox[abprs]-[A-Za-z0-9-]+"#) { s, f in f.hasDash && containsLiteral(s, "xox") },
+    makeSecretRule(#"AKIA[0-9A-Z]{16}"#) { s, f in f.hasUpperA && s.utf8.count >= 20 && containsLiteral(s, "AKIA") },
+    makeSecretRule(#"AIza[0-9A-Za-z_-]{35}"#) { s, f in f.hasUpperA && s.utf8.count >= 39 && containsLiteral(s, "AIza") },
+    makeSecretRule(#"lin_(?:api|oauth)_[A-Za-z0-9]{20,}"#) { s, f in f.hasUnderscore && s.utf8.count >= 28 && containsLiteral(s, "lin_") },
+    makeSecretRule(#"sntrys_[A-Za-z0-9_=-]{20,}"#) { s, f in f.hasUnderscore && s.utf8.count >= 27 && containsLiteral(s, "sntrys_") },
+    makeSecretRule(#"(?:xai-|gsk_|hf_|npm_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}"#) { s, f in
+      (f.hasUnderscore || f.hasDash) && s.utf8.count >= 19
+    },
+    makeSecretRule(#"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#) { s, f in
+      f.hasUnderscore && s.utf8.count >= 29 && (containsLiteral(s, "crsr_") || containsLiteral(s, "grok_"))
+    },
+    makeSecretRule(#"ya29\.[A-Za-z0-9._-]{20,}"#) { s, f in f.hasDot && s.utf8.count >= 25 && containsLiteral(s, "ya29.") },
+    makeSecretRule(#"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#) { s, f in f.hasDot && containsLiteral(s, "eyJ") },
+    makeSecretRule(#"(?i)(?:Bearer|Basic)\s+\S+"#) { s, f in
+      f.hasWhitespace && (
+        s.range(of: "bearer", options: [.caseInsensitive, .literal]) != nil
+        || s.range(of: "basic", options: [.caseInsensitive, .literal]) != nil
+      )
+    },
+    makeSecretRule(#"(?i)(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"#) { s, f in f.hasAt && f.hasSlash && f.hasEqOrColon && containsLiteral(s, "://") },
+    makeSecretRule(#"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#) { s, f in
+      f.hasDash && containsLiteral(s, "PRIVATE KEY")
+    },
+    makeSecretRule(#"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|(?:__clerk_)?ticket)"?\s*[:=]\s*(?:"[^"\n]*"|[^\s&#",;}]+)"#) { _, f in
+      f.hasEqOrColon
+    },
+    makeSecretRule(#"phc_[A-Za-z0-9_-]{8,}"#) { s, f in f.hasUnderscore && s.utf8.count >= 12 && containsLiteral(s, "phc_") },
+    makeSecretRule(#"/Users/[^/\s]+"#) { s, f in f.hasSlash && containsLiteral(s, "/Users/") },
+  ].compactMap { $0 }
 
   /// The relays address a machine by its `machineKey` in the URL path, and a
   /// custom webhook by `/hooks/<id>/<token>`. Rewritten wherever they appear;
@@ -904,6 +1033,28 @@ enum ADECrashScrubber {
       return scrubMap(dictionary, depth: depth + 1)
     case let array as [Any]:
       return array.map { scrubValue($0, depth: depth + 1) }
+    default:
+      return value
+    }
+  }
+
+  private static func scrubBreadcrumbMap(_ dictionary: [String: Any], depth: Int) -> [String: Any] {
+    var output: [String: Any] = [:]
+    for (key, value) in dictionary {
+      output[key] = keyLooksSecret(key) ? "[redacted]" : scrubBreadcrumbValue(value, depth: depth)
+    }
+    return output
+  }
+
+  private static func scrubBreadcrumbValue(_ value: Any, depth: Int) -> Any {
+    guard depth < 6 else { return "[truncated]" }
+    switch value {
+    case let string as String:
+      return truncateBreadcrumbString(scrubString(string))
+    case let dictionary as [String: Any]:
+      return scrubBreadcrumbMap(dictionary, depth: depth + 1)
+    case let array as [Any]:
+      return array.map { scrubBreadcrumbValue($0, depth: depth + 1) }
     default:
       return value
     }

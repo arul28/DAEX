@@ -42,6 +42,9 @@ import { adeCloudCloudComputersNow, adeCloudLaneComputerForMachine, useMachineLa
 import { cloudConnectionMachineKey } from "../../state/cloudSavedChats";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
+import { useCloudFreeUnlock } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { savedChatsMachineKey } from "../../../shared/cloudSavedChats";
 import { AppleDeviceConfirmBar } from "./AppleDeviceConfirmBar";
 import { AppleDeviceRail } from "./AppleDeviceRail";
@@ -919,10 +922,23 @@ function AppleDevicePaneOnMachine({
     setWakeRefusal(null);
   }, [runtimePin.key]);
 
+  const { addCard: addCardForCloud, busy: cardBusy } = useCloudFreeUnlock({ purpose: "credits" });
   const handleStripAction = useCallback((action: AppleErrorAction) => {
     if (action === "wake" && wakePendingRef.current) return;
     setWakeRefusal(null);
-    if (action !== "wake") setError(null);
+    if (action === "connect_github") {
+      connectGithubForCloud("tool_gate", { waitingToast: true });
+      return;
+    }
+    if (action === "add_card") {
+      void addCardForCloud();
+      return;
+    }
+    if (action === "see_plans") {
+      openCloudPlanSettings();
+      return;
+    }
+    if (action === "start" || action === "reconnect") setError(null);
     if (action === "start") {
       restart();
     } else if (action === "reconnect") {
@@ -980,7 +996,7 @@ function AppleDevicePaneOnMachine({
       }
     }
     // `reinstall` has nothing to press: the sentence IS the instruction.
-  }, [refreshList, restart, sessionId, stream]);
+  }, [addCardForCloud, refreshList, restart, sessionId, stream]);
 
   /* ── viewport ──────────────────────────────────────────────────────────── */
 
@@ -1363,9 +1379,9 @@ function AppleDevicePaneOnMachine({
     ? (
       <AppleDeviceStatusStrip
         error={stripError}
-        busyAction={wakingCloud ? "wake" : null}
+        busyAction={wakingCloud ? "wake" : cardBusy ? "add_card" : null}
         onAction={(action) => {
-          if (action !== "wake") setStreamError(null);
+          if (action === "start" || action === "reconnect") setStreamError(null);
           handleStripAction(action);
         }}
         onDismiss={() => {

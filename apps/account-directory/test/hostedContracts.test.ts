@@ -12,7 +12,7 @@ import { handleAccountProjectRequest } from "../src/accountProjects/routes";
 import { meter } from "../src/artifacts/usage";
 import { gitProxy } from "../src/artifacts/gitProxy";
 import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
-import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
+import { FIRST_COMMIT, GRACE_MS, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
 import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, pruneUnverifiedSpend, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
@@ -203,6 +203,9 @@ it("isolates project credentials, freezes writes and keeps the original project 
   expect(await (await call(path + "publish/freeze", { moveId })).json()).toMatchObject({
     sourceManifest: { [main]: oid }, privateSaveRefs: [],
   });
+  expect((await call(path + "remove", { confirmHostedDeletion: true })).status).toBe(409);
+  expect(rows("select removed_at from account_projects where id = ?", project.id)).toEqual([{ removed_at: null }]);
+  expect(rows("select state from daex_hosted_repos where project_id = ?", project.id)).toEqual([{ state: "frozen_for_publish" }]);
   expect((await info()).status).toBe(401);
   expect((await call(path + "git-token", tokenBody)).status).toBe(403);
   const finish = (verifiedRefs?: object, fastForwardedFrom?: object) =>
@@ -975,17 +978,38 @@ async function hosted() {
   return { ...db, project, remoteUrl, path, token };
 }
 
-it("revives even an overdue pending deletion in one transaction and refuses a purged project", async () => {
+it("removing a hosted project stops writes, preserves the cleanup deadline on retry and allows recovery until purge", async () => {
   const { env, path, project, call, exec, rows, token } = await hosted();
   const readd = () => call("projects", { name: project.name, host: "daex", repoKey: project.repoKey });
-  expect((await call(path + "delete-hosted", {})).ok).toBe(true);
+  await token("write");
+  await token("read");
+  expect((await call(path + "publish/start", { targetOwner: "owner", targetName: "target" })).ok).toBe(true);
+  exec("insert into daex_hosted_cleanup(project_id, failures) values (?, 1)", project.id);
+  // A legacy client only warned about list removal.
+  for (const body of [{}, { confirmHostedDeletion: "true" }]) {
+    const legacy = await call(path + "remove", body, true);
+    expect(legacy.status).toBe(409);
+    expect(await legacy.json()).toMatchObject({ error: { code: "hosted_confirmation_required" } });
+  }
+  expect(rows("select state, delete_after_at from daex_hosted_repos")).toEqual([{ state: "active", delete_after_at: null }]);
+  expect(rows("select removed_at from account_projects where id = ?", project.id)).toEqual([{ removed_at: null }]);
+  const remove = () => call(path + "remove", { confirmHostedDeletion: true }, true);
+  const removed = await remove();
+  expect(removed.status).toBe(200);
+  const { project: { removedAt } } = await removed.json() as { project: { removedAt: number } };
+  expect(rows("select state, delete_after_at from daex_hosted_repos")).toEqual([{ state: "pending_delete", delete_after_at: removedAt + GRACE_MS }]);
+  expect(rows("select project_id from daex_hosted_cleanup")).toEqual([]);
+  expect(rows("select scope from daex_git_tokens where revoked_at is null")).toEqual([{ scope: "read" }]);
+  expect(rows("select state from daex_hosted_repo_publish_moves")).toEqual([{ state: "aborted" }]);
   exec("update daex_hosted_repos set delete_after_at = 1");
+  expect((await remove()).ok).toBe(true);
+  expect(rows("select delete_after_at from daex_hosted_repos")).toEqual([{ delete_after_at: 1 }]);
   await token("read");
   expect(await (await readd()).json()).toMatchObject({ revived: true, project: { id: project.id, removedAt: null } });
   expect(rows("select state, delete_after_at from daex_hosted_repos")).toEqual([{ state: "active", delete_after_at: null }]);
   await runHostedRepoCleanupCron(env, due());
   await token("write");
-  expect((await call(path + "delete-hosted", {})).ok).toBe(true);
+  expect((await remove()).ok).toBe(true);
   vi.spyOn(env.ARTIFACTS, "delete").mockResolvedValueOnce(false);
   await runHostedRepoCleanupCron(env, due());
   expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "pending_delete" }]);
@@ -1405,6 +1429,7 @@ it("keeps an accepted REST deletion locked until storage confirms absence", asyn
   await runHostedRepoCleanupCron(rest, now);
   expect(requests).toEqual(["DELETE", "GET"]);
   expect(rows("select state from daex_hosted_repos")).toEqual([{ state: "pending_delete" }]);
+  expect((await call(path + "remove", {})).ok).toBe(true);
   expect((await call(path + "restore-hosted", {})).status).toBe(409);
   present = false;
   await runHostedRepoCleanupCron(rest, now + day);

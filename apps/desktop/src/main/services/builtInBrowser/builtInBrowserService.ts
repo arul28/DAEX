@@ -1262,6 +1262,10 @@ export function createBuiltInBrowserService(args: {
    */
   browserSettingsStore?: BuiltInBrowserSettingsStore | null;
   onBrowserSettingsChange?: ((settings: BuiltInBrowserSettings) => void) | null;
+  /** Optional lineage check: true when `parentChatSessionId` is an ancestor of `childChatSessionId`. */
+  isParentChat?: ((parentChatSessionId: string, childChatSessionId: string) => boolean) | null;
+  /** Optional liveness check: true when `chatSessionId` has finished or is no longer running. */
+  isChatInactive?: ((chatSessionId: string) => boolean) | null;
 }) {
   type WindowBrowserService = ReturnType<typeof createBuiltInBrowserWindowService>;
   type WindowBrowserEntry = {
@@ -1426,6 +1430,8 @@ export function createBuiltInBrowserService(args: {
       permissionController,
       certificateTrust,
       agentAccessController: agentAccessController.forProjectRoot(collection.projectRoot),
+      isParentChat: args.isParentChat ?? null,
+      isChatInactive: args.isChatInactive ?? null,
       getTabLimit: () => browserSettings.get().tabLimit,
       resolveDownloadDirectory: () => browserSettings.get().downloadDir,
       networkRouter,
@@ -1663,6 +1669,8 @@ export function createBuiltInBrowserService(args: {
         permissionController,
         certificateTrust,
         agentAccessController: agentAccessController.forProjectRoot(null),
+        isParentChat: args.isParentChat ?? null,
+        isChatInactive: args.isChatInactive ?? null,
         getTabLimit: () => browserSettings.get().tabLimit,
         resolveDownloadDirectory: () => browserSettings.get().downloadDir,
         networkRouter,
@@ -1748,6 +1756,8 @@ export function createBuiltInBrowserService(args: {
           permissionController,
           certificateTrust,
           agentAccessController: agentAccessController.forProjectRoot(null),
+          isParentChat: args.isParentChat ?? null,
+          isChatInactive: args.isChatInactive ?? null,
           getTabLimit: () => browserSettings.get().tabLimit,
           resolveDownloadDirectory: () => browserSettings.get().downloadDir,
           networkRouter,
@@ -2932,6 +2942,10 @@ function createBuiltInBrowserWindowService(args: {
    * null when Passwords is not available on this computer.
    */
   passwords?: BuiltInBrowserPasswordsAccess | null;
+  /** Optional lineage check: true when `parentChatSessionId` is an ancestor of `childChatSessionId`. */
+  isParentChat?: ((parentChatSessionId: string, childChatSessionId: string) => boolean) | null;
+  /** Optional liveness check: true when `chatSessionId` has finished or is no longer running. */
+  isChatInactive?: ((chatSessionId: string) => boolean) | null;
 }) {
   const presenceHolds = args.presenceHolds ?? builtInBrowserAgentPresence;
   let win: BrowserWindow | null = null;
@@ -3656,12 +3670,20 @@ function createBuiltInBrowserWindowService(args: {
     // agent can tell a 5-second-old tab from a 40-minute-old one. The last
     // touch is its own field.
     const touchedAt = new Date().toISOString();
-    if (ownerChanged) tab.ownerClaimedAt = touchedAt;
+    if (ownerChanged) {
+      tab.ownerClaimedAt = touchedAt;
+      tab.autoCloseAtMs = null;
+    }
     tab.ownerLastActiveAt = touchedAt;
     // A chat that drives the browser while "idle" (a subagent, a background
     // task) is working: its countdown starts again from now.
     // A close pass already under way for it stops too.
-    if (chatSessionId) bumpChatGeneration(chatSessionId);
+    if (chatSessionId) {
+      bumpChatGeneration(chatSessionId);
+      if (chatLifecycleStates.get(chatSessionId) === "ended") {
+        setChatLifecycleState(chatSessionId, "running");
+      }
+    }
     if (chatSessionId && chatIdleTimers.has(chatSessionId)) armChatIdleClose(chatSessionId, CHAT_IDLE_CLOSE_MS);
     /*
      * A new owner is news the moment it happens. Reads and actions claim the
@@ -3728,6 +3750,31 @@ function createBuiltInBrowserWindowService(args: {
     if (groupLaneId) tab.groupLaneId = groupLaneId;
   };
 
+  const isChatOwnerInactive = (ownerChatSessionId: string, tab: BrowserTabState): boolean => {
+    const state = chatLifecycleStates.get(ownerChatSessionId);
+    if (state === "ended") return true;
+    // A chat that is merely "idle" between turns (waiting on the user) still
+    // owns its tab even though `armChatIdleClose` sets a 15-minute `autoCloseAtMs`.
+    if (state === "running" || state === "idle") {
+      return args.isChatInactive?.(ownerChatSessionId) === true;
+    }
+    if (tab.autoCloseAtMs != null) return true;
+    return args.isChatInactive?.(ownerChatSessionId) === true;
+  };
+
+  const canTakeOverInactiveOwner = (
+    tab: BrowserTabState,
+    callerChatSessionId: string | null,
+    callerLaneId: string | null,
+  ): boolean => {
+    if (!tab.ownerChatSessionId) return false;
+    if (!isChatOwnerInactive(tab.ownerChatSessionId, tab)) return false;
+    if (callerChatSessionId && args.isParentChat?.(callerChatSessionId, tab.ownerChatSessionId) === true) {
+      return true;
+    }
+    return Boolean(tab.ownerLaneId && callerLaneId && tab.ownerLaneId === callerLaneId);
+  };
+
   const assertTabLeaseAvailable = (
     tab: BrowserTabState,
     input: Pick<BuiltInBrowserClaimArgs, "laneId" | "chatSessionId" | "force"> = {},
@@ -3737,6 +3784,7 @@ function createBuiltInBrowserWindowService(args: {
     const chatSessionId = stringOrNull(input.chatSessionId);
     if (!laneId && !chatSessionId) return;
     if (isLeaseExpired(tab.ownerLeaseExpiresAt)) return;
+    if (canTakeOverInactiveOwner(tab, chatSessionId, laneId)) return;
     const heldMessage = (holder: string): string =>
       `Browser tab ${tab.id} is held by ${holder}, which is using it. Open your own tab instead (\`ade browser open <url> --new-tab\`), or ask the user to hand this one to this chat. It frees itself 10 minutes after that chat stops using it.`;
     if (tab.ownerChatSessionId) {
@@ -7257,6 +7305,15 @@ function createBuiltInBrowserWindowService(args: {
     on waits and is tried again a few minutes later.
   */
   const chatIdleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const chatLifecycleStates = new Map<string, "running" | "idle" | "ended">();
+  const setChatLifecycleState = (chatSessionId: string, state: "running" | "idle" | "ended"): void => {
+    chatLifecycleStates.delete(chatSessionId);
+    chatLifecycleStates.set(chatSessionId, state);
+    if (chatLifecycleStates.size > 1_000) {
+      const oldest = chatLifecycleStates.keys().next().value;
+      if (oldest !== undefined) chatLifecycleStates.delete(oldest);
+    }
+  };
   /**
    * Bumped on every lifecycle word for a chat. A close pass that started
    * before the chat came back to work sees a newer generation and stops, so
@@ -7362,6 +7419,7 @@ function createBuiltInBrowserWindowService(args: {
    */
   function chatBrowserLifecycle(chatSessionId: string, state: "running" | "idle" | "ended"): number {
     bumpChatGeneration(chatSessionId);
+    setChatLifecycleState(chatSessionId, state);
     const count = tabsOfChat(chatSessionId).length;
     if (state === "running") {
       cancelChatIdleClose(chatSessionId);
@@ -9259,7 +9317,7 @@ function createBuiltInBrowserWindowService(args: {
   async function typeText(input: BuiltInBrowserTypeTextArgs): Promise<BuiltInBrowserAgentActionResult> {
     const tab = targetTabFromInput(input, "No active browser tab. Open a tab before typing.");
     return runTracedAgentAction(tab, "typeText", input, async () => {
-      const text = stringOrNull(input.text);
+      const text = typeof input.text === "string" && input.text.length > 0 ? input.text : null;
       if (!text) throw new Error("Text is required.");
       await captureActionBaseline(tab, input);
       // No label: what had focus is unknown, so the text may be a secret.
@@ -9790,6 +9848,7 @@ function createBuiltInBrowserWindowService(args: {
     tabActivityTimers.clear();
     for (const timer of chatIdleTimers.values()) clearTimeout(timer);
     chatIdleTimers.clear();
+    chatLifecycleStates.clear();
     for (const timer of warmDebuggerTimers.values()) clearTimeout(timer);
     warmDebuggerTimers.clear();
     tabCapabilities.stopRemoteWatches();

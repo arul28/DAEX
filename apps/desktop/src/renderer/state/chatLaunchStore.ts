@@ -222,6 +222,8 @@ export type ChatLaunchLocalRecord = {
   originProjectRoot?: string | null;
   /** The machine that staged the draft's attachments, when different from `pin` (e.g. DAEX Cloud). */
   attachmentOwner?: OpenProjectBinding | null;
+  /** Per-message attachment owners for queued cloud messages, keyed by queued message id. */
+  queuedAttachmentOwners?: Record<string, Array<{ path: string; owner: OpenProjectBinding }>>;
   draftSnapshot: DraftLaunchSnapshot | null;
   cli: ChatLaunchCliParams | null;
   /** The new-chat box's mark at Send; a late CLI start does not take the screen after a new draft. */
@@ -287,6 +289,48 @@ export function registerChatLaunchLocalRecord(launchId: string, record: ChatLaun
     recordLaunchHeldPaths(launchId, record.args.attachments);
     recordLaunchHeldPaths(launchId, record.args.chat?.message?.attachments);
   }
+}
+
+/** Records per-message attachment owners for a queued cloud launch message. */
+export function setChatLaunchQueuedAttachmentOwners(
+  launchId: string,
+  queuedMessageId: string,
+  entries: ReadonlyArray<{ path: string; owner: OpenProjectBinding }>,
+): void {
+  if (!entries.length) return;
+  const record = localRecords.get(launchId);
+  if (!record) return;
+  localRecords.set(launchId, {
+    ...record,
+    queuedAttachmentOwners: {
+      ...(record.queuedAttachmentOwners ?? {}),
+      [queuedMessageId]: [...entries],
+    },
+  });
+}
+
+/** Moves queued attachment owners from an optimistic id to the single correlated host message id. */
+export function transferChatLaunchQueuedAttachmentOwners(
+  launchId: string,
+  fromMessageId: string,
+  toMessageId: string,
+): void {
+  const record = localRecords.get(launchId);
+  const existing = record?.queuedAttachmentOwners?.[fromMessageId];
+  if (!record || !existing || !toMessageId) return;
+  const next = { ...(record.queuedAttachmentOwners ?? {}) };
+  delete next[fromMessageId];
+  next[toMessageId] = existing;
+  localRecords.set(launchId, { ...record, queuedAttachmentOwners: next });
+}
+
+/** Drops queued attachment owners for a rejected or cancelled optimistic message. */
+export function removeChatLaunchQueuedAttachmentOwners(launchId: string, queuedMessageId: string): void {
+  const record = localRecords.get(launchId);
+  if (!record?.queuedAttachmentOwners || !(queuedMessageId in record.queuedAttachmentOwners)) return;
+  const next = { ...record.queuedAttachmentOwners };
+  delete next[queuedMessageId];
+  localRecords.set(launchId, { ...record, queuedAttachmentOwners: next });
 }
 
 export function getChatLaunchLocalRecord(launchId: string): ChatLaunchLocalRecord | null {

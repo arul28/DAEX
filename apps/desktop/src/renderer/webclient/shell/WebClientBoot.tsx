@@ -27,6 +27,7 @@ import { readPendingPage, readPendingTarget, stashPendingPage, stashPendingTarge
 import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
+import { reportWebBootError } from "./WebBootErrorBoundary";
 import { primaryButton } from "./shellTokens";
 import {
   cancelPendingStaleChunkReload,
@@ -359,9 +360,13 @@ export function WebClientBoot() {
         return;
       }
       const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+      const isChunk = isChunkLoadFailure(error);
+      if (!(isChunk && offline)) {
+        reportWebBootError(error, { boundary: "web_boot_async" });
+      }
       setPhase({
         kind: "error",
-        message: isChunkLoadFailure(error)
+        message: isChunk
           ? (offline
               ? `You're offline. Reconnect to the internet to load ${BRAND.NAME}.`
               : `A new version of ${BRAND.NAME} is available. Reload this tab to continue.`)

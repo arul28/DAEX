@@ -48,7 +48,7 @@ changes or check whether a connection works on a particular computer.
   names and URLs only).
 - `main/services/mcp/mcpLaunchRecord.ts`: what a chat's runtime was started
   with per registry server (target and credential fingerprint, the names the
-  provider runs it under), for the "Refresh chat" and "needs sign-in" chips.
+  provider runs it under), for refresh and sign-in checks.
 - `main/services/shared/esmWithCjsFallback.ts`: loads the MCP SDK in packaged
   Electron (ESM `import()`, falling back to the bundle's own `require`, which
   in a fast-update layer is the boot shim's locked require; never a require
@@ -64,8 +64,6 @@ changes or check whether a connection works on a particular computer.
   `syncLaneMcpFile`), `antigravityWorkspaceMcp.ts`, `laneFileGit.ts`: the
   registry's servers in a CLI's own project MCP file in the lane folder (Kimi,
   Grok, Devin, Antigravity), add-only and kept out of Git.
-- `main/services/mcp/cursorMcpPluginDir.ts`: where a Cursor terminal's private
-  MCP plugin folder lives, removed with its session.
 - `main/services/mcp/pathEnvKey.ts`, `main/services/shared/tomlLineScan.ts`:
   the one env entry a re-pointed `npx` server may carry; add-only text edits of
   Codex's and Grok's TOML files.
@@ -96,8 +94,8 @@ changes or check whether a connection works on a particular computer.
   returns `409` without applying either edit. Older relays allow reading
   settings. The phone waits for relay support before writing them.
   Vault changes remain separate and narrow computer access before widening it.
-- `renderer/components/chat/McpRefreshChip.tsx`: the chat's "Refresh chat"
-  and "<server> needs sign-in · Sign in" chips.
+- `renderer/components/chat/McpRefreshChip.tsx` shows sign-in and CLI availability.
+  `RefreshChatButton.tsx` handles the inline **Refresh chat** action.
 
 ## The data
 
@@ -274,8 +272,7 @@ the chat's machine and write the account-wide list (`mcpServerRequest.ts`).
   another machine replaced the server under that name meanwhile, nothing is
   removed.
 
-The chat gets the change with its next message (see below), or at once when
-the person presses **Refresh chat**.
+The chat loads changes on the next idle turn (see below).
 
 ## Browser sign-in
 
@@ -340,7 +337,7 @@ resource, requires HTTPS (except loopback) and never follows redirects.
 `mcpProviderConfigScan.ts` reads each provider's user-level config,
 best-effort: Claude (`~/.claude.json`, plus the open project's entry), Codex and
 Grok (`[mcp_servers.<name>]` in `config.toml`), Copilot
-(`~/.copilot/mcp-config.json`), Cursor, OpenCode (`mcp`), Droid, Pi (its agent
+(`~/.copilot/mcp-config.json`), OpenCode (`mcp`), Droid, Pi (its agent
 dir's `mcp.json`), Muse, Qwen (Gemini's shape), Kimi, Devin and Antigravity.
 
 - Project files (`.mcp.json` and similar) are not scanned; they come with the
@@ -360,7 +357,7 @@ Decided at launch by `resolveMcpRegistryForLaunch`
 
 | Agent | Gets |
 |---|---|
-| Claude, Cursor, Droid, OpenCode, Copilot | every server that is on natively (stdio, HTTP, SSE). Copilot can request a sign-in only for the exact account, tool name and URL DAEX supplied at launch ([Copilot › MCP servers](../chat/copilot-sdk-provider.md#mcp-servers)) |
+| Claude, Droid, OpenCode, Copilot | every server that is on natively (stdio, HTTP, SSE). Copilot can request a sign-in only for the exact account, tool name and URL DAEX supplied at launch ([Copilot › MCP servers](../chat/copilot-sdk-provider.md#mcp-servers)) |
 | Antigravity | every server that is on (stdio directly through ACP; remote HTTP and SSE registry servers, including signed-in ones, via `daex mcp stdio-bridge registry <name>` over ACP in chats and `.agents/mcp_config.json` in terminals — no secrets written to the lane folder) |
 | Codex | every server that is on (stdio & HTTP natively; SSE and secret-bearing terminal HTTP servers via `daex mcp stdio-bridge registry <name>`) |
 | Pi | every server that is on (stdio & HTTP natively through `pi.registerMcpServer`; SSE via `daex mcp stdio-bridge registry <name>`); none in plan mode or a side chat ([Pi MCP servers](../chat/agent-routing.md#pi-mcp-servers)) |
@@ -375,20 +372,24 @@ the agent's process first, so the turn starts with the current list and resumes
 the conversation (`refreshIntegrationsBeforeTurn`). Nothing polls, and a new
 integration wakes no idle chat. It is the same for every provider's chats, and
 for scouts and personal chats (their one server is `daex-apps`). A provider's
-own CLI in a terminal, and a cloud run of Cursor or Devin, keep the list they
-started with. Until that message, the chat shows **New integration added ·
-Refresh chat**, **Integration changed · Refresh chat**, or **Integration
-removed · Refresh chat** (`McpRefreshChip.tsx`, from `mcp_registry.chatStatus`
-on the chat's machine); pressing it restarts the agent session now and keeps
-the conversation. Its X hides it for this chat until the list changes again.
+own CLI in a terminal and Devin Cloud runs keep their original tool lists.
+
+When a requested tool is missing, the agent can check `mcp_registry.chatStatus`.
+For a pending change, a standalone final line of `[[refresh-chat]]` in an
+assistant reply offers **Refresh chat** on desktop, web and iPhone. The button
+uses the viewing chat’s own machine and session. Its `chat.refreshIntegrations`
+action rechecks the current list and releases only a stale, idle runtime.
+The conversation stays intact. No message is sent and no model turn starts.
+The next message loads the updated tools. Sign-in prompts remain separate.
+
 Silent OAuth token renewals keep the launch's stable `signInKey` (`signedInAt ?? clientId`)
 without triggering a change, expired/withheld OAuth servers stay in `needsSignIn`
 rather than `removed`, and `composio-active.json` uses atomic writes plus a
 last-known-good fallback so transient read races never report `daex-apps` as removed.
 
 **Same-named servers.** Claude, Codex and Copilot replace a same-named config
-server with the launch's; Cursor's inline server wins; OpenCode merges by name.
-Droid, Muse, Qwen, Kimi, Grok, Devin and Antigravity cannot be shown to
+server with the launch's; OpenCode merges by name.
+Droid, Muse, Qwen, Kimi, Grok Build, Devin and Antigravity cannot be shown to
 replace their own copy, so a registry server whose name their own config
 declares is left to that config (`providerOwnMcpServerNames`). Pi drops a
 registered server whose name its own `mcp.json` defines, by its own rule.
@@ -463,9 +464,8 @@ terminal's command line is kept for resume, so no secret rides on it:
 | Qwen | `--mcp-config <file>`, a private file there | every server that is on |
 | Droid | its `--settings` overlay (`mcp.mcpServers`), a private file there | every server that is on |
 | Pi | a private `--extension` file that calls `pi.registerMcpServer` | every server that is on (SSE via `daex mcp stdio-bridge registry <name>`) |
-| Cursor | a private plugin folder (`--plugin-dir`, `.mcp.json`), each value as `${env:…}` with the value in the terminal's env | all but a server with a deny list |
 | Muse | `muse -c mcpServers.<name>=…` flags | stdio servers without secret env, plus every remote HTTP/SSE registry server via `daex mcp stdio-bridge registry <name>` |
-| Kimi, Grok, Devin | the CLI's own project MCP file in the lane folder (`.kimi-code/mcp.json`, `.grok/config.toml`, `.devin/mcp_config.local.json`; `laneMcpConfigFile.ts`) | plain servers directly, plus secret-bearing HTTP/SSE registry servers via `daex mcp stdio-bridge registry <name>` |
+| Kimi, Grok Build, Devin | the CLI's own project MCP file in the lane folder (`.kimi-code/mcp.json`, `.grok/config.toml`, `.devin/mcp_config.local.json`; `laneMcpConfigFile.ts`) | plain servers directly, plus secret-bearing HTTP/SSE registry servers via `daex mcp stdio-bridge registry <name>` |
 | Antigravity | the lane's `.agents/mcp_config.json` | plain HTTP directly, plus secret-bearing HTTP and SSE registry servers via `daex mcp stdio-bridge registry <name>` |
 | OpenCode | the config of the DAEX OpenCode server it attaches to, a server profile keyed by the set | all but a server with a tool filter |
 
@@ -496,8 +496,8 @@ no other registry is configured; a tag matches the registry's current answer
 as written.
 
 Registry `npx` servers are re-pointed for every provider. The user's own `npx`
-servers are re-pointed for Codex, Claude, Copilot, Cursor and OpenCode (each
-can replace a same-named config server); Droid, Muse, Qwen, Kimi, Grok, Devin,
+servers are re-pointed for Codex, Claude, Copilot, OpenCode (each
+can replace a same-named config server); Droid, Muse, Qwen, Kimi, Grok Build, Devin,
 Antigravity and Pi are left unchanged.
 
 ## Background jobs start no MCP servers
@@ -509,13 +509,11 @@ Background jobs (titles, summaries, one-shots) start none of the user's servers.
   (the shared server), Codex (`-c mcp_servers.<name>.enabled=false` per server,
   `codexMcpOff.ts`; `-c mcp_servers={}` does nothing because Codex merges
   tables).
-- **No switch**: Droid, Kimi, Grok, Muse and Devin start every configured
+- **No switch**: Droid, Kimi, Grok Build, Muse and Devin start every configured
   server. Their jobs run on a private copy of the config folder under `<ade
   home>/provider-task-homes/` with the MCP files left out or rewritten
   (`providerTaskMcpOff.ts`); every other entry is linked to the real one, and a
   file the CLI replaced by rename is copied back unless the real one changed.
   Kimi and Grok jobs also run in a scratch folder, since Grok starts a trusted
   project's servers.
-- Cursor one-shots run on their own home,
-  `<ade home>/provider-task-homes/cursor-home`.
 - Servers a plugin adds are not in these files and still start.

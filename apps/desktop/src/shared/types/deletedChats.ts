@@ -36,7 +36,7 @@ export type DeletedChat = {
    * on older hosts.
    */
   kind?: DeletedSessionKind;
-  /** CLI only: the terminal's tool type (`claude`, `codex`, `cursor-cli`, …). */
+  /** CLI only: the terminal's tool type (`claude`, `codex`, …). */
   toolType?: string | null;
   /**
    * CLI only: Reopen resumes the CLI's own conversation. False when ADE never

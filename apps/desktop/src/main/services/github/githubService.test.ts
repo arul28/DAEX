@@ -114,6 +114,7 @@ function resetMocks() {
 }
 
 afterAll(() => {
+  vi.unstubAllGlobals();
   if (originalDisableGhAuthFallback == null) {
     delete process.env.ADE_DISABLE_GH_AUTH_FALLBACK;
   } else {
@@ -375,19 +376,12 @@ describe("githubService.apiRequest", () => {
       ),
     );
 
-    const service = makeService();
-    let thrownError: any;
-    try {
-      await service.apiRequest({ method: "GET", path: "/repos/o/r", token: "ghp_test123" });
-    } catch (err) {
-      thrownError = err;
-    }
-
-    expect(thrownError).toBeInstanceOf(Error);
-    expect(thrownError.message).toContain("API rate limit exceeded");
-    expect(thrownError.message).toContain("some detail");
-    expect(thrownError.message).toContain("rate limit exceeded; resets at");
-    expect(thrownError.rateLimitResetAtMs).toBe(resetTimestamp * 1000);
+    const request = makeService().apiRequest({ method: "GET", path: "/repos/o/r", token: "ghp_test123" });
+    await expect(request).rejects.toMatchObject({
+      name: "GitHubRateLimitError",
+      message: expect.stringMatching(/API rate limit exceeded.*some detail.*rate limit exceeded; resets at/s),
+      rateLimitResetAtMs: resetTimestamp * 1000,
+    });
   });
 
   it("keeps Git transport auth usable while REST core access is rate limited", async () => {
@@ -580,33 +574,38 @@ describe("githubService.apiRequest", () => {
     },
   );
 
-  it("does not send a queued request whose credential started cooling down while it waited", async () => {
+  it.each([
+    ["rate_limited", true, "API rate limit exceeded for user ID 7.", "GitHubRateLimitError"],
+    ["invalid_token", false, "Bad credentials", "GithubCredentialAttemptError"],
+  ] as const)("does not send a queued request whose credential cooled down (%s) while waiting", async (kind, forceRefresh, message, expectedError) => {
     process.env.GITHUB_TOKEN = "ghp_environment_token";
     const releases: Array<() => void> = [];
     let open = false;
     mockFetch.mockImplementation(() => (open
       ? Promise.resolve(jsonResponse(200, { id: 1 }))
-      : new Promise((resolve) => {
-        releases.push(() => resolve(jsonResponse(200, { id: 1 })));
-      })));
+      : new Promise((resolve) => { releases.push(() => resolve(jsonResponse(200, { id: 1 }))); })));
     const service = makeService();
-    // Six requests take every slot; the seventh waits in the queue.
     const inFlight = Array.from({ length: 6 }, (_, index) => service.apiRequest({ method: "GET", path: `/repos/acme/ade/pulls/${index}` }));
     await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(6));
     const queued = service.apiRequest({ method: "GET", path: "/repos/acme/ade/pulls/99" });
+    const raw = service.requestRawWithCredentialFallback({ url: "https://api.github.com/repos/acme/ade/actions/jobs/1/logs", redirect: "manual" });
+    const probe = service.getStatus({ forceRefresh });
     await new Promise((resolve) => setTimeout(resolve, 0));
-
-    // While it waits, GitHub reports this credential's quota spent.
     recordGithubCredentialFailure(
       { source: "environment", token: "ghp_environment_token", capabilities: ["read"] },
-      { kind: "rate_limited", message: "API rate limit exceeded for user ID 7.", retryAt: null },
-      { limit: 5000, remaining: 0, used: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString(), resource: "core" },
+      { kind, message, retryAt: null },
+      kind === "rate_limited"
+        ? { limit: 5000, remaining: 0, used: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString(), resource: "core" }
+        : { limit: 5000, remaining: 4999, used: 1, resetAt: null, resource: "core" },
     );
     open = true;
     for (const release of releases) release();
     await Promise.all(inFlight);
-
-    await expect(queued).rejects.toMatchObject({ name: "GitHubRateLimitError" });
+    await Promise.all([
+      expect(queued).rejects.toMatchObject({ name: expectedError }),
+      expect(raw).rejects.toMatchObject({ name: expectedError }),
+      expect(probe).resolves.toMatchObject({ authFailure: { kind } }),
+    ]);
     expect(mockFetch).toHaveBeenCalledTimes(6);
   });
 
@@ -738,21 +737,13 @@ describe("githubService.apiRequest", () => {
     "uses Retry-After for secondary rate limits $name",
     async ({ headers }) => {
       const nowMs = Date.parse("2026-07-27T18:00:00.000Z");
-      vi.spyOn(Date, "now").mockReturnValue(nowMs);
-      mockFetch.mockResolvedValueOnce(
-        jsonResponse(429, { message: "Too many requests" }, headers),
-      );
-
-      const service = makeService();
-      let thrownError: any;
-      try {
-        await service.apiRequest({ method: "GET", path: "/repos/o/r", token: "ghp_test123" });
-      } catch (err) {
-        thrownError = err;
-      }
-
-      expect(thrownError).toBeInstanceOf(Error);
-      expect(thrownError.rateLimitResetAtMs).toBe(nowMs + 30_000);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(nowMs);
+      mockFetch.mockResolvedValueOnce(jsonResponse(429, { message: "Too many requests" }, headers));
+      const request = makeService().apiRequest({ method: "GET", path: "/repos/o/r", token: "ghp_test123" });
+      await expect(request.finally(() => clock.mockRestore())).rejects.toMatchObject({
+        name: "GitHubRateLimitError",
+        rateLimitResetAtMs: nowMs + 30_000,
+      });
     },
   );
 
@@ -2051,6 +2042,7 @@ describe("githubService.getStatus", () => {
   });
 
   it("reports an exhausted GitHub API quota as rate limited instead of missing permissions", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-07-27T19:00:00.000Z"));
     stubOriginRemote();
     process.env.GITHUB_TOKEN = "ghp_classic";
     mockFetch.mockResolvedValueOnce(
@@ -2058,6 +2050,7 @@ describe("githubService.getStatus", () => {
         403,
         { message: "API rate limit exceeded for user ID 123." },
         {
+          "retry-after": "120",
           "x-ratelimit-limit": "5000",
           "x-ratelimit-remaining": "0",
           "x-ratelimit-used": "5000",
@@ -2067,7 +2060,7 @@ describe("githubService.getStatus", () => {
       ),
     );
 
-    const status = await makeService().getStatus();
+    const status = await makeService().getStatus().finally(() => clock.mockRestore());
 
     expect(status.tokenStored).toBe(true);
     expect(status.authSource).toBe("environment");

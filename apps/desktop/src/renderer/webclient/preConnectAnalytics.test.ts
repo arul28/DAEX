@@ -193,6 +193,39 @@ describe("preConnectAnalytics human-interaction gate", () => {
     vi.resetModules();
   });
 
+  it("sends only closed account deletion outcomes without a computer and honors opt-out", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PROD", true as unknown as string);
+    vi.stubEnv("VITE_POSTHOG_PROJECT_TOKEN", TEST_POSTHOG_TOKEN);
+    const { localStorage, dispatch } = installFakeBrowser(VALID_UA);
+    const send = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
+    const mod = await import("./preConnectAnalytics");
+    mod.noteWebClientHumanInteraction();
+    const capture = (outcome: string, reason: string) => mod.tryCaptureWebDirectFeature({
+      event: "ade_feature_used",
+      properties: { feature: "account", action: "delete_account", outcome, reason, email: "private@example.test", userId: "private-user" },
+    });
+    capture("failed", "timeout");
+    capture("failed", "private error");
+    mod.resetWebClientAnalyticsIdentity();
+    capture("completed", "network");
+    dispatch("pagehide", { isTrusted: true });
+    expect(send).toHaveBeenCalledOnce();
+    const payload = String(send.mock.calls[0]?.[1]?.body);
+    expect(payload).not.toContain("private");
+    const { batch } = JSON.parse(payload);
+    expect(batch.map(({ properties }: { properties: Record<string, string> }) => [properties.outcome, properties.reason]))
+      .toEqual([["failed", "timeout"], ["failed", "unknown"], ["completed", undefined]]);
+    // The next sign-in can claim the browser's anonymous ID, never this event.
+    expect(mod.webSignupAnonId()).toBeNull();
+    expect(batch[2].properties.distinct_id).toBeTruthy();
+    expect(batch[2].properties.$session_id).toBeUndefined();
+    localStorage.setItem("ade:web-product-analytics-enabled", "false");
+    capture("failed", "network");
+    dispatch("pagehide", { isTrusted: true });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it("holds signed-out boot/gate events in memory until human interaction, then flushes on timer or pagehide", async () => {
     vi.useFakeTimers();
     vi.stubEnv("PROD", true as unknown as string);

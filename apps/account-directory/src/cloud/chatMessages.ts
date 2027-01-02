@@ -426,17 +426,17 @@ export type ChatWake = {
    */
   heldCheck: (computer: ComputerRow, asker: { outsideAgent: boolean }, landsOn: CloudSize | null) => Promise<Response | null>;
   /** After the row is stored: wakes it when asleep, then asks it to drain. Runs after the answer. */
-  wakeAndDrain: (computer: ComputerRow, at: (stage: WakeStage) => void) => Promise<void>;
+  wakeAndDrain: (computer: ComputerRow, at: (stage: WakeStage) => void, options?: { humanActivity?: boolean }) => Promise<void>;
   /** A launch that continues the chat on a new computer (`startServerLaunch` with the router's deps). */
   startLaunch: (parsed: ParsedLaunchRequest) => Promise<Response>;
   /** The launch's own cancel (`cancelServerLaunch`): a cancel of the message that started it. */
   cancelLaunch: (launchId: string) => Promise<Response>;
 };
 
-async function wakeQueued(wake: ChatWake, computer: ComputerRow, userId: string, operation: "message" | "remote_wake"): Promise<void> {
+async function wakeQueued(wake: ChatWake, computer: ComputerRow, userId: string, operation: "message" | "remote_wake", humanActivity: boolean): Promise<void> {
   let stage: WakeStage = "note_use";
   try {
-    await wake.wakeAndDrain(computer, next => { stage = next; });
+    await wake.wakeAndDrain(computer, next => { stage = next; }, { humanActivity });
   } catch (error) {
     const detail = chatWakeFailed(operation, stage, isMacRow(computer) ? "mac" : "linux", error);
     logCloud("cloud.chat_message_wake_failed", { userId, instanceId: computer.instance_id, error: error instanceof Error ? error.message : "unknown", ...detail });
@@ -480,10 +480,10 @@ type QueueTarget = Pick<CopyRow, "machine_key" | "chat_id" | "instance_id" | "pr
 const textOf = (record: Record<string, unknown> | null | undefined, key: string): string | null =>
   typeof record?.[key] === "string" && record[key] ? record[key] as string : null;
 
-/** The agent of a CLI tool type (`LAUNCH_PROFILE_TOOL_TYPES`): `cursor-cli` is `cursor`. A shell has none. */
+/** The agent of a CLI tool type (`LAUNCH_PROFILE_TOOL_TYPES`): A shell has none. */
 function cliProviderOf(toolType: string | null): string | null {
   const provider = toolType?.trim().toLowerCase().replace(/-(cli|orchestrated|chat)$/, "") ?? "";
-  return provider && provider !== "shell" && /^[a-z][a-z0-9_-]{0,39}$/.test(provider) ? provider : null;
+  return provider && provider !== "shell" && provider !== "cursor" && /^[a-z][a-z0-9_-]{0,39}$/.test(provider) ? provider : null;
 }
 
 function chatTarget(chat: CopyRow): QueueTarget {
@@ -1226,7 +1226,7 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // A move holds it: nothing wakes the old computer or asks it to send, and the move hands it on.
     const askTo = held ? await computerAfterHold(env, userId, onLane ?? chat, computer, now) : computer;
     if (askTo) {
-      const work = wakeQueued(deps.wake, askTo, userId, "message");
+      const work = wakeQueued(deps.wake, askTo, userId, "message", !input.botAsk && !input.outsideAgent);
       if (deps.waitUntil) deps.waitUntil(work);
       else await work;
     }
@@ -1311,7 +1311,7 @@ async function handleSendWake(request: Request, env: CloudEnv, userId: string, m
   const { row, created } = inserted;
   const askTo = held ? await computerAfterHold(env, userId, chat, computer, now) : computer;
   if (askTo) {
-    const work = wakeQueued(deps.wake, askTo, userId, "remote_wake");
+    const work = wakeQueued(deps.wake, askTo, userId, "remote_wake", false);
     if (deps.waitUntil) deps.waitUntil(work);
     else await work;
   }

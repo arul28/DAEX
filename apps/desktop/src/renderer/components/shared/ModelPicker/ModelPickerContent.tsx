@@ -2,6 +2,7 @@ import { useStreamerMode } from "../../../lib/streamerMode";
 import { useCloudModelCatalog } from "../../../state/cloudModelCatalog";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import type { CloudKeyStatus } from "../../../lib/readCloudKeys";
+import type { GrokNativeAccountConnection, GrokNativeKeyConnection } from "../../../lib/connectionLaunch";
 import {
   memo,
   useCallback,
@@ -22,26 +23,25 @@ import {
   getModelById,
   modelSupportsFastMode,
   type FastTier,
-  modelSupportsServiceTier,
   resolveCliProviderForModel,
   type AuthType,
   type ModelDescriptor,
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
-import type { CursorCloudServiceTier } from "../../../../shared/types/config";
 import {
   MODEL_PICKER_PROVIDER_ORDER,
   type ProviderGroupKey,
 } from "../../../../shared/modelCatalog";
 import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
 import { cn } from "../../ui/cn";
-import { AutomationKeyNotice, unattendedProviderOf, useAutomationKey, type UnattendedKeyPolicy, type UnattendedProvider } from "../UnattendedSignIn";
+import { nativeKeyedProviderOf } from "../../../../shared/backgroundModel";
+import { AutomationKeyNotice, useAutomationKey, type AutomationKeyPolicy, type NativeKeyProvider } from "../HomeApiKey";
 import { MenuSettingsFooter, openSettingsLink } from "../../ui/MenuSettingsFooter";
 import { Banner } from "../../ui/notice/Banner";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
-import { cursorProviderAvailable } from "../../../lib/platform";
 import { resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { CloudChatKeyNotice, useCloudKeyChoice } from "./CloudChatKeyNotice";
+import { resolveStagedGrokModelPick, type StagedGrokBilling } from "../../chat/workDraftConnections";
 import { ModelListRow } from "./ModelListRow";
 import {
   formatTokenCount,
@@ -66,7 +66,6 @@ import {
 import { ModelPickerEmptyState, ProviderRefreshError, type UnsupportedProviderNotice } from "./ModelPickerEmptyState";
 import { useModelFavorites } from "./useModelFavorites";
 import { useModelRecents } from "./useModelRecents";
-import { useAuthOnlyFilter } from "./useAuthOnlyFilter";
 import { useProviderAuthStatus } from "./useProviderAuthStatus";
 import { scoreModelPickerSearch } from "./modelPickerSearch";
 import { sortModelItems } from "./modelOrdering";
@@ -82,6 +81,8 @@ import { FreeModelsEmptyState } from "./FreeModelsEmptyState";
 import { PickerEmptyMessage } from "./PickerEmptyMessage";
 import { familyToolProvider, ProviderToolGate } from "./ProviderToolGate";
 import { useFreeModelsStatus } from "./useFreeModelsStatus";
+import { directConnectionReason } from "../../../../shared/connectionCompatibility";
+import { DAEX_CLOUD_WHERE_KEY } from "../../../../shared/whereScope";
 import { ConnectionBlockNotice, ConnectionSelector } from "./ConnectionSourceBar";
 import { useConnectionSources } from "./useConnectionSources";
 import {
@@ -90,6 +91,7 @@ import {
   connectionHarnessFamily,
   connectionHarnessForFamily,
   connectionHarnessLabel,
+  connectionSelectorModelTarget,
   connectionSettingsEntry,
   listedConsoleModels,
   mixedPageConnection,
@@ -102,6 +104,7 @@ import {
   pickerRowIsActive,
   pickerRowKey,
   pickerSourceIsBlocked,
+  withPickerConnection,
   type ModelPickerConnectionPick,
   type ModelPickerConnections,
   type PickerActiveConnection,
@@ -119,8 +122,11 @@ import {
 } from "./pickerConnections";
 import { freeModelEntry, freeModelSourceLabel, isFreeModel } from "../../../../shared/freeModels";
 import type { ConnectionHarness, ConnectionId } from "../../../../shared/connectionPreferences";
-import { DAEX_CLOUD_WHERE_KEY } from "../../../../shared/whereScope";
-import { isOpenCodeApiConnectionProviderId, openCodeConsoleModelSource } from "../../../../shared/apiConnections";
+import {
+  isOpenCodeApiConnectionProviderId,
+  OPENCODE_API_CONNECTION_PROVIDER_PREFIX,
+  openCodeConsoleModelSource,
+} from "../../../../shared/apiConnections";
 import {
   ADE_FREE_MODEL_MAKER_LABELS,
   ADE_FREE_MODELS_SOURCE_ID,
@@ -154,12 +160,11 @@ const MODEL_ROW_HEIGHT = 50;
 // then local runtimes. Listed here (not derived from PROVIDER_LABELS) because
 // PROVIDER_LABELS may include experimental entries we don't want surfaced.
 // ACP CLI families (Qwen / Kimi / Grok / Copilot) are first-class rails so
-// they stay reachable before catalog refresh, same as Cursor and Droid.
+// they stay reachable before catalog refresh, same as Droid.
 const PICKER_FAMILY_BY_GROUP: Record<ProviderGroupKey, ProviderFamily> = {
   claude: "anthropic",
   codex: "openai",
   muse: "muse",
-  cursor: "cursor",
   opencode: "opencode",
   pi: "pi",
   copilot: "github-copilot",
@@ -226,7 +231,6 @@ function modelRequiresConfiguration(model: ModelDescriptor): boolean {
  */
 export type ModelPickerSelection = {
   fastMode: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
   /** Set when the selection came from a saved harness preset. */
   presetId?: string;
   /**
@@ -242,6 +246,27 @@ export type ModelPickerSelection = {
    * the connection's own, and must never replace it with another payer.
    */
   connection?: ModelPickerConnectionPick;
+  /** When true (e.g. picking an account/key in ConnectionSelector), commit without closing the popover. */
+  keepOpen?: boolean;
+  /** Staged Grok Build billing choice applied when picking a Grok model from another provider tab. */
+  grokConnection?: GrokNativeAccountConnection | GrokNativeKeyConnection;
+};
+
+export type GrokBillingControl = {
+  /** Active (or preview default) payer for Grok Build on this chat or draft. */
+  active: "account" | "key";
+  /** Availability of the saved xAI API key on this computer or DAEX Cloud. */
+  keyStatus: "available" | "rejected" | "unavailable";
+  /** Revision of the saved xAI API key when `keyStatus === "available"`. */
+  keyVersion?: string | null;
+  keyTail?: string | null;
+  /**
+   * True when the current chat or draft already runs on Grok Build so toggling
+   * updates it in place. False when browsing Grok Build from another provider:
+   * clicks stage the choice locally until a Grok model row is actually picked.
+   */
+  appliesImmediately?: boolean;
+  onSelectMode: (mode: "account" | "key") => void;
 };
 
 export type ModelPickerContentProps = {
@@ -264,6 +289,10 @@ export type ModelPickerContentProps = {
    */
   providerRuntimeMissing?: Partial<Record<ProviderFamily, true>>;
   onSelect: (modelId: string, options?: ModelPickerSelection) => void;
+  /** Optional callback to tag a model into the prompt without switching the active model. */
+  onTagModel?: (modelId: string, options?: ModelPickerSelection) => void;
+  /** When true (e.g. active turn locks model switch), only `Tag @` mode is allowed. */
+  tagOnly?: boolean;
   onRequestClose: () => void;
   /** Opens Settings › Providers › Custom from the Custom empty state. */
   onOpenHarnessSettings?: () => void;
@@ -296,6 +325,8 @@ export type ModelPickerContentProps = {
   cloudCodexKeyStatus?: CloudKeyStatus;
   cloudClaudeKeyDefault?: boolean;
   cloudCodexKeyDefault?: boolean;
+  /** Single-provider Grok Build billing switch (Grok Build sign-in vs saved xAI API key). */
+  grokBilling?: GrokBillingControl | null;
   allowCliOnlyModels?: boolean;
   /**
    * Whether this picker offers the Custom rail entry at all.
@@ -316,7 +347,6 @@ export type ModelPickerContentProps = {
   harnessLaunchMode?: "chat" | "cli";
   /** The saved preset or ad-hoc route id the surface runs on, for the Custom tab's highlight. */
   activePresetId?: string | null;
-  cursorAvailabilityMode?: "chat" | "cli" | "all";
   allowRegistryExpansion?: boolean;
   registryFilter?: (model: ModelDescriptor) => boolean;
   /** Explains why a provider family is excluded by this picker (e.g. scout eligibility). */
@@ -346,9 +376,6 @@ export type ModelPickerContentProps = {
   onFastModeLocked?: () => void;
   /** Why Fast cannot run with the selected model's other picks; shown on its chip. */
   fastModeUnavailableReason?: string | null;
-  serviceTierMode?: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
-  onServiceTierChange?: (modelId: string, next: CursorCloudServiceTier | null) => void;
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
   /** Prompt-box / chat machine for OpenCode-installed and auth probes. */
@@ -383,8 +410,8 @@ export type ModelPickerContentProps = {
    */
   modelsFromAccount?: boolean;
   accountModels?: AccountModelsSource | null;
-  /** An automation's picker: Claude and Codex models that would run on a subscription wait for an API key. */
-  unattendedKeys?: UnattendedKeyPolicy | null;
+  /** The picker of an automation on DAEX Cloud: Claude and Codex models wait for an API key there. */
+  automationKeys?: AutomationKeyPolicy | null;
   /** The accounts and keys that each harness can use here (`buildPickerConnections`). Absent: no source tabs. */
   connections?: ModelPickerConnections | null;
 };
@@ -412,18 +439,17 @@ const HARNESS_PICKER_FAMILY: Record<HarnessPresetBody, ProviderFamily> = {
   kimi: "moonshot",
   grok: "xai",
   copilot: "github-copilot",
-  cursor: "cursor",
 };
 
 /** The provider pages an automation's key line stays on, with or without models. */
-const KEY_PROVIDER_BY_FAMILY: Partial<Record<ProviderFamily, UnattendedProvider>> = { anthropic: "claude", openai: "codex" };
+const KEY_PROVIDER_BY_FAMILY: Partial<Record<ProviderFamily, NativeKeyProvider>> = { anthropic: "claude", openai: "codex" };
 
 /**
- * The provider whose subscription a row would use in an automation. A row with
+ * The provider whose key a row would need in an automation on DAEX Cloud. A row with
  * its own credential and every Custom setup is its own route.
  */
-function subscriptionProviderOf(model: ModelDescriptor): UnattendedProvider | null {
-  return model.credentialId ? null : unattendedProviderOf(model.id);
+function nativeKeyRowProvider(model: ModelDescriptor): NativeKeyProvider | null {
+  return model.credentialId ? null : nativeKeyedProviderOf(model.id);
 }
 
 /** One tab above the list. `source` is set when the tab is an account or key source. */
@@ -459,6 +485,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   providerAuthStatus,
   providerRuntimeMissing,
   onSelect,
+  onTagModel,
+  tagOnly = false,
   onRequestClose,
   onOpenHarnessSettings,
   catalogScopeKey,
@@ -474,11 +502,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   cloudCodexKeyStatus = "unknown",
   cloudClaudeKeyDefault = false,
   cloudCodexKeyDefault = false,
+  grokBilling = null,
   allowCliOnlyModels = false,
   listsHarnessPresets = true,
   harnessLaunchMode = allowCliOnlyModels ? "cli" : "chat",
   activePresetId = null,
-  cursorAvailabilityMode = allowCliOnlyModels ? "cli" : "chat",
   allowRegistryExpansion = true,
   registryFilter,
   unsupportedProviderReason,
@@ -489,9 +517,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   ultrafastEnabled = false,
   effectiveFastTier = null,
   fastModeUnavailableReason = null,
-  serviceTierMode = false,
-  serviceTier = null,
-  onServiceTierChange,
   copilotContextTier = "default",
   onCopilotContextTierChange,
   runtimePin = null,
@@ -503,7 +528,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   adeFreeUsage = null,
   modelsFromAccount = false,
   accountModels = null,
-  unattendedKeys = null,
+  automationKeys = null,
   connections = null,
 }: ModelPickerContentProps) {
   // A plan sign-in cannot make these two families available in Cloud Chat.
@@ -515,8 +540,58 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // Reference it so unused-var lint stays quiet, and so future code paths
   // that branch on the flag can drop in here without touching the signature.
   void hidePermissionRail;
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(() => (openTarget?.kind === "tag" ? openTarget.query ?? "" : ""));
+  const isTagMode = Boolean(onTagModel) && (tagOnly || openTarget?.kind === "tag");
+  const [stagedGrokBilling, setStagedGrokBilling] = useState<StagedGrokBilling | null>(null);
+  const [grokBillingRefusal, setGrokBillingRefusal] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!grokBilling || grokBilling.appliesImmediately !== false) {
+      setStagedGrokBilling(null);
+      setGrokBillingRefusal(null);
+      return;
+    }
+    if (stagedGrokBilling?.mode === "key") {
+      const check = resolveStagedGrokModelPick({
+        staged: stagedGrokBilling,
+        keyStatus: grokBilling.keyStatus,
+        keyVersion: grokBilling.keyVersion,
+      });
+      if (check.kind === "refuse") {
+        setStagedGrokBilling(null);
+        setGrokBillingRefusal(check.reason);
+      }
+    }
+  }, [grokBilling, stagedGrokBilling]);
+
+  const effectiveGrokBillingActive: "account" | "key" = grokBilling?.appliesImmediately === false
+    ? (stagedGrokBilling?.mode ?? grokBilling.active)
+    : (grokBilling?.active ?? "account");
+
+  const handleSelectGrokBillingMode = useCallback((mode: "account" | "key") => {
+    if (!grokBilling) return;
+    setGrokBillingRefusal(null);
+    if (grokBilling.appliesImmediately === false) {
+      if (mode === "key") {
+        const check = resolveStagedGrokModelPick({
+          staged: { mode: "key", keyVersion: grokBilling.keyVersion },
+          keyStatus: grokBilling.keyStatus,
+          keyVersion: grokBilling.keyVersion,
+        });
+        if (check.kind === "refuse") {
+          setStagedGrokBilling(null);
+          setGrokBillingRefusal(check.reason);
+          return;
+        }
+        setStagedGrokBilling({ mode: "key", keyVersion: grokBilling.keyVersion });
+      } else {
+        setStagedGrokBilling({ mode: "account" });
+      }
+      return;
+    }
+    grokBilling.onSelectMode(mode);
+  }, [grokBilling]);
   // On touch screens the keyboard would cover the newly opened model list.
   const focusSearch = useCallback(() => {
     if (!window.matchMedia?.("(pointer: coarse)").matches) searchRef.current?.focus({ preventScroll: true });
@@ -525,7 +600,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
   const { favorites, isFavorite, toggleFavorite } = useModelFavorites();
   const { recents, recordUsage } = useModelRecents();
-  const { authOnly, toggleAuthOnly } = useAuthOnlyFilter();
   const hasExternalAuthStatus = Boolean(providerAuthStatus && Object.keys(providerAuthStatus).length > 0);
   const internalAuth = useProviderAuthStatus({
     enabled: !modelsFromAccount,
@@ -589,17 +663,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [familyIsReady, familyRuntimeMissing],
   );
 
-  const matchesCursorAvailabilityMode = useCallback(
-    (m: ModelDescriptor): boolean => {
-      if (m.family !== "cursor" || cursorAvailabilityMode === "all") return true;
-      const availability = m.cursorAvailability;
-      if (!availability) return false;
-      if (cursorAvailabilityMode === "cli") return availability.cli === true;
-      return availability.sdk === true;
-    },
-    [cursorAvailabilityMode],
-  );
-
   // ADE Free Models are the account's to offer: only the ids it lists here,
   // added when the machine's list lacks them, and none in CLI mode.
   const adeFreeModelIdsKey = adeFreeModelIds.join("\n");
@@ -620,17 +683,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [adeFreeModelIdsKey],
   );
 
-  // A saved key can run the family's models with no sign-in, so "Only models I
-  // can use" must not drop them before the source tabs get them.
-  const familyHasUsableKey = useCallback((family: ProviderFamily): boolean => {
-    const harness = connectionHarnessForFamily(family);
-    return Boolean(harness && connections?.harnesses[harness]?.sources.some((source) =>
-      source.connections.some((entry) => entry.kind === "key" && !entry.blocked)));
-  }, [connections]);
-
-  // In an automation the key line above the list speaks for these models, so
-  // "Only models I can use" keeps them: hidden, there would be no way to the key.
-  const forAutomation = unattendedKeys !== null;
+  const forAutomation = automationKeys !== null;
   const ambientModels = useMemo<readonly ModelDescriptor[]>(() => {
     if (!allowRegistryExpansion) return withAdeFreeModels(models);
     const merged = new Map<string, ModelDescriptor>();
@@ -638,14 +691,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     for (const m of MODEL_REGISTRY) {
       if (m.deprecated) continue;
       if (registryFilter && !registryFilter(m)) continue;
-      if (
-        authOnly
-        && !(forAutomation && subscriptionProviderOf(m))
-        && !(providerAuthEstablishesModelAvailability(m)
-          && (familyIsReady(pickerFamilyForModel(m)) || familyHasUsableKey(pickerFamilyForModel(m))))
-      ) {
-        continue;
-      }
       if (!merged.has(m.id)) merged.set(m.id, m);
     }
     const runtimeCatalogModels = models.filter(
@@ -653,7 +698,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         (model as RuntimeCatalogModelDescriptor).catalogAvailable === true,
     );
     return withAdeFreeModels(filterFallbackModelsToRuntimeCatalog([...merged.values()], runtimeCatalogModels));
-  }, [allowRegistryExpansion, authOnly, familyHasUsableKey, familyIsReady, forAutomation, models, registryFilter, withAdeFreeModels]);
+  }, [allowRegistryExpansion, models, registryFilter, withAdeFreeModels]);
 
   // Apply this after registry expansion, before search, favorites, recents and provider tabs.
   const listedConsole = useMemo(
@@ -664,19 +709,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [ambientModels, listedConsole]);
 
   const providersPresent = useMemo<ProviderFamily[]>(() => {
-    // Cursor drops out of the rail on Windows on ARM, where @cursor/sdk has no
-    // build — otherwise the rail would offer a provider that can never load.
-    // See shared/providerPlatformSupport.ts.
-    const families = cursorProviderAvailable()
-      ? ALL_PROVIDER_FAMILIES
-      : ALL_PROVIDER_FAMILIES.filter((family) => family !== "cursor");
+    const families = ALL_PROVIDER_FAMILIES;
     const set = new Set<ProviderFamily>();
     for (const m of expandedModels) {
       const pickerFamily = pickerFamilyForModel(m);
-      if (pickerFamily === "cursor" && !cursorProviderAvailable()) continue;
       set.add(pickerFamily);
     }
-    // Always include first-class provider families (Cursor, Droid, ACP CLIs,
+    // Always include first-class provider families (Droid, ACP CLIs,
     // OpenCode, local runtimes). Their models may not exist until a catalog
     // refresh runs, but the rail entry must still be reachable with
     // "Only models I can use" on.
@@ -792,6 +831,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   useEffect(() => {
     if (!openTarget || openTarget === lastOpenTargetRef.current) return;
     lastOpenTargetRef.current = openTarget;
+    if (openTarget.kind === "tag" && onTagModel) {
+      if (typeof openTarget.query === "string") setQuery(openTarget.query);
+    }
     railPickedRef.current = true;
     const resolved = resolveOpenTargetRail(openTarget);
     smartTargetAwaitingAuthRef.current = resolved.awaitingAuth;
@@ -801,7 +843,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     if (catalogFamily && !(railFamily != null && unsupportedProviderReason?.(railFamily) != null)) {
       onProviderRailSelect?.(catalogFamily);
     }
-  }, [onProviderRailSelect, openTarget, resolveOpenTargetRail, unsupportedProviderReason]);
+  }, [onProviderRailSelect, onTagModel, openTarget, resolveOpenTargetRail, unsupportedProviderReason]);
 
   useEffect(() => {
     if (!smartTargetAwaitingAuthRef.current) return;
@@ -838,41 +880,16 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     focusSearch();
   }, [focusSearch, onProviderRailSelect, unsupportedProviderReason]);
 
-  // authOnly ("Only models I can use") hides models whose family isn't ready;
-  // when off, all models are shown (a signed-out one is tagged "Not signed in").
+  // Show every model (signed-out ones stay selectable and tagged clearly);
+  // only gate out OpenCode-hosted runtimes when the OpenCode binary is known missing.
   const filterAvailable = useCallback(
     (m: ModelDescriptor): boolean => {
-      // Models for opencode/ollama/lmstudio require the OpenCode CLI runtime.
-      // When the cheap binary check has completed AND OpenCode isn't installed,
-      // hide them so the panes surface the "OpenCode needed" empty state.
-      // While the probe is still in-flight (binaryKnown === false) we don't
-      // hide anything — the alternative would flash "OpenCode needed" briefly
-      // for users who do have it.
       if (opencodeMissing && isOpencodeRequiredFamily(pickerFamilyForModel(m))) {
         return false;
       }
-      if (!matchesCursorAvailabilityMode(m)) return false;
-      // A free model needs no sign-in, so "Only models I can use" keeps it.
-      if (!authOnly || isFreeModel(m)) return true;
-      if (pickerRowBlock(m, harnessLaunchMode)) return false;
-      const connection = pickerConnectionOf(m);
-      if (connection && connection.harness !== "opencode") {
-        // The connection answers for itself. An account whose status only the provider knows falls through.
-        if (connection.kind !== "account") return !familyRuntimeMissing(pickerFamilyForModel(m));
-        if (connection.needsSignIn !== undefined) return !connection.needsSignIn;
-      }
-      // A Console key stands in for the OpenCode sign-in that this computer may lack.
-      if (connection?.api?.openCodeConsole) return true;
-      if (m.apiKeyTested) return isAvailable(m.id);
-      if (modelRequiresConfiguration(m)) return false;
-      if (forAutomation && subscriptionProviderOf(m)) return true;
-      // Prefer auth-derived gate; fall back to caller-provided `isAvailable` if no auth signal exists.
-      if (Object.keys(effectiveAuth).length > 0) {
-        return familyIsReady(pickerFamilyForModel(m));
-      }
-      return isAvailable(m.id);
+      return true;
     },
-    [authOnly, effectiveAuth, familyIsReady, familyRuntimeMissing, forAutomation, harnessLaunchMode, isAvailable, isOpencodeRequiredFamily, matchesCursorAvailabilityMode, opencodeMissing],
+    [isOpencodeRequiredFamily, opencodeMissing],
   );
 
   const searchActive = query.trim().length > 0;
@@ -1358,16 +1375,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         return !familyRuntimeMissing(pickerFamilyForModel(m));
       }
       if (m.apiKeyTested) return !opencodeMissing && isAvailable(m.id);
-      if (!matchesCursorAvailabilityMode(m)) return false;
       // A configuration-gated model is never directly selectable — the row
       // dims and its click routes to the connect affordance instead. This
       // overrides the family-ready shortcut below, which would otherwise mark
       // a gated Claude/Codex/Droid model available just because its provider
       // family is authed.
       if (modelRequiresConfiguration(m)) return false;
-      if (cursorAvailabilityMode === "cli" && pickerFamilyForModel(m) === "cursor" && m.cursorAvailability?.cli === true) {
-        return Object.keys(effectiveAuth).length > 0 ? familySelectable("cursor") : true;
-      }
       if (Object.keys(effectiveAuth).length > 0) {
         const family = pickerFamilyForModel(m);
         if (providerAuthEstablishesModelAvailability(m)) return familySelectable(family);
@@ -1378,12 +1391,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       }
       return isAvailable(m.id);
     },
-    [cursorAvailabilityMode, effectiveAuth, familyIsReady, familyRuntimeMissing, familySelectable, harnessLaunchMode, isAvailable, matchesCursorAvailabilityMode, opencodeMissing],
+    [ effectiveAuth, familyIsReady, familyRuntimeMissing, familySelectable, harnessLaunchMode, isAvailable, opencodeMissing],
   );
 
   // A Cloud chat's native Claude or Codex model. The key line above the list
   // speaks for it: signing in to a plan would not let Chat run it.
-  const cloudKeyProviderOf = useCallback((m: ModelDescriptor): UnattendedProvider | null => {
+  const cloudKeyProviderOf = useCallback((m: ModelDescriptor): NativeKeyProvider | null => {
     if (!cloudChatMode || m.credentialId) return null;
     // The source tabs replace this line: the key has its own tab there.
     const harness = connectionHarnessForFamily(pickerFamilyForModel(m));
@@ -1402,45 +1415,41 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   );
 
   // Only reserve the speed/mode column when at least one visible row renders
-  // a fast, service-tier, or long-context chip — tabs with no speed controls
+  // a fast or long-context chip — tabs with no speed controls
   // (such as Free) give that width back to long model names.
   const listReservesSpeed = useMemo(() => {
-    const fastEnabled = !serviceTierMode && Boolean(onFastModeChange || onFastModeLocked);
-    const serviceEnabled = serviceTierMode && Boolean(onServiceTierChange);
+    const fastEnabled = Boolean(onFastModeChange || onFastModeLocked);
     const copilotContextEnabled = Boolean(onCopilotContextTierChange);
-    if (!fastEnabled && !serviceEnabled && !copilotContextEnabled) return false;
+    if (!fastEnabled && !copilotContextEnabled) return false;
     return visibleModels.some((m) =>
       (fastEnabled && modelSupportsFastMode(m))
-      || (serviceEnabled && (modelSupportsServiceTier(m, "fast") || modelSupportsServiceTier(m, "standard")))
       || (copilotContextEnabled && m.family === "github-copilot" && m.supportedContextTiers?.includes("long_context") === true));
-  }, [onCopilotContextTierChange, onFastModeChange, onFastModeLocked, onServiceTierChange, serviceTierMode, visibleModels]);
+  }, [onCopilotContextTierChange, onFastModeChange, onFastModeLocked, visibleModels]);
 
-  // An automation's keys. The picker holds back what its computer said it can't
-  // run; a computer that could not answer holds back nothing.
-  const automationKeyOptions = (provider: UnattendedProvider) => ({
-    using: unattendedKeys?.keysInUse.includes(provider) ?? false,
-    laneId: unattendedKeys?.laneId ?? null,
+  // The keys of an automation on DAEX Cloud, where its chat can't use a plan.
+  const automationKeyOptions = (provider: NativeKeyProvider) => ({
+    using: automationKeys?.keysInUse.includes(provider) ?? false,
     enabled: forAutomation,
   });
-  const claudeKey = useAutomationKey("claude", unattendedKeys?.home ?? null, automationKeyOptions("claude"));
-  const codexKey = useAutomationKey("codex", unattendedKeys?.home ?? null, automationKeyOptions("codex"));
+  const claudeKey = useAutomationKey("claude", automationKeys?.home ?? null, automationKeyOptions("claude"));
+  const codexKey = useAutomationKey("codex", automationKeys?.home ?? null, automationKeyOptions("codex"));
   const automationKeyFor = useCallback((m: ModelDescriptor) => {
-    const provider = forAutomation && !pickerConnectionOf(m) ? subscriptionProviderOf(m) : null;
+    const provider = forAutomation && !pickerConnectionOf(m) ? nativeKeyRowProvider(m) : null;
     return provider === "claude" ? claudeKey : provider === "codex" ? codexKey : null;
   }, [claudeKey, codexKey, forAutomation]);
   const listedKeyProviders = useMemo(() => {
-    const listed = new Set<UnattendedProvider>();
+    const listed = new Set<NativeKeyProvider>();
     if (!forAutomation || harnessesActive) return listed;
     const page = activeProviderFamily ? KEY_PROVIDER_BY_FAMILY[activeProviderFamily] : undefined;
     if (page) listed.add(page);
     for (const model of visibleModels) {
-      const provider = subscriptionProviderOf(model);
+      const provider = nativeKeyRowProvider(model);
       if (provider) listed.add(provider);
     }
     return listed;
   }, [activeProviderFamily, forAutomation, harnessesActive, visibleModels]);
   const listedKeys = [claudeKey, codexKey].filter((state) => listedKeyProviders.has(state.provider));
-  const [nudgedKey, setNudgedKey] = useState<UnattendedProvider | null>(null);
+  const [nudgedKey, setNudgedKey] = useState<NativeKeyProvider | null>(null);
   const endKeyNudge = useCallback(() => setNudgedKey(null), []);
   const contentRef = useRef<HTMLDivElement | null>(null);
 
@@ -1551,6 +1560,74 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     return true;
   }, [blockPage, choosingCli, cliAccount, fastMode, harnessLaunchMode, onRequestClose, onSelect, openCloudCli, recordUsage]);
 
+  const tagRow = useCallback((target: ModelDescriptor) => {
+    if (!onTagModel) return;
+    const connection = pickerConnectionOf(target);
+    if (connection) {
+      // Never pass a disabled, unauthed, or blocked connection as a bound pick,
+      // except Cloud Claude/Codex accounts blocked only by Cloud chat mode and Copilot chat keys.
+      if (connection.disabledForNewChats || connection.needsSignIn) {
+        onTagModel(pickerModelId(target), undefined);
+        return;
+      }
+      const isCloud = connections?.machineKey === DAEX_CLOUD_WHERE_KEY;
+      const block = pickerRowBlock(target, harnessLaunchMode);
+      const isEligibleCloudAccount = Boolean(
+        isCloud
+        && connection.kind === "account"
+        && block?.kind === "mode"
+        && (connection.harness === "claude" || connection.harness === "codex"),
+      );
+      const isEligibleCopilotChatKey = Boolean(
+        block?.kind === "unsupported"
+        && connection.harness === "copilot"
+        && connection.api
+        && !directConnectionReason(connection.api, "copilot", "chat"),
+      );
+      if (block && !isEligibleCloudAccount && !isEligibleCopilotChatKey) {
+        onTagModel(pickerModelId(target), undefined);
+        return;
+      }
+      let route: ReturnType<typeof pickerConnectionSelection> = null;
+      try {
+        route = pickerConnectionSelection(target);
+      } catch {
+        route = null;
+      }
+      if (route) {
+        onTagModel(pickerModelId(target), { fastMode: false, ...route });
+        return;
+      }
+      if (isEligibleCloudAccount) {
+        onTagModel(pickerModelId(target), {
+          fastMode: false,
+          connection: {
+            harness: connection.harness,
+            source: connection.source,
+            id: connection.id,
+          },
+        });
+        return;
+      }
+      onTagModel(pickerModelId(target), undefined);
+      return;
+    }
+    const credentialId = target.credentialId?.trim();
+    onTagModel(pickerModelId(target), credentialId ? { fastMode: false, credentialId } : undefined);
+  }, [connections?.machineKey, harnessLaunchMode, onTagModel]);
+
+  const handleRowTag = useCallback(
+    (rowKey: string) => {
+      const target = rowByKey(rowKey);
+      if (target) {
+        tagRow(target);
+        return;
+      }
+      onTagModel?.(rowKey);
+    },
+    [onTagModel, rowByKey, tagRow],
+  );
+
   const handleRowSelect = useCallback(
     (rowKey: string) => {
       const target = rowByKey(rowKey);
@@ -1568,6 +1645,27 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         if (control) setNudgedKey(key.provider);
         return;
       }
+      const isGrokTarget = (target != null && (pickerFamilyForModel(target) === "xai" || resolveProviderGroupForModel(target) === "grok"))
+        || /^xai\//i.test(modelId);
+      if (isGrokTarget && grokBilling && grokBilling.appliesImmediately === false && stagedGrokBilling) {
+        const stagedResolution = resolveStagedGrokModelPick({
+          staged: stagedGrokBilling,
+          keyStatus: grokBilling.keyStatus,
+          keyVersion: grokBilling.keyVersion,
+        });
+        if (stagedResolution.kind === "refuse") {
+          setStagedGrokBilling(null);
+          setGrokBillingRefusal(stagedResolution.reason);
+          return;
+        }
+        if (stagedResolution.kind === "select") {
+          recordUsage(modelId);
+          setStagedGrokBilling(null);
+          setGrokBillingRefusal(null);
+          onSelect(modelId, { fastMode: false, grokConnection: stagedResolution.connection });
+          return;
+        }
+      }
       recordUsage(modelId);
       if (key?.usesKey || (target && usesChosenCloudKey(target))) {
         onSelect(modelId, { fastMode: false, credentialId: DEFAULT_API_CREDENTIAL_ID });
@@ -1579,16 +1677,16 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       const credentialId = target?.credentialId?.trim();
       onSelect(modelId, credentialId ? { fastMode: false, credentialId } : undefined);
     },
-    [automationKeyFor, harnessLaunchMode, onSelect, pickRow, recordUsage, rowByKey, usesChosenCloudKey],
+    [automationKeyFor, grokBilling, harnessLaunchMode, onSelect, pickRow, recordUsage, rowByKey, stagedGrokBilling, usesChosenCloudKey],
   );
-  const chooseAutomationKey = (provider: UnattendedProvider) => {
-    unattendedKeys?.onUseKey(provider);
+  const chooseAutomationKey = (provider: NativeKeyProvider) => {
+    automationKeys?.onUseKey(provider);
     // The control turns into "Manage" under the finger: move on to the models it unlocked.
     focusSearch();
   };
-  const openAutomationKey = (provider: UnattendedProvider) => {
+  const openAutomationKey = (provider: NativeKeyProvider) => {
     onRequestClose();
-    unattendedKeys?.onOpenKey(provider);
+    automationKeys?.onOpenKey(provider);
   };
 
   /**
@@ -1685,6 +1783,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         event.preventDefault();
         const target = visibleModels[focusedIndex];
         if (!target) return;
+        if ((event.shiftKey || isTagMode) && onTagModel) {
+          tagRow(target);
+          return;
+        }
         if (isAdeFreeModelId(target.id) && adeFreeDayAtZero && !adeFreeNoBarSet.has(target.id) && !adeFreeLock) {
           return;
         }
@@ -1701,10 +1803,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       focusedIndex,
       handleRowSelect,
       isAvailableForUse,
+      isTagMode,
       modelListVirtualizer,
       onOpenSignIn,
+      onTagModel,
       hideSignInFamilies,
       onRequestClose,
+      tagRow,
       visibleModels,
       adeFreeDayAtZero,
       adeFreeNoBarSet,
@@ -1794,31 +1899,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [hideSignInFamilies, isAvailableForUse, onCopilotContextTierChange, onOpenSignIn, pickRow, rowByKey, rowIsActive],
   );
 
-  const handleServiceTierChange = useCallback(
-    (modelId: string, next: CursorCloudServiceTier | null) => {
-      const model = expandedModels.find((entry) => entry.id === modelId);
-      if (!model) return;
-      if (next === "fast" && !modelSupportsServiceTier(model, "fast")) return;
-      if (next === "standard" && !modelSupportsServiceTier(model, "standard")) return;
-      if (!isAvailableForUse(model)) {
-        const family = pickerFamilyForModel(model);
-        if (!hideSignInFamilies?.includes(family)) onOpenSignIn?.(family, model.authTypes);
-        return;
-      }
-      if (next === "fast" && onFastModeLocked) {
-        onFastModeLocked();
-        return;
-      }
-      recordUsage(modelId);
-      if (modelId === value) {
-        onServiceTierChange?.(modelId, next);
-      } else {
-        onSelect(modelId, { fastMode: next === "fast", serviceTier: next });
-      }
-    },
-    [expandedModels, hideSignInFamilies, isAvailableForUse, onFastModeLocked, onOpenSignIn, onSelect, onServiceTierChange, recordUsage, value],
-  );
-
   const handleCopyId = useCallback((modelId: string) => {
     try {
       void navigator.clipboard.writeText(modelId).catch(() => {
@@ -1834,7 +1914,6 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // defeat its memo: an arrow key re-renders only the old and new focused rows.
   const rowSelect = useLatestCallback(handleRowSelect);
   const rowFastChipChange = useLatestCallback(handleFastChipChange);
-  const rowServiceTierChange = useLatestCallback(handleServiceTierChange);
   const rowCopilotContextTierChange = useLatestCallback(handleCopilotContextTierChange);
   const rowFocus = useCallback((index: number) => setFocusedIndex(index), []);
   const openSignIn = useLatestCallback(onOpenSignIn);
@@ -1862,8 +1941,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   // Recents mix providers and keep it everywhere.
   const providerScopedList = !searchActive && selection.startsWith("provider:");
 
-  // The raised list panel names what it shows, so the rail's icon-only tabs
-  // never leave you guessing which provider you are looking at.
+  // Keep a slim header row ONLY during search ("N results" + matching custom
+  // providers) or on non-provider utility pages (Favorites, Recents, Free,
+  // Custom, API keys). On provider pages, the rail + underline source tabs
+  // already identify the provider without repeating its name above the tabs.
+  const showPanelHeader = searchActive || !selection.startsWith("provider:");
   const panelLabel = searchActive && !harnessesActive
     ? `${visibleModels.length} ${visibleModels.length === 1 ? "result" : "results"}`
     : pageHarness === "codex" ? connectionHarnessLabel(pageHarness) : railSelectionLabel(selection);
@@ -2119,8 +2201,20 @@ export const ModelPickerContent = memo(function ModelPickerContent({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={harnessesActive ? "Search custom" : "Search models"}
-              aria-label={harnessesActive ? "Search custom setups" : "Search models"}
+              placeholder={
+                isTagMode
+                  ? "Search models to tag…"
+                  : harnessesActive
+                    ? "Search custom"
+                    : "Search models"
+              }
+              aria-label={
+                isTagMode
+                  ? "Search models to tag"
+                  : harnessesActive
+                    ? "Search custom setups"
+                    : "Search models"
+              }
               className={cn(
                 "min-w-0 flex-1 bg-transparent text-[13px] leading-tight tracking-tight",
                 // The field is auto-focused on open, which is right — you opened
@@ -2135,87 +2229,54 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 "border-0 focus:border-transparent! focus:shadow-none! transition-none!",
               )}
             />
-            {/* The harnesses tab lists saved presets, not the model catalog, so
-                the catalog's auth filter has nothing to act on there. Leaving a
-                live switch that changes nothing is the kind of dead control
-                that makes a user doubt the rest of the panel. */}
-            {harnessesActive ? null : (
-            <button
-              type="button"
-              role="switch"
-              aria-checked={authOnly}
-              data-model-picker-auth-toggle="true"
-              aria-label="Only models I can use"
-              title={
-                authOnly
-                  ? "Showing only models you are signed in to. Click to show every model."
-                  : "Showing every model, including ones you are not signed in to. Click to hide those."
-              }
-              onClick={toggleAuthOnly}
-              className={cn(
-                "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full border px-2 text-[10px] font-medium leading-none transition-colors",
-                authOnly
-                  ? "border-violet-400/30 bg-violet-500/[0.10] text-violet-100"
-                  : "border-fg/[0.08] bg-fg/[0.02] text-muted-fg/70 hover:border-fg/[0.12] hover:text-fg/85",
-              )}
-            >
-              <span
-                aria-hidden
-                className={cn(
-                  "relative inline-block h-3 w-5 rounded-full transition-colors",
-                  authOnly ? "bg-violet-400/70" : "bg-fg/[0.10]",
-                )}
-              >
-                <span
-                  className={cn(
-                    "absolute top-[1px] inline-block h-2.5 w-2.5 rounded-full bg-fg shadow-sm transition-all duration-150",
-                    authOnly ? "left-[9px]" : "left-[2px]",
-                  )}
-                />
-              </span>
-              <span className="hidden @min-[335px]/picker:inline">Only models I can use</span>
-              <span className="@min-[335px]/picker:hidden">Available only</span>
-            </button>
-            )}
-          </div>
-
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-tl-xl bg-(color:--work-popover-bg) shadow-[inset_1px_1px_0_rgba(255,255,255,0.05)]">
-          <div
-            className="flex shrink-0 items-center px-3.5 pb-1 pt-2.5 font-mono text-[10.5px] leading-none text-muted-fg/60"
-            data-model-picker-panel-label="true"
-          >
-            <span className="truncate">{panelLabel}</span>
-            {matchingCustomCount > 0 ? (
-              <button
-                type="button"
-                data-model-picker-custom-matches="true"
-                onClick={() => handleSelectRail("harnesses")}
-                className="ml-2 shrink-0 rounded px-1 text-violet-300/85 hover:bg-violet-500/[0.10] hover:text-violet-200"
-              >
-                {matchingCustomCount === 1 ? "1 custom provider matches" : `${matchingCustomCount} custom providers match`}
-              </button>
-            ) : null}
             {showProviderRefresh && activeCatalogFamily && activeRefreshProvider && (onProviderRailSelect || consolePage) ? (
               <button
                 type="button"
                 data-model-picker-refresh="true"
                 disabled={listRefreshing}
                 onClick={() => consolePage ? retryConsoleCatalog() : onProviderRailSelect?.(activeCatalogFamily, { force: true })}
-                title={`Ask ${refreshProviderLabel(activeRefreshProvider)} for its models again`}
-                className="ml-auto inline-flex shrink-0 items-center gap-1 rounded px-1 py-0.5 text-muted-fg/60 hover:bg-fg/[0.06] hover:text-fg/85 disabled:cursor-default disabled:hover:bg-transparent"
+                aria-label={`Refresh ${refreshProviderLabel(activeRefreshProvider)} models`}
+                title={listRefreshing
+                  ? `Refreshing ${refreshProviderLabel(activeRefreshProvider)} models…`
+                  : `Refresh ${refreshProviderLabel(activeRefreshProvider)} models`}
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-fg/55 transition-colors hover:bg-fg/[0.06] hover:text-fg/85 disabled:cursor-default disabled:opacity-70 disabled:hover:bg-transparent"
               >
-                <ArrowClockwise size={10} weight="bold" className={listRefreshing ? "animate-spin" : undefined} />
-                <span>{listRefreshing ? "Refreshing" : "Refresh"}</span>
+                <ArrowClockwise size={13} weight="bold" className={listRefreshing ? "animate-spin" : undefined} aria-hidden />
               </button>
             ) : null}
           </div>
+
+          <div
+            className={cn(
+              "flex min-h-0 flex-1 flex-col overflow-hidden rounded-tl-xl bg-(color:--work-popover-bg) shadow-[inset_1px_1px_0_rgba(255,255,255,0.05)]",
+              !showPanelHeader && providerTabs.length <= 1 && "pt-1.5",
+            )}
+          >
+          {showPanelHeader ? (
+            <div
+              className="flex shrink-0 items-center px-3.5 pb-1 pt-2.5 font-mono text-[10.5px] leading-snug text-muted-fg/60"
+              data-model-picker-panel-label="true"
+            >
+              <span className="truncate">{panelLabel}</span>
+              {matchingCustomCount > 0 ? (
+                <button
+                  type="button"
+                  data-model-picker-custom-matches="true"
+                  onClick={() => handleSelectRail("harnesses")}
+                  className="ml-2 shrink-0 rounded px-1 text-violet-300/85 hover:bg-violet-500/[0.10] hover:text-violet-200"
+                >
+                  {matchingCustomCount === 1 ? "1 custom provider matches" : `${matchingCustomCount} custom providers match`}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
 	          {providerTabs.length > 1 ? (
 	            <div
               role="group"
               ref={sourceStrip}
               aria-label={freeActive ? "Free model sources" : activeProviderFamily === "pi" ? "Pi providers" : "Provider sources"}
-              className="flex shrink-0 gap-1 overflow-x-auto px-2 pb-1.5 pt-1 [scrollbar-width:none] @min-[335px]/picker:px-3"
+              className="ade-picker-tabs-scroll mb-1.5 flex shrink-0 items-end gap-0.5 overflow-x-auto border-b border-fg/[0.08] px-2 pt-1 @min-[335px]/picker:px-3"
 	            >
 	              {providerTabs.map((tab) => {
 	                const active = tab.key === (shownSourceTab?.key ?? activeProviderTabKey);
@@ -2234,11 +2295,11 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                     } : {})}
                     tabIndex={active ? 0 : -1}
                     className={cn(
-                      "inline-flex h-6 min-w-0 max-w-[85%] shrink-0 items-center gap-1 rounded-full border px-1.5 text-[10px] font-medium leading-none transition-colors @min-[335px]/picker:gap-1.5 @min-[335px]/picker:pl-2 @min-[335px]/picker:pr-2.5",
-                      blocked && !active && "grayscale",
+                      "relative inline-flex h-8 min-w-0 max-w-[85%] shrink-0 items-center gap-1.5 px-2 pb-1.5 pt-1 text-[11px] font-medium leading-none transition-colors",
+                      blocked && !active && "opacity-55 grayscale hover:opacity-80",
                       active
-                        ? "border-violet-400/30 bg-violet-500/[0.10] text-violet-100"
-                        : "border-fg/[0.07] bg-fg/[0.02] text-muted-fg hover:border-fg/[0.12] hover:text-fg/85",
+                        ? "text-fg after:pointer-events-none after:absolute after:inset-x-1.5 after:bottom-0 after:h-[2px] after:rounded-full after:bg-violet-400"
+                        : "text-muted-fg/70 hover:text-fg/85",
                     )}
                     onClick={() => setActiveProviderTabKey(tab.key)}
                     onKeyDown={handleProviderTabKeyDown}
@@ -2264,6 +2325,42 @@ export const ModelPickerContent = memo(function ModelPickerContent({
               onChoose={(next) => {
                 connectionSources.choose(next);
                 setFocusedIndex(0);
+                if (isTagMode || !value || !pageView || !shownSource || !activeProviderFamily) return;
+                if (next.kind !== "api" && (Boolean(activePresetId) || activeConnection?.id.startsWith("api:"))) return;
+                const activeDescriptor = expandedModels.find((m) => m.id === value) ?? getModelById(value);
+                const activeModelFamily = activeDescriptor ? pickerFamilyForModel(activeDescriptor) : null;
+                const familyModels = expandedModels.filter((m) => pickerFamilyForModel(m) === activeProviderFamily);
+                const rowsForConnection = next.api?.openCodeConsole
+                  ? rowsFor([], next, shownSource)
+                  : pageView.harness === "opencode"
+                    ? familyModels
+                        .filter((m) => {
+                          const provider = /^opencode\/([^/]+)\//.exec(m.id)?.[1];
+                          if (next.api) return provider === OPENCODE_API_CONNECTION_PROVIDER_PREFIX + next.api.id;
+                          return provider === shownSource.id;
+                        })
+                        .map((m) => withPickerConnection(m, next))
+                    : next.kind === "api"
+                      ? rowsFor([], next, shownSource)
+                      : rowsFor(familyModels.filter((m) => !m.credentialId), next, shownSource);
+                const matched = connectionSelectorModelTarget({
+                  connection: next,
+                  value,
+                  harnessLaunchMode,
+                  rowsForConnection,
+                  activePresetId,
+                  activeConnectionId: activeConnection?.id ?? null,
+                  activeModelFamily,
+                  targetFamily: activeProviderFamily,
+                });
+                if (!matched || isAdeFreeModelId(pickerModelId(matched.target))) return;
+                const keepsFast = next.kind === "account" && fastMode && modelSupportsFastMode(matched.target);
+                onSelect(pickerModelId(matched.target), {
+                  fastMode: keepsFast,
+                  ...(pageView.harness === "copilot" && onCopilotContextTierChange ? { copilotContextTier } : {}),
+                  ...matched.route,
+                  keepOpen: true,
+                });
               }}
             />
           ) : null}
@@ -2348,6 +2445,69 @@ export const ModelPickerContent = memo(function ModelPickerContent({
           {accountModels?.loading && !searchActive ? null : (
             <CloudChatKeyNotice states={cloudKeyStates} onChoose={setCloudKeyChosen} />
           )}
+
+          {activeProviderFamily === "xai" && !searchActive && grokBilling ? (
+            <div className="mx-2.5 mb-1.5 flex shrink-0 flex-col gap-1">
+              <div
+                data-testid="grok-billing-switcher"
+                className="flex items-center justify-between gap-2 rounded-lg border border-fg/[0.08] bg-fg/[0.03] px-2.5 py-1.5 text-[11px]"
+              >
+                <span className="text-muted-fg">Billing</span>
+                <div role="radiogroup" aria-label="Grok Build billing" className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveGrokBillingActive === "account"}
+                    onClick={() => handleSelectGrokBillingMode("account")}
+                    className={cn(
+                      "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      effectiveGrokBillingActive === "account"
+                        ? "bg-fg text-bg"
+                        : "text-muted-fg hover:bg-fg/[0.06] hover:text-fg",
+                    )}
+                  >
+                    Grok Build
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={effectiveGrokBillingActive === "key"}
+                    disabled={grokBilling.keyStatus !== "available"}
+                    title={grokBilling.keyStatus === "rejected"
+                      ? "xAI API key rejected. Test or replace it in Settings."
+                      : grokBilling.keyStatus !== "available"
+                        ? "No xAI API key available here."
+                        : "Use your saved xAI API key (bills xAI API credit)"}
+                    onClick={() => handleSelectGrokBillingMode("key")}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      effectiveGrokBillingActive === "key"
+                        ? "bg-fg text-bg"
+                        : grokBilling.keyStatus === "available"
+                          ? "text-muted-fg hover:bg-fg/[0.06] hover:text-fg"
+                          : "cursor-not-allowed text-muted-fg/45",
+                    )}
+                  >
+                    <span>xAI API key</span>
+                    {grokBilling.keyStatus === "rejected" ? (
+                      <span className="text-[10px] text-amber-500">Rejected</span>
+                    ) : grokBilling.keyTail ? (
+                      <code className="text-[10px] opacity-75" data-ph-mask="" data-streamer-private="">{grokBilling.keyTail}</code>
+                    ) : null}
+                  </button>
+                </div>
+              </div>
+              {grokBillingRefusal ? (
+                <div
+                  role="alert"
+                  data-testid="grok-billing-refusal"
+                  className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200"
+                >
+                  {grokBillingRefusal}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
 	          <div
 	            ref={listRef}
@@ -2540,27 +2700,23 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         isFocused={isFocused}
                         isAvailable={isAvailableForUse(m)}
                         needsSignIn={!cloudKeyProviderOf(m)
-                          && !(automationKey && (automationKey.blocked || automationKey.usesKey || automationKey.ownRoute))
+                          && !(automationKey && (automationKey.blocked || automationKey.usesKey))
                           && modelNeedsSignIn(m)}
                         needsKey={automationKey?.blocked === true}
                         reservesSignInSlot={listReservesSignIn}
                         reservesSpeedSlot={listReservesSpeed}
                         onSelect={rowSelect}
+                        {...(onTagModel ? { onTagModel: handleRowTag, tagMode: isTagMode } : {})}
                         {...(isApiRow ? {} : { onToggleFavorite: toggleFavorite })}
                         index={virtualRow.index}
                         onFocus={rowFocus}
                         onCopyId={handleCopyId}
-                        fastModeOn={!serviceTierMode && fastMode && isActive}
+                        fastModeOn={fastMode && isActive}
                         fastTier={isActive ? fastTier : null}
                         ultrafastEnabled={ultrafastEnabled}
                         effectiveFastTier={effectiveFastTier}
-                        {...(!block && !serviceTierMode && (onFastModeChange || onFastModeLocked) ? { onFastModeChange: rowFastChipChange } : {})}
+                        {...(!block && (onFastModeChange || onFastModeLocked) ? { onFastModeChange: rowFastChipChange } : {})}
                         {...(isActive && fastModeUnavailableReason ? { fastUnavailableReason: fastModeUnavailableReason } : {})}
-                        {...(serviceTierMode ? {
-                          serviceTierMode: true,
-                          serviceTier: isActive ? serviceTier : null,
-                          onServiceTierChange: rowServiceTierChange,
-                        } : {})}
                         {...(onCopilotContextTierChange ? {
                           copilotContextTier: isActive ? copilotContextTier : "default",
                           onCopilotContextTierChange: rowCopilotContextTierChange,
@@ -2701,10 +2857,7 @@ const ConnectionSourceLogo = memo(function ConnectionSourceLogo({ source }: { so
 });
 
 /**
- * The maker's mark on a sub-provider tab ("Anthropic (via Cursor)" gets the
- * Claude mark, "Cursor Composer" the Cursor one). Taken from the tab's first
- * model, which shares the tab's maker by construction; a catch-all group mixes
- * makers, so it gets no mark rather than a misleading one.
+ * Use the first model's maker for a single-maker tab. Catch-all tabs have no mark.
  */
 const ProviderTabLogo = memo(function ProviderTabLogo({
   tabKey,

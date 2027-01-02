@@ -296,3 +296,51 @@ test("managed objects that already match are not rewritten", async () => {
   assert.deepEqual(second, { created: 0, updated: 0, unchanged: SPEC_OBJECTS });
   assert.equal(writes.length, 0);
 });
+
+test("ADE · Money, Free Models hotspots, and ADE · Growth satisfy ownership, dedup, and model-catalog contracts", () => {
+  const money = dashboardSpec.dashboards.find((d) => d.key === "money");
+  assert.ok(money, "ADE · Money dashboard exists");
+  assert.equal(money.name, "ADE · Money");
+  assert.match(money.description, /UTC days/i);
+  assert.match(money.description, /never sum/i);
+  for (const key of [
+    "money-daily-income-vs-spend-net",
+    "money-daily-spend-by-provider",
+    "money-stripe-cash-income",
+    "money-gravity-income-vs-ad-spend",
+    "money-cost-by-account-type",
+    "money-fixed-costs",
+    "money-latest-partner-balances",
+    "money-idle-failed-save-backlog",
+    "money-source-gaps-by-day",
+  ]) {
+    const tile = findInsight(key);
+    assert.match(tile.query.source.query, /GROUP BY day/i, `${key} deduplicates by activity_day`);
+    assert.match(tile.query.source.query, /argMax\(/i, `${key} uses argMax`);
+  }
+  // Partner balance tile reads latest single snapshot, never SUM().
+  const balancesTile = findInsight("money-latest-partner-balances");
+  assert.match(balancesTile.query.source.query, /LIMIT 1/i);
+  assert.doesNotMatch(balancesTile.query.source.query, /\bsum\(/i);
+
+  // Free Models dashboard includes deepseek-v4.1-flash-1017 in HOSTED_MODELS and splits real failures vs intentional gates.
+  const fmByModel = findInsight("free-models-turns-and-users-by-model");
+  assert.match(fmByModel.query.source.query, /opencode\/ade-free\/deepseek-v4\.1-flash-1017/);
+  const fmRates = findInsight("free-models-real-failure-vs-gate-by-model");
+  assert.match(fmRates.query.source.query, /properties\.trigger = 'user'/);
+  assert.match(fmRates.query.source.query, /properties\.outcome != 'cancelled'/);
+  assert.match(fmRates.query.source.query, /real_failure_pct/);
+  assert.match(fmRates.query.source.query, /intentional_gate_pct/);
+  const fmVsZen = findInsight("free-models-daex-vs-zen-free");
+  assert.match(fmVsZen.query.source.query, /opencode_zen_free/);
+
+  // ADE · Growth references DAEX CMO's canonical MAU tile and defines NO competing monthly_active series.
+  const growth = dashboardSpec.dashboards.find((d) => d.key === "growth");
+  assert.ok(growth, "ADE · Growth dashboard exists");
+  assert.equal(growth.name, "ADE · Growth");
+  assert.match(growth.description, /DAEX CMO owns MAU/i);
+  assert.match(growth.description, /13445242/);
+  for (const item of growth.insights) {
+    assert.doesNotMatch(JSON.stringify(item.query), /monthly_active/, `${item.key} must not define a second MAU series`);
+  }
+});

@@ -16,14 +16,13 @@
 
 import { refreshCodexCredential, revokeCodexCredential } from "./codexAuth.js";
 import { ConnectError } from "./errors.js";
-import { isCursorUsable, parseConnectCredential, signInStatus } from "./credentials.js";
+import { parseConnectCredential, signInStatus } from "./credentials.js";
 import { CONNECT_PROVIDERS, connectProvider } from "./providers.js";
 import type {
   CodexCredential,
   ConnectCredential,
   ConnectProviderId,
   ConnectSignInStatus,
-  CursorCredential,
 } from "./types.js";
 import { deriveAesKey, openText, sealText, sha256Hex } from "./webCrypto.js";
 
@@ -87,7 +86,6 @@ export type ConnectVault = {
    * expiry (or when `forceRefresh`), and saved before it is returned.
    */
   fresh(userId: string, provider: "codex", options?: { forceRefresh?: boolean }): Promise<CodexCredential>;
-  fresh(userId: string, provider: "cursor", options?: { forceRefresh?: boolean }): Promise<CursorCredential>;
   fresh(userId: string, provider: ConnectProviderId, options?: { forceRefresh?: boolean }): Promise<ConnectCredential>;
   /** The saved registration for a returning ChatGPT user, for `startCodexSignIn({ reauth })`. */
   codexReauth(userId: string): Promise<{ clientId: string; idTokenHint?: string; loginHint?: string } | undefined>;
@@ -238,7 +236,6 @@ export function createConnectVault(options: ConnectVaultOptions): ConnectVault {
   };
 
   async function fresh(userId: string, provider: "codex", freshOptions?: { forceRefresh?: boolean }): Promise<CodexCredential>;
-  async function fresh(userId: string, provider: "cursor", freshOptions?: { forceRefresh?: boolean }): Promise<CursorCredential>;
   async function fresh(userId: string, provider: ConnectProviderId, freshOptions?: { forceRefresh?: boolean }): Promise<ConnectCredential>;
   async function fresh(userId: string, provider: ConnectProviderId, freshOptions?: { forceRefresh?: boolean }): Promise<ConnectCredential> {
     const storageKey = await credentialKey(userId, provider);
@@ -248,12 +245,6 @@ export function createConnectVault(options: ConnectVaultOptions): ConnectVault {
     }
     if (credential.signedOut) {
       throw new ConnectError("sign_in_required", "This sign-in ended. Sign in again.", { provider });
-    }
-    if (credential.provider === "cursor") {
-      if (!isCursorUsable(credential)) {
-        throw new ConnectError("sign_in_required", "The Cursor sign-in expired. Sign in again.", { provider });
-      }
-      return credential;
     }
     const due = credential.expiresAt - Date.now() <= refreshAheadMs;
     return due || freshOptions?.forceRefresh ? refreshCodex(storageKey, freshOptions?.forceRefresh === true) : credential;

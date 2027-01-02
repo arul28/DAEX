@@ -195,9 +195,9 @@ describe("searchService", () => {
   // it has no hit until it is sent; the sent row then owns the hit.
   it.each([
     ["Codex", ["queued", "accepted", "processed", "unprocessed"], 2],
-    ["Cursor inline", ["accepted", "inline"], 1],
-    ["Cursor refused then sent", ["accepted", "queued", "delivered"], 3],
-    ["Cursor refused and still staged", ["accepted", "queued"], null],
+    ["OpenCode inline", ["accepted", "inline"], 1],
+    ["OpenCode refused then sent", ["accepted", "queued", "delivered"], 3],
+    ["OpenCode refused and still staged", ["accepted", "queued"], null],
   ] as const)("indexes at most one searchable hit across a %s steer's lifecycle rows", async (_label, states, anchorEvent) => {
     const session = makeSession({ id: "chat-steer-lifecycle", title: "Steer lifecycle" });
     sessions.push(session);
@@ -402,6 +402,22 @@ describe("searchService", () => {
     expect(after.results.length).toBe(0);
   });
 
+  it("does not restore deleted chat metadata or content from an in-flight lookup", async () => {
+    const chat = makeSession({ id: "gone", title: "Vanishing chat" });
+    sessions.push(chat);
+    writeChatLine(chat.id, { type: "user_message", text: "vanishing content" }, "2026-07-05T10:00:00.000Z");
+    service.dispose();
+    service = createService(undefined, async () => {
+      const snapshot = sessions.pop();
+      service.notifySessionChanged(chat.id, "deleted");
+      return snapshot ?? null;
+    });
+    service.notifyChatEvent(chat.id);
+    await service.processPendingNow();
+    expect(sessions).toHaveLength(0);
+    expect(service.indexStatus().docCount).toBe(0);
+  });
+
   it("ranks exact title above prefix above substring above body", async () => {
     sessions.push(
       makeSession({ id: "s-exact", title: "deploy pipeline", lastActivityAt: "2026-01-01T00:00:00.000Z" }),
@@ -495,14 +511,14 @@ describe("searchService", () => {
     expect(lane!.deepLink).toContain("lane");
   });
 
-  it("indexes cursor-chat sessions (toolType 'cursor') as chat", async () => {
-    sessions.push(makeSession({ id: "cursor-1", title: "Cursor chat", toolType: "cursor" }));
-    writeChatLine("cursor-1", { type: "user_message", text: "cursor quimby message" }, "2026-07-05T10:00:00.000Z");
-    service.notifyChatEvent("cursor-1");
+  it("indexes Grok Build sessions as chat", async () => {
+    sessions.push(makeSession({ id: "grok-1", title: "Grok Build chat", toolType: "grok" }));
+    writeChatLine("grok-1", { type: "user_message", text: "grok quimby message" }, "2026-07-05T10:00:00.000Z");
+    service.notifyChatEvent("grok-1");
     await service.processPendingNow();
 
     const result = await service.query({ query: "quimby" });
-    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "cursor-1")).toBe(true);
+    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "grok-1")).toBe(true);
   });
 
   it("keeps a peer's new session indexed while the backfill list is in flight", async () => {
@@ -526,13 +542,18 @@ describe("searchService", () => {
     sessions.push(makeSession({ id: "busy" }));
     service.dispose();
     let attempts = 0;
-    service = createService(undefined, async () => {
-      if (++attempts === 1) {
-        const writer = openSearchIndexDb(path.join(root, "cache"));
-        writer.db.exec("BEGIN IMMEDIATE");
-        setImmediate(() => writer.close());
-      }
-      return sessions[0];
+    service = createSearchService({
+      ...searchPaths(root),
+      sessions: { list: async () => sessions },
+      // Take the lock after async path probes, immediately before the metadata write.
+      chatHistoryGeneration: () => {
+        if (++attempts === 1) {
+          const writer = openSearchIndexDb(path.join(root, "cache"));
+          writer.db.exec("BEGIN IMMEDIATE");
+          setImmediate(() => writer.close());
+        }
+        return 1;
+      },
     });
     service.startBackfill();
     await service.processPendingNow();
@@ -597,45 +618,37 @@ describe("searchService classification and lane-git dedup", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  const makeWorkLane = () => ({
+    id: "lane-work",
+    name: "feature",
+    laneType: "worktree",
+    baseRef: "main",
+    branchRef: "ade/feature",
+    worktreePath: "/tmp/b",
+    parentLaneId: null,
+    childCount: 0,
+    stackDepth: 0,
+    parentStatus: null,
+    isEditProtected: false,
+    status: { dirty: false, ahead: 0, behind: 0 },
+    color: null,
+    icon: null,
+    tags: [],
+    createdAt: "2026-07-01T00:00:00.000Z"
+  });
+
   it("indexes branches only from the primary lane", async () => {
     const lanes = [
       {
+        ...makeWorkLane(),
         id: "lane-primary",
         name: "main",
         laneType: "primary",
-        baseRef: "main",
         branchRef: "main",
-        worktreePath: "/tmp/a",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
+        worktreePath: "/tmp/a"
       },
-      {
-        id: "lane-work",
-        name: "feature",
-        laneType: "worktree",
-        baseRef: "main",
-        branchRef: "ade/feature",
-        worktreePath: "/tmp/b",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
-      }
-    ] as never[];
+      makeWorkLane()
+    ];
     const listBranches = vi.fn().mockResolvedValue([
       { name: "main", isCurrent: true, isRemote: false, upstream: null },
       { name: "ade/feature", isCurrent: false, isRemote: false, upstream: null }
@@ -664,26 +677,7 @@ describe("searchService classification and lane-git dedup", () => {
   });
 
   it("emits canonical commit deep links", async () => {
-    const lanes = [
-      {
-        id: "lane-work",
-        name: "feature",
-        laneType: "worktree",
-        baseRef: "main",
-        branchRef: "ade/feature",
-        worktreePath: "/tmp/b",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
-      }
-    ] as never[];
+    const lanes = [makeWorkLane()];
     const service = createSearchService({
       ...searchPaths(root),
       repoSlug: async () => ({ owner: "owner", name: "repo" }),
@@ -1315,7 +1309,7 @@ describe("searchService exact session filters", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("prefers live session metadata without double-counting an indexed row", async () => {
+  it("prefers live metadata without double-counting and hides archived chats across index cleanup", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-session-live-"));
     const session = makeSession({
       id: "indexed-chat",
@@ -1344,6 +1338,14 @@ describe("searchService exact session filters", () => {
       title: "Live reliability title",
     });
     expect(result.totalByKind.chat).toBe(1);
+
+    session.archivedAt = NOW.toISOString();
+    const exact = () => service.query({ query: `session:${session.id}` });
+    const empty = { results: [], totalByKind: {}, nextCursor: null };
+    expect(await exact()).toEqual(empty);
+    service.notifySessionChanged(session.id, "meta-updated");
+    await service.processPendingNow();
+    expect(await exact()).toEqual(empty);
     service.dispose();
     fs.rmSync(root, { recursive: true, force: true });
   });

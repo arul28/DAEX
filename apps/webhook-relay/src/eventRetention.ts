@@ -69,19 +69,36 @@ export function retentionCutoff(env: RelayEnv, table: EventTable): string {
  * `retentionDays` is for ADE from before `retentionMs`, which reads any value
  * under one day as one day.
  */
-export async function readGitHubPageWithHistory<Row>(env: RelayEnv, page: D1PreparedStatement, sequence: number | null) {
-  const bounds = sequence === null
+export type GitHubHistoryBoundsRow = { at: string | null; seq?: number };
+
+export function gitHubHistoryBoundsStatement(env: RelayEnv, sequence: number | null): D1PreparedStatement {
+  return sequence === null
     ? env.DB.prepare("select min(received_at) as at from github_events")
     : env.DB.prepare(`select min(received_at) as at, ${pageStartSql("github_events")} as seq from github_events`).bind(sequence, sequence);
-  const [events, history] = await env.DB.batch([page, bounds]) as [D1Result<Row>, D1Result<{ at: string | null; seq?: number }>];
+}
+
+export function parseGitHubHistoryBounds(env: RelayEnv, history: D1Result<GitHubHistoryBoundsRow>): {
+  after: string | null;
+  retention: { retentionMs: number; retentionDays: number };
+} {
   const configured = retentionDays(env, "github_events") * DAY_MS;
   const oldest = history.results[0]!;
   const age = oldest.at ? Date.now() - Date.parse(oldest.at) : configured;
   const retentionMs = Math.max(0, Math.min(configured, age));
   return {
-    rows: events.results,
     after: oldest.seq == null ? null : `seq:${oldest.seq}`,
     retention: { retentionMs, retentionDays: Math.max(1, retentionMs / DAY_MS) },
+  };
+}
+
+export async function readGitHubPageWithHistory<Row>(env: RelayEnv, page: D1PreparedStatement, sequence: number | null) {
+  const bounds = gitHubHistoryBoundsStatement(env, sequence);
+  const [events, history] = await env.DB.batch([page, bounds]) as [D1Result<Row>, D1Result<GitHubHistoryBoundsRow>];
+  const parsed = parseGitHubHistoryBounds(env, history);
+  return {
+    rows: events.results,
+    after: parsed.after,
+    retention: parsed.retention,
   };
 }
 

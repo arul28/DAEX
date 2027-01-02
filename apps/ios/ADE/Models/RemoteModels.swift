@@ -1615,6 +1615,14 @@ struct AgentChatResumeUsageLimitNowResult: Decodable, Equatable {
   }
 }
 
+/// A mid-turn account / API key switch queued by the host to take effect when
+/// the active turn finishes (`apps/desktop/src/shared/types/chat.ts`).
+struct AgentChatPendingAccountSwitch: Codable, Equatable, Hashable {
+  var targetId: String
+  var label: String
+  var maskedTail: String? = nil
+}
+
 /// Result of `chat.switchAccount` / `personalChats.switchAccount`. Mirrors the
 /// desktop `AgentChatSwitchAccountResult` union in
 /// `apps/desktop/src/shared/types/chat.ts`: a refusal (`busy`, `signed_out`,
@@ -1622,9 +1630,11 @@ struct AgentChatResumeUsageLimitNowResult: Decodable, Equatable {
 struct AgentChatSwitchAccountResult: Decodable, Equatable {
   var ok: Bool
   var message: String?
+  var queued: Bool?
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch?
 
   private enum CodingKeys: String, CodingKey {
-    case ok, message
+    case ok, message, queued, pendingAccountSwitch
   }
 
   init(from decoder: Decoder) throws {
@@ -1632,6 +1642,8 @@ struct AgentChatSwitchAccountResult: Decodable, Equatable {
     // A malformed answer is a refusal, never an apparent success.
     ok = (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false
     message = (try? c.decodeIfPresent(String.self, forKey: .message)) ?? nil
+    queued = (try? c.decodeIfPresent(Bool.self, forKey: .queued)) ?? nil
+    pendingAccountSwitch = (try? c.decodeIfPresent(AgentChatPendingAccountSwitch.self, forKey: .pendingAccountSwitch)) ?? nil
   }
 
   /// The sentence to show, or nil when the chat moved.
@@ -2042,6 +2054,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   /// The stored API credential this chat launched from, when the model came
   /// from a provider key rather than a preset. Same additive rule.
   var credentialId: String? = nil
+  var antigravityGoogle: Bool? = nil
   /// An exact native OpenCode login or a versioned Console plan, when
   /// reported by the host. Never infer it from the model or active login.
   var openCodeSelection: ConnectionSelection? = nil
@@ -2086,30 +2099,16 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   /// True while the runtime holds an Auto-profile change as pending (`pending` status).
   /// Transient host metadata: cleared by `session.model_change` or a failure.
   var copilotAutoTierPending: Bool? = nil
-  var cursorModeSnapshot: RemoteJSONValue?
-  var cursorModeId: String?
-  /// True when the host explicitly sent `cursorModeId: null`. Optional keeps
-  /// summaries from older hosts decodable while preserving the null-vs-absent
-  /// distinction for the current host.
-  var cursorModeIdWasCleared: Bool? = nil
-  var cursorConfigValues: [String: RemoteJSONValue]?
   /// ACP's structured, provider-owned session modes. Older hosts omit it.
   var acpConfigSnapshot: RemoteJSONValue? = nil
   /// True when a live metadata event explicitly cleared the ACP snapshot.
   var acpConfigSnapshotWasCleared: Bool? = nil
-  /// Cursor Cloud agent id when this chat is a live cloud mirror. Older hosts omit it.
-  var cursorCloudAgentId: String? = nil
-  /// `"cloud"` or `"local"`. Older hosts omit it; when present it wins over a
-  /// leftover `cursorCloudAgentId`, matching desktop `cursorSessionRunsInCloud`.
-  var cursorRuntime: String? = nil
   var identityKey: String?
   /// The scout whose never-ending chat this is (`bots.*`). Older hosts omit it.
   var botId: String? = nil
   var surface: String?
   var automationId: String?
   var automationRunId: String?
-  /// Work that an automation or a scout started. Older hosts omit it.
-  var inheritedUnattended: Bool? = nil
   var capabilityMode: String?
   var computerUse: RemoteJSONValue?
   var completion: ChatCompletionReport?
@@ -2119,7 +2118,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   /// Codex `thread/goal` state mirrored by the paired host. Older hosts omit it.
   var codexGoal: AgentChatCodexGoal? = nil
   /// The goal of a provider with no goal record of its own (Muse, OpenCode,
-  /// Cursor, the ACP agents). Older brains omit it.
+  /// the ACP agents). Older brains omit it.
   var chatGoal: ChatGoal? = nil
   var status: String
   /// The resting chat's last turn was stopped (ended `interrupted`); its row
@@ -2229,6 +2228,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var remoteWork: [AgentChatRemoteWorkUse]? = nil
   /// Batch move awaiting the person's decision in this caller chat. Older brains omit it.
   var crossMachineBatchApproval: AgentChatCrossMachineBatchMoveApproval? = nil
+  /// Mid-turn account / API key switch queued to apply when the active turn finishes.
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch? = nil
 
   static func == (lhs: AgentChatSessionSummary, rhs: AgentChatSessionSummary) -> Bool {
     // One guard, not a chain of `&&`: each `&&` takes its right side as an
@@ -2277,14 +2278,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.copilotAutoTier == rhs.copilotAutoTier,
       lhs.devinPermissionMode == rhs.devinPermissionMode,
       lhs.copilotAutoTierPending == rhs.copilotAutoTierPending,
-      lhs.cursorModeId == rhs.cursorModeId,
-      lhs.cursorModeIdWasCleared == rhs.cursorModeIdWasCleared,
-      lhs.cursorModeSnapshot == rhs.cursorModeSnapshot,
-      lhs.cursorConfigValues == rhs.cursorConfigValues,
       lhs.acpConfigSnapshot == rhs.acpConfigSnapshot,
       lhs.acpConfigSnapshotWasCleared == rhs.acpConfigSnapshotWasCleared,
-      lhs.cursorCloudAgentId == rhs.cursorCloudAgentId,
-      lhs.cursorRuntime == rhs.cursorRuntime,
       lhs.computerUse == rhs.computerUse,
       lhs.completion == rhs.completion,
       lhs.claudeGoal == rhs.claudeGoal,
@@ -2343,7 +2338,8 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.remoteWork == rhs.remoteWork,
       lhs.crossMachineBatchApproval == rhs.crossMachineBatchApproval,
       lhs.openCodeRecovery == rhs.openCodeRecovery,
-      lhs.inheritedUnattended == rhs.inheritedUnattended
+      lhs.antigravityGoogle == rhs.antigravityGoogle,
+      lhs.pendingAccountSwitch == rhs.pendingAccountSwitch
     else { return false }
     return true
   }
@@ -2439,22 +2435,9 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   var copilotContextTier: String?
   var copilotAutoTier: String?
   var devinPermissionMode: String?
-  var cursorModeId: String?
-  /// True when the event carried `cursorModeId: null` (an intentional clear the
-  /// host emits to drop a cursor mode) rather than omitting the key. Absent-key
-  /// still means "no change"; only an explicit null sets this so
-  /// `applyModeUpdate` assigns nil instead of skipping.
-  var cursorModeIdWasCleared: Bool = false
-  var cursorModeSnapshot: RemoteJSONValue?
-  var cursorConfigValues: [String: RemoteJSONValue]?
   var acpConfigSnapshot: RemoteJSONValue?
   /// Distinguishes an explicit null clear from an absent field in a partial event.
   var acpConfigSnapshotWasCleared: Bool = false
-  /// True when the event carried `cursorConfigValues: null` (an intentional
-  /// clear the host emits to drop the cursor config) rather than omitting the
-  /// key. Symmetric with `cursorModeIdWasCleared`: absent-key still means "no
-  /// change"; only an explicit null sets this so `applyModeUpdate` assigns nil.
-  var cursorConfigValuesWasCleared: Bool = false
   var spawnKind: AgentChatSpawnKind?
   var subagentTakeoverPromptShownAt: String?
   var subagentTakeoverPromptShownAtWasCleared: Bool = false
@@ -2463,7 +2446,6 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   /// without a refetch (`.specs/CONTRACT.md`).
   var usageLimitResume: AgentChatUsageLimitResume?
   /// True when the event carried `usageLimitResume: null` — the limit cleared.
-  /// Same null-vs-absent gate as `cursorModeIdWasCleared`.
   var usageLimitResumeWasCleared: Bool = false
   /// The chat's model, changed anywhere (a person, an agent, the CLI, another
   /// window, the provider). The host sends these together, with the preset,
@@ -2472,7 +2454,6 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   var model: String?
   var modelId: String?
   /// True when the event carried `modelId: null`. Same null-vs-absent gate as
-  /// `cursorModeIdWasCleared`.
   var modelIdWasCleared: Bool = false
   /// Nil with `reasoningEffortWasCleared` means the model's default effort.
   var reasoningEffort: String?
@@ -2484,6 +2465,22 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
   /// True when the event carried `openCodeRecovery: null`: the chat has another
   /// model or payer now.
   var openCodeRecoveryWasCleared: Bool = false
+  /// Queued mid-turn account/key switch, or explicit null when applied/cancelled.
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch?
+  var pendingAccountSwitchWasCleared: Bool = false
+  /// Active payer/account updates emitted when a switch takes effect.
+  var presetId: String?
+  var presetIdWasCleared: Bool = false
+  var instanceId: String?
+  var instanceIdWasCleared: Bool = false
+  var credentialId: String?
+  var credentialIdWasCleared: Bool = false
+  var antigravityGoogle: Bool?
+  var antigravityGoogleWasCleared: Bool = false
+  var connectionKeyVersion: String?
+  var connectionKeyVersionWasCleared: Bool = false
+  var openCodeSelection: ConnectionSelection?
+  var openCodeSelectionWasCleared: Bool = false
 
   private enum CodingKeys: String, CodingKey {
     case permissionMode
@@ -2501,9 +2498,6 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     case copilotContextTier
     case copilotAutoTier
     case devinPermissionMode
-    case cursorModeId
-    case cursorModeSnapshot
-    case cursorConfigValues
     case acpConfigSnapshot
     case spawnKind
     case subagentTakeoverPromptShownAt
@@ -2514,6 +2508,13 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     case reasoningEffort
     case fellBackToModelId
     case openCodeRecovery
+    case pendingAccountSwitch
+    case presetId
+    case instanceId
+    case credentialId
+    case antigravityGoogle
+    case connectionKeyVersion
+    case openCodeSelection
   }
 
   init(from decoder: Decoder) throws {
@@ -2545,33 +2546,12 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     copilotContextTier = try c.decodeIfPresent(String.self, forKey: .copilotContextTier)
     copilotAutoTier = try c.decodeIfPresent(String.self, forKey: .copilotAutoTier)
     devinPermissionMode = try c.decodeIfPresent(String.self, forKey: .devinPermissionMode)
-    // Distinguish `cursorModeId: null` (an intentional clear) from an absent
-    // key. decodeIfPresent collapses both to nil, so gate on `contains`: a
-    // present-but-null key means the host cleared the cursor mode.
-    if c.contains(.cursorModeId) {
-      cursorModeId = try c.decodeIfPresent(String.self, forKey: .cursorModeId)
-      cursorModeIdWasCleared = cursorModeId == nil
-    } else {
-      cursorModeId = nil
-      cursorModeIdWasCleared = false
-    }
-    cursorModeSnapshot = try c.decodeIfPresent(RemoteJSONValue.self, forKey: .cursorModeSnapshot)
     if c.contains(.acpConfigSnapshot) {
       acpConfigSnapshot = try c.decodeIfPresent(RemoteJSONValue.self, forKey: .acpConfigSnapshot)
       acpConfigSnapshotWasCleared = acpConfigSnapshot == nil
     } else {
       acpConfigSnapshot = nil
       acpConfigSnapshotWasCleared = false
-    }
-    // Same null-vs-absent distinction as cursorModeId: decodeIfPresent collapses
-    // `cursorConfigValues: null` (an explicit clear) into absent, so gate on
-    // `contains` to record the clear.
-    if c.contains(.cursorConfigValues) {
-      cursorConfigValues = try c.decodeIfPresent([String: RemoteJSONValue].self, forKey: .cursorConfigValues)
-      cursorConfigValuesWasCleared = cursorConfigValues == nil
-    } else {
-      cursorConfigValues = nil
-      cursorConfigValuesWasCleared = false
     }
     spawnKind = try c.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
     if c.contains(.subagentTakeoverPromptShownAt) {
@@ -2602,6 +2582,30 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
     openCodeRecovery = try? c.decodeIfPresent(AgentChatOpenCodeRecovery.self, forKey: .openCodeRecovery)
     // Only a real null. A value this build can't read is no clear.
     openCodeRecoveryWasCleared = c.contains(.openCodeRecovery) && (try? c.decodeNil(forKey: .openCodeRecovery)) == true
+    pendingAccountSwitch = try? c.decodeIfPresent(AgentChatPendingAccountSwitch.self, forKey: .pendingAccountSwitch)
+    pendingAccountSwitchWasCleared = c.contains(.pendingAccountSwitch) && (try? c.decodeNil(forKey: .pendingAccountSwitch)) == true
+    if c.contains(.presetId) {
+      presetId = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .presetId))
+      presetIdWasCleared = presetId == nil
+    }
+    if c.contains(.instanceId) {
+      instanceId = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .instanceId))
+      instanceIdWasCleared = instanceId == nil
+    }
+    if c.contains(.credentialId) {
+      credentialId = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .credentialId))
+      credentialIdWasCleared = credentialId == nil
+    }
+    if c.contains(.antigravityGoogle) {
+      antigravityGoogle = try? c.decodeIfPresent(Bool.self, forKey: .antigravityGoogle)
+      antigravityGoogleWasCleared = antigravityGoogle == nil
+    }
+    if c.contains(.connectionKeyVersion) {
+      connectionKeyVersion = Self.nonEmpty(try? c.decodeIfPresent(String.self, forKey: .connectionKeyVersion))
+      connectionKeyVersionWasCleared = connectionKeyVersion == nil
+    }
+    openCodeSelection = try? c.decodeIfPresent(ConnectionSelection.self, forKey: .openCodeSelection)
+    openCodeSelectionWasCleared = c.contains(.openCodeSelection) && (try? c.decodeNil(forKey: .openCodeSelection)) == true
   }
 
   private static func nonEmpty(_ value: String?) -> String? {
@@ -2644,11 +2648,6 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       || copilotContextTier != nil
       || copilotAutoTier != nil
       || devinPermissionMode != nil
-      || cursorModeId != nil
-      || cursorModeIdWasCleared
-      || cursorModeSnapshot != nil
-      || cursorConfigValues != nil
-      || cursorConfigValuesWasCleared
       || acpConfigSnapshot != nil
       || acpConfigSnapshotWasCleared
       || spawnKind != nil
@@ -2659,6 +2658,20 @@ struct AgentChatSessionMetaModeUpdate: Decodable, Equatable {
       || modelChange != nil
       || openCodeRecovery != nil
       || openCodeRecoveryWasCleared
+      || pendingAccountSwitch != nil
+      || pendingAccountSwitchWasCleared
+      || presetId != nil
+      || presetIdWasCleared
+      || instanceId != nil
+      || instanceIdWasCleared
+      || credentialId != nil
+      || credentialIdWasCleared
+      || antigravityGoogle != nil
+      || antigravityGoogleWasCleared
+      || connectionKeyVersion != nil
+      || connectionKeyVersionWasCleared
+      || openCodeSelection != nil
+      || openCodeSelectionWasCleared
   }
 }
 
@@ -2759,29 +2772,12 @@ extension AgentChatSessionSummary {
     if let v = update.copilotContextTier { copilotContextTier = v }
     if let v = update.copilotAutoTier { copilotAutoTier = v }
     if let v = update.devinPermissionMode { devinPermissionMode = v }
-    if let v = update.cursorModeId {
-      cursorModeId = v
-      cursorModeIdWasCleared = false
-    } else if update.cursorModeIdWasCleared {
-      // Explicit `cursorModeId: null` from the host — drop the mode rather than
-      // leaving the stale one in place.
-      cursorModeId = nil
-      cursorModeIdWasCleared = true
-    }
-    if let v = update.cursorModeSnapshot { cursorModeSnapshot = v }
     if let v = update.acpConfigSnapshot {
       acpConfigSnapshot = v
       acpConfigSnapshotWasCleared = false
     } else if update.acpConfigSnapshotWasCleared {
       acpConfigSnapshot = nil
       acpConfigSnapshotWasCleared = true
-    }
-    if let v = update.cursorConfigValues {
-      cursorConfigValues = v
-    } else if update.cursorConfigValuesWasCleared {
-      // Explicit `cursorConfigValues: null` from the host — drop the config
-      // rather than leaving the stale values in place.
-      cursorConfigValues = nil
     }
     if let v = update.spawnKind { spawnKind = v }
     if let v = update.subagentTakeoverPromptShownAt {
@@ -2807,6 +2803,15 @@ extension AgentChatSessionSummary {
     }
     if let change = update.modelChange { applyModelChange(change) }
     if update.openCodeRecovery != nil || update.openCodeRecoveryWasCleared { openCodeRecovery = update.openCodeRecovery }
+    if update.pendingAccountSwitch != nil || update.pendingAccountSwitchWasCleared {
+      pendingAccountSwitch = update.pendingAccountSwitch
+    }
+    if update.presetId != nil || update.presetIdWasCleared { presetId = update.presetId }
+    if update.instanceId != nil || update.instanceIdWasCleared { instanceId = update.instanceId }
+    if update.credentialId != nil || update.credentialIdWasCleared { credentialId = update.credentialId }
+    if update.antigravityGoogle != nil || update.antigravityGoogleWasCleared { antigravityGoogle = update.antigravityGoogle }
+    if update.connectionKeyVersion != nil || update.connectionKeyVersionWasCleared { connectionKeyVersion = update.connectionKeyVersion }
+    if update.openCodeSelection != nil || update.openCodeSelectionWasCleared { openCodeSelection = update.openCodeSelection }
   }
 
   /// The chat's model and effort as a live `session_meta_updated` named them.
@@ -2826,12 +2831,6 @@ extension AgentChatSessionSummary {
   /// The permission/interaction string fields copy only when non-nil: the host
   /// never null-clears them, and a partial refresh summary that omits one must
   /// not blank the live value.
-  ///
-  /// Cursor mode copies when present; an explicit nil is applied only when
-  /// `cursorModeIdWasCleared` travels with it. The marker keeps Swift's
-  /// Optional decoder from conflating an explicit clear with an omitted field.
-  /// A later non-null mode resets the marker, so a restored host mode cannot be
-  /// re-cleared by stale state.
   mutating func mergeModeFields(from other: AgentChatSessionSummary) {
     if let v = other.permissionMode { permissionMode = v }
     if let v = other.interactionMode { interactionMode = v }
@@ -2853,15 +2852,6 @@ extension AgentChatSessionSummary {
     if let v = other.copilotContextTier { copilotContextTier = v }
     if let v = other.copilotAutoTier { copilotAutoTier = v }
     if let v = other.devinPermissionMode { devinPermissionMode = v }
-    if other.cursorModeIdWasCleared == true {
-      cursorModeId = nil
-      cursorModeIdWasCleared = true
-    } else if let v = other.cursorModeId {
-      cursorModeId = v
-      cursorModeIdWasCleared = false
-    }
-    if let v = other.cursorModeSnapshot { cursorModeSnapshot = v }
-    cursorConfigValues = other.cursorConfigValues
     if other.acpConfigSnapshotWasCleared == true {
       acpConfigSnapshot = nil
       acpConfigSnapshotWasCleared = true
@@ -2873,6 +2863,13 @@ extension AgentChatSessionSummary {
     if let v = other.subagentTakeoverPromptShownAt { subagentTakeoverPromptShownAt = v }
     // Nil included: another model or payer ends the need for a key.
     openCodeRecovery = other.openCodeRecovery
+    pendingAccountSwitch = other.pendingAccountSwitch
+    presetId = other.presetId
+    instanceId = other.instanceId
+    credentialId = other.credentialId
+    antigravityGoogle = other.antigravityGoogle
+    connectionKeyVersion = other.connectionKeyVersion
+    openCodeSelection = other.openCodeSelection
     // Mirrored unconditionally, nil included: the cache is authoritative for the
     // resume lifecycle, and a lifted limit must clear the live view's pill.
     usageLimitResume = other.usageLimitResume
@@ -4144,9 +4141,6 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
   var copilotAutoTier: String?
   var devinPermissionMode: String? = nil
   var copilotAutoTierPending: Bool? = nil
-  var cursorModeSnapshot: RemoteJSONValue?
-  var cursorModeId: String?
-  var cursorConfigValues: [String: RemoteJSONValue]?
   var unifiedPermissionMode: String?
   var identityKey: String?
   var surface: String?
@@ -4161,6 +4155,9 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
   var threadId: String?
   var requestedCwd: String?
   var createdAt: String
+  /// Returned when `chat.updateSession` queued a mid-turn payer/account switch.
+  var queued: Bool? = nil
+  var pendingAccountSwitch: AgentChatPendingAccountSwitch? = nil
   var lastActivityAt: String
   // Spawn lineage
   var orchestrationParentSessionId: String? = nil
@@ -4199,9 +4196,6 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     case copilotAutoTier
     case devinPermissionMode
     case copilotAutoTierPending
-    case cursorModeSnapshot
-    case cursorModeId
-    case cursorConfigValues
     case unifiedPermissionMode
     case identityKey
     case surface
@@ -4216,6 +4210,8 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     case threadId
     case requestedCwd
     case createdAt
+    case queued
+    case pendingAccountSwitch
     case lastActivityAt
     case orchestrationParentSessionId
     case spawnKind
@@ -4258,9 +4254,6 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     copilotAutoTier = try container.decodeIfPresent(String.self, forKey: .copilotAutoTier)
     devinPermissionMode = try container.decodeIfPresent(String.self, forKey: .devinPermissionMode)
     copilotAutoTierPending = try container.decodeIfPresent(Bool.self, forKey: .copilotAutoTierPending)
-    cursorModeSnapshot = try container.decodeIfPresent(RemoteJSONValue.self, forKey: .cursorModeSnapshot)
-    cursorModeId = try container.decodeIfPresent(String.self, forKey: .cursorModeId)
-    cursorConfigValues = try container.decodeIfPresent([String: RemoteJSONValue].self, forKey: .cursorConfigValues)
     unifiedPermissionMode = try container.decodeIfPresent(String.self, forKey: .unifiedPermissionMode)
     identityKey = try container.decodeIfPresent(String.self, forKey: .identityKey)
     surface = try container.decodeIfPresent(String.self, forKey: .surface)
@@ -4275,6 +4268,8 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     threadId = try container.decodeIfPresent(String.self, forKey: .threadId)
     requestedCwd = try container.decodeIfPresent(String.self, forKey: .requestedCwd)
     createdAt = try container.decode(String.self, forKey: .createdAt)
+    queued = try container.decodeIfPresent(Bool.self, forKey: .queued)
+    pendingAccountSwitch = try container.decodeIfPresent(AgentChatPendingAccountSwitch.self, forKey: .pendingAccountSwitch)
     lastActivityAt = try container.decodeIfPresent(String.self, forKey: .lastActivityAt) ?? createdAt
     orchestrationParentSessionId = try container.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)
     spawnKind = try container.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
@@ -4315,9 +4310,6 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     try container.encodeIfPresent(copilotAutoTier, forKey: .copilotAutoTier)
     try container.encodeIfPresent(devinPermissionMode, forKey: .devinPermissionMode)
     try container.encodeIfPresent(copilotAutoTierPending, forKey: .copilotAutoTierPending)
-    try container.encodeIfPresent(cursorModeSnapshot, forKey: .cursorModeSnapshot)
-    try container.encodeIfPresent(cursorModeId, forKey: .cursorModeId)
-    try container.encodeIfPresent(cursorConfigValues, forKey: .cursorConfigValues)
     try container.encodeIfPresent(unifiedPermissionMode, forKey: .unifiedPermissionMode)
     try container.encodeIfPresent(identityKey, forKey: .identityKey)
     try container.encodeIfPresent(surface, forKey: .surface)
@@ -4331,6 +4323,8 @@ struct AgentChatSession: Codable, Identifiable, Equatable {
     try container.encodeIfPresent(threadId, forKey: .threadId)
     try container.encodeIfPresent(requestedCwd, forKey: .requestedCwd)
     try container.encode(createdAt, forKey: .createdAt)
+    try container.encodeIfPresent(queued, forKey: .queued)
+    try container.encodeIfPresent(pendingAccountSwitch, forKey: .pendingAccountSwitch)
     try container.encode(lastActivityAt, forKey: .lastActivityAt)
     try container.encodeIfPresent(orchestrationParentSessionId, forKey: .orchestrationParentSessionId)
     try container.encodeIfPresent(spawnKind, forKey: .spawnKind)
@@ -4786,7 +4780,7 @@ struct ChatGoal: Codable, Equatable, Hashable {
   var status: String
   /// Epoch milliseconds of the last change the brain saw.
   var updatedAt: Double = 0
-  /// False when the provider reports no goal status back (Grok, Antigravity),
+  /// False when the provider reports no goal status back (Antigravity),
   /// or before its first goal read answers: the record is what DAEX sent.
   var statusReported: Bool = true
   var tokensUsed: Double? = nil
@@ -7570,7 +7564,7 @@ extension AgentChatEvent {
       )
     case "turn_resumable":
       self = .turnResumable(
-        provider: try container.decodeIfPresent(String.self, forKey: .provider) ?? "cursor",
+        provider: try container.decodeIfPresent(String.self, forKey: .provider) ?? "unknown",
         turnId: try container.decode(String.self, forKey: .turnId),
         reason: try container.decodeIfPresent(String.self, forKey: .reason) ?? "stopped",
         supportedActions: try container.decodeIfPresent([String].self, forKey: .supportedActions) ?? [],
@@ -7915,7 +7909,6 @@ struct AgentChatLaunchDefaults: Codable, Equatable {
   var copilotContextTier: String?
   var copilotAutoTier: String?
   var devinPermissionMode: String? = nil
-  var cursorModeId: String?
   var updatedAt: String
 }
 
@@ -8196,14 +8189,14 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
   var copilotContextTier: String?
   var copilotAutoTier: String?
   var devinPermissionMode: String? = nil
-  var cursorModeId: String?
-  var cursorConfigValues: [String: RemoteJSONValue]?
   var unifiedPermissionMode: String?
   var computerUse: RemoteJSONValue?
   var manuallyNamed: Bool?
   var spawnKind: String?
   var subagentTakeoverPromptShown: Bool?
   var autoContinueAtUsageLimit: Bool?
+  /// When true, the host queues a payer/connection switch if a turn is active.
+  var queueIfBusy: Bool? = nil
 
   var changesConnection: Bool {
     presetId != nil || connection != nil || cloudApiKey != nil || cloudKeyVersion != nil
@@ -8249,22 +8242,79 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
     }
     guard let modelId, nonEmptyTrimmed(modelId) == modelId else { throw invalid }
     if let connection {
-      guard let target, connection.isValid, cloudApiKey == nil, cloudKeyVersion == nil else { throw invalid }
-      if let revision = connection.keyVersion {
-        guard let native = target.nativeKeyProvider,
-              connection.id == ConnectionSelection.key(native, keyVersion: revision).id,
-              !isCloud || currentCloudVersion?.value == revision else { throw invalid }
+      guard connection.isValid, cloudApiKey == nil, cloudKeyVersion == nil else { throw invalid }
+      if let target {
+        if let revision = connection.keyVersion {
+          guard let native = target.nativeKeyProvider,
+                connection.id == ConnectionSelection.key(native, keyVersion: revision).id,
+                !isCloud || currentCloudVersion?.value == revision else { throw invalid }
+        } else {
+          switch target {
+          case .claude, .codex: guard !isCloud else { throw invalid }
+          case .antigravity, .copilot: guard connection.id == "account:\(target.accountSource)" else { throw invalid }
+          case .opencode: throw invalid
+          }
+        }
       } else {
-        switch target {
-        case .claude, .codex: guard !isCloud else { throw invalid }
-        case .antigravity, .copilot: guard connection.id == "account:\(target.accountSource)" else { throw invalid }
-        case .opencode: throw invalid
+        // Grok Build isn't a multi-account ConnectionHarness, so switching
+        // between its xAI key and Grok Build sign-in uses `connection`
+        // (`key:xai:default` + pinned `keyVersion`, or `account:grok` with no
+        // `keyVersion`), never Claude/Codex `cloudApiKey`.
+        if connection.id == "account:grok" {
+          guard connection.keyVersion == nil else { throw invalid }
+        } else {
+          guard let revision = connection.keyVersion,
+                connection.id == ConnectionSelection.key(.xai, keyVersion: revision).id,
+                !isCloud || currentCloudVersion?.value == revision else { throw invalid }
         }
       }
       return
     }
     guard isCloud, let cloudApiKey, ["claude", "codex"].contains(cloudApiKey),
           let version = CloudKeyVersion(cloudKeyVersion), version == currentCloudVersion else { throw invalid }
+  }
+
+  /// Expected `pendingAccountSwitch.targetId` when this update is queued mid-turn.
+  var expectedQueuedTargetId: String? {
+    if let connection { return connection.id }
+    if let openCodeSelection { return openCodeSelection.id }
+    if case .some(.some(let pid)) = presetId, let route = ConnectionRoute(presetId: pid) {
+      return "api:\(route.id)"
+    }
+    if let cloudApiKey {
+      if let native = ConnectionHarness(rawValue: cloudApiKey)?.nativeKeyProvider?.rawValue {
+        return "key:\(native):default"
+      }
+      return "key:\(cloudApiKey):default"
+    }
+    return nil
+  }
+
+  /// Validates a queued mid-turn receipt (`queueIfBusy == true && session.queued == true`).
+  /// Returns `true` when the receipt confirms our requested target was queued;
+  /// returns `false` when the reply is an immediate update; throws `mismatch`
+  /// if a queued receipt disagrees on session ID, provider, or target ID.
+  func confirmQueuedConnection(
+    in session: AgentChatSession,
+    target: ConnectionHarness? = nil,
+    mismatch: NSError
+  ) throws -> Bool {
+    guard queueIfBusy == true && session.queued == true else { return false }
+    guard session.sessionId == sessionId else { throw mismatch }
+    if let connection {
+      let expectedProvider = target?.rawValue
+        ?? (connection.id == "key:xai:default" || connection.id == "account:grok" ? "grok" : nil)
+      if let expectedProvider, expectedProvider != session.provider { throw mismatch }
+    } else if openCodeSelection != nil {
+      guard session.provider == "opencode" else { throw mismatch }
+    } else if let cloudApiKey {
+      guard session.provider == cloudApiKey else { throw mismatch }
+    } else if case .some(.some(let pid)) = presetId, let route = ConnectionRoute(presetId: pid) {
+      guard session.provider == route.harness.rawValue else { throw mismatch }
+    }
+    guard let expected = expectedQueuedTargetId,
+          session.pendingAccountSwitch?.targetId == expected else { throw mismatch }
+    return true
   }
 
   /// Older hosts can ignore unknown arguments and return the unchanged chat.
@@ -8274,6 +8324,7 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
       NSLocalizedDescriptionKey: "This computer couldn’t confirm the selected account or key. Your message wasn’t sent."
     ])
     guard session.sessionId == sessionId else { throw mismatch }
+    if try confirmQueuedConnection(in: session, mismatch: mismatch) { return }
     if let openCodeSelection {
       guard session.provider == "opencode", session.presetId == nil, session.instanceId == nil,
             session.credentialId == nil, session.antigravityGoogle != true,
@@ -8305,6 +8356,18 @@ struct AgentChatUpdateSessionRequest: Codable, Equatable {
       return
     }
     guard let connection, session.provider != "opencode" else { throw mismatch }
+    if session.provider == "grok" {
+      if let revision = connection.keyVersion,
+         connection.id == ConnectionSelection.key(.xai, keyVersion: revision).id {
+        guard session.credentialId == "default", session.instanceId == nil else { throw mismatch }
+        return
+      }
+      if connection.id == "account:grok", connection.keyVersion == nil {
+        guard session.credentialId == nil, session.instanceId == nil, session.connectionKeyVersion == nil else { throw mismatch }
+        return
+      }
+      throw mismatch
+    }
     let applied = ConnectionSelection.restored(
       provider: session.provider, modelId: session.modelId, presetId: session.presetId,
       instanceId: session.instanceId, credentialId: session.credentialId, connections: []
@@ -8339,10 +8402,6 @@ struct AgentChatModelReasoningEffort: Codable, Equatable, Hashable, Identifiable
   var description: String
 }
 
-struct CursorModelAvailability: Codable, Equatable, Hashable {
-  var cli: Bool
-  var sdk: Bool
-}
 
 struct AgentChatModelInfo: Codable, Equatable, Identifiable {
   var id: String
@@ -8362,7 +8421,6 @@ struct AgentChatModelInfo: Codable, Equatable, Identifiable {
   var supportsReasoning: Bool?
   var supportsTools: Bool?
   var color: String?
-  var cursorAvailability: CursorModelAvailability? = nil
   /// Copilot model context tiers the catalog advertises (`default`, `long_context`).
   /// Optional: absent for providers without tiers. Window sizes come with them.
   var supportedContextTiers: [String]? = nil
@@ -8468,7 +8526,6 @@ struct AgentChatModelCatalogModel: Codable, Equatable, Identifiable {
   var family: String?
   var supportsReasoning: Bool?
   var supportsTools: Bool?
-  var cursorAvailability: CursorModelAvailability? = nil
   var color: String?
   var isAvailable: Bool
   var connected: Bool?
@@ -8674,9 +8731,10 @@ struct LaneEnvInitStep: Codable, Equatable, Identifiable {
   var error: String?
   var durationMs: Int?
   var stepId: String? = nil
+  var phase: String? = nil
 
   enum CodingKeys: String, CodingKey {
-    case kind, label, status, error, durationMs
+    case kind, label, status, error, durationMs, phase
     case stepId = "id"
   }
 }
@@ -9525,12 +9583,6 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// Live-only: a tracked agent CLI waits on its provider's sign-in on the
   /// terminal's machine; the row reads "Sign in needed". Older brains omit it.
   var signInNeeded: TerminalSignInNeed? = nil
-  /// Present when this Work row is a Cursor Cloud chat. Cursor owns that
-  /// agent's name, so ADE hides Rename.
-  var cursorCloudAgentId: String? = nil
-  /// `"cloud"` or `"local"`. Older hosts omit it; when present it wins over a
-  /// leftover `cursorCloudAgentId`, matching desktop `cursorSessionRunsInCloud`.
-  var cursorRuntime: String? = nil
   /// Identity key of the spawn parent, when the parent is an IDENTITY
   /// session rather than an ordinary chat — today only the CTO, whose key is
   /// `"cto"`. Stamped host-side by `chatSessionProjection` and NEVER derived
@@ -9693,8 +9745,6 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.awaitingFirstPrompt == rhs.awaitingFirstPrompt,
       lhs.lastTurnInterrupted == rhs.lastTurnInterrupted,
       lhs.signInNeeded == rhs.signInNeeded,
-      lhs.cursorCloudAgentId == rhs.cursorCloudAgentId,
-      lhs.cursorRuntime == rhs.cursorRuntime,
       lhs.parentIdentityKey == rhs.parentIdentityKey,
       lhs.parentBotId == rhs.parentBotId,
       lhs.orchestrationParentSessionId == rhs.orchestrationParentSessionId,
@@ -9775,8 +9825,6 @@ extension TerminalSessionSummary {
     case awaitingFirstPrompt
     case lastTurnInterrupted
     case signInNeeded
-    case cursorCloudAgentId
-    case cursorRuntime
     case parentIdentityKey
     case parentBotId
     case orchestrationParentSessionId
@@ -9851,8 +9899,6 @@ extension TerminalSessionSummary {
     awaitingFirstPrompt = (try? container.decodeIfPresent(Bool.self, forKey: .awaitingFirstPrompt)) ?? nil
     lastTurnInterrupted = (try? container.decodeIfPresent(Bool.self, forKey: .lastTurnInterrupted)) ?? nil
     signInNeeded = (try? container.decodeIfPresent(TerminalSignInNeed.self, forKey: .signInNeeded)) ?? nil
-    cursorCloudAgentId = try container.decodeIfPresent(String.self, forKey: .cursorCloudAgentId)
-    cursorRuntime = try container.decodeIfPresent(String.self, forKey: .cursorRuntime)
     parentIdentityKey = try container.decodeIfPresent(String.self, forKey: .parentIdentityKey)
     parentBotId = try container.decodeIfPresent(String.self, forKey: .parentBotId)
     orchestrationParentSessionId = try container.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)
@@ -12143,6 +12189,15 @@ struct MobileUsageQuotaSnapshot: Codable, Equatable {
   /// The account smart balance would give the next new chat, per provider.
   /// Absent while balance is off or skipped, and on older hosts.
   var balanceNext: [MobileUsageBalanceNext]? = nil
+  /// Lines a provider adds to its limits, such as Grok Build's pay-as-you-go
+  /// spend. Older hosts omit it.
+  var providerMessages: [MobileUsageProviderMessage]? = nil
+}
+
+struct MobileUsageProviderMessage: Codable, Equatable {
+  var provider: String
+  var id: String
+  var message: String
 }
 
 struct MobileUsageBalanceNext: Codable, Equatable {
@@ -13382,7 +13437,7 @@ struct DeletedChat: Codable, Identifiable, Equatable {
   var deletedAt: String
   /// `cli` for a deleted agent CLI terminal; absent (a chat) on older hosts.
   var kind: String?
-  /// CLI only: the terminal's tool type (`claude`, `codex`, `cursor-cli`, …).
+  /// CLI only: the terminal's tool type (`claude`, `codex`, …).
   var toolType: String?
   /// CLI only: Reopen resumes the CLI's own conversation.
   var resumable: Bool?

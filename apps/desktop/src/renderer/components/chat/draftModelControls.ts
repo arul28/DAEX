@@ -11,11 +11,8 @@ export type DraftModelControls = {
  *
  * A composer control is only meaningful while the selected model advertises it.
  * The draft keeps `reasoningEffort` and `fastMode` in its own state, so a model
- * change leaves a value behind that the new model never exposes: switching from
- * a Cursor model with thinking levels to `cursor/composer-2.5` (which reports
- * `reasoningEfforts: []`) used to carry `xhigh` into the launch snapshot, and
- * the main process rejected the cloud run. The control is invisible at that
- * point, so the user cannot clear it themselves.
+ * change must clear any setting the new model cannot accept. Otherwise a
+ * hidden effort level can prevent the chat from starting.
  *
  * The rules mirror what the composer renders:
  * - `ReasoningEffortPicker` reads `descriptor.reasoningTiers`. No tiers means no

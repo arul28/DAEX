@@ -19,15 +19,14 @@ import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 const PROVIDER_DEFAULT_TITLES = new Set([
   "Codex Chat",
   "Claude Chat",
-  "Cursor Chat",
   "Droid Chat",
   "AI Chat",
   "OpenCode Chat",
   "Open Code Chat",
   // Today's "<Provider> chat" placeholders.
   ...[
-    "Claude", "Codex", "Cursor", "Droid", "OpenCode", "Pi", "Muse",
-    "Qwen", "Kimi", "Grok", "Copilot", "Devin", "Antigravity",
+    "Claude", "Codex", "Droid", "OpenCode", "Pi", "Muse",
+    "Qwen", "Kimi", "Grok Build", "Copilot", "Devin", "Antigravity",
   ].map((provider) => `${provider} chat`),
 ]);
 
@@ -106,7 +105,7 @@ export type CenteredWorkSurfaceHeaderProps = {
   /** Primary surface title (chat name, CLI session label, etc.). */
   title: string;
   laneId?: string | null;
-  /** Optional control rendered immediately after the title (e.g. Cursor Cloud link). */
+  /** Optional control rendered immediately after the title. */
   titleAccessory?: ReactNode;
   /**
    * When true, renders the Claude cache TTL badge. Caller decides whether
@@ -278,7 +277,7 @@ function CenteredWorkSurfaceHeaderView(props: CenteredWorkSurfaceHeaderProps) {
           >
             <WorkSurfaceTitle title={title} generating={generatingTitle} />
             {/* A narrow tile keeps the title and drops the accessory (for
-                example the Cursor Cloud or Devin link); the full view still
+                example the Devin link); the full view still
                 has it. */}
             {leftAligned ? null : titleAccessory}
           </div>

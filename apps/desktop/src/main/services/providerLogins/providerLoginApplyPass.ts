@@ -24,6 +24,7 @@ import fs from "node:fs";
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../shared/cloudSignIns";
+import { nativeKeyProvider } from "../../../shared/types/apiCredentials";
 import { cloudChoiceKey } from "../../../shared/providerLoginsCloudSetting";
 import { loginUsability } from "../../../shared/savedLoginUsability";
 import { accountIdentityOf, type ProviderLoginLocalState, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
@@ -33,6 +34,7 @@ import { isRecord } from "../shared/utils";
 import {
   adoptOldCodexKeyFile,
   applyQwenKey,
+  QWEN_KEY_MODELS_VERSION,
   appliedEntryState,
   appliedEntryUnchanged,
   applySignIn,
@@ -332,7 +334,7 @@ export function createApplyPass(s: SyncShared) {
     // A native key belongs to one chosen chat. Never install it in a shared
     // login file or process environment, even if new chats default to it.
     // Reconciliation below retires only unchanged copies from older versions.
-    if (id === "codex" || id === "antigravity" || id === "claude" || id === "copilot") return null;
+    if (nativeKeyProvider(id)) return null;
     return readCloudKeyToken(id, (kind, key) => vault.get(ACCOUNT_SCOPE_ALL, kind, key));
   }
 
@@ -850,8 +852,13 @@ export function createApplyPass(s: SyncShared) {
       // The same copy, and the same owner: nothing to do while the written copy is still intact on disk.
       // A change of owner (a takeover, or the origin's claim back) or a missing/changed file runs through apply.
       const haveDiskState = have && hasAppliedTargets(have) ? appliedEntryState(have) : null;
+      // Upgrade only an intact settings block installed from a saved Cloud key.
+      const refreshQwenModels = want.kind === "key" && want.provider === "qwen"
+        && haveDiskState === "present" && have?.qwen?.wroteProviders
+        && (have.qwen.pendingPartHash != null || (have.qwen.keyModelsVersion ?? 1) < QWEN_KEY_MODELS_VERSION);
       if (
         have
+        && !refreshQwenModels
         && have.source === wantSource
         && have.contentHash === want.contentHash
         && Boolean(have.owned) === owned
@@ -897,7 +904,10 @@ export function createApplyPass(s: SyncShared) {
       let result: Awaited<ReturnType<typeof applySignIn>>;
       if (want.kind === "key") {
         result = want.provider === "qwen"
-          ? applyQwenKey(wantSource, want.token, ctx, have, now())
+          ? applyQwenKey(wantSource, want.token, ctx, have, now(), (pending) => s.saveApplied({
+            ...state,
+            applied: { ...state.applied, [place]: pending },
+          }))
           : { ok: false, reason: "refused_path" };
       } else {
         const payload = readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, want.key));
@@ -960,11 +970,9 @@ export function createApplyPass(s: SyncShared) {
       for (const spec of SAVED_KEYS) {
         if (!savedKeyMatchesEnvPass(spec)) continue;
         const want = spec.provider ? wants.get(spec.provider) : null;
-        // Keep Copilot keys out of the brain's environment.
-        // An old value apply set here leaves.
-        // Qwen's key is only in Qwen's settings.json (`applyQwenKey`): never in the brain's env.
-        const token = spec.id === "copilot" || spec.id === "qwen"
-          || spec.id === "codex" || spec.id === "antigravity" || spec.id === "claude" ? null
+        // Native keys belong to individual sessions. Qwen's stays in its
+        // settings.json. Retire old copies from the shared environment.
+        const token = nativeKeyProvider(spec.id) || spec.id === "qwen" ? null
           : spec.provider
             ? (want?.kind === "key" && want.id === spec.id ? want.token : null)
             : savedKeyToken(spec.id, vault);

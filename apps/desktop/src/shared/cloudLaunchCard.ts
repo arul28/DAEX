@@ -123,7 +123,7 @@ export function setChatLaunchStage(
     stage.endedAt = null;
     stage.error = null;
     stage.percent = null;
-  } else {
+  } else if (status !== "skipped" || stage.startedAt) {
     stage.startedAt ??= nowIso;
     stage.endedAt = nowIso;
   }
@@ -494,9 +494,11 @@ export function showCloudLaunchRecord(
     if (!row) return;
     if (row.status === status && (row.detail ?? null) === detail && (row.error ?? null) === error) return;
     if (row.status !== status) {
-      // A row the 3 s read never saw running starts where the row before it ended, not now (0 s).
-      const before = snapshot.stages[snapshot.stages.indexOf(row) - 1];
-      const startedAt = row.status === "pending" && status !== "running" && before?.endedAt ? { startedAt: before.endedAt } : {};
+      // A row the 3 s read never saw running starts where the last row that ran ended, not now (0 s).
+      // A skipped row never ran, so it takes no time from the ones around it.
+      const unseen = row.status === "pending" && status !== "running" && status !== "skipped";
+      const before = unseen ? snapshot.stages.slice(0, snapshot.stages.indexOf(row)).reverse().find((stage) => stage.endedAt) : null;
+      const startedAt = before ? { startedAt: before.endedAt } : {};
       setChatLaunchStage(snapshot, id, status, nowIso(), { detail, error, ...startedAt });
       if (status === "done" && isChatLaunchCloudStageId(id)) shown.finished.push(id);
     } else {
@@ -596,9 +598,13 @@ export function showCloudLaunchRecord(
     const row = stageOf(snapshot, id);
     if (!row) continue;
     const stage = reported.get(id);
-    // A row this app guessed that the brain doesn't have (no environment to set up for this lane).
+    // A row this app guessed that the brain doesn't have (no fetch after a fresh clone, no environment for this lane): it goes.
     if (!stage) {
-      if (row.status === "pending") show(id, "skipped", null);
+      if (row.status === "pending") {
+        snapshot.stages = snapshot.stages.filter((entry) => entry !== row);
+        shown.changed = true;
+        shown.settled = true;
+      }
       continue;
     }
     if (!STAGE_STATUSES.has(stage.status)) continue;

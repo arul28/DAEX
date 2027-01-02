@@ -16,7 +16,15 @@ import { useRemoteTargetMachineKey } from "../../state/projectMachines";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import { useCloudLaunchKeys } from "../../hooks/useCloudLaunchKeys";
-import { EMPTY_PAYER, pickedPayer, workDraftDefault, workPayerProblem, type WorkDraftPayer } from "../chat/workDraftConnections";
+import {
+  EMPTY_PAYER,
+  pickedPayer,
+  pickerActiveConnectionForMachine,
+  reconcileDraftPayerForMachine,
+  workDraftDefault,
+  workPayerProblem,
+  type WorkDraftPayer,
+} from "../chat/workDraftConnections";
 import type { ModelPickerConnections } from "./ModelPicker/pickerConnections";
 import { batchLaunchSupportsFastMode, issueConnectionProblem, type BatchLaunchSessionType } from "../../lib/linearBatchLaunch";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
@@ -26,8 +34,6 @@ import {
   applyCodexPresetToControls,
   codexPresetFromControls,
   openCodeModeForProvider,
-  cursorModeChoices,
-  cursorModeLabel,
   devinModeFromControls,
   openCodePermissionModeForDevin,
   openCodePermissionModeForPi,
@@ -45,7 +51,6 @@ import {
   CLAUDE_MODE_OPTIONS,
   CODEX_PERMISSION_OPTIONS,
   COPILOT_PERMISSION_OPTIONS,
-  cursorPermissionPickerOption,
   DEVIN_CHAT_PERMISSION_OPTIONS,
   DEVIN_CLI_PERMISSION_OPTIONS,
   DROID_PERMISSION_OPTIONS,
@@ -172,18 +177,6 @@ function LaunchNativePermissionControls({
           if (next === "custom") return;
           onNativeControlsChange(applyCodexPresetToControls(next, nativeControls));
         }}
-      />
-    );
-  }
-
-  if (provider === "cursor") {
-    return (
-      <PermissionModePicker
-        ariaLabel="Cursor mode"
-        selectedValue={nativeControls.cursorModeId ?? "agent"}
-        options={cursorModeChoices().map((modeId) => cursorPermissionPickerOption(modeId, cursorModeLabel(modeId)))}
-        disabled={disabled}
-        onSelect={(modeId) => onNativeControlsChange({ ...nativeControls, cursorModeId: modeId })}
       />
     );
   }
@@ -342,7 +335,9 @@ export function useSessionLaunchConnections({
     const terminal = base.sessionType === "cli";
     const launch = terminal ? cli : chat;
     const picker = pickers[base.sessionType];
-    const previous = base.payer ?? EMPTY_PAYER;
+    const rawPrevious = base.payer ?? EMPTY_PAYER;
+    const reconciled = reconcileDraftPayerForMachine(rawPrevious, picker);
+    const previous = reconciled ?? rawPrevious;
     const descriptor = base.presetId || previous.chosen?.connection?.id.startsWith("api:")
       ? undefined : resolveModelDescriptorWithRuntimeCatalog(base.modelId, catalogScopeKey, newCloud) ?? getModelById(base.modelId);
     const provider = descriptor ? resolveProviderGroupForModel(descriptor) : "opencode";
@@ -351,15 +346,35 @@ export function useSessionLaunchConnections({
     const settings = !base.presetId && !previous.chosen && !previous.google
       ? workDraftDefault(picker, provider, base.modelId, previous) : null;
     const automatic = enabled && cloud && !terminal && !settings && !base.presetId && !previous.chosen
-      && !previous.google && !previous.invalid && !previous.brain.credentialId && !previous.brain.presetId
+      && !previous.google && !previous.grokAccount && !previous.automaticCloudKey
+      && !previous.invalid && !previous.brain.credentialId && !previous.brain.presetId
       ? automaticKey(picker, provider, base.modelId) : null;
-    const start = settings ?? automatic?.start;
+    const grokCloudAccountStart: { payer: WorkDraftPayer; modelId: string } | null = enabled && cloud && !terminal && !settings && !automatic?.start && !automatic?.problem
+      && provider === "grok" && !isFreeModelId(base.modelId) && !base.presetId && !previous.chosen
+      && !previous.google && !previous.grokAccount && !previous.automaticCloudKey
+      && !previous.invalid && !previous.brain.credentialId && !previous.brain.presetId
+      && cloudKeys.grok !== "loading" && cloudKeys.grok !== "unknown" && cloudKeys.grok !== "saved"
+      ? { payer: { brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY }, modelId: base.modelId }
+      : null;
+    const start = settings ?? automatic?.start ?? grokCloudAccountStart ?? (reconciled ? { payer: reconciled, modelId: base.modelId } : null);
     const config = { ...base, catalogScopeKey, ...(start ? { ...start, presetId: start.payer.brain.presetId ?? null } : {}) };
     const payer = config.payer ?? EMPTY_PAYER;
     const choice = payer.chosen?.connection;
-    const connections = picker && { ...picker, active: choice ?? null };
-    const needsCheck = choice || (!config.presetId && isConnectionHarness(provider) && !isFreeModelId(config.modelId));
+    const connections = picker && { ...picker, active: pickerActiveConnectionForMachine(payer, picker.machineKey) };
+    const needsCheck = choice || Boolean(payer.automaticCloudKey) || (!config.presetId && isConnectionHarness(provider) && !isFreeModelId(config.modelId));
     let problem = automatic?.problem ?? workPayerProblem(payer, config.modelId, choice?.harness ?? provider, connections, launch.reading);
+    if (!problem && payer.automaticCloudKey) {
+      if (!cloud || terminal) {
+        problem = "The destination changed. Choose the account or key again in the model picker.";
+      } else if (cloudKeys.grok === "loading") {
+        problem = "Checking accounts and keys…";
+      } else if (cloudKeys.grok !== "saved" || cloudKeys.versions?.grok !== payer.automaticCloudKey.version) {
+        problem = "The Cloud API key changed. Choose the account or key again in the model picker.";
+      }
+    }
+    if (!problem && payer.grokMachineKey !== undefined && picker && payer.grokMachineKey !== picker.machineKey) {
+      problem = "The destination changed. Choose the account or key again on this computer.";
+    }
     if (!config.presetId && !choice && openCodeConsoleModelSource(config.modelId)) {
       problem = "This launch can’t bind an OpenCode Console plan. Choose another connection.";
     }
@@ -467,7 +482,7 @@ export function SessionLaunchModelControls({
         value={config.modelId}
         onChange={(modelId, options) => onChange({
           modelId,
-          payer: pickedPayer(options, connections?.machineKey ?? null),
+          payer: pickedPayer(options, connections?.machineKey ?? null, connections),
           ...(options ? { fastMode: options.fastMode } : {}),
           // Every pick says whether it is a Custom one, so a plain model row
           // clears a preset chosen earlier instead of launching under it.

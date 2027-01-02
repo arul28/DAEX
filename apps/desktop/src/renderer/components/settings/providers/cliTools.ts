@@ -10,7 +10,7 @@ import type { AiClaudeAvailability, AiProviderConnectionStatus } from "../../../
 import { rendererPlatformAttribute } from "../../../lib/platform";
 import { BRAND } from "../../../../shared/brand";
 
-export type CliName = "claude" | "codex" | "cursor" | "droid" | "copilot";
+export type CliName = "claude" | "codex" | "droid" | "copilot";
 
 // Factory's own way of setting an environment variable differs on Windows; a
 // POSIX `export` line leaves a Windows user with nothing to run.
@@ -38,12 +38,6 @@ export const CLI_TOOLS: CliTool[] = [
     label: "Codex CLI",
     authStory: "Uses your ChatGPT sign-in — Plus/Pro subscription or OPENAI_API_KEY.",
     loginCmd: "codex login",
-  },
-  {
-    cli: "cursor",
-    label: "Cursor",
-    authStory: "Sign in with Cursor or use a Cursor API key.",
-    loginCmd: "Sign in with Cursor or add a Cursor API key",
   },
   {
     cli: "droid",
@@ -139,12 +133,6 @@ export function describeCredentialSource(
   if (localSource.source === "macos-keychain") return "Local credentials found in macOS Keychain.";
   if (localSource.source === "claude-credentials-file") return "Local credentials found in ~/.claude/.credentials.json.";
   if (localSource.source === "codex-auth-file") return "Local credentials found in ~/.codex/auth.json.";
-  if (localSource.source === "cursor-env") return "Detected via CURSOR_API_KEY environment variable.";
-  if (localSource.source === "cursor-api-key-store") return `Cursor API key is stored in ${BRAND.NAME} encrypted storage.`;
-  if (localSource.source === "cursor-oauth") {
-    const email = connection?.accountEmail?.trim();
-    return email ? `Signed in as ${email}.` : "Signed in with Cursor.";
-  }
   if (localSource.source === "factory-env") return "Detected via FACTORY_API_KEY environment variable.";
   if (localSource.source === "pi-auth-file") return "Detected via ~/.pi/agent/auth.json.";
   if (localSource.source === "pi-models-file") return "Detected via ~/.pi/agent/models.json.";
@@ -177,11 +165,6 @@ export function shortCredentialSource(
     case "claude-credentials-file":
     case "codex-auth-file":
       return "CLI subscription";
-    case "cursor-oauth":
-      return "OAuth";
-    case "cursor-admin-env":
-    case "cursor-env":
-    case "cursor-api-key-store":
     case "factory-env":
     case "muse-env":
     case "muse-api-key-store":

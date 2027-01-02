@@ -69,33 +69,6 @@ async function sendWhoseStartNeverAnswers(service: ChatService, sessionId: strin
 const isSessionMetaUpdated = (envelope: AgentChatEventEnvelope): boolean =>
   envelope.event.type === "session_meta_updated";
 
-it.each(["claude", "codex"] as const)("keeps automation forks, headless turns and steers off %s Scout subscriptions", async provider => {
-  const { service } = createService();
-  const home = fs.mkdtempSync(path.join(tmpRoot, "scout-automation-"));
-  for (const name of ["ADE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"]) vi.stubEnv(name, home);
-  vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "fixture");
-  fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "fixture" } }));
-  const model = provider === "claude" ? "sonnet" : "gpt-5.5";
-  const args = { laneId: "lane-1", provider, model };
-  try {
-    const source = await service.createSession(args);
-    await expect(service.handoffSession({ sourceSessionId: source.id, mode: "fork", targetModelId: source.modelId!,
-      automationId: "rule", automationRunId: "run",
-    })).rejects.toThrow(/subscription/i);
-    const scout = await service.createSession({ ...args, identityKey: "cto" });
-    const send = { sessionId: scout.id, text: "Review", metadata: { automationRun: { name: "Review", automationId: "rule", runId: "run" } } };
-    const dispatched = vi.fn();
-    await expect(service.runSessionTurn({ ...send, onDispatched: dispatched, timeoutMs: 3000 })).rejects.toThrow(/subscription/i);
-    await expect(service.steer(send)).rejects.toThrow(/subscription/i);
-    await expect(service.messageSession({ ...send, kind: "queue" })).rejects.toThrow(/subscription/i);
-    expect(dispatched).not.toHaveBeenCalled();
-    expect((await service.getSessionSummary(scout.id))?.status).not.toBe("active");
-  } finally {
-    service.forceDisposeAll();
-    vi.unstubAllEnvs();
-  }
-});
-
 describe("a remote terminal watch's wake that may already be in the chat", () => {
   it.each([
     ["failed", 1],
@@ -998,10 +971,6 @@ describe("a person's plain message into a running turn", () => {
         vi.mocked(opened.pooled.send).mockImplementation(async () => "copilot-message");
         return opened;
       }),
-    },
-    {
-      provider: "cursor", model: "auto", modelId: "cursor/auto",
-      hold: () => { vi.stubEnv("CURSOR_API_KEY", "cursor-test-key"); mockState.cursorSendPromptGate = never(); },
     },
     { provider: "droid", model: "claude-opus-4-6", modelId: "droid/claude-opus-4-6", hold: () => { mockState.droidPromptGate = never(); } },
     {

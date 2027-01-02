@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowSquareOut } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import { mcpCatalogueSecretValue, mcpCatalogueServer, type McpCatalogueEntry } from "../../../../shared/mcpCatalogue";
 import { mcpServiceKey } from "../../../../shared/mcpProjectAccess";
 import { nextUniqueMcpServerName, type McpRegistryServer } from "../../../../shared/mcpRegistry";
 import type { WhereScope, ProjectsScope } from "../../../../shared/whereScope";
+import { isImeComposing } from "../../../lib/imeComposition";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { showToast } from "../../app/toast/toastStore";
 import { Button } from "../../ui/Button";
@@ -14,6 +15,7 @@ import { ModernRow, ModernRows } from "../primitives";
 import { accountLabelHints, IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
+import { MCP_CHATS_PICK_UP } from "./mcpChatsPickUp";
 import { mcpServerStatus, mcpStatusWantsSignIn } from "./mcpServerStatus";
 import type { McpRegistryApi, McpSecretValue } from "./useMcpRegistry";
 
@@ -94,7 +96,7 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
       setValues({});
       showToast({
         tone: "success", title: `Saved ${label || title}`,
-        message: command ? "New chats can start it where allowed." : "Check the connection status in Integrations.",
+        message: command ? MCP_CHATS_PICK_UP : "Check the connection status in Integrations.",
       });
       onCreated?.(name);
       onClose?.();
@@ -123,6 +125,12 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
     </>
   );
 
+  const submitOnEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter" || isImeComposing(event)) return;
+    event.preventDefault();
+    void connect();
+  };
+
   const form = (
     <div className="ade-app-add-form">
       <ModernRows>
@@ -130,7 +138,7 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
           control={(
             <input type="text" className="kit-input" data-ph-mask="" data-size="sm" maxLength={80} value={accountName}
               placeholder={additional ? suggestedPlaceholder : title} aria-label="Account name"
-              aria-invalid={Boolean(duplicate)} disabled={locked} onChange={(event) => setAccountName(event.target.value)} />
+              aria-invalid={Boolean(duplicate)} disabled={locked} onChange={(event) => setAccountName(event.target.value)} onKeyDown={submitOnEnter} />
           )}
         />
         <IntegrationScopeRows where={where} projects={projects} scopes={scopes} disabled={locked} inDialog={additional}
@@ -152,7 +160,7 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
               control={(
                 <input type="password" className="kit-input" data-size="sm" autoComplete="off" value={values[spec.name] ?? ""}
                   placeholder={spec.label} aria-label={spec.label} disabled={locked}
-                  onChange={(event) => setValues({ ...values, [spec.name]: event.target.value })} />
+                  onChange={(event) => setValues({ ...values, [spec.name]: event.target.value })} onKeyDown={submitOnEnter} />
               )}
             />
           ))}
@@ -179,7 +187,7 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
   if (additional) {
     return (
       <Dialog open onOpenChange={(open) => { if (!open) cancel(); }} title={`Add another ${title} account`}
-        description="Each account has its own credentials and access." size="md" footer={buttons}>
+        description="Each account has its own credentials and access." size="md" dismissible={!working} footer={buttons}>
         {form}
       </Dialog>
     );

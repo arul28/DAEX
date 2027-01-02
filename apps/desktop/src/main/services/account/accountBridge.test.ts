@@ -3,7 +3,9 @@ import * as sentry from "../../../shared/sentry/capture";
 import { runInCapturedIpcCall } from "../../sentry/ipcCallScope";
 import { createAccountSettingsSyncService } from "./accountSettingsSync";
 import { createAccountVaultBridge } from "./accountVaultBridge";
+import { desktopMachineVaultService } from "../adeCloud/cloudVaultItems";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { accountDeleteFailureReason, stripElectronErrorWrapper } from "../../../shared/codedError";
 import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createAccountBridge,
@@ -726,6 +728,107 @@ it("reports only delegated account failures once without exposing arguments or c
     active.mockRestore();
     capture.mockRestore();
   }
+});
+
+it("classifies machine vault read replies without reporting arguments or wire details", async () => {
+  const machine = desktopMachineVaultService({ get: () => null });
+  if (typeof machine?.get !== "function") throw new Error("Missing machine vault reader");
+  let scopeRefusal: string | undefined;
+  try {
+    machine.get("private-scope", "private-kind", "private-key");
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    scopeRefusal = error.message;
+  }
+  expect(scopeRefusal).toBeTruthy();
+
+  const active = vi.spyOn(sentry, "isSentryActive").mockReturnValue(true);
+  const capture = vi.spyOn(sentry, "captureProblem").mockImplementation(() => {});
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now");
+  const internal = "Remote DAEX service method accountVault.call failed (code -32603): ";
+  const fault = internal + "Internal error in accountVault.call (ref deadbeef) Details: ";
+  const refusal = internal + scopeRefusal;
+  const policy = "Remote ADE service method accountVault.call failed (code -32010): private-policy";
+  const cases = [
+    [refusal, "vault_scope_refused"],
+    [policy, "policy_denied"],
+    [fault + JSON.stringify({ errorId: "deadbeef", frames: ["C:\\private-dir\\private-file"] }), "runtime_fault"],
+    [fault + '{"errorId":"badc0ffe"}', "brain_reply"],
+    [fault + "private-invalid", "brain_reply"],
+    [refusal + " private-detail", "brain_reply"],
+    [policy.replace("accountVault.call", "other.call"), "brain_reply"],
+    [policy.replace("-32010", "-32601"), "brain_reply"],
+  ];
+  const callSync = vi.fn();
+  const callActionForRoot = vi.fn().mockRejectedValue(new Error(policy));
+  let root: string | null = null;
+  const vault = createAccountVaultBridge({
+    getPool: () => ({ callSync, callActionForRoot, runtimeMode: () => "primary" }),
+    getRootPath: () => root, machineFallback: true,
+  });
+  const read = () => vault.get("private-scope", "private-kind", "private-key");
+  try {
+    for (const [index, [message, cause]] of cases.entries()) {
+      clock.mockReturnValue(now + (index + 1) * 3_600_001);
+      callSync.mockRejectedValue(new Error(message));
+      expect(await read()).toMatchObject({ ok: false, unavailable: true, message });
+      callSync.mockRejectedValue(new Error(internal + "private-other"));
+      await read();
+      expect(capture).toHaveBeenCalledTimes(index + 1);
+      expect(capture.mock.calls[index][1]).toMatchObject({
+        fingerprint: ["desktop", "account_vault", "get"],
+        tags: { route: "machine", cause, runtime_mode: "primary", outcome: "unavailable" },
+      });
+    }
+    clock.mockReturnValue(now + (cases.length + 1) * 3_600_001);
+    callSync.mockRejectedValue(new Error(policy));
+    await vault.sync();
+    root = "private-project";
+    await runInCapturedIpcCall(read);
+    expect(capture.mock.calls.slice(cases.length).map(([, ctx]) => [ctx?.tags?.route, ctx?.tags?.cause]))
+      .toEqual([["machine", "brain_reply"], ["project", "brain_reply"]]);
+    expect(JSON.stringify(capture.mock.calls)).not.toMatch(/private-|deadbeef|badc0ffe|accountVault\.call|With no project/);
+  } finally {
+    clock.mockRestore();
+    capture.mockRestore();
+    active.mockRestore();
+  }
+});
+
+describe("accountBridge.deleteAccount", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    session.userId = "user_1";
+  });
+
+  it("never retries a deletion with another account's credentials", async () => {
+    const send = vi.fn(async () => {
+      session.userId = "user_2";
+      return new Response(null, { status: 401 });
+    });
+    vi.stubGlobal("fetch", send);
+    const bridge = createAccountBridge({});
+    await expect(bridge.deleteAccount("user_1")).rejects.toMatchObject({ code: "account_delete_signed_out" });
+    await expect(bridge.deleteAccount("user_1")).rejects.toMatchObject({ code: "account_delete_signed_out" });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("waits past the ordinary mutation deadline and preserves the timeout reason through Electron", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", (_url: string, { signal }: RequestInit) => new Promise((_resolve, reject) => {
+      signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+    }));
+    const failure = vi.fn((cause: Error) => new Error(`Error invoking remote method 'ade.account.delete': Error: ${cause.message}`));
+    const pending = createAccountBridge({}).deleteAccount(session.userId).catch(failure);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(failure).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+    expect(accountDeleteFailureReason(result)).toBe("timeout");
+    expect(stripElectronErrorWrapper((result as Error).message)).not.toContain("account_delete_");
+  });
 });
 
 describe("accountBridge.publishAccountProject", () => {

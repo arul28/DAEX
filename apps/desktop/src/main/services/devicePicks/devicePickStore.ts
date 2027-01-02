@@ -194,7 +194,17 @@ export function createDevicePickStore(deps: DevicePickStoreDeps) {
     return [...peers.values()];
   };
 
-  return { approvedPeers, resolve, save, scopesFor, rootOf, selfKey: deps.selfKey };
+  /** Clears any chat-scoped pick along this chat's chain (leaving lane/project/everywhere picks intact). */
+  const clearChat = ({ kind, chatSessionId }: Pick<DevicePickTarget, "kind" | "chatSessionId">): void => {
+    const chain = chainOf(chatSessionId);
+    for (const id of chain) {
+      if (!deps.chats.pickOf(id, kind)) continue;
+      if (deps.chats.canSavePick && !deps.chats.canSavePick(id)) continue;
+      deps.chats.savePick(id, kind, null);
+    }
+  };
+
+  return { approvedPeers, clearChat, resolve, save, scopesFor, rootOf, selfKey: deps.selfKey };
 }
 
 export type DevicePickStore = ReturnType<typeof createDevicePickStore>;

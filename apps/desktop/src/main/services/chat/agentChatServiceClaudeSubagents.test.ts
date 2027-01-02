@@ -14,7 +14,6 @@ import {
   AgentChatEventEnvelope,
   PendingInputRequest,
   SESSION_STALE_AFTER_MS,
-  acquireCursorSdkConnection,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createAgentChatService,
@@ -28,7 +27,6 @@ import {
   installRealTranscriptParser,
   loadWholeExternalSessionHistory,
   mockState,
-  parkCursorSend,
   parseAgentChatTranscript,
   path,
   query,
@@ -1546,38 +1544,41 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("converts an orphaned subagent to a peer when the parent is gone", async () => {
+    it("detaches surviving chats permanently instead of redirecting them to a live ancestor", async () => {
       const { service } = createService();
-      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      const child = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        orchestrationParentSessionId: parent.id,
-        spawnKind: "subagent",
+      const chat = (parentId?: string) => service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet",
+        ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind: "subagent" as const } : {}),
       });
+      const ancestor = await chat();
+      const parent = await chat(ancestor.id);
+      const child = await chat(parent.id);
       await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
 
+      const dismissed = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
+      expect(dismissed.subagentTakeoverPromptShownAt).toBeUndefined();
       const summary = await service.getSessionSummary(child.id);
-      expect(summary?.spawnKind).toBe("peer");
-      expect(summary?.orchestrationParentReachable).toBe(false);
-      expect(summary?.subagentTakeoverPromptShownAt).toBeTruthy();
-
-      const takeover = await service.updateSession({ sessionId: child.id, spawnKind: "peer" });
-      expect(takeover.spawnKind).toBe("peer");
-      expect(takeover.subagentTakeoverPromptShownAt).toBeTruthy();
-      expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
+      expect(summary?.spawnKind).toBeUndefined();
+      expect(summary?.orchestrationParentSessionId).toBeUndefined();
+      expect(readPersistedChatState(child.id).orchestrationParentSessionId).toBeUndefined();
+      const reopened = await createService().service.getSessionSummary(child.id);
+      expect(reopened?.sessionId).toBe(child.id);
+      expect(reopened?.orchestrationParentSessionId).toBeUndefined();
+      expect(service.setParent({
+        sessionId: child.id, parentSessionId: ancestor.id, actingAgentSessionId: ancestor.id,
+      })).toMatchObject({ orchestrationParentSessionId: ancestor.id, spawnKind: "subagent" });
+      service.noteExternalParentUnreachable({ childSessionId: child.id, parentSessionId: parent.id, childTurnId: null, reason: "parent_gone" });
+      expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBe(ancestor.id);
+      await flushAllQueuedTranscriptWrites();
+      const notice = { type: "system_notice", noticeKind: "info", status: "spawn_parent_relinked", openSessionId: ancestor.id, message: "Relinked" };
+      fs.appendFileSync(dedicatedTranscriptPath(child.id), JSON.stringify({ sessionId: child.id, timestamp: new Date().toISOString(), event: notice }) + "\n");
+      expect((await createService().service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBe(ancestor.id);
     });
 
     it("keeps a moved chat's children here reporting to it after the copy it left is deleted", async () => {
       configureExternalChatStore(null);
       const routed: ExternalParentWake[] = [];
-      const clearRouter = setExternalParentRouter({
-        route: (wake) => {
-          routed.push(wake);
-          return true;
-        },
-      });
+      const clearRouter = setExternalParentRouter({ route: (wake) => { routed.push(wake); return true; } });
       try {
         const kv = new Map<string, unknown>();
         const db = {
@@ -1586,25 +1587,24 @@ describe("createAgentChatService", () => {
           all: () => [],
         };
         const { service } = createService({ db });
-        const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-        const child = await service.createSession({
-          laneId: "lane-1",
-          provider: "claude",
-          model: "sonnet",
-          orchestrationParentSessionId: parent.id,
-          spawnKind: "subagent",
-        });
-        kv.set(`agent-chat-cross-machine-move:v1:${parent.id}`, {
+        const work = { laneId: "lane-1", provider: "claude", model: "sonnet" } as const;
+        const parent = await service.createSession(work);
+        const child = await service.createSession({ ...work, orchestrationParentSessionId: parent.id, spawnKind: "subagent" });
+        const move = {
           request: { sourceSessionId: parent.id, targetMachineKey: "mac-target", targetMachineName: "Mac Studio", mode: "move" },
           record: {
             handoffId: "move-1",
-            state: "continued",
+            state: "unknown",
             targetMachineKey: "mac-target",
             targetMachineName: "Mac Studio",
             targetSessionId: "dest-parent-1",
             updatedAt: new Date().toISOString(),
           },
-        });
+        };
+        kv.set(`agent-chat-cross-machine-move:v1:${parent.id}`, move);
+        service.noteExternalParentUnreachable({ childSessionId: child.id, parentSessionId: parent.id, childTurnId: null, reason: "parent_gone" });
+        expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBe(parent.id);
+        move.record.state = "continued";
         rememberMovedParentWakeToken(parent.id, "dest-parent-1", "tok-move");
 
         // The person deletes the copy the chat left here.
@@ -1714,25 +1714,19 @@ describe("createAgentChatService", () => {
       configureExternalChatStore(null);
       const restoreRouter = setExternalParentRouter({ route: () => true });
       try {
-        rememberExternalChat("remote:device-a:parent-a", {
-          scope: null,
-          machineKey: "machine-a",
-          machineName: "Mac mini",
-          permissionLevel: "full-auto",
-        });
+        const parent = "remote:device-a:parent-a";
+        rememberExternalChat(parent, { scope: null, machineKey: "machine-a", machineName: "Mac mini", permissionLevel: "full-auto" });
         const { service } = createService();
         const child = await service.createSession({
-          laneId: "lane-1",
-          provider: "claude",
-          model: "sonnet",
-          orchestrationParentSessionId: "remote:device-a:parent-a",
-          spawnKind: "subagent",
+          laneId: "lane-1", provider: "claude", model: "sonnet", orchestrationParentSessionId: parent, spawnKind: "subagent",
         });
 
         const summary = await service.getSessionSummary(child.id);
         expect(summary?.spawnKind).toBe("subagent");
         expect(summary?.orchestrationParentSessionId).toBe("remote:device-a:parent-a");
         expect(summary?.subagentTakeoverPromptShownAt ?? null).toBeNull();
+        service.noteExternalParentUnreachable({ childSessionId: child.id, parentSessionId: parent, childTurnId: null, reason: "parent_gone" });
+        expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBeUndefined();
       } finally {
         restoreRouter();
         configureExternalChatStore(null);
@@ -1813,30 +1807,6 @@ describe("createAgentChatService", () => {
         restoreRouter();
         configureExternalChatStore(null);
       }
-    });
-
-    it("dismissing takeover on an orphan converts ownership and stays dismissed", async () => {
-      const { service } = createService();
-      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      const child = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        orchestrationParentSessionId: parent.id,
-        spawnKind: "subagent",
-      });
-      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
-
-      const dismissed = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
-      expect(dismissed.spawnKind).toBe("peer");
-      expect(dismissed.subagentTakeoverPromptShownAt).toBeTruthy();
-      const again = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
-      expect(again.spawnKind).toBe("peer");
-      expect(again.subagentTakeoverPromptShownAt).toBe(dismissed.subagentTakeoverPromptShownAt);
-      const replacement = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      expect(service.setParent({
-        sessionId: child.id, parentSessionId: replacement.id, actingAgentSessionId: replacement.id,
-      })).toMatchObject({ orchestrationParentSessionId: replacement.id, spawnKind: "subagent" });
     });
 
     it("reports a stopped completion before deleting an unfinished child", async () => {
@@ -2065,7 +2035,7 @@ describe("createAgentChatService", () => {
         event.event.type === "system_notice"
         && event.event.status === "spawn_completion_delivery_failed"
       )).toBe(false);
-      expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
+      expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBeUndefined();
       expect(logger.warn.mock.calls.filter(
         ([message]) => message === "agent_chat.spawn_completion_delivery_failed",
       )).toHaveLength(0);
@@ -4165,68 +4135,6 @@ describe("createAgentChatService", () => {
       });
       expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
       expect(sessionService.clearSessionActivity).not.toHaveBeenCalled();
-    });
-
-
-    it("preserves lifecycle markers when an idle Cursor user steer is rejected before dispatch", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      vi.mocked(acquireCursorSdkConnection).mockRejectedValueOnce(
-        new Error("Cursor rejected the dispatch."),
-      );
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      sessionService.clearTurnStartMarkers.mockClear();
-      sessionService.clearSessionActivity.mockClear();
-
-      await expect(service.steerUserMessage({
-        sessionId: session.id,
-        text: "Continue from my answer.",
-      })).rejects.toThrow("Cursor rejected the dispatch.");
-      expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
-      expect(sessionService.clearSessionActivity).not.toHaveBeenCalled();
-    });
-
-
-    it("preserves lifecycle markers when a Cursor user steer is rejected by a full queue", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const finishTurn = parkCursorSend();
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Keep this turn active.",
-      }, { awaitDispatch: true });
-      for (let index = 0; index < 10; index += 1) {
-        await expect(service.steer({
-          sessionId: session.id,
-          text: `Queued agent message ${index + 1}.`,
-        })).resolves.toMatchObject({ queued: true });
-      }
-      sessionService.clearTurnStartMarkers.mockClear();
-
-      try {
-        await expect(service.steerUserMessage({
-          sessionId: session.id,
-          text: "This message should be rejected.",
-        })).resolves.toMatchObject({
-          queued: false,
-          reason: "queue_full",
-        });
-        expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
-      } finally {
-        await service.interrupt({ sessionId: session.id });
-        finishTurn();
-      }
     });
 
     it("settles a still-open background task as stopped on interrupt (genuine teardown)", async () => {

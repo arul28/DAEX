@@ -13,6 +13,8 @@
  * envelope (the cold-load request budget counts it).
  */
 import {
+  type ErrorEvent,
+  type EventHint,
   addBreadcrumb,
   addIntegration,
   browserSessionIntegration,
@@ -33,14 +35,43 @@ import { createSentryEventHooks } from "../../shared/sentry/eventFilter";
 import { isAdeUnavailableError } from "../lib/adeAvailability";
 import { isExpectedChunkReloadError } from "../lib/staleChunkReload";
 import { webClientVersion } from "../lib/webClientMode";
+import { pinnedConnectionOperation } from "./pinnedConnectionOperation";
+
+export function createWebClientSentryHooks() {
+  const hooks = createSentryEventHooks();
+  return {
+    // A desktop-only member called on web is expected, not a crash.
+    // A page the browser translated has had its text nodes swapped under
+    // React, which then fails to insert or remove them: not ADE's DOM.
+    // While a stale-chunk reload is already underway, drop chunk-load noise.
+    beforeSend(event: ErrorEvent, hint: EventHint) {
+      if (
+        isAdeUnavailableError(hint?.originalException)
+        || isTranslationDomError(hint?.originalException)
+        || isExpectedChunkReloadError(hint?.originalException)
+      ) {
+        return null;
+      }
+      if (isReactDomMoveError(hint?.originalException)) event.tags = { ...event.tags, ...foreignDomTags() };
+      const operation = pinnedConnectionOperation(hint?.originalException);
+      if (operation && event.exception?.values?.some((value) => value?.mechanism?.handled === false)) {
+        event.extra = { ...event.extra, pinnedOperation: operation };
+      }
+      return hooks.beforeSend(event, hint);
+    },
+    beforeBreadcrumb: hooks.beforeBreadcrumb,
+    beforeSendSpan: hooks.beforeSendSpan,
+    beforeSendLog: hooks.beforeSendLog,
+  };
+}
 
 export function initWebClientSentry(): void {
+  if (getClient()) return;
   const devOptIn = new URLSearchParams(window.location.search).get("ade_sentry_dev") === "1";
   if (!import.meta.env.PROD && !devOptIn) return;
   if (navigator.doNotTrack === "1" || navigator.webdriver) return;
   // An analytics opt-out recorded in an earlier build covers error tracking too.
   if (window.localStorage?.getItem("ade:web-product-analytics-enabled") === "false") return;
-  const hooks = createSentryEventHooks();
   const version = webClientVersion();
   const releaseChannel = resolveReleaseChannel({
     env: {},
@@ -58,24 +89,7 @@ export function initWebClientSentry(): void {
     // The session starts later, with the signed-in workspace.
     integrations: (defaults) => defaults.filter((integration) => integration.name !== "BrowserSession"),
     dataCollection: SENTRY_DATA_COLLECTION,
-    // A desktop-only member called on web is expected, not a crash.
-    // A page the browser translated has had its text nodes swapped under
-    // React, which then fails to insert or remove them: not ADE's DOM.
-    // While a stale-chunk reload is already underway, drop chunk-load noise.
-    beforeSend: (event, hint) => {
-      if (
-        isAdeUnavailableError(hint?.originalException)
-        || isTranslationDomError(hint?.originalException)
-        || isExpectedChunkReloadError(hint?.originalException)
-      ) {
-        return null;
-      }
-      if (isReactDomMoveError(hint?.originalException)) event.tags = { ...event.tags, ...foreignDomTags() };
-      return hooks.beforeSend(event, hint);
-    },
-    beforeBreadcrumb: hooks.beforeBreadcrumb,
-    beforeSendSpan: hooks.beforeSendSpan,
-    beforeSendLog: hooks.beforeSendLog,
+    ...createWebClientSentryHooks(),
   });
   // Pass only the methods `capture.ts` calls, not a `import * as Sentry`
   // namespace object, so the bundler tree-shakes unused integrations/features

@@ -340,7 +340,6 @@ function isChatToolType(toolType) {
         normalized === "codex-chat"
         || normalized === "claude-chat"
         || normalized === "opencode-chat"
-        || normalized === "cursor"
         || normalized.endsWith("-chat")
       ),
   );

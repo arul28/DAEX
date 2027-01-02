@@ -7,12 +7,13 @@
  */
 
 import type { CloudWaitUntil } from "./analytics";
-import { sendOwnerAlert } from "./blocks";
+import { isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { fail, json } from "./http";
 import { isLiveSession, isoMs, macCall, macLabelOf, macLabelPrefix, macSessionOf, readSession, type MacSession } from "./macNomac";
 import { errorOf } from "./phoneNomac";
 import { MAC_COST_MICROS_PER_MINUTE } from "./plans";
 import { logCloud, readSetting, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { paidIdleSql } from "./timerIdle";
 
 const DAY_MS = 24 * 60 * 60_000;
 /** NoMac deletes a drive after 30 days with no session; ADE wakes a kept drive after this many. */
@@ -213,16 +214,25 @@ export async function runMacDriveUpkeep(env: CloudEnv, now: number): Promise<num
   await settleUpkeepSessions(env, now);
   // A Mac deleted by an older Worker (a deploy under way, a rollback) keeps its `cloud_macs` row: it goes here.
   await env.DB.prepare("delete from cloud_macs where computer_id in (select instance_id from cloud_computers where provider = 'nomac' and deleted_at is not null)").run();
+  // Skip upkeep only for Macs actively heading to imminent idle deletion (`idle_deletes_at >= now - 2 days`,
+  // not a Paid hold, and still safely shy of NoMac's 30-day drive TTL). Any retained or out-of-hours Mac
+  // (Free or Paid) whose deadline passed or whose drive reaches 27 days old always gets upkeep before Day 30.
   const due = await env.DB.prepare(`
     select c.instance_id, c.user_id, c.mac_label from cloud_computers c
     where c.provider = 'nomac' and c.deleted_at is null and c.mac_delete_after_save_at is null and c.instance_id not like 'pending:%' and c.mac_session_id is null
+      and not (c.idle_warned_at is not null and c.idle_deletes_at is not null
+        and c.idle_deletes_at >= ?
+        and coalesce(c.mac_last_session_at, c.created_at) >= ?
+        and (not ${paidIdleSql("c.user_id")} or c.idle_held_at is null))
       and coalesce(c.mac_state, 'stopped') = 'stopped' and coalesce(c.mac_last_session_at, c.created_at) < ?
+      and not exists (select 1 from cloud_blocks b where b.user_id = c.user_id)
       and not exists (select 1 from cloud_mac_sessions u where u.instance_id = c.instance_id and u.upkeep = 1 and u.ended_at is null
         and coalesce(u.end_reason, '') <> 'drive_save')
     order by coalesce(c.mac_last_session_at, c.created_at) limit ?
-  `).bind(now - MAC_DRIVE_UPKEEP_DAYS * DAY_MS, MAC_UPKEEP_PER_RUN).all<{ instance_id: string; user_id: string; mac_label: string | null }>();
+  `).bind(now - 2 * DAY_MS, now - 27 * DAY_MS, now - MAC_DRIVE_UPKEEP_DAYS * DAY_MS, MAC_UPKEEP_PER_RUN).all<{ instance_id: string; user_id: string; mac_label: string | null }>();
   let started = 0;
   for (const row of due.results ?? []) {
+    if (await isCloudBlocked(env, row.user_id)) continue;
     const label = row.mac_label ?? macLabelOf(env, row.instance_id);
     const day = new Date(now).toISOString().slice(0, 10);
     // The claim comes before the POST, so a person's start meanwhile sees it (`clearUpkeepFor`) and never gets this

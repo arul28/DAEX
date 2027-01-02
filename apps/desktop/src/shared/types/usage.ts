@@ -756,7 +756,7 @@ export type AdeUsageRollupActivity = {
 // Live quota tracking types (Claude/Codex API windows plus local runtime cost scans)
 // ---------------------------------------------------------------------------
 
-export type UsageProvider = "claude" | "codex" | "cursor" | "copilot" | "grok" | "opencode" | "kimi" | "muse" | "antigravity";
+export type UsageProvider = "claude" | "codex" | "copilot" | "grok" | "opencode" | "kimi" | "muse" | "antigravity";
 
 /**
  * Providers the live-quota poller can publish. History-only providers stay off
@@ -766,7 +766,6 @@ export type UsageProvider = "claude" | "codex" | "cursor" | "copilot" | "grok" |
 export const LIVE_QUOTA_PROVIDERS = [
   "claude",
   "codex",
-  "cursor",
   "copilot",
   "grok",
   "opencode",
@@ -1352,9 +1351,8 @@ export type BudgetCapConfig = {
 export const USAGE_PROVIDER_ACCOUNT_URLS: Partial<Record<UsageProvider, string>> = {
   claude: "https://claude.ai/new#settings/usage",
   codex: "https://chatgpt.com/codex/cloud/settings/analytics#usage",
-  cursor: "https://cursor.com/dashboard?tab=usage",
   copilot: "https://github.com/settings/copilot",
-  grok: "https://grok.com",
+  grok: "https://grok.com?_s=usage",
   opencode: "https://opencode.ai",
   antigravity: "https://one.google.com/ai/credits",
 };

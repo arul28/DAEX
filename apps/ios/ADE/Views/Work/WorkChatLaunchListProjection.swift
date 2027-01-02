@@ -36,7 +36,7 @@ func workChatLaunchOptimisticSession(_ entry: ChatLaunchEntry) -> TerminalSessio
     chatIdleSinceAt: nil
   )
   session.statusNote = chatLaunchStatusLine(snapshot)
-  session.launchRail = chatLaunchRailSegments(snapshot.stages)
+  session.launchRail = chatLaunchRailSegments(snapshot)
   session.workGroup = snapshot.workGroup
   session.lead = snapshot.lead
   if let parentId = snapshot.orchestrationParentSessionId {
@@ -72,15 +72,16 @@ private func workRaiseWaitingChatLaunch(_ session: inout TerminalSessionSummary,
   session.attentionMessage = ask
 }
 
-/// Row title before the host names the chat: its title, else the prompt's first line.
+/// Row title before the host names the chat: its title, else the prompt's first line (without attachment tokens).
 func workChatLaunchRowTitle(_ snapshot: ChatLaunchSnapshot) -> String {
-  let title = WorkMentionConnection.preview(snapshot.title).trimmingCharacters(in: .whitespacesAndNewlines)
-  if !title.isEmpty { return title }
-  let firstLine = WorkMentionConnection.preview(snapshot.prompt.bubbleText)
+  let cleanTitle = WorkAttachmentTokenGrammar.stripTokens(in: WorkMentionConnection.preview(snapshot.title))
+    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  if !cleanTitle.isEmpty { return cleanTitle }
+  let firstLine = WorkAttachmentTokenGrammar.stripTokens(in: WorkMentionConnection.preview(snapshot.prompt.bubbleText))
     .split(whereSeparator: \.isNewline)
-    .first
-    .map(String.init)?
-    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    .map { $0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines) }
+    .first(where: { !$0.isEmpty }) ?? ""
   guard !firstLine.isEmpty else { return "New chat" }
   return firstLine.count > 72 ? String(firstLine.prefix(72)) + "…" : firstLine
 }
@@ -106,7 +107,7 @@ func workOverlayChatLaunches(
     let sessionId = snapshot.chatSessionId
     if let index = indexById[sessionId] {
       nextSessions[index].statusNote = chatLaunchStatusLine(snapshot)
-      nextSessions[index].launchRail = chatLaunchRailSegments(snapshot.stages)
+      nextSessions[index].launchRail = chatLaunchRailSegments(snapshot)
       if snapshot.phase == .failed {
         // The agent never started (the launch is still pending), so no turn is live.
         nextSessions[index].runtimeState = "idle"
@@ -163,7 +164,7 @@ func hubRosterOverlayingChatLaunches(
     let activity = snapshot.updatedAt.isEmpty ? snapshot.startedAt : snapshot.updatedAt
     if let index = next.chats.firstIndex(where: { $0.id == sessionId }) {
       next.chats[index].preview = chatLaunchStatusLine(snapshot)
-      next.chats[index].launchRail = chatLaunchRailSegments(snapshot.stages)
+      next.chats[index].launchRail = chatLaunchRailSegments(snapshot)
       next.chats[index].status = failed ? .failed : .running
     } else {
       let provider = entry.resolvedProvider
@@ -186,7 +187,7 @@ func hubRosterOverlayingChatLaunches(
           preview: chatLaunchStatusLine(snapshot),
           workGroup: snapshot.workGroup,
           lead: snapshot.lead,
-          launchRail: chatLaunchRailSegments(snapshot.stages),
+          launchRail: chatLaunchRailSegments(snapshot),
           startedAt: snapshot.startedAt.isEmpty ? nil : snapshot.startedAt
         ),
         at: 0

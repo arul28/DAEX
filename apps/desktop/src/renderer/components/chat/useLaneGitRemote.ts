@@ -32,7 +32,7 @@ const LAST_GOOD_REMOTE_MAX = 64;
  *
  * The single boolean this replaces could not tell "this lane has no remote"
  * apart from "the read failed or has not finished". A transient failure at
- * window start therefore disabled Cursor Cloud with the sentence "This lane has
+ * window start therefore disabled cloud launch with the sentence "This lane has
  * no GitHub remote", for a lane that has one, until the user switched lanes.
  *
  * A failed read retries on its own (1 s, 3 s, 8 s) while the lane stays

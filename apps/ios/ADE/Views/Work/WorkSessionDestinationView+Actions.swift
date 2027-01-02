@@ -69,6 +69,7 @@ extension WorkSessionDestinationContent {
   /// chat. It carries no pending comments and writes no held model pick.
   @MainActor
   func steerPlainText(_ text: String) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     do {
       let delivery = try await syncService.steerChatSession(sessionId: sessionId, text: text)
       if case .dropped = delivery { throw CancellationError() }
@@ -655,7 +656,7 @@ extension WorkSessionDestinationContent {
   }
 
   /// The sign-in card may run here.
-  var providerSignInAllowed: Bool { !isReadOnlyQuickLook }
+  var providerSignInAllowed: Bool { !isReadOnlyQuickLook && !isRetiredCursorChat }
 
   /// The chat machine's connection, where a signed-out agent signs in again;
   /// nil for a chat on a machine the phone has no connection to, which must
@@ -696,41 +697,144 @@ extension WorkSessionDestinationContent {
     return syncService.hostName ?? "this computer"
   }
 
-  /// Reads the chat machine's accounts for the account row, or nil when the
-  /// provider has one identity per machine or the machine cannot list them.
+  /// Reads the chat machine's accounts and provider connection email for the
+  /// account row. Uses `providerSignInHost` so resting DAEX Cloud chats or
+  /// unreachable remote machines never probe live auth or another machine.
   func chatAccountRegistryLoader(provider: String) -> (@MainActor () async throws -> WorkChatAccountRegistry)? {
-    let remote = syncService.remoteChatConnection(for: sessionId)
-    // A chat on a machine with no connection must not read this machine's accounts.
-    if remote == nil && syncService.isRemoteMachineChat(sessionId: sessionId) { return nil }
-    let host: ProviderAccountsHost = remote ?? syncService
-    guard let accountProvider = ProviderAccountProvider(rawValue: provider), host.supportsProviderAccounts else { return nil }
+    guard let host = providerSignInHost, host.providerAccountsConnected else { return nil }
+    let accountProvider = ProviderAccountProvider(rawValue: provider)
+    let supportsRegistry = accountProvider != nil && host.supportsProviderAccounts
+    let currentSessionId = sessionId
+    let sync = syncService
     return {
-      let client = ProviderAccountsClient(host: host)
-      let accounts = try await client.list(accountProvider)
-      // Room left beside each account is a nicety; the list stands without it.
-      let quota = try? await client.quotaSnapshot(refresh: false)
-      return WorkChatAccountRegistry(accounts: accounts, quota: quota)
+      var accounts: [ProviderAccount] = []
+      var quota: MobileUsageQuotaSnapshot? = nil
+      if supportsRegistry, let accountProvider {
+        let client = ProviderAccountsClient(host: host)
+        accounts = try await client.list(accountProvider)
+        // Room left beside each account is a nicety; the list stands without it.
+        quota = try? await client.quotaSnapshot(refresh: false)
+      }
+      var providerEmail = workProviderConnectionAccountEmail(
+        from: sync.cachedBundledAiStatus(for: host, sessionId: currentSessionId),
+        provider: provider
+      )
+      if providerEmail == nil, !supportsRegistry, provider != "opencode" {
+        let status = try? await host.runProviderAccountsCommand("ai.getStatus", args: [:]) as? [String: Any]
+        providerEmail = workProviderConnectionAccountEmail(from: status, provider: provider)
+      }
+      return WorkChatAccountRegistry(
+        accounts: accounts,
+        quota: quota,
+        providerAccountEmail: providerEmail
+      )
     }
   }
 
   /// The account row's switch, when this device may move the chat.
   var chatAccountSwitchAction: (@MainActor (String) async -> String?)? {
-    if isReadOnlyQuickLook { return nil }
+    if isReadOnlyQuickLook || isRetiredCursorChat { return nil }
     guard syncService.canInvokeChatRemoteAction("chat.switchAccount", sessionId: sessionId) else { return nil }
     return { instanceId in await switchChatAccount(to: instanceId) }
   }
 
-  /// Move this chat to another signed-in account on its machine. Returns the
-  /// sentence the account row shows when the chat did not move.
+  /// Move this chat to another signed-in account on its machine (queuing for
+  /// next turn when mid-turn). Returns the sentence shown when refused.
   @MainActor
   func switchChatAccount(to instanceId: String) async -> String? {
     do {
-      let result = try await syncService.switchChatAccount(sessionId: sessionId, instanceId: instanceId)
+      let result = try await syncService.switchChatAccount(
+        sessionId: sessionId,
+        instanceId: instanceId,
+        queueIfBusy: true
+      )
       await refreshChatStateAfterAction(forceRemote: true)
       if let refusal = result.refusalMessage {
         ADEHaptics.error()
         return refusal
       }
+      ADEHaptics.success()
+      return nil
+    } catch {
+      ADEHaptics.error()
+      return error.localizedDescription
+    }
+  }
+
+  /// Move this chat to another compatible API key / Google sign-in / OpenCode
+  /// connection on its machine (queuing for next turn when mid-turn).
+  @MainActor
+  func switchChatAccountConnection(
+    to target: WorkChatAccountConnectionTarget,
+    modelId: String
+  ) async -> String? {
+    do {
+      switch target.kind {
+      case .providerAccount(let harness, let instanceId):
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          modelId: modelId,
+          connection: ChatSessionConnection(id: "account:\(instanceId)", keyVersion: nil),
+          connectionTarget: harness,
+          queueIfBusy: true
+        )
+      case .antigravityGoogle:
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          modelId: modelId,
+          connection: ChatSessionConnection(id: "account:google", keyVersion: nil),
+          connectionTarget: .antigravity,
+          queueIfBusy: true
+        )
+      case .nativeKey(let harness, let nativeProvider, let revision, let isCloud):
+        if isCloud && (harness == .claude || harness == .codex),
+           let version = CloudKeyVersion(revision) {
+          _ = try await syncService.updateChatSession(
+            sessionId: sessionId,
+            modelId: modelId,
+            connectionTarget: harness,
+            cloudApiKey: harness.rawValue,
+            cloudKeyVersion: version,
+            queueIfBusy: true
+          )
+        } else {
+          _ = try await syncService.updateChatSession(
+            sessionId: sessionId,
+            modelId: modelId,
+            connection: ChatSessionConnection(
+              id: ConnectionSelection.key(nativeProvider, keyVersion: revision).id,
+              keyVersion: revision
+            ),
+            connectionTarget: harness,
+            queueIfBusy: true
+          )
+        }
+      case .apiConnection(let harness, let connectionId, let revision, let routedModelId):
+        guard let route = ConnectionRoute(
+          harness: harness,
+          id: connectionId,
+          revision: revision,
+          model: routedModelId
+        ) else {
+          return "Couldn’t verify this API connection. Choose again."
+        }
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          modelId: routedModelId,
+          presetId: .some(route.presetId),
+          connectionTarget: harness,
+          queueIfBusy: true
+        )
+      case .openCodeConnection(let selection, let routedModelId):
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          modelId: routedModelId,
+          openCodeSelection: selection,
+          connectionKeyVersion: selection.keyVersion,
+          queueIfBusy: true
+        )
+      }
+      await refreshChatStateAfterAction(forceRemote: true)
       ADEHaptics.success()
       return nil
     } catch {
@@ -1026,6 +1130,7 @@ extension WorkSessionDestinationContent {
   @MainActor
   @discardableResult
   func selectModel(_ modelId: String, provider pickedProvider: String? = nil, payer picked: WorkPayerChange = .model) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     // A chat that reports to its parent never runs an ADE Free Model (the
     // brain refuses the switch too): say why instead of holding a dead pick.
     if workIsAdeFreeModel(modelId),
@@ -1105,6 +1210,18 @@ extension WorkSessionDestinationContent {
         _ = try await syncService.updateChatSession(
           sessionId: sessionId, modelId: modelId, connection: connection, connectionTarget: target
         )
+      case .grokConnection(let connection):
+        guard pickedProvider == "grok", connection.isValid else {
+          errorMessage = "Choose a Grok Build model and billing option together."
+          return false
+        }
+        _ = try await syncService.updateChatSession(
+          sessionId: sessionId,
+          modelId: modelId,
+          presetId: .some(nil),
+          connection: connection,
+          connectionTarget: nil
+        )
       }
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
@@ -1182,6 +1299,7 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func selectReasoningEffort(_ effort: String) async {
+    guard !isRetiredCursorChat else { return }
     let trimmed = effort.trimmingCharacters(in: .whitespacesAndNewlines)
     if holdPick({ $0.reasoningEffort = trimmed }) {
       ADEHaptics.light()
@@ -1216,6 +1334,7 @@ extension WorkSessionDestinationContent {
   /// answers a profile change as pending until the next message; the chat state
   /// refresh shows that through `copilotAutoTierPending`.
   func selectCopilotTiers(_ contextTier: String, _ autoTier: String?) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     do {
       _ = try await syncService.updateChatSession(
         sessionId: sessionId,
@@ -1234,6 +1353,7 @@ extension WorkSessionDestinationContent {
   }
 
   func selectCodexFastMode(_ enabled: Bool) async -> Bool {
+    guard !isRetiredCursorChat else { return false }
     if holdPick({ $0.fastMode = enabled }) {
       ADEHaptics.light()
       return true
@@ -1265,7 +1385,7 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func selectRuntimeMode(_ modeId: String) async -> Bool {
-    guard let summary = chatSummary else { return false }
+    guard !isRetiredCursorChat, let summary = chatSummary else { return false }
     let wire = workRuntimeWireFields(provider: summary.provider, mode: modeId)
     guard wire.permissionMode != nil
       || wire.interactionMode != nil
@@ -1280,7 +1400,6 @@ extension WorkSessionDestinationContent {
       || wire.devinPermissionMode != nil
       || wire.copilotContextTier != nil
       || wire.copilotAutoTier != nil
-      || wire.cursorModeId != nil
     else { return false }
 
     do {
@@ -1299,7 +1418,6 @@ extension WorkSessionDestinationContent {
         copilotContextTier: wire.copilotContextTier,
         copilotAutoTier: wire.copilotAutoTier,
         devinPermissionMode: wire.devinPermissionMode,
-        cursorModeId: wire.cursorModeId
       )
       await refreshChatStateAfterAction(forceRemote: true)
       errorMessage = nil
@@ -1938,14 +2056,6 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func presentSessionRename() {
-    if CursorCloudNaming.ownsName(composerChatSummary?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(session?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(initialSession?.cursorCloudAgentId)
-    {
-      ADEHaptics.error()
-      errorMessage = CursorCloudNaming.renameBlockedMessage
-      return
-    }
     sessionActionRenameText = (chatSummary?.title ?? session?.title ?? initialSession?.title ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     sessionActionRenamePresented = true
@@ -1957,14 +2067,6 @@ extension WorkSessionDestinationContent {
     guard !trimmedTitle.isEmpty else {
       ADEHaptics.error()
       errorMessage = "Session title cannot be empty."
-      return
-    }
-    if CursorCloudNaming.ownsName(composerChatSummary?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(session?.cursorCloudAgentId)
-      || CursorCloudNaming.ownsName(initialSession?.cursorCloudAgentId)
-    {
-      ADEHaptics.error()
-      errorMessage = CursorCloudNaming.renameBlockedMessage
       return
     }
     do {
@@ -2673,6 +2775,7 @@ extension WorkSessionDestinationContent {
   /// and the user confirms before the retry with `stopFirst`.
   @MainActor
   func restartAgentSession(stopFirst: Bool) async {
+    guard !isRetiredCursorChat else { return }
     do {
       _ = try await syncService.restartChatSession(sessionId: sessionId, stopFirst: stopFirst)
       if isTerminalSession {
@@ -3279,12 +3382,12 @@ extension WorkSessionDestinationContent {
     )
   }
 
-  /// The key choice of a chat on paid OpenCode Zen or Go. The computer refuses a
-  /// new key for a quick chat, a side chat, a scout and unattended work.
+  /// The key choice of a chat on paid OpenCode Zen or Go. A quick chat, a side
+  /// chat, a scout and an automation's chat choose their model elsewhere.
   var openCodeKeyActions: WorkOpenCodeKeyActions? {
     guard let summary = composerChatSummary, let recovery = summary.openCodeRecovery,
           summary.sideChatParentSessionId?.isEmpty != false, summary.identityKey != "cto",
-          summary.surface != "personal", summary.surface != "automation", summary.inheritedUnattended != true,
+          summary.surface != "personal", summary.surface != "automation",
           summary.automationId?.isEmpty != false, summary.automationRunId?.isEmpty != false,
           !personalChat, !isReadOnlyQuickLook, syncService.botChatId(for: sessionId) == nil else { return nil }
     let modelId = recovery.modelId

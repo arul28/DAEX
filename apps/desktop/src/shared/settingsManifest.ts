@@ -305,7 +305,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "account.profile",
     label: "Your account",
-    keywords: ["profile", "sign in", "sign out", "log out", "email", "avatar", "identity", "account", "google", "apple", "which account"],
+    keywords: ["profile", "sign in", "sign out", "log out", "email", "avatar", "identity", "account", "google", "apple", "which account", "delete account", "remove account", "delete my account", "close account"],
     tab: "general",
     anchor: "account-profile",
     scope: "account",
@@ -315,7 +315,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "account.sign-out",
     label: "Sign out of this computer",
-    keywords: ["log out", "sign out", "leave", "switch account", "delete account", "remove account", "delete my account", "close account"],
+    keywords: ["log out", "sign out", "leave", "switch account"],
     tab: "general",
     anchor: "account-sign-out",
     scope: "account",
@@ -437,7 +437,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "mcp.found",
     label: "Import MCP servers from this computer",
-    keywords: ["mcp", "import", "claude", "codex", "cursor", "opencode", "droid", "found", "config", "mcp.json", "config.toml"],
+    keywords: ["mcp", "import", "claude", "codex", "opencode", "droid", "found", "config", "mcp.json", "config.toml"],
     tab: "integrations",
     anchor: "mcp-found",
     scope: "account",
@@ -1540,16 +1540,6 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     group: "Connections",
   },
   {
-    id: "agents.provider.cursor",
-    label: "Cursor",
-    keywords: ["cursor", "provider", "oauth", "sign in", "api key", "model", "permission"],
-    tab: "agents",
-    anchor: "ai-provider-cursor",
-    scope: "machine",
-    web: "hidden",
-    group: "Connections",
-  },
-  {
     id: "agents.provider.droid",
     label: "Droid",
     keywords: ["factory", "droid", "provider", "sign in", "api key", "model", "permission"],
@@ -1618,8 +1608,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   },
   {
     id: "agents.provider.grok",
-    label: "Grok",
-    keywords: ["grok", "xai", "x.ai", "acp", "provider", "sign in", "api key", "model", "permission"],
+    label: "Grok Build",
+    keywords: ["grok", "grok build", "xai", "x.ai", "acp", "provider", "sign in", "api key", "model", "permission"],
     tab: "agents",
     anchor: "ai-provider-grok",
     scope: "machine",
@@ -1784,7 +1774,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "storage.provider-history",
     label: "History of your AI tools",
-    keywords: ["claude sessions", "codex sessions", ".claude", ".codex", "opencode", "droid", "cursor", "copilot", "grok", "session files", "cleanupPeriodDays", "provider storage", "agent history size", "provider history"],
+    keywords: ["claude sessions", "codex sessions", ".claude", ".codex", "opencode", "droid", "copilot", "grok", "session files", "cleanupPeriodDays", "provider storage", "agent history size", "provider history"],
     tab: "storage",
     anchor: "storage-provider-history",
     scope: "machine-repo",
@@ -2052,7 +2042,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "integrations.ade-cloud-sign-ins",
     label: `Sign-ins on ${BRAND.CLOUD_NAME}`,
-    keywords: ["sign in", "sign-in", "login", "api key", "token", "claude", "codex", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter", "new machine", "cloud machine"],
+    keywords: ["sign in", "sign-in", "login", "api key", "token", "claude", "codex", "droid", "grok", "copilot", "devin", "muse", "openrouter", "new machine", "cloud machine"],
     tab: "ade-cloud",
     anchor: "cloud-sign-ins",
     // The provider sign-ins ADE Cloud uses: one line and one off switch (Settings › Providers › ADE Cloud has the rest).

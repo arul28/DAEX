@@ -243,8 +243,7 @@ export interface DaexThread {
    * reason: the SDK does not invent a verdict it did not receive.
    *
    * `level` is `"applied"` on Claude, Codex, OpenCode and Pi, which all take
-   * instructions through a channel of their own; `"best-effort"` on Cursor and
-   * Droid, where DAEX merges the text into a prompt it already prefixes.
+   * instructions through a channel of their own; `"best-effort"` on Droid, where DAEX merges the text into a prompt it already prefixes.
    */
   readonly instructionsCapability: InstructionsCapability | null;
   /**
@@ -1242,7 +1241,7 @@ export class Thread implements DaexThread {
     // and intended. An SDK caller has no such context: `send()` resolves as
     // soon as the turn is dispatched, so a `setModel` wired to a settings
     // dropdown can land mid-turn with nothing on screen to suggest it. On every
-    // provider except Cursor the runtime is torn down, which kills the
+    // provider the runtime is torn down, which kills the
     // in-flight turn WITHOUT emitting `error` or `done` — the consumer just
     // sees events stop. A silently truncated answer is the worst outcome
     // available here, so it takes an explicit `force` to choose it.

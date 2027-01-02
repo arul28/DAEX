@@ -270,15 +270,13 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
   ["chat.crossMachineBatchSourceChanged", BATCH_SOURCE_CHECK_TIMEOUT_MS],
   // An issue with pictures runs `gh issue create --attach` (up to 120s) + PATCH + sub-issue link.
   ["github.createIssue", 180_000],
-  // A model call, a provider fork, a lane archive, a Cursor Cloud VM boot, or a merge that polls GitHub.
+  // A model call, a provider fork, a lane archive, a cloud VM boot, or a merge that polls GitHub.
   ...[
     "lanes.archive",
     "chat.handoff",
     "chat.generateAutoLaneIdentity",
     "chat.prepareCrossMachineHandoff",
     "chat.startSideChat",
-    "ai.openCursorCloudChat",
-    "ai.createCursorCloudRun",
     "work.importExternalSession",
     "prs.land",
   ].map((action) => [action, 120_000] as const),
@@ -2701,9 +2699,16 @@ export class AdeSyncClient {
   }
 
   private activeProjectChangedError(): AdeSyncError {
-    return new AdeSyncError(
-      "The active project changed before the request completed.",
-      "project_changed",
+    // Expected session/routing cancellation (including another client moving
+    // the host's open project). Use `"environment"` — not `"user"` — so
+    // outcome-unknown create guards (`isDraftCreateRefused`) stay intact while
+    // handled captures drop to Sentry Logs and unhandled rejections still alert.
+    return markExpected(
+      new AdeSyncError(
+        "The active project changed before the request completed.",
+        "project_changed",
+      ),
+      "environment",
     );
   }
 

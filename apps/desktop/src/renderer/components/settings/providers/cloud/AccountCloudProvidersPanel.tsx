@@ -298,10 +298,10 @@ export function AccountCloudProvidersPanel({ onOpenAccounts }: {
               : (accounts || hasOwnKey(descriptor.id)) && edit && saved?.saved
               // The tile opens the accounts/machine-first page, so the saved key needs its own way in.
               ? { kind: "button", label: `Manage ${keyWord(descriptor.id)}`, aria: `Manage your ${descriptor.label} ${keyWord(descriptor.id)}`, run: edit }
-              : edit && !saved?.saved && tile.state !== "connected"
-                ? { kind: "button", label: `Add ${keyWord(descriptor.id)}`, aria: `Add your ${descriptor.label} ${keyWord(descriptor.id)}`, run: edit }
-                : tile.signsIn
-                  ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
+              : tile.signsIn
+                ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
+                : edit && !saved?.saved && tile.state !== "connected"
+                  ? { kind: "button", label: `Add ${keyWord(descriptor.id)}`, aria: `Add your ${descriptor.label} ${keyWord(descriptor.id)}`, run: edit }
                   : null;
             return (
               <ProviderTileView
@@ -375,8 +375,8 @@ type AccountTile = { state: string; chipLabel: string | null; chipTone: "ok" | "
 
 const COPILOT_FACT = `Sign in with GitHub across your computers and ${BRAND.CLOUD_NAME}, or save a Copilot token`;
 
-/** Saving one of these keys is not a sign-in: the provider has its own, and its tile opens the page for that. */
-const hasOwnKey = (provider: string): boolean => provider === "codex" || provider === "antigravity" || provider === "copilot";
+/** Saving one of these keys is not a sign-in: the provider has its own, and its tile opens the page or sheet for that. */
+const hasOwnKey = (provider: string): boolean => provider === "codex" || provider === "antigravity" || provider === "copilot" || provider === "grok";
 const keyWord = (provider: string): string => provider === "copilot" ? "token" : "key";
 
 /** A provider the account server didn't list: still being read, not reachable now, or not on DAEX Cloud. */
@@ -452,6 +452,17 @@ function accountTile(
   }
   if (provider.provider === "copilot") {
     return { state: "unknown", chipLabel: null, chipTone: undefined, fact: COPILOT_FACT, key: true, signsIn: false };
+  }
+  if (provider.provider === "grok") {
+    if (facts.carried) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: "Sign-in saved to your account", key: true, signsIn: false };
+    if (facts.signedInOn && !facts.sharingOff) return { state: "connected", chipLabel: SIGNED_IN_LABEL, chipTone: "ok", fact: `Signed in on ${facts.signedInOn}`, key: true, signsIn: false };
+    if (facts.sharingOff) {
+      return { state: "unknown", chipLabel: null, chipTone: undefined, fact: "Signs in on each cloud computer, or save an xAI API key", key: true, signsIn: false };
+    }
+    if (!facts.read) {
+      return { state: "checking", chipLabel: null, chipTone: undefined, fact: "Sign in with Grok Build, or save an xAI API key", key: true, signsIn: false };
+    }
+    return { state: "sign-in", chipLabel: null, chipTone: undefined, fact: "Sign in with Grok Build, or save an xAI API key", key: true, signsIn: true };
   }
   if (kind === "desktop" && STAYS_ON_ITS_COMPUTER.has(provider.provider)) {
     return { state: "unknown", chipLabel: null, chipTone: undefined, fact: "Signs in on each cloud computer", key, signsIn: false };

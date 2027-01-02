@@ -1,7 +1,7 @@
 /**
  * The one reading of "which of the provider's own options does this answer
  * mean", for every provider that answers an approval with an option: ACP
- * agents, Muse, Droid, Pi, OpenCode, Cursor, Copilot and Claude.
+ * agents, Muse, Droid, Pi, OpenCode, Copilot and Claude.
  *
  * Each provider's options are first normalized to four kinds (`allow_once`,
  * `allow_always`, `reject_once`, `reject_always`), in the order the provider
@@ -171,12 +171,6 @@ const COPILOT_KINDS: Readonly<Record<string, ProviderOption>> = {
   reject: { id: "reject", kind: "reject_once" },
 };
 
-/** Cursor's permission card values. */
-const CURSOR_KINDS: Readonly<Record<string, ProviderOptionKind>> = {
-  allow_once: "allow_once",
-  allow_always: "allow_always",
-  reject_once: "reject_once",
-};
 
 /** Pi's approval values (`PI_APPROVAL_ALLOW`, `PI_APPROVAL_ALLOW_SESSION`); a refusal is `{ ok: false }`. */
 export const PI_APPROVAL_OPTIONS: readonly ProviderOption[] = [
@@ -250,10 +244,6 @@ export function copilotProviderOptions(values: readonly string[]): ProviderOptio
   return values.flatMap((value) => (Object.prototype.hasOwnProperty.call(COPILOT_KINDS, value) ? [COPILOT_KINDS[value]!] : []));
 }
 
-export function cursorProviderOptions(values: readonly string[]): ProviderOption[] {
-  return fromTable(values, CURSOR_KINDS);
-}
-
 const PROVIDER_OPTION_KINDS: ReadonlySet<string> = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 
 /** `providerMetadata.optionKinds` as the ACP and Muse cards carry it. */
@@ -294,9 +284,6 @@ export function requestProviderOptions(
       break;
     case "copilot":
       options = copilotProviderOptions(values);
-      break;
-    case "cursor":
-      options = cursorProviderOptions(values);
       break;
     case "droid":
       options = droidProviderOptions(values);

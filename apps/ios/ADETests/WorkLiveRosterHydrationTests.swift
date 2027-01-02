@@ -213,6 +213,15 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
       XCTAssertEqual(merged.settledAt, testCase.localSettledAt, testCase.name)
       XCTAssertEqual(merged.lifecycleUpdatedAt, "2026-07-22T12:05:00.000Z", testCase.name)
     }
+
+    // Without a live host roster (legacy host after pull-to-refresh), local liveness updates.
+    var cachedRunning = makeRosterChat(id: "chat-1", laneId: "lane-1")
+    cachedRunning.status = .running
+    cachedRunning.lifecycleUpdatedAt = "2026-07-22T12:04:00.000Z"
+    var refreshedIdle = makeRosterChat(id: "chat-1", laneId: "lane-1")
+    refreshedIdle.status = .idle
+    refreshedIdle.lifecycleUpdatedAt = "2026-07-22T12:04:00.000Z"
+    XCTAssertEqual(cachedRunning.merging(local: refreshedIdle, preserveRemoteTurnLiveness: false).status, .idle)
   }
 
   func testActivityReportOnlyFreshnessDoesNotBecomeLifecycleWhenMaterialized() {

@@ -1,6 +1,6 @@
 import { discardBody, readBoundedBytes } from "../sinkUtils";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
-import { reportCloudFailure, type CloudEnv } from "../cloud/store";
+import { reportCloudFailure, takeRequest, type CloudEnv } from "../cloud/store";
 import { artifacts, artifactsGitHost, type ArtifactsRepoHandle, type Refs } from "./binding";
 import type { GitScope } from "./contract";
 import { denied, verifyToken, type HostedRow } from "./tokens";
@@ -356,6 +356,9 @@ export async function gitProxy(request: Request, env: CloudEnv, ctx?: ExecutionC
   if (row.slug !== slug || (write && row.scope !== "write")) return plain(403, "Credential scope mismatch.");
   const refusal = await denied(env, request, row, write, now, row.scope === "read");
   if (refusal) return plain(refusal.status, refusal.message);
+  if (!await takeRequest(env, row.user_id, row.blocked_at != null ? "hosted_git_grace" : "hosted_git_ops", now)) {
+    return plain(429, "Too many git requests. Try again in a minute.");
+  }
   const waitUntil: CloudWaitUntil = ctx ? (promise) => ctx.waitUntil(promise) : undefined;
   const reportProxyFailure = (
     status: number,

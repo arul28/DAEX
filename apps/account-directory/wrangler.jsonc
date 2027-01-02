@@ -56,7 +56,8 @@
   // answers 503 and the status menu reads the minute tick's record only.
   //
   // OPTIONAL SECRET — RESEND_API_KEY (ADE Cloud)
-  // Sends hours warnings, deletion warnings and owner alerts. Unset, those log
+  // Sends hours warnings, deletion warnings, billing notices, referral rewards,
+  // new-device sign-in alerts and owner alerts. Unset, those log
   // `cloud.email_skipped` (reason `no_resend_key`) and carry on. Recipients
   // come from CLERK_SECRET_KEY above; owner alerts go to CLOUD_ALERT_EMAIL.
   // It also sends the day-2 getting-started email (src/welcomeEmail.ts, a
@@ -64,6 +65,18 @@
   // CLERK_SECRET_KEY, BILLING_RETURN_ORIGIN (the unsubscribe link's host) and
   // CLOUD_CHAT_MASTER_KEY (signs that link). The var WELCOME_EMAILS="0" stops
   // those sends without a deploy (`wrangler secret put` or the dashboard).
+  //
+  // OPTIONAL SECRET — RESEND_WEBHOOK_SIGNING_SECRET (Resend delivery webhook)
+  // The `whsec_…` Svix signing secret of the Resend webhook pointing at
+  // `https://<this worker>/webhooks/resend`, subscribed to `email.failed`,
+  // `email.bounced` and `email.complained` (src/resendWebhook.ts, migration
+  // 0179). Unset, that route answers 503.
+  //
+  // OPTIONAL VAR — RESEND_MONTHLY_QUOTA (paid Resend plan monthly allowance)
+  // Defaults to `50000` (Resend Pro 50k). Alerts the owner at 80%/95%, pauses
+  // welcome/lifecycle campaigns at 90%, and reserves the final 2% (up to 1,000
+  // emails) exclusively for owner alerts, security, billing and credits emails.
+  // Set `"off"` to disable monthly soft holds when on a higher plan/overages.
   //
   // OPTIONAL SECRET — CLOUD_EVENT_WAKE_SECRET (ADE Cloud)
   // Proves that a call to `/cloud/internal/event-wake` comes from the webhook
@@ -206,7 +219,9 @@
   // events. Create a Clerk webhook for `user.created`, `user.deleted`,
   // `email.created`, `session.revoked` and `session.removed` pointing
   // at https://<this worker>/webhooks/clerk, then set its `whsec_…` signing
-  // secret and the public `phc_…` project token. Unset, the route answers 503 (a `user.deleted` needs only the signing secret).
+  // secret and the public `phc_…` project token. Unset, `/webhooks/clerk` answers
+  // 503 (a `user.deleted` needs only the signing secret) and production survey
+  // reward verification (`src/cloud/surveyRewards.ts`) fails closed.
   // `email.created` carries Clerk's "Sign in from new device" email, which ADE sends itself through RESEND_API_KEY
   // once that template's "Delivered by Clerk" is off (src/newDeviceEmail.ts).
   //
@@ -325,8 +340,8 @@
     "USAGE_RESEARCH_RETENTION_DAYS": "180",
     "USAGE_RESEARCH_STORAGE_CEILING_MB": "4096",
     // Model registry refresh (`GET /router/registry`, README, "Model
-    // registry"). The cron fetches two Artificial Analysis pages and models.dev
-    // once a day. Artificial Analysis terms restrict automated collection; the
+    // registry"). A daily refresh reads models.dev and up to three pages
+    // from Artificial Analysis. Artificial Analysis terms restrict automated collection; the
     // owner accepted that risk for the router. `0` stops every fetch at once,
     // and the stored snapshots keep serving. Unset means on.
     "MODEL_REGISTRY_REFRESH": "1",

@@ -51,7 +51,6 @@ function fixture() {
   const chats = {
     list: vi.fn().mockResolvedValue([]),
     openDevinCloudChat: vi.fn().mockResolvedValue({ sessionId: "chat-1" }),
-    openCursorCloudChat: vi.fn().mockResolvedValue({ sessionId: "chat-1" }),
     interrupt: vi.fn().mockResolvedValue(undefined),
     createDevinCloudChat: vi.fn().mockResolvedValue({ id: "chat-1" }),
     send: vi.fn().mockResolvedValue(undefined),
@@ -67,7 +66,6 @@ function fixture() {
     projectRoot: "/tmp/project",
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     devinDirectory: directory,
-    cursorFleet: null,
     lanes,
     chats,
   } as unknown as CloudAgentsServiceDeps;

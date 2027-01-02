@@ -10,12 +10,12 @@
  * this one computer (and DAEX Cloud).
  *
  * The computers: This computer (Mac Studio), MacBook (online), Work server
- * (online, Windows, its own work accounts for Claude, Codex and Cursor, and its
+ * (online, Windows, its own work accounts for Claude, Codex and and its
  * own GitHub CLI login), Old PC (offline for 3 days, with an OpenCode sign-in
  * it saved to the account) and three more that are offline. They replace the
  * preview's other machines. The account also keeps sign-ins of computers that
  * are gone: a deleted DAEX Cloud one and a PC, known only by their host names.
- * Claude, Codex and Antigravity (each per computer), Copilot, Cursor, Pi and Grok
+ * Claude, Codex and Antigravity (each per computer), Copilot, Pi and Grok
  * are signed in here, with a few sample models.
  */
 import type { AuthTerminalCreateArgs, AuthTerminalRequest } from "../shared/types";
@@ -80,7 +80,6 @@ function extraSignIns(): ProviderLoginSignIn[] {
   const old = COMPUTERS[2]!;
   const base = { class: "renewing" as const, capturedAt: iso(now - 9 * DAY), renewedAt: null, renewedBy: null, expiresAt: null, onForCloud: true, inUseOnCloud: false };
   return [
-    { ...base, key: "cursor/work-server.default", provider: "cursor", slot: "default", class: "fixed", origin: origin(work), account: { email: "work@company.example", id: null } },
     { ...base, key: "opencode/old-pc.default", provider: "opencode", slot: "default", origin: origin(old), account: { email: "ada@example.com", id: null } },
     // Gone computers: the same account as here, one no listed computer has, and some that name nobody.
     ...GONE.flatMap((gone) => [
@@ -104,7 +103,6 @@ type Local = { state: ProviderLoginLocalState; key: string | null };
 
 const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
   [THIS_KEY]: {
-    cursor: { state: "from_account", key: "cursor/macbook.default" },
     opencode: { state: "from_account", key: "opencode/old-pc.default" },
     // Set up on other computers only, and Droid nowhere.
     kimi: { state: "not_signed_in", key: null },
@@ -114,7 +112,6 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
   },
   mk_macbook: {
     grok: { state: "captured", key: "grok/macbook.default" },
-    cursor: { state: "captured", key: "cursor/macbook.default" },
     kimi: { state: "captured", key: "kimi/macbook.default" },
     devin: { state: "captured", key: "devin/macbook.default" },
     qwen: { state: "captured", key: "qwen/macbook.default" },
@@ -124,7 +121,6 @@ const LOCALS: Record<string, Partial<Record<ProviderLoginProvider, Local>>> = {
     copilot: { state: "not_checked", key: null },
   },
   mk_work_server: {
-    cursor: { state: "captured", key: "cursor/work-server.default" },
     grok: { state: "from_account", key: "grok/mac-studio.default" },
     kimi: { state: "from_account", key: "kimi/macbook.default" },
     qwen: { state: "from_account", key: "qwen/macbook.default" },
@@ -201,7 +197,6 @@ const SAMPLE_MODELS: Record<string, Array<{ id: string; label: string }>> = {
   claude: [["claude-opus-5-5", "Claude Opus 5.5"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"], ["claude-haiku-5-5", "Claude Haiku 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
   codex: [["gpt-6.3-astra", "GPT-6.3 Astra"], ["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.2-astra", "GPT-6.2 Astra"], ["gpt-6-luna", "GPT-6 Luna"]].map(([id, label]) => ({ id: id!, label: label! })),
   antigravity: [["gemini-3.1-pro", "Gemini 3.1 Pro"], ["gemini-3.1-flash", "Gemini 3.1 Flash"]].map(([id, label]) => ({ id: id!, label: label! })),
-  cursor: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["composer-3", "Composer 3"]].map(([id, label]) => ({ id: id!, label: label! })),
   copilot: [["gpt-6.2-sol", "GPT-6.2 Sol"], ["claude-sonnet-5-5", "Claude Sonnet 5.5"]].map(([id, label]) => ({ id: id!, label: label! })),
 };
 
@@ -236,7 +231,6 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
     const at = targetOf(pin)?.machineKey ?? THIS_KEY;
     const machineKey = args.machineKey ?? at;
     const answer = async (change: ProviderLoginChange) => ({ ...(await ade.providerLogins.status({}, pin)), change });
-    if (args.on && at === "mk_work_server" && args.provider === "cursor" && !args.replace) return await answer({ result: "other_account", otherAccount: "work@company.example", message: "" });
     if (args.on && at === "mk_macbook" && args.provider === "grok") return await answer({ result: "failed", message: "DAEX couldn't write the Grok login on this computer. Nothing changed." });
     if (args.machineKey) {
       const before = WHERES.get(args.key ?? "")?.machines ?? ["__as_before__"];
@@ -281,14 +275,14 @@ export function applyBrowserMockComputerSignIns(ade: any): void {
             auth: { ready: true, mode: "subscription", detail: "Claude Max" } },
           codex: true,
           copilot: true,
-          ...(ONE ? {} : { cursor: true, pi: true, grok: true, antigravity: true }),
+          ...(ONE ? {} : { pi: true, grok: true, antigravity: true }),
         },
         providerConnections: {
           ...status.providerConnections,
           codex: { ...status.providerConnections?.codex, provider: "codex", ...signedIn, blocker: null },
           claude: { ...status.providerConnections?.claude, provider: "claude", ...signedIn, blocker: null },
           copilot: { ...status.providerConnections?.copilot, provider: "copilot", ...signedIn, blocker: null },
-          ...Object.fromEntries((ONE ? [] : ["cursor", "pi", "grok", "antigravity"]).map((id) =>
+          ...Object.fromEntries((ONE ? [] : [ "pi", "grok", "antigravity"]).map((id) =>
             [id, { ...status.providerConnections?.[id], provider: id, sources: [], ...signedIn, blocker: null }])),
         },
         models: { ...status.models, ...SAMPLE_MODELS },

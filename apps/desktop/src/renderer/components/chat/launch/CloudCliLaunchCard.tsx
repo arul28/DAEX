@@ -27,7 +27,7 @@ export function CloudCliLaunchCard(props: Props) {
   const { snapshot, compact } = props;
   if (!isCloudCliSignInLaunch(snapshot)) return null;
   if (snapshot.phase !== "failed") {
-    return <LaneSetupCard variant="compact" snapshot={snapshot} showTitle={!compact} />;
+    return <LaneSetupCard variant={compact ? "compact" : "thread"} snapshot={snapshot} showTitle={!compact} inlineTerminalSignIn />;
   }
   const key = JSON.stringify([snapshot.launchId, snapshot.cloud?.instanceId, snapshot.cloud?.machineKey, snapshot.cloud?.retainedCliSignIn]);
   return <ExpiredSignIn key={key} {...props} />;

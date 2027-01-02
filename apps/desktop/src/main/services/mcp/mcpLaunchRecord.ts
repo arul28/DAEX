@@ -2,7 +2,7 @@
  * What a chat's running agent was started with, per registry server: what
  * each server reaches and with which credential, and the names the provider
  * knows them by. The chat service keeps one record per runtime and compares
- * it with the registry now (the "Refresh chat" and "needs sign-in" chips).
+ * it with the registry now (integration refresh and sign-in prompts).
  * Values stay in memory; a credential is only a short fingerprint.
  */
 

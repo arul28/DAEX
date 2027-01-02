@@ -30,7 +30,7 @@
   <img src="assets/readme/hero.png" alt="DAEX on a Mac, a server, and a phone" width="900" />
 </p>
 
-DAEX (formerly ADE) puts 13 coding agents — including Claude Code, Codex, Cursor, Factory Droid, OpenCode, and Antigravity — in one app. Start with [DAEX Free Models](https://daex.dev/free) or use the plans you already pay for.
+DAEX (formerly ADE) puts 12 coding agents — including Claude Code, Codex, Grok Build, Factory Droid, OpenCode, and Antigravity — in one app. Start with [DAEX Free Models](https://daex.dev/free) or use the plans you already pay for.
 
 You don't need a computer of your own. Every DAEX account has **DAEX Cloud**, a machine that is always there, in every "Run on" menu on the web, the iPhone and the desktop. Sign in at [app.ade-app.dev](https://app.ade-app.dev) or on your phone, start a project (or connect GitHub to open a repo), and work. Each cloud lane gets its own computer that sleeps when idle and wakes when you send it work.
 

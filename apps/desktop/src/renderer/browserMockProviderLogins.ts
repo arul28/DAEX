@@ -127,7 +127,6 @@ function initialState(): MockState {
       renewedByCloud: true,
       renewsNow: { label: "cloud-a", cloudComputer: true, thisComputer: false },
     }),
-    signIn("cursor", MACBOOK, { class: "fixed", expiresAt: iso(now + 2 * DAY), inUseOnCloud: true }),
     signIn("droid", MAC_STUDIO, { onForCloud: false }),
     signIn("kimi", MACBOOK, { inUseOnCloud: true }),
     signIn("devin", MACBOOK, { inUseOnCloud: true }),
@@ -149,9 +148,8 @@ function initialState(): MockState {
   };
   if (scenario === "showcase") {
     state.signIns = state.signIns
-      .filter((entry) => entry.provider !== "droid" && entry.provider !== "cursor")
+      .filter((entry) => entry.provider !== "droid")
       .concat([
-        signIn("cursor", MACBOOK, { inUseOnCloud: true }),
         signIn("droid", MACBOOK, { inUseOnCloud: true }),
       ]);
   }
@@ -201,7 +199,7 @@ function providerRows(state: MockState, own = true): ProviderLoginProviderStatus
     return "carried";
   };
   const providers: ProviderLoginProvider[] = [
-    "claude", "codex", "cursor", "opencode", "pi", "copilot", "grok", "droid", "kimi", "qwen", "devin", "antigravity", "muse",
+    "claude", "codex", "opencode", "pi", "copilot", "grok", "droid", "kimi", "qwen", "devin", "antigravity", "muse",
   ];
   return providers.map((provider) => ({
     provider,
@@ -275,7 +273,6 @@ function appliedRows(state: MockState): ProviderLoginApplied[] {
   return [
     grok(),
     row("codex", { state: "key", key: "key" }),
-    row("cursor", { key: keyOf("cursor", MACBOOK) }),
     row("droid", { state: "none" }),
     row("kimi", { state: "own" }),
     row("devin", { state: "failed", message: "The disk is full." }),
@@ -443,7 +440,7 @@ export function applyBrowserMockProviderLogins(ade: any): void {
 
   const computersShown = state.scenario === "none" ? [] : state.scenario === "one" ? CLOUD_COMPUTERS.slice(0, 1) : CLOUD_COMPUTERS;
   const awake = new Set<string>(awakeComputers(state).map((computer) => computer.id));
-  const savedList = () => (["codex", "antigravity", "cursor", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
+  const savedList = () => (["codex", "antigravity", "droid", "grok", "copilot", "devin", "muse", "openrouter"] as CloudSignInId[])
     .map((id) => ({ id, saved: state.saved.has(id), savedAt: state.saved.has(id) ? Date.now() - 5 * DAY : null }));
   const signInListeners = new Set<() => void>();
   const signInStatus = (): CloudSignInStatus => ({ saved: savedList(), unknown: false });

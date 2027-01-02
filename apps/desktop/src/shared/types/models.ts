@@ -2,7 +2,7 @@
 // Model configuration types
 // ---------------------------------------------------------------------------
 
-export type ModelProvider = "claude" | "codex" | "cursor" | "droid" | "opencode" | "muse" | (string & {});
+export type ModelProvider = "claude" | "codex" | "droid" | "opencode" | "muse" | (string & {});
 
 export const THINKING_LEVELS = [
   "none",

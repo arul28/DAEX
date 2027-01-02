@@ -94,7 +94,7 @@ describe("provider login capture: stable reads", () => {
     return { sync, carried, vault, items, settingValues };
   }
 
-  const grokLogin = (key: string) => JSON.stringify({ "https://auth.x.ai": { key, expires_at: "2099-01-01T00:00:00.000Z", email: "a@example.test" } });
+  const grokLogin = (key: string) => JSON.stringify({ "cursor::session": { key, expires_at: "2099-01-01T00:00:00.000Z", email: "a@example.test" } });
 
   it("carries a login only once the CLI has finished writing it", async () => {
     const { sync, carried } = await makeSync();
@@ -409,7 +409,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     tokens: { access_token: jwt({ exp: Math.floor(expiresAt / 1000), n: access }), id_token: jwt({ email }), refresh_token: refresh, account_id: "acct" },
   });
   const grokLogin = (access: string, expiresAt: number, refresh: string, email = "a@example.test") => JSON.stringify({
-    "https://auth.x.ai": { key: access, refresh_token: refresh, expires_at: new Date(expiresAt).toISOString(), email },
+    "cursor::session": { key: access, refresh_token: refresh, expires_at: new Date(expiresAt).toISOString(), email },
   });
   const HOUR = 3_600_000;
 
@@ -681,24 +681,36 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
 
   it("keeps the account a computer has when the one it should switch to can't sign in there", async () => {
     const relay = makeRelay();
-    const signInToCursor = (home: string, email: string, expiresInMs: number) => {
-      const file = path.join(home, ".cursor", "sdk", "auth.json");
+    const signInToGrok = (home: string, email: string, expiresInMs: number) => {
+      const file = path.join(home, ".grok", "auth.json");
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ apiKey: `key-${email}`, apiKeyExpiresAtMs: Date.now() + expiresInMs, email }));
+      fs.writeFileSync(file, JSON.stringify({
+        "cursor::session": { key: `key-${email}`, expires_at: new Date(Date.now() + expiresInMs).toISOString(), email },
+      }));
       const seconds = (Date.now() - 10_000) / 1000;
       fs.utimesSync(file, seconds, seconds);
       return file;
     };
     const a = await makeComputer("a", { relay, device: "device-a", machineKey: "machine-a", cloud: false });
     const b = await makeComputer("b", { relay, device: "device-b", machineKey: "machine-b", cloud: false });
-    const onA = signInToCursor(a.home, "works@example.test", 240 * HOUR);
-    signInToCursor(b.home, "ended@example.test", -HOUR);
+    const onA = signInToGrok(a.home, "works@example.test", 240 * HOUR);
+    signInToGrok(b.home, "ended@example.test", -HOUR);
     for (const computer of [a, b, a]) {
       await computer.sync.pass();
       await computer.vault.sync();
     }
-    const ended = [...relay.rows.values()].find((row) => row.value?.includes("ended@example.test"))!.key;
-    const status = await a.sync.setOnComputer({ provider: "cursor", key: ended, on: true, replace: true });
+    const endedRow = [...relay.rows.values()].find((row) => row.value?.includes("ended@example.test"))!;
+    const ended = endedRow.key;
+    // Mark the expired copy non-renewing (`fixed`) so `a` cannot renew it on takeover
+    // and must refuse the switch while keeping its active account intact.
+    const endedPayload = JSON.parse(endedRow.value!) as Record<string, unknown>;
+    relay.rows.set(`${endedRow.scope}|${endedRow.kind}|${endedRow.key}`, {
+      ...endedRow,
+      value: JSON.stringify({ ...endedPayload, class: "fixed" }),
+      updatedAt: new Date(Date.now() + 1_000).toISOString(),
+    });
+    await a.vault.sync();
+    const status = await a.sync.setOnComputer({ provider: "grok", key: ended, on: true, replace: true });
     expect(status.change?.result).toBe("sign_in_there");
     expect(fs.readFileSync(onA, "utf8")).toContain("works@example.test");
   });
@@ -734,7 +746,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     // A cloud computer takes the copy, due for renewal, access-only.
     const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true });
     await cloud.sync.pass();
-    const accessOnly = () => (JSON.parse(fs.readFileSync(cloud.grokPath, "utf8")) as Record<string, { refresh_token?: string }>)["https://auth.x.ai"]?.refresh_token ?? "";
+    const accessOnly = () => (JSON.parse(fs.readFileSync(cloud.grokPath, "utf8")) as Record<string, { refresh_token?: string }>)["cursor::session"]?.refresh_token ?? "";
     expect(accessOnly()).toBe("");
 
     // Offline, the other install captures its own copy of the same family, which looks newer
@@ -847,9 +859,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
   it.each([
     { name: "a live Grok copy to a computer with none", provider: "grok", expiresInMs: 240 * HOUR, cloud: false, written: true, state: null },
     { name: "an expired Grok copy to a computer with none", provider: "grok", expiresInMs: -HOUR, cloud: false, written: false, state: null },
-    { name: "an expired Cursor key to a computer with none", provider: "cursor", expiresInMs: -HOUR, cloud: false, written: false, state: null },
     { name: "an expired Grok copy to a cloud computer, which can take its renewal over", provider: "grok", expiresInMs: -HOUR, cloud: true, written: true, state: "applied" },
-    { name: "an expired Cursor key to a cloud computer", provider: "cursor", expiresInMs: -HOUR, cloud: true, written: false, state: "expired" },
   ] as const)("writes $name: $written", async ({ provider, expiresInMs, cloud, written, state }) => {
     const relay = makeRelay();
     const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false });
@@ -1019,7 +1029,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     started.push(computer);
   }
 
-  const refreshIn = (file: string) => (JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, { refresh_token?: string }>)["https://auth.x.ai"]?.refresh_token ?? "";
+  const refreshIn = (file: string) => (JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, { refresh_token?: string }>)["cursor::session"]?.refresh_token ?? "";
 
   /** A cloud computer that took the Grok renewal over two minutes after expiry, renewed it and pushed it. */
   async function takenOver() {
@@ -1071,7 +1081,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const done = await drive(Promise.all([beforeInstall!, afterInstall]));
     expect(done.value).toMatchObject([{ result: "ok" }, { result: "ok" }]);
     // The origin's sign-in is written before the turn goes (access-only: the origin renews it).
-    const access = (JSON.parse(fs.readFileSync(cloud.grokPath, "utf8")) as Record<string, { key?: string }>)["https://auth.x.ai"]?.key;
+    const access = (JSON.parse(fs.readFileSync(cloud.grokPath, "utf8")) as Record<string, { key?: string }>)["cursor::session"]?.key;
     expect(access).toBe("first");
   });
 
@@ -1091,7 +1101,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const lines: string[] = [];
     const early = await drive(providerLoginGate("grok", { onWait: (line) => lines.push(line) })!);
     expect(early.value).toMatchObject({ result: "owner_off", ownerLabel: "origin" });
-    expect(lines).toEqual(["Getting a fresh Grok sign-in from origin…"]);
+    expect(lines).toEqual(["Getting a fresh Grok Build sign-in from origin…"]);
     await cloud.vault.sync();
     expect(keyOf(relay.rows).refreshOwner).toBe("device-origin");
     expect(cloud.renewCalls).toEqual([]);
@@ -1213,7 +1223,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
   it("never brings back a sign-in the person signed out of on the origin during a takeover", async () => {
     const { relay, origin, cloud } = await takenOver();
     // A file that stays unreadable (the CLI half way through a rewrite) is not a sign-out: the sign-in stays.
-    origin.writeGrok("{\"https://auth.x.ai\": {");
+    origin.writeGrok("{\"cursor::session\": {");
     relay.down.delete("device-origin");
     await origin.vault.sync();
     await origin.sync.pass();
@@ -1293,7 +1303,7 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     const writeGrok = (homeDir: string, apiKey: string, email: string, expiresAtIso: string) => {
       const file = grokFile(homeDir);
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, JSON.stringify({ "https://auth.x.ai": { key: apiKey, expires_at: expiresAtIso, email } }));
+      fs.writeFileSync(file, JSON.stringify({ "cursor::session": { key: apiKey, expires_at: expiresAtIso, email } }));
       const seconds = (Date.now() - 10_000) / 1000;
       fs.utimesSync(file, seconds, seconds);
     };
@@ -1354,9 +1364,32 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     expect(fs.readFileSync(grokFile(target.home), "utf8")).toContain("live-key");
   });
 
+  it("writes and removes only the Grok Build login, and never touches or copies a Grok 1.x one", async () => {
+    const [relay, settings, expires_at] = [makeRelay(), new Map<string, unknown>(), "2099-01-01T00:00:00.000Z"];
+    const old = (key: string) => ({ "https://auth.x.ai::client": { key, refresh_token: `${key}-refresh`, expires_at, email: "ada@example.test" } });
+    const held = (computer: { home: string }) => JSON.parse(fs.readFileSync(path.join(computer.home, ".grok", "auth.json"), "utf8"));
+    const passOf = async (computer: Awaited<ReturnType<typeof makeComputer>>) => { await computer.vault.sync(); await computer.sync.pass(); await computer.vault.sync(); };
+    const target = await makeComputer("target", { relay, device: "device-target", machineKey: "machine-target", cloud: false, settings });
+    const cloud = await makeComputer("cloud", { relay, device: "device-cloud", machineKey: "machine-cloud", cloud: true, settings });
+    for (const computer of [target, cloud]) computer.writeGrok(JSON.stringify(old("old-key")));
+    await passOf(target);
+    expect([...relay.rows.values()].some((row) => row.key.startsWith("grok/"))).toBe(false);
+    const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false, settings });
+    owner.writeGrok(JSON.stringify({ ...old("owner-old"), "cursor::session": { key: "live-key", expires_at, email: null, user_id: 42 } }));
+    for (const computer of [owner, target, cloud]) await passOf(computer);
+    for (const computer of [target, cloud]) {
+      expect(held(computer)).toMatchObject({ ...old("old-key"), "cursor::session": { key: "live-key" } });
+    }
+    // The terminal's Grok renews its own login: the Grok Build one is still DAEX's, and leaves alone.
+    target.writeGrok(JSON.stringify({ ...held(target), ...old("old-renewed") }));
+    const key = [...relay.rows.values()].find((row) => row.key.startsWith("grok/"))!.key;
+    const turnedOff = await target.sync.setOnComputer({ provider: "grok", key, machineKey: "machine-target", on: false });
+    expect(turnedOff.change?.result).toBe("done");
+    expect(held(target)).toEqual(old("old-renewed"));
+  });
+
   it.each([
-    { provider: "cursor" as const, rel: path.join(".cursor", "sdk", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ apiKey: `key-${t}`, apiKeyExpiresAtMs: Date.now() + 240 * HOUR, email: e }) },
-    { provider: "grok" as const, rel: path.join(".grok", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ "https://auth.x.ai": { key: `key-${t}`, expires_at: "2099-01-01T00:00:00.000Z", email: e } }) },
+    { provider: "grok" as const, rel: path.join(".grok", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ "cursor::session": { key: `key-${t}`, expires_at: "2099-01-01T00:00:00.000Z", email: e } }) },
     { provider: "pi" as const, rel: path.join(".pi", "agent", "auth.json"), encode: (t: string, e: string) => JSON.stringify({ openai: { type: "api_key", key: `key-${t}`, email: e }, google: { type: "api_key", key: "keep-google-slot" } }) },
   ])("prunes stale synced state for $provider after local replacement, restarts chats, and switches back", async ({ provider, rel, encode }) => {
     const relay = makeRelay();
@@ -1407,22 +1440,24 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
   it("completes finishing switches, un-withholds targets before untracked replacement, and restores after stale rewrites", async () => {
     const relay = makeRelay();
     const settings = new Map<string, unknown>();
-    const writeCursor = (homeDir: string, tag: string, email: string, raw?: string) => {
-      const file = path.join(homeDir, ".cursor", "sdk", "auth.json");
+    const writeGrok = (homeDir: string, tag: string, email: string, raw?: string) => {
+      const file = path.join(homeDir, ".grok", "auth.json");
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, raw ?? JSON.stringify({ apiKey: `key-${tag}`, apiKeyExpiresAtMs: Date.now() + 240 * HOUR, email }));
+      fs.writeFileSync(file, raw ?? JSON.stringify({
+        "cursor::session": { key: `key-${tag}`, expires_at: "2099-01-01T00:00:00.000Z", email },
+      }));
       const s = (Date.now() - 10_000) / 1000;
       fs.utimesSync(file, s, s);
       return file;
     };
     const owner = await makeComputer("owner", { relay, device: "device-owner", machineKey: "machine-owner", cloud: false, settings });
-    writeCursor(owner.home, "acct-b", "b@example.test");
+    writeGrok(owner.home, "acct-b", "b@example.test");
     await owner.sync.pass();
     await owner.vault.sync();
     const keyB = [...relay.rows.values()].find((row) => row.value?.includes("b@example.test"))!.key;
 
     const target = await makeComputer("target", { relay, device: "device-target", machineKey: "machine-target", cloud: false, settings });
-    const targetFile = writeCursor(target.home, "acct-a", "a@example.test");
+    const targetFile = writeGrok(target.home, "acct-a", "a@example.test");
     const ghostA = fs.readFileSync(targetFile, "utf8");
     await target.sync.pass();
     await target.vault.sync();
@@ -1431,31 +1466,32 @@ describe("provider login renewal: the owner renews, nobody else overwrites", () 
     // 1. Finishing switch: A still has a pending upload during turnOff, then completes on the next pass.
     let pendingUpload: string[] = [keyA];
     const pendingSpy = vi.spyOn(target.vault, "pendingKeys").mockImplementation(() => pendingUpload);
-    const mid = await target.sync.setOnComputer({ provider: "cursor", key: keyB, on: true, replace: true });
+    const mid = await target.sync.setOnComputer({ provider: "grok", key: keyB, on: true, replace: true });
     expect(mid.change?.result).toBe("finishing");
     pendingUpload = [];
     pendingSpy.mockRestore();
     await target.vault.sync();
     await target.sync.pass();
+    await target.vault.sync();
     expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-b");
 
     // 2. Ghost rewrite: dying process from A rewrites A's file; next pass removes it and restores B.
-    writeCursor(target.home, "acct-a", "a@example.test", ghostA);
+    writeGrok(target.home, "acct-a", "a@example.test", ghostA);
     await target.sync.pass();
     expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-b");
 
     // 3. Previously withheld target replacing an untracked local login un-withholds & syncs before pre-validation.
-    await target.sync.setOnComputer({ provider: "cursor", key: keyB, on: false });
+    await target.sync.setOnComputer({ provider: "grok", key: keyB, on: false });
     await target.vault.sync();
     await target.sync.pass();
-    writeCursor(target.home, "local-c", "local@example.test");
+    writeGrok(target.home, "local-c", "local@example.test");
     await target.sync.pass();
     await target.vault.sync();
     const keyC = [...relay.rows.values()].find((row) => row.value?.includes("local@example.test"))!.key;
     await target.sync.remove({ key: keyC });
     await target.vault.sync();
     await target.sync.pass();
-    const restoredB = await target.sync.setOnComputer({ provider: "cursor", key: keyB, on: true, replace: true });
+    const restoredB = await target.sync.setOnComputer({ provider: "grok", key: keyB, on: true, replace: true });
     expect(restoredB.change?.result).toBe("done");
     expect(fs.readFileSync(targetFile, "utf8")).toContain("key-acct-b");
   });

@@ -4,7 +4,6 @@ A Cloudflare Worker (`ade-github-webhook-relay`) that receives events for ADE:
 
 - GitHub App webhooks (pull requests, reviews, checks, workflow runs).
 - Linear webhooks and the Linear agent (`actor=app`).
-- Cursor Cloud `statusChange` webhooks.
 - Custom webhook URLs that any service can call to run an ADE automation.
 
 The Worker checks each provider's signature, writes the event to D1, and ADE
@@ -57,9 +56,6 @@ and [D1](https://developers.cloudflare.com/d1/platform/pricing/) pricing before 
 | WebSocket | `/linear/orgs/:organizationId/subscribe` | same | Wake-up frames for one organization. |
 | GET | `/linear/oauth/callback` | none | Sends a Linear OAuth code on to `ade://linear-oauth`, or to DAEX Web's `/linear-return#…` when the computer marked the `state` for it (`shared/linearWebSignIn.ts`). |
 | various | `/linear/agent/(install\|status\|members/register\|settings\|subscribe)`, `/linear/agent/sessions/:id/(claim\|activities\|update\|start)` | account token | The Linear agent (see "Linear agent"). |
-| POST | `/cursor/register` | none | Register a Cursor webhook signing secret. |
-| POST | `/cursor/webhook` | Cursor HMAC | Cursor `statusChange` deliveries. |
-| GET | `/cursor/events` | bearer = the signing secret | Stored Cursor events after a cursor. |
 | GET, POST, PUT, PATCH | `/hooks/:hookId/:token` | the URL token | A custom webhook delivery. |
 | POST, DELETE | `/hooks/register` | account token | Create, rotate or remove a custom webhook. |
 | POST | `/hooks/forward` | account token | Point a custom webhook at ADE Cloud, or back at the machines. |
@@ -200,21 +196,6 @@ holds the app token. `LINEAR_APP_CLIENT_ID` (a var) is the app's public PKCE
 client id, for app token refresh. Without the key, the routes answer `503
 agent_not_configured`.
 
-## Cursor Cloud
-
-Cursor deliveries use their own table (`cursor_events`).
-
-- Cursor posts `statusChange` to `POST /cursor/webhook` with
-  `X-Webhook-Signature: sha256=<hex>` (HMAC-SHA256 of the raw body),
-  `X-Webhook-ID` and `X-Webhook-Event: statusChange`. A bad signature gets
-  `401`.
-- ADE registers the secret at `POST /cursor/register` and reads
-  `GET /cursor/events?after=seq:N`, only while a project has an enabled
-  `cursor.*` automation rule.
-- The read looks up the bearer secret by index and stamps `last_polled_at` at
-  most hourly. Registration sweeps secrets unused for 30 days. A client with a
-  swept secret gets `401` and registers it again.
-
 ## Custom webhook URLs
 
 Any service can call an automation's URL: `GET|POST|PUT|PATCH
@@ -325,8 +306,8 @@ GET /cloud/internal/deleted-accounts   header x-ade-event-wake-secret
 ```
 
 - For each account, one batch deletes its custom hooks and their events, its
-  GitHub, Linear and Cursor events, its Cursor secrets and its Linear agent
-  memberships. Shared rows stay with the account cleared: repositories and
+  GitHub and Linear events, legacy webhook records and secrets, and Linear
+  agent memberships. Shared rows stay with the account cleared: repositories and
   Linear workspaces (another account can link them), agent sessions, and
   agent installs (no runner means replies).
 - An account stays listed for a day. The relay purges it on the first run
@@ -424,7 +405,6 @@ Do not commit these values.
 | `CLERK_SECONDARY_JWKS_URL`, `CLERK_SECONDARY_ISSUER`, `CLERK_SECONDARY_OAUTH_CLIENT_ID` | Optional. One more Clerk instance; all three or none. |
 | `LINEAR_APP_WEBHOOK_SECRET` | Optional. ADE Linear OAuth app deliveries. |
 | `LINEAR_AGENT_TOKEN_KEY` | Optional. The Linear agent. |
-| `CURSOR_WEBHOOK_SECRET` | Optional. Cursor deliveries. |
 | `CLOUD_EVENT_WAKE_SECRET` | Optional. ADE Cloud event wakes and the list of deleted accounts; same value on both account directories. Without it, no deleted account leaves this relay. |
 | `GITHUB_BETA_DISPATCH_TOKEN` | Optional. The Beta timer. |
 | `RELAY_ACCESS_TOKEN` | Only for self-hosted legacy project tokens. |
@@ -488,7 +468,6 @@ Retention lines: `event_retention_ran` (`deleted`, rows per table),
 | `src/repoEventsDurableObject.ts` | Wake-up sockets for repositories and topics. |
 | `src/linearEvents.ts` | Linear deliveries, organization registration and reads. |
 | `src/linearAgent.ts`, `linearAgentCore.ts` | The Linear agent. |
-| `src/cursorEvents.ts` | Cursor Cloud deliveries. |
 | `src/customHooks.ts` | Custom webhook URLs, inbound email and ADE Cloud forwards. |
 | `src/inboundEmail.ts` | Email address parsing and the small MIME reader for inbound email. |
 | `src/cloudEventWakes.ts` | ADE Cloud event wakes. |

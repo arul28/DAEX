@@ -363,7 +363,9 @@ private func cloudSponsoredTurnRefusedForAds(_ events: [WorkChatEnvelope], doneI
       let own = errorTurnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if own.isEmpty || turnId.isEmpty || own == turnId {
         let text = [message, detail ?? ""].joined(separator: " ")
-        if text.contains("free_models_no_cards") || text.contains("free_models_no_ads") || text.range(of: "Free Models are paid for by the", options: .caseInsensitive) != nil {
+        if text.contains("free_models_no_cards")
+          || text.contains("free_models_no_ads")
+          || text.range(of: "Free Models are paid for by the|(can't|unable to) serve ads on this connection|ads aren't loading on this connection", options: [.regularExpression, .caseInsensitive]) != nil {
           return true
         }
       }

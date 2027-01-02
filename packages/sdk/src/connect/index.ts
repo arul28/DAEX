@@ -1,6 +1,6 @@
 /**
  * `@daex-dev/sdk/connect`: let an app's users power its AI features with their
- * own ChatGPT or Cursor plan. Sign in once (web, desktop or phone); the app's
+ * own ChatGPT plan. Sign in once (web, desktop or phone); the app's
  * server keeps the sign-in sealed and renewed, and makes AI calls with it.
  *
  * Most apps need three things:
@@ -13,9 +13,7 @@
  *
  * Server code that calls AI without HTTP: `createConnectAI({ vault }).respond(…)`.
  * Below that, for apps that keep credentials themselves: the sign-in steps
- * (`startCodexSignIn` / `completeCodexSignIn`, `signInWithCodexOnThisDevice`,
- * `signInWithCursor`) and the single calls (`streamCodexResponse`,
- * `streamCursorResponse`), which neither store nor renew anything.
+ * (`startCodexSignIn` / `completeCodexSignIn`, `signInWithCodexOnThisDevice`) and the single call (`streamCodexResponse`), which neither store nor renew anything.
  */
 
 export type {
@@ -31,14 +29,13 @@ export type {
   ConnectRequest,
   ConnectResponseFormat,
   ConnectSignInStatus,
-  CursorCredential,
 } from "./types.js";
 
 export { cancelledError, ConnectError, CONNECT_ERROR_CODES, isConnectError } from "./errors.js";
 export type { ConnectErrorCode, ConnectErrorDetails } from "./errors.js";
 
 export { CONNECT_PROVIDER_IDS, CONNECT_PROVIDERS, connectProvider, isConnectProviderId } from "./providers.js";
-export { isCursorUsable, parseConnectCredential, signInStatus } from "./credentials.js";
+export { parseConnectCredential, signInStatus } from "./credentials.js";
 
 // The everyday server surface.
 export { createConnectVault, memoryStorage } from "./vault.js";
@@ -68,7 +65,3 @@ export type { CodexCallOptions } from "./codexHttp.js";
 export { listCodexModels, streamCodexResponse } from "./codexApi.js";
 export { signInWithCodexOnThisDevice } from "./codexLoopback.js";
 export type { CodexDeviceSignInOptions } from "./codexLoopback.js";
-
-// Cursor: sign-in and single calls.
-export { listCursorModels, provideCursorSdk, signInWithCursor, streamCursorResponse } from "./cursor.js";
-export type { CursorSignInOptions } from "./cursor.js";

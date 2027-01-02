@@ -8,14 +8,12 @@ import type { SdkWorkerName } from "../../../desktop/src/main/services/chat/sdkW
 
 const SDK_WORKER_BUNDLE_FILES: Record<SdkWorkerName, string> = {
   copilot: "copilotSdkWorker.cjs",
-  cursor: "cursorSdkWorker.cjs",
   droid: "droidSdkWorker.cjs",
   pi: "piSdkWorker.cjs",
 };
 
 const SDK_WORKER_SOURCE_FILES: Record<SdkWorkerName, string> = {
   copilot: "copilotSdkWorker.ts",
-  cursor: "cursorSdkWorker.ts",
   droid: "droidSdkWorker.ts",
   pi: "piSdkWorker.ts",
 };
@@ -51,7 +49,7 @@ function executeCjsBundleSource(source: string, assetName: string, bundleRequire
 
 /**
  * Loads one of the isolated SDK worker bundles (`droidSdkWorker.cjs`,
- * `copilotSdkWorker.cjs`, `cursorSdkWorker.cjs`, `piSdkWorker.cjs`) on demand
+ * `copilotSdkWorker.cjs`, `piSdkWorker.cjs`) on demand
  * without inlining their megabytes of provider SDKs (`@factory/droid-sdk`,
  * `libsodium-sumo`, `@microsoft/copilot-sdk`, etc.) into `cli.cjs`.
  *

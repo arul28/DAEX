@@ -23,9 +23,7 @@ import type { TerminalToolType } from "../../../shared/types";
  *             the pager keymap (`pager.page_up` / `pager.page_down`) drives it.
  *             A bare PgUp hint would be wrong here.
  *
- * droid and cursor-agent are deliberately absent: their binaries carry
- * pageup/pagedown handling, but neither vendor documents transcript scrolling,
- * and an unverified key hint is worse than no hint.
+ * Droid has Page Up handling, but transcript scrolling is undocumented.
  */
 export type TerminalScrollHintCopy = {
   /** Provider whose keys these are — also the dismissal-memory key. */

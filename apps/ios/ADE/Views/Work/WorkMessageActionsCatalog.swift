@@ -50,9 +50,6 @@ enum WorkMessageActionsCatalog {
     "copilot": [
       Row(id: "goal", label: "Goal", description: "Works until your goal is met.", trigger: .command("/goal"), unavailableReason: nil),
     ],
-    "cursor": [
-      Row(id: "goal", label: "Goal", description: "Works until your goal is met.", trigger: .command("/goal"), unavailableReason: nil),
-    ],
     "devin": [
       Row(id: "goal", label: "Goal", description: "Works until your goal is met.", trigger: .command("/goal"), unavailableReason: nil),
     ],

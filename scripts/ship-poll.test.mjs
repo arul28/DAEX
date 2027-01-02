@@ -820,4 +820,17 @@ test("normalizeRestChecks preserves independent same-named checks and queued rer
   assert.equal(blocked.mergeStateStatus, "BLOCKED");
   assert.equal(blocked.next, "merge");
   assert.match(formatText(blocked), /blocked by branch protection/);
+
+  // Conflicting prints "(conflicts with base)" rather than "(behind base)".
+  const dirty = poll({
+    pr: { state: "OPEN", isDraft: false, mergeable: false, mergeStateStatus: "DIRTY", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.equal(dirty.next, "rebase");
+  assert.match(formatText(dirty), /\(conflicts with base\)/);
+  assert.doesNotMatch(formatText(dirty), /\(behind base\)/);
+
+  const behind = poll({
+    pr: { state: "OPEN", isDraft: false, mergeable: true, mergeStateStatus: "BEHIND", headRefOid: "abc1234567", baseRefName: "main" },
+  });
+  assert.match(formatText(behind), /\(behind base\)/);
 });

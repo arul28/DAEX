@@ -50,6 +50,7 @@ import type { createCloudMachines } from "./cloudMachines";
 import { cancelPendingWakes, hasPendingWake, trackPendingWake } from "./cloudPendingWakes";
 import { adeCloudComputerOs, cloudRunnerSameOsRefusal } from "./cloudComputerRules";
 import { deleteRunnerCard, startLinuxRunnerCard, startMacRunnerCard, wakeRunnerCard, type CloudRunnerCard } from "./cloudRunnerCards";
+import { findCloudRunnerMentionPreApproval } from "./cloudRunnerMentionApproval";
 import { resolveCloudRunnerOwner, runnerFlightOwnerKey, runnerFactsMatchOwner, runnerOwnedBy, type CloudRunnerLaneResolver, type CloudRunnerOwner } from "./cloudRunnerOwner";
 import { ANDROID_CLOUD_SIZE } from "../devicePicks/devicePlaces";
 
@@ -451,12 +452,21 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     checkStart();
     const catalogBefore = cloudCatalogOf(before.account);
 
+    const mentionPreApprovalFor = (targetShape: CloudComputerShape | null): { token: string } | null => {
+      if (approval.by !== "agent" || approval.viaAdeMcp || approval.viaCli || approval.automation || !approval.chatSessionId) {
+        return null;
+      }
+      const grant = findCloudRunnerMentionPreApproval(owner, { os, shape: targetShape }, now());
+      return grant ? { token: grant.token } : null;
+    };
+
     if (existing) {
       checkRunnerAvailable(existing.box);
       // One Linux runner per owner; treat requested size as a minimum so
       // app-control followed by android never silently boots a second billed VM.
       const shortfall = runnerTooSmall(existing.summary, requestedSize);
       if (shortfall) await failRunnerTooSmall(owner, approval, existing.box.instanceId, shortfall, args, checkStart);
+      const existingShape = existing.summary.shape ?? (existing.summary.size ? cloudShapeOfSizeId(existing.summary.size) : null);
       if (existing.box.state === "running" && existing.box.machineKey) {
         const own = `this ${shared ? "lane" : "chat"}'s ${borrowedComputerNoun(os)}`;
         await assertNotPlanMode(approval, `Use ${own}`);
@@ -472,6 +482,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             confirm: "Use it",
             running: true,
             deviceWork,
+            mentionPreApproved: mentionPreApprovalFor(existingShape),
             laneStart: {
               os,
               projectOrigin: projectOriginFor(existing.summary.projectOrigin),
@@ -497,13 +508,20 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       if (approval.by === "agent" && card.usesHours !== false && cloudOutOfHours(before.account)) {
         throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
       }
-      await deps.approve(approval, { ...card, deviceWork: deviceWorkOf(args, os, existing.summary.shape ?? null, cloudCatalogOf(before.account)) }, checkStart);
+      await deps.approve(approval, {
+        ...card,
+        deviceWork: deviceWorkOf(args, os, existing.summary.shape ?? null, cloudCatalogOf(before.account)),
+        mentionPreApproved: mentionPreApprovalFor(existingShape),
+      }, checkStart);
       checkStart();
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
+      const viaCli = approval.by === "agent" && !viaAdeMcp && !approval.automation && !approval.chatSessionId && approval.viaCli === true;
       const wakeResult = await deps.machines.run({
         action: "wake",
         instanceId: box.instanceId,
         ...(viaAdeMcp ? { origin: "mcp" as const } : {}),
+        ...(approval.by === "agent" ? { who: "agent" } : {}),
+        ...(viaCli ? { viaCli: true } : {}),
       }, { beforeWake: beforeSend });
       checkStart();
       if (!wakeResult.ok) throw new Error(wakeResult.message);
@@ -553,7 +571,12 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       effectiveSize = tier.id;
       card = startLinuxRunnerCard(tier, cardContext);
     }
-    const yes = await deps.approve(approval, { ...card, launchId, deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)) }, checkStart);
+    const yes = await deps.approve(approval, {
+      ...card,
+      launchId,
+      deviceWork: deviceWorkOf(args, os, shape, cloudCatalogOf(account)),
+      mentionPreApproved: mentionPreApprovalFor(shape),
+    }, checkStart);
     checkStart();
 
     const existedBefore = new Set(before.machines.map((machine) => machine.instanceId));

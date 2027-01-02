@@ -2,7 +2,6 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
-import * as nativeAccounts from "../usage/providerAccountIdentity";
 import { getMachineProviderInstanceStore } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import * as apiKeys from "../ai/apiKeyStore";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
@@ -18,7 +17,6 @@ import {
 } from "./automationService";
 import type { AutomationRuleInput, TriggerContext } from "./automationService";
 import type { AutomationAction, AutomationRuleDraft } from "../../../shared/types";
-import { UNATTENDED_CLAUDE_NOTICE, UNATTENDED_CODEX_NOTICE } from "../../../shared/unattendedModel";
 import { createAutomationPlannerService } from "./automationPlannerService";
 import { MovedAwayChatError } from "../../../shared/crossMachineMoveLock";
 
@@ -317,7 +315,7 @@ describe("session trigger filters", () => {
 
   it("matches the provider allow-list case-insensitively", () => {
     expect(triggerMatches({ type: "session.limit_reached", providers: ["Claude"] }, trigger, undefined, undefined)).toBe(true);
-    expect(triggerMatches({ type: "session.limit_reached", providers: ["codex", "cursor"] }, trigger, undefined, undefined)).toBe(false);
+    expect(triggerMatches({ type: "session.limit_reached", providers: ["codex",] }, trigger, undefined, undefined)).toBe(false);
     expect(triggerMatches({ type: "session.limit_reached", providers: [] }, trigger, undefined, undefined)).toBe(true);
   });
 
@@ -404,8 +402,8 @@ describe("webhook request placeholders", () => {
   });
 });
 
-describe("unattended session approval", () => {
-  it("starts agent steps on the selected key or custom route without authorizing a native Claude subscription", async () => {
+describe("automation model routes", () => {
+  it("starts agent steps on the computer's own sign-in, or on the selected key or custom route", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "automation-claude-"));
     vi.stubEnv("ADE_HOME", home);
     vi.stubEnv("ANTHROPIC_API_KEY", "");
@@ -463,7 +461,8 @@ describe("unattended session approval", () => {
       await expect(service.runTest({ id: "registered", mode: "safe" })).rejects.toThrow(/API key/);
       expect(key).not.toHaveBeenCalled();
       await service.triggerManually({ id: "native", laneId: "lane-1" });
-      expect(createSession).not.toHaveBeenCalled();
+      expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({ provider: "claude" }));
+      expect(createSession).toHaveBeenLastCalledWith(expect.not.objectContaining({ credentialId: expect.anything() }));
       for (const id of ["key", "custom"]) {
         await service.triggerManually({ id, laneId: "lane-1" });
         expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({
@@ -473,7 +472,7 @@ describe("unattended session approval", () => {
       expect(JSON.stringify(createSession.mock.calls)).not.toContain("test-api-key");
       await service.triggerManually({ id: "lane_launch", laneId: "lane-1" });
       expect(launch.mock.calls[0]?.[0]).toMatchObject({ launch: { chat: { create: {
-        credentialId: "default", inheritedUnattended: true, automationId: "lane_launch", automationRunId: expect.any(String),
+        credentialId: "default", automationId: "lane_launch", automationRunId: expect.any(String),
       } } } });
       await service.triggerManually({ id: "startLaunch", laneId: "lane-1" });
       expect(launch.mock.calls[1]?.[0]).toMatchObject({ chat: { create: { instanceId: account.id, automationId: "startLaunch" } } });
@@ -490,15 +489,14 @@ describe("unattended session approval", () => {
     }
   });
 
-  it("refuses subscription-backed automation saves, including Cloud rules and inherited agent steps", async () => {
-    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "automation-helper-"));
+  it("saves plan-backed automations, and needs an eligible key only for a DAEX Cloud chat", async () => {
     const cloudKey = {
       id: "codex" as const, method: "key" as const, saved: true, eligibleForExplicitUse: true,
       useForCloudChats: false, rejectedAt: null as string | null,
     };
     const planner = createAutomationPlannerService({
       logger: createLogger(),
-      projectRoot,
+      projectRoot: os.tmpdir(),
       readCloudKeys: async () => ({ unknown: false, signIns: [cloudKey] }),
       projectConfigService: { get: () => ({ effective: {
         testSuites: [], automations: [{ id: "registered", home: { deviceId: "ade-cloud" } }],
@@ -510,124 +508,41 @@ describe("unattended session approval", () => {
       name: "Review changes", enabled: true, mode: "review",
       trigger: { type: "manual" }, triggers: [{ type: "manual" }],
       execution: { kind: "agent-session", session: {} }, executor: { mode: "automation-bot" },
-      prompt: "Review changes", modelConfig: { modelId: "anthropic/claude-sonnet-5" },
+      prompt: "Review changes", modelConfig: { modelId: "openai/gpt-6.3-astra" },
       reviewProfile: "quick", toolPalette: ["repo"], contextSources: [], guardrails: {},
       outputs: { disposition: "comment-only" }, verification: { verifyBeforePublish: false, mode: "intervention" },
       billingCode: "auto:review", actions: [],
     };
-    const chain: AutomationRuleDraft = {
-      ...draft, execution: { kind: "built-in" }, actions: [{ type: "agent-session" }],
-    };
-    vi.stubEnv("CLAUDE_CODE_USE_BEDROCK", "");
-    vi.stubEnv("CLAUDE_CODE_USE_VERTEX", "");
-    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "subscription");
-    vi.stubEnv("OPENAI_API_KEY", "");
-    vi.stubEnv("OPENAI_BASE_URL", "");
-    vi.stubEnv("ADE_HOME", path.join(projectRoot, "machine"));
-    vi.stubEnv("CODEX_HOME", path.join(projectRoot, "absent-codex-home"));
-    try {
-      for (const [action, args] of [
-        ["launchHeadless", { modelId: "fable-5-2" }],
-        ["launchCli", { provider: "claude" }],
-        ["startLaunch", { kind: "cli", provider: "claude", cli: {} }],
-        ["startLaunch", { kind: "chat", chat: { create: { model: "fable-5-2" } } }],
-      ] as const) {
-        await expect(planner.saveDraft({ draft: {
-          ...chain, actions: [{ type: "ade-action", adeAction: { domain: "chat", action, args } }],
-        } })).rejects.toThrow(UNATTENDED_CLAUDE_NOTICE);
-      }
-      const handoff = { type: "handoff", targetModelId: draft.modelConfig!.modelId } as const;
-      for (const rule of [draft, { ...draft, home: "ade-cloud" as const }, chain, { ...chain, actions: [handoff] }]) {
-        await expect(planner.saveDraft({ draft: rule })).rejects.toThrow(UNATTENDED_CLAUDE_NOTICE);
-      }
-      const codexDraft: AutomationRuleDraft = { ...draft, modelConfig: { modelId: "openai/gpt-6.3-astra" } };
-      const codexChain: AutomationRuleDraft = {
-        ...codexDraft, execution: { kind: "built-in" }, actions: [{ type: "agent-session" }],
-      };
-      const codexHandoff = { type: "handoff", targetModelId: codexDraft.modelConfig!.modelId } as const;
-      for (const rule of [codexDraft, { ...codexDraft, home: "ade-cloud" as const }, codexChain, { ...codexChain, actions: [codexHandoff] }]) {
-        await expect(planner.saveDraft({ draft: rule })).rejects.toThrow(UNATTENDED_CODEX_NOTICE);
-      }
-      expect((await planner.validateDraft({ draft: {
-        ...chain, actions: [{ ...handoff, handoffMode: "fork" }],
-      } })).ok).toBe(true);
-      expect((await planner.validateDraft({ draft: {
-        ...codexChain, actions: [{ ...codexHandoff, handoffMode: "fork" }],
-      } })).ok).toBe(true);
-      expect((await planner.validateDraft({ draft: {
-        ...draft, execution: { kind: "agent-session", session: { chatSessionId: "existing" } },
-      } })).ok).toBe(true);
-      expect((await planner.validateDraft({ draft: {
-        ...chain, actions: [{ type: "agent-session", modelConfig: { modelId: "xai/grok-4-6" } }],
-      } })).ok).toBe(true);
-      const create = { modelId: codexDraft.modelConfig!.modelId, provider: "codex" };
-      const validateAction = async (domain: string, action: string, args: Record<string, unknown>) =>
-        (await planner.validateDraft({ draft: {
-          ...codexChain, actions: [{ type: "ade-action", adeAction: { domain, action, args } }],
-        } })).ok;
-      expect(await validateAction("cloud", "lane_launch", { launch: { chat: { create } } })).toBe(false);
-      const picked = { ...create, credentialId: "default" };
-      expect(await validateAction("cloud", "lane_launch", { launch: { chat: { create: picked } } })).toBe(true);
-      const cloudLane: AutomationRuleDraft = {
-        ...codexDraft, execution: { kind: "agent-session", laneMode: "create", cloud: {} }, modelConfig: picked,
-      };
-      const cloudHome: AutomationRuleDraft = {
-        ...codexDraft, execution: { kind: "agent-session", laneMode: "create" }, modelConfig: picked, home: "ade-cloud",
-      };
-      const edit = { ...cloudHome, id: "registered", home: undefined };
-      for (const rule of [cloudLane, cloudHome, edit]) {
-        expect((await planner.validateDraft({ draft: rule })).ok).toBe(true);
-      }
-      cloudKey.rejectedAt = "2026-01-01T00:00:00Z";
-      for (const rule of [cloudLane, cloudHome, edit]) {
-        await expect(planner.saveDraft({ draft: rule })).rejects.toThrow(/OpenAI API key/);
-      }
-      cloudKey.rejectedAt = null;
-      cloudKey.eligibleForExplicitUse = false;
-      expect((await planner.validateDraft({ draft: cloudLane })).ok).toBe(false);
-      expect(await validateAction("chat", "createSession", create)).toBe(false);
-      expect(await validateAction("chat", "launchCli", { provider: "opencode", model: "fable-5-2" })).toBe(true);
-      for (const provider of ["claude", "codex"]) {
-        expect(await validateAction("chat", "launchCli", { provider, model: "xai/grok-4-6" })).toBe(false);
-      }
-      const store = getMachineProviderInstanceStore();
-      const account = store.create({ provider: "codex", label: "Automation" }).instance;
-      try {
-        fs.mkdirSync(account.configHome, { recursive: true });
-        fs.writeFileSync(path.join(account.configHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-test" }));
-        expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id, laneId: "{{trigger.lane.id}}" })).toBe(true);
-        fs.writeFileSync(path.join(account.configHome, "config.toml"), 'cli_auth_credentials_store = "auto"');
-        const probe = vi.spyOn(nativeAccounts, "readNativeCodexAccount")
-          .mockResolvedValueOnce({ type: "chatgpt" }).mockResolvedValueOnce({ type: "apiKey" });
-        try {
-          expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id })).toBe(false);
-          expect(await validateAction("chat", "createSession", { ...create, instanceId: account.id })).toBe(true);
-          expect(probe).toHaveBeenCalledWith(account.configHome);
-        } finally {
-          probe.mockRestore();
-        }
-      } finally {
-        store.remove(account.id);
-      }
-      vi.stubEnv("OPENAI_API_KEY", "sk-proj-test");
-      expect((await planner.validateDraft({ draft: codexDraft })).ok).toBe(true);
-      expect((await planner.validateDraft({ draft: { ...cloudLane, modelConfig: codexDraft.modelConfig } })).ok).toBe(false);
-      expect((await planner.validateDraft({ draft: { ...edit, modelConfig: codexDraft.modelConfig, home: "this-computer" } })).ok).toBe(true);
-      vi.stubEnv("OPENAI_API_KEY", "");
-      vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
-      vi.stubEnv("ANTHROPIC_AUTH_TOKEN", "");
-      vi.stubEnv("ANTHROPIC_API_KEY", "api-key");
-      expect((await planner.validateDraft({ draft })).ok).toBe(true);
-      vi.stubEnv("ANTHROPIC_API_KEY", "");
-      vi.stubEnv("ANTHROPIC_BASE_URL", "");
-      vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(projectRoot, "user-config"));
-      fs.mkdirSync(path.join(projectRoot, ".claude"));
-      fs.writeFileSync(path.join(projectRoot, ".claude", "settings.local.json"), JSON.stringify({ apiKeyHelper: "get-work-key" }));
-      expect((await planner.validateDraft({ draft })).ok).toBe(true);
-    } finally {
-      vi.unstubAllEnvs();
-      fs.rmSync(projectRoot, { recursive: true, force: true });
+    const ok = async (rule: AutomationRuleDraft) => (await planner.validateDraft({ draft: rule })).ok;
+    const step = (domain: string, action: string, args: Record<string, unknown>) => ok({
+      ...draft, execution: { kind: "built-in" }, actions: [{ type: "ade-action", adeAction: { domain, action, args } }],
+    });
+    for (const modelId of ["anthropic/claude-sonnet-5", "openai/gpt-6.3-astra"]) {
+      const plan = { ...draft, modelConfig: { modelId } };
+      expect(await ok(plan)).toBe(true);
+      expect(await ok({ ...plan, execution: { kind: "built-in" }, actions: [{ type: "agent-session" }] })).toBe(true);
+      expect(await ok({ ...plan, home: "ade-cloud" })).toBe(false);
     }
+    expect(await step("chat", "launchCli", { provider: "claude" })).toBe(true);
+    const create = { modelId: "openai/gpt-6.3-astra", provider: "codex" };
+    const picked = { ...create, credentialId: "default" };
+    expect(await step("cloud", "lane_launch", { launch: { chat: { create } } })).toBe(false);
+    expect(await step("cloud", "lane_launch", { launch: { chat: { create: picked } } })).toBe(true);
+    const cloudLane: AutomationRuleDraft = {
+      ...draft, execution: { kind: "agent-session", laneMode: "create", cloud: {} }, modelConfig: picked,
+    };
+    const cloudHome: AutomationRuleDraft = {
+      ...draft, execution: { kind: "agent-session", laneMode: "create" }, modelConfig: picked, home: "ade-cloud",
+    };
+    const edit = { ...cloudHome, id: "registered", home: undefined };
+    for (const rule of [cloudLane, cloudHome, edit]) expect(await ok(rule)).toBe(true);
+    cloudKey.rejectedAt = "2026-01-01T00:00:00Z";
+    for (const rule of [cloudLane, cloudHome, edit]) {
+      await expect(planner.saveDraft({ draft: rule })).rejects.toThrow(/OpenAI API key/);
+    }
+    cloudKey.rejectedAt = null;
+    cloudKey.eligibleForExplicitUse = false;
+    expect(await ok(cloudLane)).toBe(false);
   });
 });
 

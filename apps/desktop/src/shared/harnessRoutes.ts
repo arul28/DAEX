@@ -54,12 +54,10 @@ export const HARNESS_ROUTE_PROTOCOLS: Record<HarnessPresetBody, readonly RoutePr
   grok: ["anthropic", "openai-responses", "openai-chat"],
   kimi: ["openai-chat", "anthropic", "openai-responses"],
   copilot: ["openai-chat", "openai-responses", "anthropic"],
-  cursor: [],
   pi: ["openai-chat", "openai-responses", "anthropic"],
 };
 
 const NO_ROUTE_REASONS: Partial<Record<HarnessPresetBody, string>> = {
-  cursor: "Cursor signs in with one key at a time from its own store, so it only runs on its own sign-in.",
 };
 
 /** Harnesses that can run a model from another source at all. */
@@ -306,8 +304,7 @@ export type HarnessRoute =
   | { kind: "impossible"; reason: string };
 
 /** Key-store providers whose keys never route: they sign their own tool in. */
-export const NON_ROUTABLE_KEY_PROVIDERS: ReadonlySet<string> = new Set([
-  "cursor", "devin", "factory", "droid", "copilot", "github-copilot",
+export const NON_ROUTABLE_KEY_PROVIDERS: ReadonlySet<string> = new Set([ "devin", "factory", "droid", "copilot", "github-copilot",
   // Antigravity's Gemini and Agent Platform keys are read only by its own agent.
   "antigravity-gemini", "antigravity-agent-platform",
 ]);

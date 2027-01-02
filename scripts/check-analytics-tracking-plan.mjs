@@ -42,6 +42,8 @@ const SOURCES = {
   ],
   plan: ["docs", "analytics", "tracking-plan.json"],
   dashboards: ["scripts", "posthog", "dashboard-spec.mjs"],
+  freeModelsCatalog: ["apps", "desktop", "src", "shared", "adeFreeModels.ts"],
+  freeModelsServer: ["apps", "account-directory", "src", "cloud", "freeModels.ts"],
 };
 
 const EVENT_LITERAL_NEEDLE = Buffer.from("event:");
@@ -118,6 +120,32 @@ function dashboardEventRefs(spec) {
   return refs;
 }
 
+/** Extracts aliases from `GRAVITY_MODELS = { ... }` (both keys and `@cf/.../<alias>` targets). */
+export function gravityHostedAliases(text) {
+  const body = block(text, /const GRAVITY_MODELS:\s*Record<string,\s*string>\s*=\s*\{/, "};", "GRAVITY_MODELS");
+  const aliases = new Set();
+  for (const match of body.matchAll(/"([^"]+)"\s*:\s*"([^"]+)"/g)) {
+    aliases.add(match[1]);
+    const target = match[2].split("/").pop();
+    if (target) aliases.add(target);
+  }
+  return aliases;
+}
+
+/** Extracts `alias: "..."` entries from `ADE_FREE_MODELS`. */
+export function adeFreeCatalogAliases(text) {
+  const body = block(text, /export const ADE_FREE_MODELS:\s*readonly AdeFreeModel\[\]\s*=\s*\[/, "\n];", "ADE_FREE_MODELS");
+  return new Set([...body.matchAll(/\balias:\s*"([^"]+)"/g)].map((match) => match[1]));
+}
+
+/** Extracts the string list passed to `freeModelIds([...])` for a named constant in `dashboard-spec.mjs`. */
+export function dashboardFreeModelList(text, constName) {
+  const re = new RegExp(`const ${constName}\\s*=\\s*freeModelIds\\(\\[([\\s\\S]*?)\\]\\);`);
+  const match = text.match(re);
+  if (!match) return null;
+  return new Set(quoted(match[1]));
+}
+
 export async function checkTrackingPlan() {
   const problems = [];
   const fired = new Map(); // event -> source label
@@ -180,6 +208,38 @@ export async function checkTrackingPlan() {
   for (const name of fired.keys()) {
     if (![...Object.values(spec.EVENTS), ...spec.SYSTEM_EVENTS].includes(name)) {
       problems.push(`"${name}" is sent but missing from dashboard-spec.mjs EVENTS, so the 30-day volume cards undercount.`);
+    }
+  }
+
+  // Keep `HOSTED_MODELS` and `METERED_MODELS` in `dashboard-spec.mjs` in sync with
+  // `GRAVITY_MODELS` (`freeModels.ts`) and `ADE_FREE_MODELS` (`adeFreeModels.ts`).
+  const dashboardSrc = read(...SOURCES.dashboards);
+  const hostedSpec = dashboardFreeModelList(dashboardSrc, "HOSTED_MODELS");
+  const meteredSpec = dashboardFreeModelList(dashboardSrc, "METERED_MODELS");
+  const expectedHosted = gravityHostedAliases(read(...SOURCES.freeModelsServer));
+  const catalogAliases = adeFreeCatalogAliases(read(...SOURCES.freeModelsCatalog));
+  if (!hostedSpec || !meteredSpec) {
+    problems.push("dashboard-spec.mjs is missing HOSTED_MODELS or METERED_MODELS freeModelIds([...]) definitions.");
+  } else {
+    for (const alias of expectedHosted) {
+      if (!hostedSpec.has(alias)) {
+        problems.push(`dashboard-spec.mjs HOSTED_MODELS is missing hosted Free Model alias "${alias}" from freeModels.ts GRAVITY_MODELS.`);
+      }
+    }
+    for (const alias of hostedSpec) {
+      if (!expectedHosted.has(alias)) {
+        problems.push(`dashboard-spec.mjs HOSTED_MODELS lists "${alias}", which is not in freeModels.ts GRAVITY_MODELS.`);
+      }
+    }
+    for (const alias of catalogAliases) {
+      if (!expectedHosted.has(alias) && !meteredSpec.has(alias)) {
+        problems.push(`dashboard-spec.mjs METERED_MODELS is missing catalog Free Model alias "${alias}" from adeFreeModels.ts.`);
+      }
+    }
+    for (const alias of meteredSpec) {
+      if (!catalogAliases.has(alias) || expectedHosted.has(alias)) {
+        problems.push(`dashboard-spec.mjs METERED_MODELS lists "${alias}", which is either hosted or missing from adeFreeModels.ts.`);
+      }
     }
   }
 

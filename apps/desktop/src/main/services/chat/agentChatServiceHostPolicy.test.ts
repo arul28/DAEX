@@ -981,41 +981,6 @@ describe("host session config is scoped to the personal surface", () => {
   });
 });
 
-
-describe("Cursor MCP calls under a host permission policy", () => {
-  // Full access lets every tool run, so the worker answers a third-party MCP call
-  // itself unless it knows that only the host can read the policy. In each mode a
-  // host that denies by fallback shows no card, so no call may wait for one.
-  it.each([["full-auto", "allow"], ["default", "deny"]])("answers a %s chat's calls as the policy says", async (permissionMode, shell) => {
-    process.env.CURSOR_API_KEY = "cursor-test-key";
-    const { service } = createService();
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "cursor",
-      model: "composer-2",
-      modelId: "cursor/composer-2",
-      permissionMode,
-      surface: "personal",
-      permissionPolicy: { deniedTools: ["mcp__github__create_issue"], allowedTools: ["mcp__github__*", "write"], fallback: "deny" },
-    } as any);
-    await service.sendMessage({ sessionId: session.id, text: "Do the work." });
-    await vi.waitFor(() => expect(mockState.cursorSdkSendCalls).toHaveLength(1));
-
-    expect(mockState.cursorSdkAcquireCalls[0]?.hasHostPermissionPolicy).toBe(true);
-    const { onHookRequest } = mockState.cursorSdkPooled.bridge;
-    const call = (server: string, tool: string) => onHookRequest({
-      id: `${server}-${tool}`, toolName: `mcp:${tool}`, title: tool, summary: tool, cwd: tmpRoot, risk: "unknown",
-      raw: { mcp_server_name: server, tool_name: tool }, toolInput: {},
-    });
-    const answers = await Promise.all([
-      call("github", "create_issue"), call("github", "get_issue"), call("other", "get_issue"),
-      onHookRequest({ id: "shell", toolName: "shell", title: "touch a", summary: "touch a", cwd: tmpRoot, risk: "shell", raw: {}, toolInput: { command: "touch a" } }),
-      onHookRequest({ id: "write", toolName: "Write", title: "a.ts", summary: "a.ts", cwd: tmpRoot, risk: "write", raw: {}, toolInput: { path: "a.ts" } }),
-    ]);
-    expect(answers.map((answer) => answer.permission)).toEqual(["deny", "allow", "deny", shell, "allow"]);
-  });
-});
-
 describe("Codex approvals under a host permission policy", () => {
   // `tmpRoot` is assigned per test, so this is read at call time, not at
   // collection time.

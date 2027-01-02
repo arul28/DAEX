@@ -15,6 +15,8 @@
    ────────────────────────────────────────────────────────────────────────── */
 
 import type { CloudMachineState } from "../../desktop/src/shared/adeCloud";
+import { JsonRpcError } from "./jsonrpc";
+import { CliToolError } from "./lib/cliActionResult";
 
 export type MachineHealthSource = "cloud-health" | "cloud-wake" | "doctor";
 
@@ -166,7 +168,11 @@ export async function runMachineHealth(plan: MachineHealthPlan, deps: MachineHea
     } catch (error) {
       // `doctor --machine` may name a paired machine of your own: no cloud facts, still a probe.
       // A wake still waits on a brain here that predates `cloud.health`: it only reads less.
-      if (cloudSource && !(plan.source === "cloud-wake" && /cloud\.health/.test(errorText(error)))) throw error;
+      if (cloudSource && !(plan.source === "cloud-wake" && /cloud\.health/.test(errorText(error)))) {
+        if (error instanceof CliToolError) throw error;
+        if (error instanceof JsonRpcError) throw new CliToolError(error.message, undefined);
+        throw new CliToolError(errorText(error), undefined);
+      }
       return null;
     }
   };

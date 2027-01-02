@@ -5,7 +5,7 @@ import { stopAccountMacs } from "./macProvider";
 import { deletedAccountKey, deletedKeyOf } from "./deletedAccount";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
-import { blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
+import { blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked, normalizeEmailDomain, setBlockedEmailDomain } from "./blocks";
 import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
 import { lastFreeNetwork } from "./freeNetworks";
 import { fail, json, readJson } from "./http";
@@ -242,13 +242,30 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   forgetNotBlocked(userId);
   const { githubUserId, cards, emailHash, ipPrefixHash, unknown } = await identityOf(env, userId, gone, options.blockIp);
   const listedAs = unknown ? gone : await deletedKeyOf(env, userId) ?? userId;
+  // An explicit owner `blockIp: true` must enforce a hard 7-day network block even when the
+  // account already had a soft-only `blocked_email_domain%` row from signup/update.
+  const ownerReason = reason.startsWith("blocked_email_domain") ? `owner_block:${reason}` : reason;
   await env.DB.batch([
     ...(!alreadyBlocked ? [
-      blockRowStatement(env, { userId: listedAs, githubUserId, card: cards[0] ?? null, reason, now }),
-      ...cards.slice(1).map((card) => blockRowStatement(env, { userId: listedAs, githubUserId: null, card, reason, now })),
+      blockRowStatement(env, { userId: listedAs, githubUserId, card: cards[0] ?? null, reason: ownerReason, now }),
+      ...cards.slice(1).map((card) => blockRowStatement(env, { userId: listedAs, githubUserId: null, card, reason: ownerReason, now })),
     ] : []),
-    env.DB.prepare("update cloud_blocks set user_id = ?, email_hash = coalesce(?,email_hash), ip_prefix_hash = coalesce(?,ip_prefix_hash) where user_id in (?, ?)")
-      .bind(listedAs, emailHash, ipPrefixHash, userId, gone),
+    env.DB.prepare(`
+      update cloud_blocks
+      set user_id = ?,
+          email_hash = coalesce(?, email_hash),
+          ip_prefix_hash = case when ? = 1 and ? is not null then ? else coalesce(?, ip_prefix_hash) end,
+          reason = case when ? = 1 and ? is not null and reason like 'blocked_email_domain%' then ? else reason end,
+          created_at = case when ? = 1 and ? is not null and reason like 'blocked_email_domain%' then ? else created_at end
+      where user_id in (?, ?)
+    `).bind(
+      listedAs,
+      emailHash,
+      options.blockIp ? 1 : 0, ipPrefixHash, ipPrefixHash, ipPrefixHash,
+      options.blockIp ? 1 : 0, ipPrefixHash, ownerReason,
+      options.blockIp ? 1 : 0, ipPrefixHash, now,
+      userId, gone,
+    ),
     env.DB.prepare("update daex_git_tokens set revoked_at = ? where user_id = ? and revoked_at is null").bind(now, userId),
     ...(options.hardLock ? [env.DB.prepare("update daex_hosted_repos set hard_locked_at = ?, hard_lock_reason = ? where user_id = ?")
       .bind(now, reason, userId)] : []),
@@ -259,6 +276,13 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   await env.DB.prepare("delete from cloud_pr_wakes where user_id = ?").bind(userId).run();
   await env.DB.prepare("delete from cloud_pr_wake_state where user_id = ?").bind(userId).run();
   await env.DB.prepare("delete from cloud_pr_wake_limits where user_id = ?").bind(userId).run();
+  // Pull any live background cloud jobs (moves, frees, repo snapshots) forward
+  // immediately so the runner sees the block and runs their undo cleanup.
+  await env.DB.prepare(`
+    update cloud_jobs
+    set next_at = min(next_at, ?)
+    where user_id = ? and state not in ('done', 'failed', 'cancelled') and step <> 'end'
+  `).bind(now, userId).run();
 
   const computers = (await listComputers(env, userId)).filter((computer) => !isPendingId(computer.instance_id));
   let stopped = 0;
@@ -407,7 +431,9 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   const userId = textField(body.userId, 200);
   const githubUserId = typeof body.githubUserId === "number" && Number.isSafeInteger(body.githubUserId) && body.githubUserId > 0 ? body.githubUserId : null;
   const cardFingerprint = textField(body.cardFingerprint, 100);
-  if (!userId && githubUserId == null && !cardFingerprint) return fail("bad_request", "Name a userId, githubUserId or cardFingerprint.", 400);
+  const emailDomain = body.emailDomain !== undefined ? normalizeEmailDomain(body.emailDomain) : null;
+  if (body.emailDomain !== undefined && !emailDomain) return fail("bad_request", "That emailDomain isn't valid.", 400);
+  if (!userId && githubUserId == null && !cardFingerprint && !emailDomain) return fail("bad_request", "Name a userId, githubUserId, cardFingerprint or emailDomain.", 400);
   const { provider, now, waitUntil } = deps;
 
   if (path === OWNER_UNBLOCK_PATH) {
@@ -415,7 +441,8 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
     let identities = 0;
     if (githubUserId != null) identities += await unblockIdentity(env, "github_user_id", githubUserId);
     if (cardFingerprint) identities += await unblockIdentity(env, "card_fingerprint", cardFingerprint);
-    return json({ ok: true, account, identitiesRemoved: identities });
+    const domainResult = emailDomain ? await setBlockedEmailDomain(env, emailDomain, false, now) : null;
+    return json({ ok: true, account, identitiesRemoved: identities, ...(domainResult ? { emailDomain: domainResult.domain, blockedDomains: domainResult.domains } : {}) });
   }
 
   const reason = textField(body.reason, MAX_REASON) ?? "owner";
@@ -425,5 +452,9 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
     await blockRowStatement(env, { userId: null, githubUserId, card: cardFingerprint, reason, now }).run();
     await reportCloudAbuse(env, "identity_blocked", null, { github: githubUserId != null, card: cardFingerprint != null, reason }, now);
   }
-  return json({ ok: true, account });
+  const domainResult = emailDomain ? await setBlockedEmailDomain(env, emailDomain, true, now) : null;
+  if (domainResult?.changed) {
+    await reportCloudAbuse(env, "email_domain_blocked", null, { domain: domainResult.domain, reason }, now);
+  }
+  return json({ ok: true, account, ...(domainResult ? { emailDomain: domainResult.domain, blockedDomains: domainResult.domains } : {}) });
 }

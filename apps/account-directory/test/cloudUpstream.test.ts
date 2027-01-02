@@ -417,7 +417,7 @@ it("gives each account 100 monthly free Upstream credits separate from regular c
   expect(refused.upstream?.credits).toMatchObject({ includedMilli: 0, usedMilli: 0, leftMilli: 0 });
 });
 
-it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", async () => {
+it("lists Cloud starting models separately from provider account choices", async () => {
   const snapshot = {
     schemaVersion: 1,
     generatedAt: "2026-12-22T00:00:00Z",
@@ -434,11 +434,16 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
   resetCloudModelCatalogCache();
   try {
     const catalog = await cloudModelCatalog(env, "none", NOW);
+    const grok = catalog.providers.find((provider) => provider.provider === "grok");
+    expect(grok?.models.map((model) => model.id)).toContain("xai/grok-4.7");
+    expect(grok?.models.filter((model) => model.id === "xai/grok-5-beta")).toHaveLength(1);
+    expect(grok?.defaultModelId).toBe("xai/grok-4-6");
+    expect(grok?.models.every((model) => !model.reasoningTiers.length && !model.defaultReasoningEffort)).toBe(true);
     const opencode = catalog.providers.find((provider) => provider.provider === "opencode");
     const ids = opencode?.models.map((model) => model.id) ?? [];
     expect(ids.filter(id => id.startsWith("opencode/opencode-go/") || id.startsWith("opencode/opencode/"))).toEqual([]);
 
-    // A snapshot that lists what OpenCode sells now: a model with only a price is gone, and the rows have OpenCode's own names and efforts.
+    // A snapshot that lists what OpenCode and GitHub Copilot offer now: a model with only a price is gone, and the rows have their own names and efforts.
     const listings = {
       "opencode-go": {
         "glm-5.3": { name: "GLM-5.3", efforts: ["low", "high", "max"] },
@@ -446,10 +451,18 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
         "beam-free": { name: "Beam Free" },
       },
       opencode: { "claude-sonnet-5": { name: "Claude Sonnet 5" }, "iceman-free": { name: "Iceman Free" } },
+      "github-copilot": {
+        auto: { name: "Duplicate Auto" },
+        "bad slug": { name: "Invalid identifier" },
+        ["x".repeat(300)]: { name: "Overlong identifier" },
+        "claude-opus-5.6": { name: "Claude Opus 5.6", efforts: ["low", "medium", "high"] },
+        "gpt-6.3-astra": { name: "GPT-6.3 Astra" },
+      },
     };
     sql.exec("update model_registry_snapshots set body = ?", JSON.stringify({ ...snapshot, listings }));
     resetCloudModelCatalogCache();
-    const rows = (await cloudModelCatalog(env, "zen", NOW)).providers.find((provider) => provider.provider === "opencode")!;
+    const withListings = await cloudModelCatalog(env, "zen", NOW);
+    const rows = withListings.providers.find((provider) => provider.provider === "opencode")!;
     expect(rows.models.map((model) => [model.id, model.displayName, model.reasoningTiers])).toEqual([
       ["opencode/opencode-go/glm-5.3", "GLM-5.3", ["low", "high", "max"]],
       ["opencode/opencode-go/glm-5.3-fast", "GLM-5.3 Fast", []],
@@ -460,6 +473,19 @@ it("lists OpenCode Go and paid OpenCode Zen models in the cloud model catalog", 
     ]);
     expect(rows.defaultModelId).toBe("opencode/opencode/iceman-free");
     expect(rows.models.find(model => model.id === "opencode/opencode-go/beam-free")).not.toHaveProperty("free");
+
+    const copilot = withListings.providers.find((provider) => provider.provider === "copilot")!;
+    expect(copilot.defaultModelId).toBe("github-copilot/auto");
+    expect(copilot.models.map((model) => [model.id, model.displayName, model.reasoningTiers])).toEqual([
+      ["github-copilot/auto", "Auto (GitHub Copilot)", []],
+      ["github-copilot/claude-opus-5.6", "Claude Opus 5.6", []],
+      ["github-copilot/gpt-6.3-astra", "GPT-6.3 Astra", []],
+    ]);
+
+    const qwen = withListings.providers.find((provider) => provider.provider === "qwen")!;
+    expect(qwen.defaultModelId).toBe("qwen/qwen3-coder-plus");
+    expect(qwen.models.map((model) => model.id)).toContain("qwen/qwen4-max");
+    expect(qwen.models.map((model) => model.id)).toContain("qwen/qwen4-35b-a3b");
 
     sql.exec("update model_registry_snapshots set body = ?", JSON.stringify({ ...snapshot, listings: { opencode: listings.opencode } }));
     resetCloudModelCatalogCache();

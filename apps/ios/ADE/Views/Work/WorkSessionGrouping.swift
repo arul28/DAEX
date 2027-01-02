@@ -1000,7 +1000,6 @@ private func workRootSessionPresentationRenderSignature(
       hasher.combine(summary.codexGoal?.objective)
       hasher.combine(summary.codexGoal?.status)
       hasher.combine(summary.claudeGoal?.condition)
-      hasher.combine(summary.cursorCloudAgentId)
       hasher.combine(summary.crossMachineHandoff)
       hasher.combine(summary.usageLimitResume?.state.rawValue)
       hasher.combine(summary.usageLimitResume?.fireAt)

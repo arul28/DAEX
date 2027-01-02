@@ -754,8 +754,8 @@ export type DeletedChatReopenSource = {
    */
   keptTranscript?: { path: string; sessionId: string } | null;
   /**
-   * The agent no longer has the conversation (Codex archived it away, a
-   * Cursor SDK agent id, a Copilot session it dropped): the reopened chat
+   * The agent no longer has the conversation (Codex archived it
+   * or Copilot dropped the session): the reopened chat
    * starts a new conversation of the same agent and replays the kept
    * transcript to it.
    */

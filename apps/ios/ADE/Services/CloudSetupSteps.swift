@@ -14,6 +14,8 @@ struct CloudSetupStepStates: Equatable {
   var signIn: CloudSetupStepState
   /// The lane's setup (its template or script). Nil while no computer reported one.
   var setup: CloudSetupStepState?
+  /// True once blocking setup steps finished and remaining steps detached to background.
+  var setupBackground = false
   var send: CloudSetupStepState
 }
 
@@ -54,12 +56,19 @@ func cloudSetupStepStates(_ record: CloudLaunchRecord?) -> CloudSetupStepStates 
         ? .done
         : signInStage == .running ? .running : .todo
   // A lane with no setup skips the stage: no step for it.
-  let setup = record.stages.contains { $0.id == "environment" && $0.status != "skipped" } ? stagesState(["environment"]) : nil
+  // Once blocking steps detach to background, the setup row stops blocking progress.
+  let envStage = record.stages.first { $0.id == "environment" }
+  let setupBackground = record.state != "cancelled" && record.state != "failed"
+    && envStage?.status == "running"
+    && (envStage?.detail ?? "").range(of: #"\bcontinues? in the background\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+  let setup: CloudSetupStepState? = envStage != nil && envStage?.status != "skipped"
+    ? (setupBackground ? .done : stagesState(["environment"]))
+    : nil
   // A failed `agent` stage is a failed send.
   let send: CloudSetupStepState = record.sessionId != nil || record.state == "done" || agent == "done"
     ? .done
     : agent == "failed" ? .failed : agentStarted ? .running : .todo
-  var steps = CloudSetupStepStates(computer: computer, repo: repo, signIn: signIn, setup: setup, send: send)
+  var steps = CloudSetupStepStates(computer: computer, repo: repo, signIn: signIn, setup: setup, setupBackground: setupBackground, send: send)
   let order: [WritableKeyPath<CloudSetupStepStates, CloudSetupStepState>] =
     setup == nil ? [\.computer, \.repo, \.signIn, \.send] : [\.computer, \.repo, \.signIn, \.setup!, \.send]
   func stopsRunning(after index: Int) {

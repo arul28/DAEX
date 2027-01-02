@@ -212,7 +212,7 @@ describe("texting a scout from its home computer", () => {
     expect(scout.chat.sendMessage).toHaveBeenCalledTimes(1);
     expect(scout.chat.sendMessage.mock.calls[0]![0]).toMatchObject({ sessionId: CHAT, text: "what shipped?", metadata: { phoneText: { id: "t1" } }, sentByUser: true });
 
-    scout.emit(read("t1"), text("Let me look.", "m1"), { type: "tool_call", tool: "x", itemId: "c1" }, text("**Two** fixes ", "m2"), text("shipped.", "m2"), done("turn-1"));
+    scout.emit(read("t1"), text("Let me look.", "m1"), { type: "tool_call", tool: "x", itemId: "c1" }, text("**Two** fixes ", "m2"), text("shipped.\n[[refresh-chat]]", "m2"), done("turn-1"));
     await vi.waitFor(() => expect(scout.words()).toEqual(["Two fixes shipped."]));
 
     scout.emit({ type: "user_message", text: "typed in the app" }, text("App answer.", "m3"), done("turn-2"));

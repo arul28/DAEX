@@ -405,7 +405,7 @@ export const devinDialect = defineAcpDialect({
   // there loads that folder's `.agents/skills` and lists each skill as its own
   // `/<name>` command (category "Skills"), and one without it does not
   // (checked 2026-11-29 with a probe skill and no login). The folder is the
-  // lane's skill shim (`cursorAgentSkillShim.ts`). Sent on `session/new` only;
+  // lane's skill shim (`agentSkillShim.ts`). Sent on `session/new` only;
   // whether `session/load` keeps it is unchecked. Not for Devin Cloud.
   goalStatus: devinGoalStatus,
   // Rows from the updates' `_meta` (`createDevinSubagentTracker`). No Stop:

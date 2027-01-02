@@ -70,7 +70,10 @@ export function cloudFullPriceWork(facts: Pick<CloudBusyFacts, "chats" | "termin
 }
 
 /** How often a report naming full-price work goes again with nothing changed (`noteIdle`). */
-export const WORK_REPORT_REFRESH_MS = 10 * 60_000;
+export /** How often a running full-price work report goes again so Pricing v3 sees it within this window. */
+const WORK_REPORT_REFRESH_MS = 10 * 60_000;
+/** Minimum interval between liveness heartbeats while the brain is awake so steady long agent runs keep `reported_at` fresh for the server's hung-VM backstop. */
+const HEARTBEAT_REFRESH_MS = 10 * 60_000;
 
 /**
  * A drive's use now (a statfs: no spawn, no walk), or null when it can't be
@@ -255,6 +258,7 @@ export function createCloudActivityReporter(deps: {
   let resourceMark: string | null = null;
   let resourceMarkedAt = 0;
   let sentKey: string | null = null;
+  let lastSentAt: number | null = null;
   let inFlight = false;
   let queued: { report: CloudComputerActivityReport; key: string } | null = null;
   // The failing streak: how many in a row, the checks to let pass before the
@@ -269,7 +273,7 @@ export function createCloudActivityReporter(deps: {
     const work = report.fullPriceWork ?? [];
     const refresh = work.length ? `|${Math.floor(report.reportedAt / WORK_REPORT_REFRESH_MS)}` : "";
     const res = deps.trackResourceChanges && resourceMark ? `|r:${resourceMark}` : "";
-    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${report.openTerminals ?? 0}|${driveMark ?? ""}${res}`;
+    return `${awakeSince}|${report.busy}|${report.runningAgents}|${report.activeWork ? 1 : 0}|${report.idleSince ?? ""}|${work.join(",")}${refresh}|${report.openTerminals ?? 0}|${driveMark ?? ""}${res}`;
   };
 
   const flush = (report: CloudComputerActivityReport, key: string): void => {
@@ -283,6 +287,7 @@ export function createCloudActivityReporter(deps: {
       () => {
         landed = true;
         sentKey = key;
+        lastSentAt = report.reportedAt;
         failures = 0;
         skipChecks = 0;
         loggedError = null;
@@ -338,11 +343,13 @@ export function createCloudActivityReporter(deps: {
             }
           }
         }
+        const activeWork = Boolean(idle.activeWork || runningAgents > 0);
         const report: CloudComputerActivityReport = {
           busy: idle.busy,
           idleSince: idle.busy ? null : idle.idleSince,
           sleepsAt: idle.busy ? null : idle.sleepsAt,
           runningAgents,
+          activeWork,
           reportedAt: at,
           fullPriceWork,
           openTerminals,
@@ -350,7 +357,8 @@ export function createCloudActivityReporter(deps: {
           ...(resources ? { resources } : {}),
         };
         const key = keyOf(report, idle.awakeSince);
-        if (key === sentKey) return;
+        const heartbeatDue = lastSentAt != null && at - lastSentAt >= HEARTBEAT_REFRESH_MS;
+        if (key === sentKey && !heartbeatDue) return;
         if (skipChecks > 0 && !inFlight) {
           skipChecks -= 1;
           return;

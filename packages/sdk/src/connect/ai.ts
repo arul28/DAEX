@@ -8,7 +8,6 @@
  */
 
 import { listCodexModels, streamCodexResponse } from "./codexApi.js";
-import { listCursorModels, streamCursorResponse } from "./cursor.js";
 import { cancelledError, ConnectError } from "./errors.js";
 import { unknownProviderError } from "./providers.js";
 import type { CodexCredential, ConnectEvent, ConnectModel, ConnectProviderId, ConnectRequest } from "./types.js";
@@ -80,17 +79,11 @@ export function createConnectAI(options: ConnectAIOptions): ConnectAI {
     }
   }
 
-  async function* cursorStream(userId: string, request: ConnectRequest): AsyncGenerator<ConnectEvent> {
-    yield* streamCursorResponse(await vault.fresh(userId, "cursor"), request);
-  }
-
   const streams: Record<ConnectProviderId, (userId: string, request: ConnectRequest) => AsyncGenerator<ConnectEvent>> = {
     codex: codexStream,
-    cursor: cursorStream,
   };
   const modelLists: Record<ConnectProviderId, (userId: string) => Promise<ConnectModel[]>> = {
     codex: async (userId) => listCodexModels(await vault.fresh(userId, "codex"), { fetch: options.fetch }),
-    cursor: async (userId) => listCursorModels(await vault.fresh(userId, "cursor")),
   };
 
   return {

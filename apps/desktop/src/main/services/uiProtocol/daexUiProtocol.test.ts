@@ -23,9 +23,9 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
   for (const dir of tempDirs.splice(0)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
 
@@ -67,6 +67,47 @@ describe("resolveDaexUiRelativePath", () => {
 });
 
 describe("createDaexUiProtocolHandler", () => {
+  it("serves the Windows shell, scripts and styles when Electron's extracted stream copy is missing", async () => {
+    const dir = makeTempDir("daex-ui-archive-");
+    const rendererRoot = path.join(dir, "app.asar", "dist", "renderer");
+    fs.mkdirSync(rendererRoot, { recursive: true });
+    const html = "<!doctype html><title>DAEX</title>";
+    fs.writeFileSync(path.join(rendererRoot, "index.html"), html);
+    fs.writeFileSync(path.join(rendererRoot, "worker.js"), "postMessage(42)");
+    fs.writeFileSync(path.join(rendererRoot, "style.css"), "body{}");
+    const handler = createDaexUiProtocolHandler({ rendererRoot, platform: "win32" });
+
+    // Only the stream path relies on the temporary copy. The packaged files still exist.
+    const stream = fs.createReadStream;
+    const extracted = vi.spyOn(fs, "createReadStream").mockImplementation(() => stream(path.join(dir, "missing.tmp")));
+    try {
+      const shell = await handler(new Request("daex-ui://app/index.html"));
+      expect(shell.status).toBe(200);
+      expect(shell.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+      expect(shell.headers.get("Cache-Control")).toBe("no-store");
+      expect(shell.headers.get("Content-Length")).toBe(String(Buffer.byteLength(html)));
+      expect(await shell.text()).toBe(html);
+      const script = await handler(new Request("daex-ui://app/worker.js"));
+      expect(await script.text()).toBe("postMessage(42)");
+      const style = await handler(new Request("daex-ui://app/style.css"));
+      expect(await style.text()).toBe("body{}");
+      expect(style.headers.get("Content-Length")).toBe("6");
+    } finally {
+      extracted.mockRestore();
+    }
+    // A failed shell read must reject navigation so the window can recover.
+    const read = vi.spyOn(fs.promises, "readFile").mockRejectedValueOnce(new Error("archive read failed"));
+    try {
+      const failed = await handler(new Request("daex-ui://app/"));
+      expect(failed.type).toBe("error");
+    } finally {
+      read.mockRestore();
+    }
+    const partial = await handler(new Request("daex-ui://app/worker.js", { headers: { Range: "bytes=0-3" } }));
+    expect(partial.status).toBe(206);
+    expect(await partial.text()).toBe("post");
+  });
+
   it("serves packaged renderer files with accurate MIME types, no-store on HTML/JS/CSS, and Range support for .mp4", async () => {
     const rendererRoot = makeTempDir("daex-ui-renderer-");
     fs.mkdirSync(path.join(rendererRoot, "assets"), { recursive: true });

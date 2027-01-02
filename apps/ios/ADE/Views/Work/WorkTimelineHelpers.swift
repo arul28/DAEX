@@ -4305,7 +4305,7 @@ func workGroupingPresentedRuns(_ entries: [WorkTimelineEntry]) -> [WorkTimelineE
 /// stacked cards that eat the phone viewport.
 ///
 /// Low-signal event cards (status, activity, todo, etc.) do NOT break a tool
-/// cluster — Claude and Cursor typically emit reasoning between tool calls, and
+/// cluster — Claude typically emits reasoning between tool calls, and
 /// treating those as soft breaks keeps one tool group per burst. Hard boundaries
 /// (messages, turn separators, approvals, pending inputs, usage summaries,
 /// turn-end markers, artifacts) flush the cluster so the group never swallows a
@@ -4505,8 +4505,8 @@ private func aggregateChangedFiles(from members: [WorkToolGroupMember]) -> [Work
 /// is good enough — we're only using it to surface the path on the row, not
 /// for any execution-critical decision.
 private let workCodeChangeFilePathRegexes: [NSRegularExpression] = [
-  #""file_path"\s*:\s*"([^"]+)""#,
-  #""path"\s*:\s*"([^"]+)""#,
+  #""file_path"\s*:\s*"((?:[^"\\]|\\.)+)""#,
+  #""path"\s*:\s*"((?:[^"\\]|\\.)+)""#,
 ].compactMap { try? NSRegularExpression(pattern: $0) }
 
 private func extractCodeChangeFilePath(fromArgsText argsText: String?) -> String? {
@@ -4517,7 +4517,18 @@ private func extractCodeChangeFilePath(fromArgsText argsText: String?) -> String
   for regex in workCodeChangeFilePathRegexes {
     if let match = regex.firstMatch(in: argsText, range: range), match.numberOfRanges >= 2,
        let pathRange = Range(match.range(at: 1), in: argsText) {
-      let value = String(argsText[pathRange])
+      let raw = String(argsText[pathRange])
+      guard !raw.isEmpty else { continue }
+      // Foundation's `JSONSerialization` escapes `/` as `\/` by default; decode
+      // JSON string escapes (falling back to `\/` -> `/`) so paths render cleanly.
+      let value: String
+      if raw.contains("\\"),
+         let data = "\"\(raw)\"".data(using: .utf8),
+         let decoded = try? JSONDecoder().decode(String.self, from: data) {
+        value = decoded
+      } else {
+        value = raw.replacingOccurrences(of: "\\/", with: "/")
+      }
       if !value.isEmpty { return value }
     }
   }
@@ -6728,7 +6739,19 @@ func eventCard(
         switch held {
         case .modelDayOver: body = "Resets at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))."
         case .consent: body = "Ads pay for \(Brand.name) Free Models. Turn ads on to resend this message, or switch models."
-        default: body = workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
+        case .noCards:
+          body = "Ads pay for these models, and none was asked for during a long stretch of work. Send a message with this chat on screen to bring them back."
+        case .locked:
+          let cleaned = cloudPhoneWords(message)
+          let vague = cleaned?.range(of: "Check your account in (ADE|DAEX) for details", options: [.regularExpression, .caseInsensitive]) != nil
+          body = (!vague ? cleaned : nil)
+            ?? "Connect a GitHub account at least 30 days old to unlock \(Brand.name) Free Models, or unlock in \(Brand.name) on a computer."
+        case .tooLarge:
+          body = cloudPhoneWords(message) ?? "Compact it, start a new chat, or switch to another model."
+        case .other:
+          body = cloudPhoneWords(message) ?? "Try again in a moment, or switch to another model."
+        default:
+          body = workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: date)
         }
         var card = WorkEventCardModel(
           id: envelope.id,
@@ -6744,9 +6767,9 @@ func eventCard(
           nextAction: nil
         )
         card.offersModelSwitch = true
-        card.offersGitHubConnect = held == .connectGitHub
+        card.offersGitHubConnect = held == .connectGitHub || held == .networkLimit || held == .locked
         card.freeModelRefusal = held
-        card.errorCategory = held == .planRequired || held == .consent ? "configuration" : "rate_limit"
+        card.errorCategory = held == .planRequired || held == .consent || held == .locked || held == .tooLarge || held == .other ? "configuration" : "rate_limit"
         return card
       }
       // Title, next action and the technical fold are already resolved on the
@@ -6767,6 +6790,7 @@ func eventCard(
         nextAction: nextAction
       )
       card.errorCategory = category
+      card.offersModelSwitch = category == "model_unavailable"
       return card
     case .done:
       // Usage is drawn on the turn-end line. Avoid a generic event card here

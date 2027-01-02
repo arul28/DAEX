@@ -23,10 +23,12 @@ const MAX_DEPTH = 6;
 const MAX_KEYS = 100;
 const MAX_ARRAY_ITEMS = 50;
 
+const PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+
 /** Secret shapes that can appear anywhere inside free text. */
 const SECRET_PATTERNS: readonly RegExp[] = [
   // A key cut off by a length limit still goes, with everything after it.
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  PRIVATE_KEY_PATTERN,
   ...SECRET_TOKEN_PATTERNS,
   /\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   // `key=value` and `"key": "value"` pairs whose key names a secret.
@@ -91,7 +93,19 @@ const TRUNCATED_NOTE = /… \[truncated (?:0|[1-9]\d{0,15}) chars\]$/;
 /** Exact placeholder {@link scrubValue} writes for a {@link CONTENT_KEY}, kept idempotent across re-scrubs. */
 const CONTENT_PLACEHOLDER = /^\[content: (?:0|[1-9]\d{0,15}) (?:chars|items|keys)\]$/;
 
-export function scrubString(input: string, options?: { maxLength?: number }): string {
+export function scrubCoveredControlDetails(message: string): string {
+  // verifyAgentElementTarget includes the covering element's role, label and
+  // selector for local guidance. Page text can span lines or mimic the suffix,
+  // and the message may already be truncated, so always fail closed and
+  // discard the entire tail. Multi-line callers (`scrubValue(Error)` and
+  // `scrubOutputTail`) isolate trusted boundaries before calling `scrubString`.
+  return message.replace(/((?:The observed control|Matching element) is covered by )[\s\S]*/, `$1${REDACTED}`);
+}
+
+function scrubStringBody(
+  input: string,
+  options?: { maxLength?: number; skipCoveredControl?: boolean },
+): string {
   if (!input) return input;
   const maxLength = options?.maxLength ?? MAX_STRING_LENGTH;
   let output: string;
@@ -103,6 +117,9 @@ export function scrubString(input: string, options?: { maxLength?: number }): st
   } else {
     output = input;
   }
+  if (!options?.skipCoveredControl) {
+    output = scrubCoveredControlDetails(output);
+  }
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     output = output.replace(pattern, (match, prefix?: string) =>
@@ -113,6 +130,10 @@ export function scrubString(input: string, options?: { maxLength?: number }): st
   // Only inside URLs: a file path such as `src/host/tunnel.ts` must stay whole.
   output = output.replace(URL_WITH_PATH, (url) => scrubRelayPath(url));
   return output;
+}
+
+export function scrubString(input: string, options?: { maxLength?: number }): string {
+  return scrubStringBody(input, options);
 }
 
 // The local part is capped at 64 characters, the most an address may have (RFC
@@ -128,17 +149,24 @@ const FILE_URL = /\bfile:\/\/[^\s"'`<>]*/gi;
 // `C:\a`, `C:/a` (not `C://`, a URL) and `\\server\share`.
 const WINDOWS_ABSOLUTE_PATH = /(?:\b[A-Za-z]:(?=\\|\/(?!\/))|\\\\[^\s\\"'`]+(?=\\))[\\/][^\s"'`<>]*/g;
 
+function scrubFreeTextBody(
+  input: string,
+  options?: { maxLength?: number; skipCoveredControl?: boolean },
+): string {
+  return scrubStringBody(input, options)
+    .replace(EMAIL, "[email]")
+    .replace(FILE_URL, "[path]")
+    .replace(WINDOWS_ABSOLUTE_PATH, "[path]")
+    .replace(POSIX_ABSOLUTE_PATH, "[path]");
+}
+
 /**
  * Text a person typed and chose to send (a survey answer, a note on a report).
  * On top of {@link scrubString}'s secrets, it removes email addresses and
  * absolute paths, which name the person or their machine.
  */
 export function scrubFreeText(input: string, options?: { maxLength?: number }): string {
-  return scrubString(input, options)
-    .replace(EMAIL, "[email]")
-    .replace(FILE_URL, "[path]")
-    .replace(WINDOWS_ABSOLUTE_PATH, "[path]")
-    .replace(POSIX_ABSOLUTE_PATH, "[path]");
+  return scrubFreeTextBody(input, options);
 }
 
 /**
@@ -265,11 +293,14 @@ export function scrubOutputTail(text: string, options: { maxLines: number; lineC
       kept = lineEnd === -1 ? "" : kept.slice(lineEnd + 1);
     }
   }
-  // Scrubbed whole with no cut: a replacement can be longer than what it
-  // replaced (a short path becomes `[path]`), and a cut after it would drop the
-  // end of the newest line. The line limits below apply from the end.
-  return scrubFreeText(kept, { maxLength: Math.max(kept.length, 1) })
+  // Run all multi-line-capable secret patterns (PEM keys, wrapped Bearer and
+  // key=value credentials, emails, paths) across the full tail before
+  // splitting, then apply fail-closed covered-control redaction per line so a
+  // covered-control warning never wipes subsequent fatal stderr lines and
+  // replacement growth (e.g. `[path]`) never clips the newest line.
+  return scrubFreeTextBody(kept, { maxLength: Math.max(kept.length, 1), skipCoveredControl: true })
     .split(/\r?\n/)
+    .map((line) => scrubCoveredControlDetails(line))
     .filter((line) => line.trim().length > 0)
     .slice(-options.maxLines)
     .map((line) => (line.length > options.lineChars ? `${line.slice(0, options.lineChars)}…` : line));
@@ -291,7 +322,21 @@ export function scrubValue(value: unknown, depth = 0, key?: string): unknown {
   if (typeof value === "function" || typeof value === "symbol") return undefined;
   if (depth >= MAX_DEPTH) return "[depth limit]";
   if (value instanceof Error) {
-    return { name: value.name, message: scrubString(value.message), stack: value.stack ? scrubString(value.stack) : undefined };
+    const message = scrubString(value.message);
+    let stack: string | undefined;
+    if (value.stack) {
+      const header = value.message ? `${value.name}: ${value.message}` : value.name;
+      if (value.stack.startsWith(`${header}\n`)) {
+        const scrubbedHeader = scrubString(header);
+        const remaining = MAX_STRING_LENGTH - scrubbedHeader.length;
+        stack = remaining > 0
+          ? `${scrubbedHeader}${scrubString(value.stack.slice(header.length), { maxLength: remaining })}`
+          : scrubbedHeader;
+      } else {
+        stack = scrubString(value.stack);
+      }
+    }
+    return { name: value.name, message, stack };
   }
   if (Array.isArray(value)) {
     return value.slice(0, MAX_ARRAY_ITEMS).map((item) => scrubValue(item, depth + 1));

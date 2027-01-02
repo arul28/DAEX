@@ -188,6 +188,12 @@ export function countLabel(count: number, singular: string, plural: string): str
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+/** Names match without regard to case: agents see them as tool prefixes, where "Sentry" and "sentry" read as one server. */
+export function isMcpServerNameTaken(name: string, existingNames: readonly string[]): boolean {
+  const key = name.trim().toLowerCase();
+  return existingNames.some((existing) => existing.toLowerCase() === key);
+}
+
 export function validateServerName(trimmedName: string, existingNames: readonly string[]): string | null {
   if (!trimmedName) return "Give this server a name.";
   if (trimmedName.length > MCP_REGISTRY_LIMITS.maxNameLength) return `Use ${MCP_REGISTRY_LIMITS.maxNameLength} characters or fewer.`;
@@ -195,7 +201,7 @@ export function validateServerName(trimmedName: string, existingNames: readonly 
     return "Start with a letter or number, and use only letters, numbers, - and _.";
   }
   if (isReservedDaexMcpServerName(trimmedName)) return `${BRAND.NAME} uses that name itself. Pick another.`;
-  if (existingNames.includes(trimmedName)) return `You already have a server named "${trimmedName}".`;
+  if (isMcpServerNameTaken(trimmedName, existingNames)) return `You already have a server named "${trimmedName}".`;
   return null;
 }
 

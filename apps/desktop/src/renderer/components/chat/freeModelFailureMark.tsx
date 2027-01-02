@@ -14,8 +14,8 @@ const MARK_SIZE = 19;
  * mark the model wears in the picker.
  */
 export function freeModelFailureMark(refusal: AdeFreeModelsRefusal | null, modelId: string | null): ReactNode {
-  if (refusal === "connect_github") return <BrandMark brand="github" size={MARK_SIZE} />;
-  const everyDaexModel = refusal === "used_up" || refusal === "locked" || refusal === "no_cards";
+  if (refusal === "connect_github" || refusal === "network_limit") return <BrandMark brand="github" size={MARK_SIZE} />;
+  const everyDaexModel = refusal === "used_up" || refusal === "locked" || refusal === "no_cards" || refusal === "no_ads_all";
   const model = !everyDaexModel && modelId ? getModelById(modelId) : undefined;
   if (!model) return <Gift size={MARK_SIZE} weight="duotone" className="text-sky-300" />;
   return (

@@ -40,7 +40,6 @@ export const HARNESS_PRESET_BODIES = [
   "kimi",
   "grok",
   "copilot",
-  "cursor",
 ] as const;
 
 export type HarnessPresetBody = (typeof HARNESS_PRESET_BODIES)[number];
@@ -58,9 +57,8 @@ export const HARNESS_PRESET_BODY_LABELS: Record<HarnessPresetBody, string> = {
   pi: "Pi",
   qwen: "Qwen Code",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "GitHub Copilot",
-  cursor: "Cursor",
 };
 
 export function harnessBodyLabel(body: string): string {
@@ -293,12 +291,6 @@ export const HARNESS_SUBAGENT_SUPPORT: Record<HarnessPresetBody, HarnessSubagent
     agentTypes: [],
     reason: "GitHub Copilot runs subagents on the main model.",
   },
-  cursor: {
-    model: false,
-    effort: false,
-    agentTypes: [],
-    reason: "Cursor runs subagents on the main model.",
-  },
 };
 
 /** The knobs one harness exposes, never undefined. */
@@ -474,7 +466,7 @@ function validateSource(source: unknown): string | null {
   }
   if (candidate.kind === "subscription") {
     if (!isHarnessPresetSubscriptionProvider(candidate.provider)) {
-      return "Only a Grok, Kimi, Devin or Muse subscription can run through the proxy.";
+      return "Only a Grok Build, Kimi, Devin or Muse subscription can run through the proxy.";
     }
     return null;
   }

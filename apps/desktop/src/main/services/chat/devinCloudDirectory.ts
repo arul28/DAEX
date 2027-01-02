@@ -1,3 +1,4 @@
+import { pullRequestNumber } from "../../../shared/cloudRepoMatch";
 /**
  * Devin Cloud session directory over the ACP relay.
  *
@@ -20,7 +21,6 @@ import {
 } from "./acpHost/acpConnection";
 import { devinCloudAcpSessionId, devinCloudDialect, devinCloudBareSessionId } from "./acpHost/acpDialects/devinCloud";
 import type { CloudAgentPullRequest, CloudAgentStatus } from "../../../shared/types/cloudAgents";
-import { pullRequestNumber } from "../../../shared/cursorCloudRepoMatch";
 
 export type DevinCloudDirectoryEntry = {
   /** Bare id (`<hex>`), the form app.devin.ai uses. */

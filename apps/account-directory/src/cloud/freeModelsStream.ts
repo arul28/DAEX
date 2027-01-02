@@ -282,17 +282,31 @@ async function refusalText(upstream: Response): Promise<string> {
 export async function readRefusal(upstream: Response): Promise<UpstreamRefusal> {
   const text = await refusalText(upstream);
   let error: Record<string, unknown> = {};
+  let top: Record<string, unknown> = {};
   try {
-    const parsed = JSON.parse(text) as { error?: unknown };
-    if (parsed.error && typeof parsed.error === "object") error = parsed.error as Record<string, unknown>;
+    const parsed = JSON.parse(text) as Record<string, unknown> | null;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      top = parsed;
+      if (parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)) {
+        error = parsed.error as Record<string, unknown>;
+      }
+    }
   } catch {
     // Not JSON: the status decides.
   }
+  const rawCode = typeof error.code === "string" ? error.code : typeof error.type === "string" ? error.type : "";
+  const rawMessage = typeof error.message === "string"
+    ? error.message
+    : typeof top.message === "string"
+      ? top.message
+      : typeof top.detail === "string"
+        ? top.detail
+        : "";
   return {
     status: upstream.status,
     retryAfterMs: retryAfterMs(upstream.headers.get("retry-after")),
     gravityLimit: upstream.headers.get("x-gravity-limit")?.trim().toLowerCase() ?? null,
-    code: typeof error.code === "string" ? error.code.slice(0, 64) : "",
-    message: typeof error.message === "string" ? error.message.slice(0, 4_000) : "",
+    code: rawCode.slice(0, 64),
+    message: rawMessage.slice(0, 4_000),
   };
 }

@@ -55,7 +55,6 @@ const NON_CI_PRODUCER_APP_SLUGS = new Set([
   "railway-app",
   "graphite-app",
   "mintlify",
-  "cursor",
   "sonarcloud",
   "snyk-io",
   "renovate",

@@ -22,7 +22,7 @@ export type ConnectionRowContext = {
   change: (change: ConnectionChange) => Promise<void>;
 };
 
-export function ConnectionRow({ id, name, mark, host, keyTail, facts, where, harnesses, problem, context, onManage, extras = [], chat }: {
+export function ConnectionRow({ id, name, mark, host, keyTail, facts, where, harnesses, problem, context, onManage, extras = [], chat, hideAccess = false }: {
   id: ConnectionId;
   name: string;
   mark: string | null;
@@ -38,9 +38,11 @@ export function ConnectionRow({ id, name, mark, host, keyTail, facts, where, har
   onManage: () => void;
   extras?: readonly { label: string; run: () => void }[];
   chat?: ReactNode;
+  /** Hide the per-agent Access panel for native keys whose provider is not a connection harness (e.g. Grok Build). */
+  hideAccess?: boolean;
 }) {
   const privateMode = useStreamerMode();
-  const open = context.signedIn && context.expanded === id;
+  const open = !hideAccess && context.signedIn && context.expanded === id;
   const panel = useId();
   const { machines, preferences, ready, change } = context;
   const tail = privateMode ? null : maskedKeyTail(keyTail);
@@ -60,7 +62,7 @@ export function ConnectionRow({ id, name, mark, host, keyTail, facts, where, har
           {problem && <div className="apc-problem"><Warning weight="fill" aria-hidden /> {problem}</div>}
         </div>
         <div className="apc-actions">
-          {context.signedIn && !problem && <button type="button" className="apc-uses" aria-expanded={open} aria-controls={open ? panel : undefined}
+          {!hideAccess && context.signedIn && !problem && <button type="button" className="apc-uses" aria-expanded={open} aria-controls={open ? panel : undefined}
             onClick={() => context.expand(open ? null : id)} aria-label={`Access for ${name}`}>
             Access <CaretDown className="apc-caret" aria-hidden />
           </button>}

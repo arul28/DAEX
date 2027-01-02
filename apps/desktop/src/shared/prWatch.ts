@@ -135,6 +135,8 @@ export type PrWatchState = {
    */
   headSeenAt: string | null;
   failedChecks: string[];
+  /** Non-required review-bot checks still running when CI passed on this head. */
+  pendingReviewBotChecks?: string[];
   passed: boolean;
   remarksThrough: string | null;
   remarkIds: string[];
@@ -192,9 +194,6 @@ export type PrWatchEvaluation = {
 
 export type PrWatchStopReason = "merged" | "closed" | "unreadable" | "exhausted" | "unwatched" | "chat_gone";
 
-/** Stops that end a watch by themselves: no later pass can deliver their news. */
-const TERMINAL_PR_WATCH_STOPS: readonly PrWatchStopReason[] = ["merged", "closed", "unreadable"];
-
 export function initialPrWatchState(startedAtIso: string, headSha: string | null): PrWatchState {
   return {
     headSha,
@@ -229,18 +228,37 @@ function toFailedCheck(check: PrCheck): PrWatchFailedCheck {
   return { name: check.name, url: check.detailsUrl, conclusion: check.conclusion };
 }
 
+const REVIEW_BOT_CHECK_NAME = /\b(?:coderabbit|greptile|devin|bugbot|cursor|heydeer|codex|copilot|cubic|ellipsis|sourcery|qodo|graphite|korbit|bito|sweep|seer|augment)\b/i;
+
+function isReviewBotCheck(check: PrCheck): boolean {
+  if (check.appSlug && classifyPrAuthor(check.appSlug, true).role === "agent-reviewer") return true;
+  return REVIEW_BOT_CHECK_NAME.test(check.name);
+}
+
 /**
- * Remarks that should wake an agent: from people and from agent reviewers.
- * Deploy previews, CI reporters, and dependency bots rewrite their comment on
- * every push and would wake the agent for nothing.
+ * Remarks that should wake an agent: from people, from known agent reviewers,
+ * and inline review-comment threads from any bot (so unlisted review bots are
+ * never silently dropped). Deploy previews, CI reporters, and dependency bots
+ * rewrite top-level issue comments on every push and would wake the agent for
+ * nothing.
  */
-export function isPrWatchRemarkAuthorRelevant(author: string, authorIsBot?: boolean): boolean {
+export function isPrWatchRemarkAuthorRelevant(
+  author: string,
+  authorIsBot?: boolean,
+  kind?: PrWatchRemark["kind"],
+): boolean {
+  if (kind === "review_comment") return true;
   const identity = classifyPrAuthor(author, authorIsBot);
   return identity.role === "human" || identity.role === "agent-reviewer";
 }
 
 export function isAgentReviewer(remark: PrWatchRemark): boolean {
   return classifyPrAuthor(remark.author, remark.authorIsBot).role === "agent-reviewer";
+}
+
+function isBotReviewRemark(remark: PrWatchRemark): boolean {
+  return isAgentReviewer(remark)
+    || (remark.kind === "review_comment" && classifyPrAuthor(remark.author, remark.authorIsBot).isBot);
 }
 
 const CODERABBIT_REVIEW_IN_PROGRESS_MARKER = /<!--\s*This is an auto-generated comment:\s*review in progress by coderabbit\.ai\s*-->/i;
@@ -381,7 +399,7 @@ export function isReviewQuotaOrSkippedNotice(remark: PrWatchRemark): boolean {
 
 /** The instant a remark last said something: a review bot's edit when it has one. */
 function remarkAt(remark: PrWatchRemark): string | null {
-  if (!remark.editedAt || !isAgentReviewer(remark)) return remark.createdAt;
+  if (!remark.editedAt || !isBotReviewRemark(remark)) return remark.createdAt;
   return timeMs(remark.editedAt) > timeMs(remark.createdAt) ? remark.editedAt : remark.createdAt;
 }
 
@@ -437,10 +455,11 @@ type PrWatchCurrent = {
 /** Whether a remark still asks for something, as far as this pass knows. */
 function isOpenRemark(remark: PrWatchRemark): boolean {
   if (remark.isResolved || isReviewStatusOnly(remark) || isReviewQuotaOrSkippedNotice(remark)) return false;
-  // A push also moves the code under a person's unanswered comment, and that
-  // person still waits for an answer. A bot reviews the new code by itself.
-  if (remark.kind !== "review_comment" || !isAgentReviewer(remark)) return true;
-  return !remark.isOutdated && !BOT_HANDLED_LINE.test(remark.body ?? "");
+  // Unresolved outdated threads still block GitHub's "all conversations resolved"
+  // check, so keep them open for bots and humans alike unless the bot explicitly
+  // marked the finding addressed.
+  if (remark.kind !== "review_comment" || !isBotReviewRemark(remark)) return true;
+  return !BOT_HANDLED_LINE.test(remark.body ?? "");
 }
 
 /**
@@ -524,11 +543,14 @@ function reconcilePrWatchChanges(
         unverified.push(...remarksChange(unread));
         break;
       }
-      // The last word on a watch, true by the pass that found it.
+      // `reconcilePrWatchChanges` only runs on open/draft PRs (merged/closed
+      // return early above, and `evaluatePrWatch` re-emits `unreadable`
+      // whenever the PR is still unreadable). A held terminal stop here means
+      // the PR reopened or became readable again while the chat was busy, so
+      // drop it instead of firing a false terminal wake with `stop: null`.
       case "merged":
       case "closed":
       case "unreadable":
-        current.push(change);
         break;
     }
   }
@@ -549,15 +571,18 @@ function reconcilePrWatchChanges(
  * a wake that would have been the last of that budget is held too — it is
  * delivered, and stops the watch, at the boundary like any other.
  *
- * A merged, closed or unreadable pull request is the exception: it is the last
- * word on the watch, and holding it would mean no pass ever delivers it.
+ * Terminal `merged`, `closed` and `unreadable` stops are held here too: if the
+ * chat is mid-turn (for example, merging or unwatching the PR itself), queuing
+ * a terminal wake into the active turn causes stale wakes to pile up and drain
+ * later after the PR is already merged or unwatched. Holding keeps the watch
+ * active until the turn ends, when either the watch has been unwatched or the
+ * next idle pass delivers one clean final wake.
  */
 export function holdPrWatchChanges(
   evaluation: PrWatchEvaluation,
   previous: PrWatchState,
 ): PrWatchEvaluation {
   if (evaluation.changes.length === 0) return evaluation;
-  if (evaluation.stop && TERMINAL_PR_WATCH_STOPS.includes(evaluation.stop)) return evaluation;
   return {
     changes: [],
     incomplete: evaluation.incomplete,
@@ -588,7 +613,7 @@ function readFreshRemarks(
   const ignored = ignoredRemarkIds ?? new Set<string>();
   const candidates = remarks.filter((remark) => {
     if (ignored.has(remark.id)) return false;
-    if (!isPrWatchRemarkAuthorRelevant(remark.author, remark.authorIsBot)) return false;
+    if (!isPrWatchRemarkAuthorRelevant(remark.author, remark.authorIsBot, remark.kind)) return false;
     // A sticky progress notice may gain findings in the same GitHub second.
     // Only content the watch consumes can occupy its id at the boundary.
     if (isReviewStatusOnly(remark)) return false;
@@ -672,6 +697,8 @@ export function evaluatePrWatch(args: {
   const found: PrWatchChange[] = [];
 
   let failedChecks = headMoved ? [] : previous.failedChecks;
+  let pendingReviewBotChecks = headMoved ? [] : (previous.pendingReviewBotChecks ?? []);
+  let settledReviewBotChecksClean = false;
   let passed = headMoved ? false : previous.passed;
   let held = headMoved
     ? previous.held.filter((change) =>
@@ -690,17 +717,42 @@ export function evaluatePrWatch(args: {
     // One missing from half a list says nothing.
     const listed = new Set(args.checks.map((check) => check.name));
     failedChecks = [...failed.map((check) => check.name), ...(checksComplete ? [] : failedChecks.filter((name) => !listed.has(name)))];
+
+    // Non-required review-bot checks can still be running after required CI
+    // (`ci-pass`) turns the rollup green. Track them so settling clean with no
+    // comments still wakes the watch once they finish.
+    const pendingBotsNow = [...new Set(
+      args.checks
+        .filter((check) => check.status !== "completed" && isReviewBotCheck(check))
+        .map((check) => check.name),
+    )];
+    const stillPendingBots = checksComplete
+      ? pendingBotsNow
+      : [...new Set([...pendingBotsNow, ...pendingReviewBotChecks.filter((name) => !listed.has(name))])];
+    const failedNames = new Set(failed.map((check) => check.name));
+    if (
+      checksComplete
+      && pendingReviewBotChecks.length > 0
+      && stillPendingBots.length === 0
+      && pendingReviewBotChecks.every((name) => !failedNames.has(name))
+    ) {
+      settledReviewBotChecksClean = true;
+    }
+    pendingReviewBotChecks = stillPendingBots;
   } else if (checksComplete) {
     // An empty list clears the held failures below. The agent never heard of
     // them, so they must be news again if they come back.
     const untold = new Set(held.flatMap((change) => change.kind === "checks_failed" ? change.failed.map((check) => check.name) : []));
     failedChecks = failedChecks.filter((name) => !untold.has(name));
+    pendingReviewBotChecks = [];
   }
   // ADE's rollup already knows which checks the base branch requires.
   if (pr.checksStatus !== null) {
     const passedNow = pr.checksStatus === "passing";
-    if (passedNow && !passed) found.push({ kind: "checks_passed" });
+    if (passedNow && (!passed || settledReviewBotChecksClean)) found.push({ kind: "checks_passed" });
     passed = passedNow;
+  } else if (passed && settledReviewBotChecksClean) {
+    found.push({ kind: "checks_passed" });
   }
 
   // No CI on this head. Review bots and deploy previews report checks too, so
@@ -760,7 +812,7 @@ export function evaluatePrWatch(args: {
   if (unreadable && nowMs - timeMs(unreadableSince) >= PR_WATCH_UNREADABLE_LIMIT_MS) {
     return {
       // No later pass can check the rest again, so it goes out as it was found.
-      changes: [...mergeHeld(due, unverified), { kind: "unreadable", reason: "GitHub no longer lets DAEX read this pull request. It was removed, or this account lost access to it." }],
+      changes: mergeHeld(mergeHeld(due, unverified), [{ kind: "unreadable", reason: "GitHub no longer lets DAEX read this pull request. It was removed, or this account lost access to it." }]),
       incomplete: false,
       next: { ...previous, unreadableSince, held: [] },
       exhausted: false,
@@ -778,7 +830,7 @@ export function evaluatePrWatch(args: {
     // set `botsHeard`: another review bot (e.g. Bugbot, Greptile) may still be
     // running on this head.
     || [...held, ...found].some((change) => change.kind === "remarks" && change.remarks.some((remark) =>
-      isAgentReviewer(remark) && timeMs(remarkAt(remark)) >= timeMs(headSeenAt)))
+      isBotReviewRemark(remark) && timeMs(remarkAt(remark)) >= timeMs(headSeenAt)))
   );
   let changes: PrWatchChange[];
   if (mode === "ship") {
@@ -839,6 +891,7 @@ export function evaluatePrWatch(args: {
       headSha,
       headSeenAt,
       failedChecks,
+      ...(pendingReviewBotChecks.length > 0 ? { pendingReviewBotChecks } : {}),
       passed,
       remarksThrough,
       remarkIds,

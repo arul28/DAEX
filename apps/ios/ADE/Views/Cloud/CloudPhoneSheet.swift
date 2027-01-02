@@ -173,6 +173,23 @@ struct CloudIphoneSheet: View {
         if let error = model.actionError {
           ADESettingsNotice(message: error, tone: .warn)
         }
+        if let account = accountStore.account,
+           account.hoursLeftMilli <= 0,
+           let holdLine = cloudFreeGithubHoldLine(account) {
+          VStack(alignment: .leading, spacing: 8) {
+            ADESettingsNotice(message: holdLine, tone: .warn)
+            if account.hasActionableGitHubHoldForFreeCredits {
+              GitHubAuthRecoveryControls(
+                forCloudLaunch: true,
+                connectAccessibilityIdentifier: "CloudPhone.ConnectGitHub",
+                onConnected: {
+                  await model.syncService.refreshCloudServerInstances()
+                  pollGeneration += 1
+                }
+              )
+            }
+          }
+        }
         VStack(alignment: .leading, spacing: 12) {
           if let line = model.endedLine ?? cloudIphoneEndLine(status.phone) {
             Text(line)

@@ -604,6 +604,12 @@ export class PersonalChatScope {
         await this.requirePersonalSession(service, readSessionId(args));
         result = await service.dispatchSteer(args as never);
         break;
+      case "refreshIntegrations": {
+        const sessionId = readSessionId(args);
+        await this.requirePersonalSession(service, sessionId);
+        result = await service.refreshIntegrations({ sessionId });
+        break;
+      }
       case "cancelDispatchedSteer":
         await this.requirePersonalSession(service, readSessionId(args));
         result = await service.cancelDispatchedSteer(args as never);

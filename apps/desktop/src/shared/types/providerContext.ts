@@ -98,7 +98,7 @@ export type ProviderContextInventory = {
 
 /** The providers the list knows, in the order Settings shows them. */
 export const PROVIDER_CONTEXT_PROVIDER_IDS = [
-  "claude", "codex", "cursor", "droid", "opencode", "pi", "muse",
+  "claude", "codex", "droid", "opencode", "pi", "muse",
   "qwen", "kimi", "grok", "copilot", "devin", "antigravity",
 ] as const;
 

@@ -24,8 +24,12 @@ function reportRelayFailure(method: string, status: number, error?: unknown): vo
   forwardSignalToSentry("web.account_settings_relay_failed", { method, status }, `account_settings_relay_failed:${method}`, "info");
 }
 
-/** Pages one settings read follows at most (the relay serves 1,000 rows a page). */
-const SETTINGS_MAX_PAGES = 5;
+/**
+ * Pages one settings read follows at most (the relay serves 1,000 rows a page).
+ * Live rows cap at 5,000, but GET also includes retained tombstones, so allow
+ * ample pages for accounts with long deletion histories.
+ */
+const SETTINGS_MAX_PAGES = 25;
 /** Maximum items in one batched PUT (matches `MAX_SETTINGS_PER_WRITE` in push-relay). */
 const SETTINGS_MAX_BATCH = 200;
 /**
@@ -42,14 +46,16 @@ const SETTINGS_CACHE_TTL_MS = 15_000;
 const WEB_SETTINGS_DEVICE_ID = "ade-web";
 
 type RelaySettingsPage = { ok?: boolean; settings?: unknown; truncated?: boolean; cursor?: string | null };
-type RelayBatchItemResult = { status?: unknown; reason?: unknown; row?: unknown };
+type RelayBatchItemResult = { status?: unknown; reason?: unknown; row?: unknown; current?: unknown; updatedAt?: unknown };
 type RelayWriteResponse = { ok?: boolean; updatedAt?: unknown; results?: unknown };
 type SessionLease = NonNullable<ReturnType<BrowserAccountClient["captureSessionLease"]>>;
-type ScopeCacheEntry = { lease: SessionLease; rows: AccountSettingRow[]; fetchedAtMs: number };
+type ScopeCacheEntry = { lease: SessionLease; rows: AccountSettingRow[]; fetchedAtMs: number; order: number };
 type SharedAccountSettingsCache = {
   scopeCache: Map<string, ScopeCacheEntry>;
-  inFlightLists: Map<string, { generation: number; lease: SessionLease; promise: Promise<AccountSettingRow[] | null> }>;
+  inFlightLists: Map<string, { generation: number; lease: SessionLease; joinFresh: boolean; retryAfterWrite: boolean; promise: Promise<AccountSettingRow[] | null> }>;
   generation: number;
+  readOrder: number;
+  writesInFlight: Set<{ lease: SessionLease; done: Promise<void> }>;
   failedKeys: Set<string>;
 };
 
@@ -58,14 +64,12 @@ type SharedAccountSettingsCache = {
 const sharedCaches = new WeakMap<BrowserAccountClient, SharedAccountSettingsCache>();
 
 function getSharedCache(accountClient?: BrowserAccountClient): SharedAccountSettingsCache {
-  if (!accountClient) {
-    return { scopeCache: new Map(), inFlightLists: new Map(), generation: 0, failedKeys: new Set() };
-  }
-  let cache = sharedCaches.get(accountClient);
-  if (!cache) {
-    cache = { scopeCache: new Map(), inFlightLists: new Map(), generation: 0, failedKeys: new Set() };
-    sharedCaches.set(accountClient, cache);
-  }
+  const existing = accountClient && sharedCaches.get(accountClient);
+  if (existing) return existing;
+  const cache: SharedAccountSettingsCache = {
+    scopeCache: new Map(), inFlightLists: new Map(), generation: 0, readOrder: 0, writesInFlight: new Set(), failedKeys: new Set(),
+  };
+  if (accountClient) sharedCaches.set(accountClient, cache);
   return cache;
 }
 
@@ -185,12 +189,36 @@ export function createAccountSettingsNamespace(
     key: string;
     value: unknown;
     changedAt: string;
+    ifRevision?: string;
     lease: SessionLease;
     resolves: Array<(result: WriteOutcome) => void>;
   };
 
   const cache = getSharedCache(accountClient);
   const { scopeCache, inFlightLists } = cache;
+
+  // All adapters share rows. A write on another adapter fences reads for
+  // this session, but a previous account's pending write must not fence them.
+  const beginWrite = (lease: SessionLease) => {
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    const write = { lease, done };
+    cache.writesInFlight.add(write);
+    cache.generation++;
+    return () => {
+      cache.writesInFlight.delete(write);
+      if (accountClient?.isSessionLeaseCurrent(lease)) cache.generation++;
+      finish();
+    };
+  };
+
+  const waitForWrites = async (lease: SessionLease): Promise<void> => {
+    while (accountClient?.isSessionLeaseCurrent(lease)) {
+      const active = Array.from(cache.writesInFlight).filter((write) => accountClient.isSessionLeaseCurrent(write.lease));
+      if (active.length === 0) return;
+      await Promise.all(active.map((write) => write.done));
+    }
+  };
 
   const clearCache = () => {
     cache.generation += 1;
@@ -214,7 +242,7 @@ export function createAccountSettingsNamespace(
       const next = existing.rows.filter((candidate) => !(candidate.scope === row.scope && candidate.key === row.key));
       next.push(row);
       // Preserve the original fetchedAtMs so local writes cannot starve the next remote poll.
-      scopeCache.set(cacheKey, { lease: existing.lease, rows: next, fetchedAtMs: existing.fetchedAtMs });
+      scopeCache.set(cacheKey, { ...existing, rows: next });
     }
   };
 
@@ -224,11 +252,40 @@ export function createAccountSettingsNamespace(
       const existing = scopeCache.get(cacheKey);
       if (!existing || !accountClient.isSessionLeaseCurrent(existing.lease)) continue;
       const next = existing.rows.filter((candidate) => !(candidate.scope === scope && candidate.key === key));
-      scopeCache.set(cacheKey, { lease: existing.lease, rows: next, fetchedAtMs: existing.fetchedAtMs });
+      scopeCache.set(cacheKey, { ...existing, rows: next });
     }
   };
 
-  const listRows = async (scope: string | null | undefined): Promise<AccountSettingRow[] | null> => {
+  // A scoped read replaces that scope in the combined snapshot (including
+  // removals), without extending its TTL. A combined read replaces all older
+  // scopes. Merge by request order because either response can arrive first.
+  const rememberRows = (key: string, entry: ScopeCacheEntry): AccountSettingRow[] => {
+    const replaceScope = (rows: AccountSettingRow[], scope: string, next: AccountSettingRow[]) =>
+      rows.filter((row) => row.scope !== scope).concat(next);
+    const combined = scopeCache.get("");
+    if (combined && accountClient?.isSessionLeaseCurrent(combined.lease) && combined.order > entry.order) {
+      return key ? combined.rows.filter((row) => row.scope === key) : combined.rows;
+    }
+    if (key) {
+      if (combined && accountClient?.isSessionLeaseCurrent(combined.lease)) {
+        combined.rows = replaceScope(combined.rows, key, entry.rows);
+      }
+    } else {
+      for (const [scope, scoped] of scopeCache) {
+        if (!scope) continue;
+        if (scoped.order > entry.order && accountClient?.isSessionLeaseCurrent(scoped.lease)) {
+          entry.rows = replaceScope(entry.rows, scope, scoped.rows);
+        } else {
+          scopeCache.delete(scope);
+        }
+      }
+      cache.failedKeys.clear();
+    }
+    scopeCache.set(key, entry);
+    return entry.rows;
+  };
+
+  const listRows = async (scope: string | null | undefined, fresh = false): Promise<AccountSettingRow[] | null> => {
     if (!accountClient) return null;
     const lease = accountClient.captureSessionLease();
     if (!lease) {
@@ -236,59 +293,158 @@ export function createAccountSettingsNamespace(
       return null;
     }
     const cacheKey = scope ?? "";
-    const nowMs = Date.now();
-    const cached = scopeCache.get(cacheKey);
-    if (isFresh(cached, nowMs)) return cached.rows;
-    if (cacheKey) {
-      const allCached = scopeCache.get("");
-      if (isFresh(allCached, nowMs)) return allCached.rows.filter((row) => row.scope === scope);
-    }
-    const inFlight = inFlightLists.get(cacheKey);
-    if (inFlight && inFlight.generation === cache.generation && accountClient.isSessionLeaseCurrent(inFlight.lease)) {
-      return await inFlight.promise;
-    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if ((fresh || attempt > 0) && cache.writesInFlight.size > 0) {
+        await waitForWrites(lease);
+        if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+      }
+      const nowMs = Date.now();
+      const cached = scopeCache.get(cacheKey);
+      if (!fresh && isFresh(cached, nowMs)) return cached.rows;
+      if (!fresh && cacheKey) {
+        const allCached = scopeCache.get("");
+        if (isFresh(allCached, nowMs)) return allCached.rows.filter((row) => row.scope === scope);
+      }
+      const inFlight = inFlightLists.get(cacheKey);
+      if (inFlight && (!fresh || inFlight.joinFresh) && inFlight.generation === cache.generation && accountClient.isSessionLeaseCurrent(inFlight.lease)) {
+        const joined = await inFlight.promise;
+        if (joined !== null || !inFlight.retryAfterWrite) return joined;
+        continue;
+      }
 
-    const genAtStart = cache.generation;
-    const startedDuringWrite = writesInFlight > 0;
-    const request = (async (): Promise<AccountSettingRow[] | null> => {
+      const genAtStart = cache.generation;
+      const order = ++cache.readOrder;
+      const startedDuringWrite = Array.from(cache.writesInFlight).some((write) => accountClient.isSessionLeaseCurrent(write.lease));
+      const request = async (): Promise<AccountSettingRow[] | null> => {
+        if (fresh) {
+          await waitForWrites(lease);
+          if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+          if (startedDuringWrite || cache.generation !== genAtStart) {
+            entry.retryAfterWrite = true;
+            return null;
+          }
+        }
+        const rows: AccountSettingRow[] = [];
+        let cursor: string | null = null;
+        for (let page = 0; page < SETTINGS_MAX_PAGES; page += 1) {
+          const query = new URLSearchParams();
+          if (scope) query.set("scope", scope);
+          if (cursor) query.set("since", cursor);
+          const suffix = query.toString() ? `?${query.toString()}` : "";
+          const answer = await relay("GET", `/attention/account/settings${suffix}`, undefined, undefined, lease) as RelaySettingsPage | null;
+          if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+          if (!answer || !Array.isArray(answer.settings)) {
+            if (inFlightLists.get(cacheKey) === entry) cache.failedKeys.add(cacheKey);
+            return null;
+          }
+          for (const value of answer.settings) {
+            const row = settingRowOf(value);
+            if (row) rows.push(row);
+          }
+          if (!answer.truncated) break;
+          // A partial snapshot cannot establish that a setting or tombstone is absent.
+          if (!answer.cursor || answer.cursor === cursor || page + 1 === SETTINGS_MAX_PAGES) {
+            reportRelayFailure("GET", 200, new Error("Incomplete account settings page"));
+            return fresh ? null : rows;
+          }
+          cursor = answer.cursor;
+        }
+        if (startedDuringWrite || cache.generation !== genAtStart) {
+          if (fresh) {
+            entry.retryAfterWrite = true;
+            return null;
+          }
+          return rows;
+        }
+        // A preflight superseded by another GET must not overwrite a newer snapshot,
+        // but must not discard a valid 200 OK if the superseding read failed.
+        const latest = inFlightLists.get(cacheKey);
+        if (latest !== entry) {
+          if (latest && latest.generation === genAtStart && accountClient.isSessionLeaseCurrent(latest.lease)) {
+            const latestRows = await latest.promise;
+            if (latestRows !== null) return latestRows;
+            if (latest.retryAfterWrite) {
+              entry.retryAfterWrite = true;
+              return null;
+            }
+          }
+          const newer = scopeCache.get(cacheKey);
+          if (isFresh(newer, Date.now()) && newer.order > order) return newer.rows;
+          if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+          if (cache.generation !== genAtStart) {
+            if (fresh) {
+              entry.retryAfterWrite = true;
+              return null;
+            }
+            return rows;
+          }
+        }
+        cache.failedKeys.delete(cacheKey);
+        return rememberRows(cacheKey, { lease, rows, order, fetchedAtMs: Date.now() });
+      };
+      // A bulk edit can share one fresh snapshot until the request starts.
+      const entry = {
+        generation: genAtStart,
+        lease,
+        joinFresh: fresh,
+        retryAfterWrite: false,
+        promise: Promise.resolve().then(() => {
+          entry.joinFresh = false;
+          return request();
+        }),
+      };
+      inFlightLists.set(cacheKey, entry);
+      let result: AccountSettingRow[] | null;
+      try {
+        result = await entry.promise;
+      } finally {
+        if (inFlightLists.get(cacheKey) === entry) inFlightLists.delete(cacheKey);
+      }
+      if (result !== null || !entry.retryAfterWrite || !accountClient.isSessionLeaseCurrent(lease)) return result;
+    }
+    return null;
+  };
+
+  /** Key-targeted fresh read (`?key=`), falling back to filtered pagination on older relays that ignore `key`. */
+  const readFreshKey = async (scope: string | null | undefined, key: string): Promise<AccountSettingRow[] | null> => {
+    if (!accountClient) return null;
+    const lease = accountClient.captureSessionLease();
+    if (!lease) {
+      clearCache();
+      return null;
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await waitForWrites(lease);
+      if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+      const genAtStart = cache.generation;
       const rows: AccountSettingRow[] = [];
       let cursor: string | null = null;
+      let complete = true;
       for (let page = 0; page < SETTINGS_MAX_PAGES; page += 1) {
         const query = new URLSearchParams();
         if (scope) query.set("scope", scope);
+        query.set("key", key);
         if (cursor) query.set("since", cursor);
-        const suffix = query.toString() ? `?${query.toString()}` : "";
-        const answer = await relay("GET", `/attention/account/settings${suffix}`) as RelaySettingsPage | null;
-        if (!answer || !Array.isArray(answer.settings)) {
-          cache.failedKeys.add(cacheKey);
-          return null;
-        }
+        const answer = await relay("GET", `/attention/account/settings?${query.toString()}`, undefined, undefined, lease) as RelaySettingsPage | null;
+        if (!accountClient.isSessionLeaseCurrent(lease)) return null;
+        if (!answer || !Array.isArray(answer.settings)) return null;
         for (const value of answer.settings) {
           const row = settingRowOf(value);
-          if (row) rows.push(row);
+          if (row && row.key === key && (!scope || row.scope === scope)) rows.push(row);
         }
-        if (!answer.truncated || !answer.cursor || answer.cursor === cursor) break;
+        if (!answer.truncated) break;
+        if (!answer.cursor || answer.cursor === cursor || page + 1 === SETTINGS_MAX_PAGES) {
+          reportRelayFailure("GET", 200, new Error("Incomplete account settings page"));
+          complete = false;
+          break;
+        }
         cursor = answer.cursor;
       }
-      cache.failedKeys.delete(cacheKey);
-      if (
-        !startedDuringWrite
-        && writesInFlight === 0
-        && cache.generation === genAtStart
-        && accountClient.isSessionLeaseCurrent(lease)
-      ) {
-        scopeCache.set(cacheKey, { lease, rows, fetchedAtMs: Date.now() });
-        if (cacheKey === "") cache.failedKeys.clear();
-      }
+      if (!complete) return null;
+      if (cache.generation !== genAtStart) continue;
       return rows;
-    })();
-    const entry = { generation: genAtStart, lease, promise: request };
-    inFlightLists.set(cacheKey, entry);
-    try {
-      return await request;
-    } finally {
-      if (inFlightLists.get(cacheKey) === entry) inFlightLists.delete(cacheKey);
     }
+    return null;
   };
 
   const notify = () => {
@@ -306,7 +462,6 @@ export function createAccountSettingsNamespace(
   // in-memory cache has been updated with the written rows.
   let pendingWrites: QueuedWrite[] = [];
   let flushScheduled = false;
-  let writesInFlight = 0;
 
   const flushWrites = async () => {
     flushScheduled = false;
@@ -314,29 +469,35 @@ export function createAccountSettingsNamespace(
     pendingWrites = [];
     if (drained.length === 0) return;
 
-    // Deduplicate same (lease, scope, key) in one microtask, keeping the last value
-    // without ever merging writes across different account sessions.
+    // Deduplicate unconditional writes to the same (lease, scope, key) in one
+    // microtask, keeping the last value without merging across account sessions.
+    // Conditional (`ifRevision`) writes are never coalesced so each caller's
+    // precondition is checked atomically against the server.
     const byTarget = new Map<string, QueuedWrite>();
+    const items: QueuedWrite[] = [];
     for (const item of drained) {
+      if (!accountClient?.isSessionLeaseCurrent(item.lease)) {
+        for (const resolve of item.resolves) resolve(accountChanged);
+        continue;
+      }
       const targetKey = `${item.lease.generation}\u0000${item.lease.userId}\u0000${item.scope}\u0000${item.key}`;
+      if (item.ifRevision !== undefined) {
+        byTarget.delete(targetKey);
+        items.push({ ...item, resolves: [...item.resolves] });
+        continue;
+      }
       const existing = byTarget.get(targetKey);
       if (existing) {
         existing.value = item.value;
         existing.changedAt = item.changedAt;
         existing.resolves.push(...item.resolves);
       } else {
-        byTarget.set(targetKey, { ...item, resolves: [...item.resolves] });
+        const queued = { ...item, resolves: [...item.resolves] };
+        byTarget.set(targetKey, queued);
+        items.push(queued);
       }
     }
-    const items: QueuedWrite[] = [];
-    for (const item of byTarget.values()) {
-      if (!accountClient?.isSessionLeaseCurrent(item.lease)) {
-        for (const resolve of item.resolves) resolve(accountChanged);
-      } else {
-        items.push(item);
-      }
-    }
-    let anyWritten = false;
+    let anyCacheChanged = false;
 
     for (let offset = 0; offset < items.length; offset += SETTINGS_MAX_BATCH) {
       const chunk = items.slice(offset, offset + SETTINGS_MAX_BATCH);
@@ -345,11 +506,10 @@ export function createAccountSettingsNamespace(
         for (const item of chunk) for (const resolve of item.resolves) resolve(accountChanged);
         continue;
       }
-      writesInFlight += 1;
-      cache.generation += 1;
+      const endWrite = beginWrite(lease);
       const sentAt = new Date().toISOString();
       const refusal: { code: string | null } = { code: null };
-      const useItemResults = chunk.length > 1;
+      const useItemResults = chunk.length > 1 || chunk.some((item) => item.ifRevision !== undefined);
       let answer: RelayWriteResponse | null = null;
       try {
         answer = await relay("PUT", "/attention/account/settings", {
@@ -361,21 +521,24 @@ export function createAccountSettingsNamespace(
             key: item.key,
             value: item.value,
             changedAt: item.changedAt,
+            ...(item.ifRevision !== undefined ? { ifRevision: item.ifRevision } : {}),
           })),
         }, (code) => {
           refusal.code = code;
         }, lease) as RelayWriteResponse | null;
       } finally {
-        writesInFlight -= 1;
-        cache.generation += 1;
+        endWrite();
+      }
+
+      if (!accountClient.isSessionLeaseCurrent(lease)) {
+        for (const item of chunk) for (const resolve of item.resolves) resolve(accountChanged);
+        continue;
       }
 
       if (!answer) {
-        const outcome: WriteOutcome = !accountClient.isSessionLeaseCurrent(lease)
-          ? accountChanged
-          : !useItemResults && refusal.code === BOTS_LIMIT_CODE
-            ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
-            : unavailable;
+        const outcome: WriteOutcome = !useItemResults && refusal.code === BOTS_LIMIT_CODE
+          ? { ok: false as const, rejected: true as const, message: BOTS_LIMIT_SENTENCE }
+          : unavailable;
         for (const item of chunk) for (const resolve of item.resolves) resolve(outcome);
         continue;
       }
@@ -385,6 +548,25 @@ export function createAccountSettingsNamespace(
       for (let index = 0; index < chunk.length; index += 1) {
         const item = chunk[index]!;
         const itemResult = results?.[index];
+        if (itemResult?.status === "stale") {
+          const currentRow = settingRowOf(itemResult.current);
+          const isAbsent = itemResult.current === null
+            || (Boolean(itemResult.current) && typeof itemResult.current === "object" && (itemResult.current as { deleted?: unknown }).deleted === true);
+          const current = currentRow ?? (isAbsent ? null : undefined);
+          // Do not overwrite `scopeCache` or notify subscribers from a conflict
+          // response: a delayed conflict can carry an older revision than a
+          // newer write already cached by another adapter. Return `current` to
+          // the writer so it can merge and retry.
+          const outcome: WriteOutcome = {
+            ok: false as const,
+            rejected: true as const,
+            conflict: true as const,
+            ...(current !== undefined ? { current } : {}),
+            message: "This setting changed on another device. Try again.",
+          };
+          for (const resolve of item.resolves) resolve(outcome);
+          continue;
+        }
         if (itemResult?.status === "rejected") {
           // A malformed client write cannot converge by retrying it. Scope
           // this to known contract errors, excluding size and plan limits.
@@ -398,21 +580,24 @@ export function createAccountSettingsNamespace(
           for (const resolve of item.resolves) resolve(outcome);
           continue;
         }
+        const rowUpdatedAt = typeof itemResult?.updatedAt === "string" && itemResult.updatedAt
+          ? itemResult.updatedAt
+          : updatedAt;
         const storedRow = settingRowOf(itemResult?.row) ?? {
           scope: item.scope,
           key: item.key,
           value: item.value,
-          updatedAt,
+          updatedAt: rowUpdatedAt,
           changedAt: item.changedAt,
           writerDeviceId: WEB_SETTINGS_DEVICE_ID,
         };
         patchCachedRow(lease, storedRow);
-        anyWritten = true;
+        anyCacheChanged = true;
         for (const resolve of item.resolves) resolve({ ok: true as const, value: null });
       }
     }
 
-    if (anyWritten) notify();
+    if (anyCacheChanged) notify();
   };
 
   /**
@@ -526,8 +711,13 @@ export function createAccountSettingsNamespace(
 
   return {
     list: async (args) => {
-      const rows = await listRows(args?.scope ?? null);
-      return rows ? { ok: true as const, value: rows } : unavailable;
+      if (args?.key && args.fresh) {
+        const rows = await readFreshKey(args.scope ?? null, args.key);
+        return rows ? { ok: true as const, value: rows } : unavailable;
+      }
+      const rows = await listRows(args?.scope ?? null, args?.fresh);
+      if (!rows) return unavailable;
+      return { ok: true as const, value: args?.key ? rows.filter((row) => row.key === args.key) : rows };
     },
     get: async (args) => {
       if (infra && isSeenKey(args) && brainServesSeen()) {
@@ -542,7 +732,7 @@ export function createAccountSettingsNamespace(
           return unavailable;
         }
       }
-      const rows = await listRows(args.scope);
+      const rows = await listRows(args.scope, args.fresh);
       if (!rows) return unavailable;
       return { ok: true as const, value: rows.find((row) => row.key === args.key)?.value ?? null };
     },
@@ -574,6 +764,7 @@ export function createAccountSettingsNamespace(
           key: args.key,
           value: args.value,
           changedAt: new Date().toISOString(),
+          ...(args.ifRevision !== undefined ? { ifRevision: args.ifRevision } : {}),
           lease: captured.lease,
           resolves: [resolve],
         });
@@ -589,8 +780,7 @@ export function createAccountSettingsNamespace(
       const checksRefusal = await verifyMachineChecksWrite(args.scope, args.key, undefined, true, captured.lease);
       if (checksRefusal) return checksRefusal;
       if (!accountClient?.isSessionLeaseCurrent(captured.lease)) return accountChanged;
-      writesInFlight += 1;
-      cache.generation += 1;
+      const endWrite = beginWrite(captured.lease);
       let answer: unknown;
       try {
         answer = await relay(
@@ -601,8 +791,7 @@ export function createAccountSettingsNamespace(
           captured.lease,
         );
       } finally {
-        writesInFlight -= 1;
-        cache.generation += 1;
+        endWrite();
       }
       if (!accountClient?.isSessionLeaseCurrent(captured.lease)) return accountChanged;
       if (!answer) return unavailable;
