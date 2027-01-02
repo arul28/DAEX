@@ -17,9 +17,9 @@ fi
 entry() { printf '{"target":"%s","os":"%s","binary":"%s"}' "$1" "$2" "$3"; }
 # A fixed Ubuntu, as release-core pins: native modules need the glibc of the image that built them.
 linux_x64="$(entry linux-x64 ubuntu-24.04 ade-linux-x64)"
-all="$(entry darwin-arm64 macos-15 ade-darwin-arm64),$(entry darwin-x64 macos-15-intel ade-darwin-x64),$linux_x64,$(entry linux-arm64 ubuntu-24.04-arm ade-linux-arm64),$(entry win32-x64 windows-latest ade-win32-x64.exe)"
+all="$(entry darwin-arm64 macos-15 ade-darwin-arm64),$(entry darwin-x64 macos-15 ade-darwin-x64),$linux_x64,$(entry linux-arm64 ubuntu-24.04-arm ade-linux-arm64),$(entry win32-x64 windows-latest ade-win32-x64.exe)"
 
-packaging_re='^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|darwin-x64-macho-sea|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|\.github/workflows/(ci|runtime-binaries)\.yml$|scripts/ci/runtime-binaries-matrix\.sh$)'
+packaging_re='^(apps/ade-cli/(package\.json|package-lock\.json|pnpm-workspace\.yaml|tsup\.config\.ts)$|apps/ade-cli/scripts/(build-static|darwin-x64-macho-sea|package-native-deps|native-deps-entry-filter|probe-runtime-crsqlite|verify-built-cli|build-runtime-npm-packages)\.mjs$|apps/desktop/scripts/release-retry\.mjs$|apps/desktop/scripts/packaged-ade-cli-resources\.cjs$|apps/desktop/vendor/crsqlite/|apps/desktop/resources/native/|scripts/build/|scripts/release-tools/(officialNodeBinary|lockedPackage)\.mjs$|\.github/workflows/(ci|runtime-binaries)\.yml$|scripts/ci/runtime-binaries-matrix\.sh$)'
 
 emit_output() {
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
