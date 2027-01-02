@@ -64,7 +64,7 @@ import {
 } from "../../desktop/src/main/services/runtime/lastFailureStore";
 import { mapKvDbOpenErrorCode } from "../../desktop/src/shared/types/recovery";
 import { codedError } from "../../desktop/src/shared/codedError";
-import { markExpected } from "../../desktop/src/shared/expectedError";
+import { AdeExpectedError, markExpected } from "../../desktop/src/shared/expectedError";
 import { shippedVersionOrNull } from "../../desktop/src/shared/updateTrack";
 import { staleLaneDays } from "../../desktop/src/shared/laneCleanup";
 import {
@@ -240,6 +240,7 @@ import { createAutomationSecretService } from "../../desktop/src/main/services/a
 import { createProjectSecretService } from "../../desktop/src/main/services/secrets/projectSecretService";
 import type { createGithubService } from "../../desktop/src/main/services/github/githubService";
 import { createJiraCredentialService } from "../../desktop/src/main/services/jira/jiraCredentialService";
+import { createVerifyService, type VerifyService } from "../../desktop/src/main/services/verify/verifyService";
 import { createJiraService } from "../../desktop/src/main/services/jira/jiraService";
 import { createIssueTrackerService } from "../../desktop/src/main/services/issueTrackers/issueTrackerService";
 import {
@@ -304,6 +305,7 @@ import { createFirstAgentRunReporter } from "../../desktop/src/main/services/acc
 import { addFeatureFoundSink, createFeatureFoundRecorder } from "../../desktop/src/main/services/onboarding/featureFound";
 import {
   captureAutomationRunOnChangedAnalytics,
+  captureVerifyRunEndedAnalytics,
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
   captureLeadModeAnalytics,
@@ -766,6 +768,7 @@ export type AdeRuntime = {
   linearIssueTracker?: ReturnType<typeof createLinearIssueTracker> | null;
   githubService?: ReturnType<typeof createGithubService> | null;
   jiraService?: ReturnType<typeof createJiraService> | null;
+  verifyService?: VerifyService | null;
   issueTrackerService?: ReturnType<typeof createIssueTrackerService> | null;
   accountAuthService?: AccountAuthService | null;
   automationService?: ReturnType<typeof createAutomationService> | null;
@@ -5513,8 +5516,44 @@ export async function createAdeRuntime(args: {
     // The PR poller is constructed below; bind it before starting ingress so
     // webhook deliveries can schedule targeted PR reconciliation immediately.
     let prPollingServiceForIngress: { reconcilePrs: (prIds: string[], options?: { late: true }) => void } | null = null;
+    // DAEX Verify: takes reviews from the account's server where the computer has its own brain. A DAEX
+    // Cloud computer takes none (`VERIFY_CLOUD_COMPUTERS`).
+    const verifyService = embeddedRuntime || isBotsScope ? null : createVerifyService({
+      projectRoot,
+      cacheDir: paths.cacheDir,
+      db,
+      logger,
+      readOriginUrl: createCachedProjectOriginReader(projectRoot),
+      machineKey: getMachineKey,
+      api: () => {
+        const baseUrl = getSharedAccountDirectoryBaseUrl();
+        if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
+        return createCloudApiClient({ baseUrl, accessToken: async (options) => (await getAccountAccessToken(options).catch(() => null)) ?? null });
+      },
+      laneService,
+      chat: agentChatService ?? null,
+      readProjectSecret: (name) => {
+        try {
+          return projectSecretService.get({ name }).value || null;
+        } catch (error) {
+          // No secret by that name is an expected answer. A store that can't be read is not.
+          if (!(error instanceof AdeExpectedError)) logger.warn("verify.secret_read_failed", { error: error instanceof Error ? error.message : String(error) });
+          return null;
+        }
+      },
+      laneTemplate: () => {
+        const id = laneTemplateService.getDefaultTemplateId();
+        return id ? laneTemplateService.getTemplate(id) : null;
+      },
+      defaultBranch: () => baseRef,
+      takesReviews: resolvedArgs.chatRuntime === "agent" && !isAdeCloudComputer(),
+      subscribeToSignIn: (listener) => accountAuthService.onSignedIn(listener),
+      onRunEnded: (outcome) => captureVerifyRunEndedAnalytics({ analytics: productAnalyticsService, outcome }),
+    });
+    teardown.push(() => verifyService?.dispose());
     const automationIngressService = createAutomationIngressService({
       logger,
+      onGithubEvent: (eventName) => verifyService?.noteGithubEvent(eventName),
       automationService,
       prService: headlessLinearServices.prService,
       onPrStateIngested: (prIds, options) => prPollingServiceForIngress?.reconcilePrs(prIds, options),
@@ -6396,6 +6435,7 @@ export async function createAdeRuntime(args: {
         linearOAuthService,
         getLinearIssueTracker: () => headlessLinearServices.linearIssueTracker,
         getJiraService: () => jiraServiceRef,
+        getVerifyService: () => verifyService,
         // Settings › App Store Connect on the phone and the web client: the account's key, never sent back.
         // One runtime object, so every command reuses one service, and its changes are counted.
         getAppStoreConnectService: () => appStoreConnectServiceFor(appStoreConnectRuntime),
@@ -6655,6 +6695,7 @@ export async function createAdeRuntime(args: {
       adeProjectService,
       githubService: headlessLinearServices.githubService,
       jiraService: jiraServiceRef,
+      verifyService,
       issueTrackerService,
       accountAuthService,
       linearCredentialService: headlessLinearServices.linearCredentialService,

@@ -101,6 +101,8 @@ function LaneCreatorMark({ creator }: { creator: LaneCreator | null | undefined 
       </span>
     );
   }
+  // A review's lane is in no lane list, so its page never opens from one.
+  if (creator.kind === "verify") return null;
   return (
     <span className="inline-flex items-center gap-1" data-testid="lane-created-by">
       {" "}by <span className="text-fg/80">you</span>

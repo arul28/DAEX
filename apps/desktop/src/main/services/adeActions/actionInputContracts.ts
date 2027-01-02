@@ -1490,6 +1490,34 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run machine_stats.stopProcessGroup --input-json '{\"groupKey\":\"user_app:chrome\"}' --json",
     },
   },
+  verify: {
+    home: {
+      description: "DAEX Verify for this account: each repository's settings, the newest reviews, open bugs and this month's numbers.",
+      input: "object {}",
+      example: "daex verify runs --text",
+    },
+    run: {
+      description: "Review one open pull request now. The computer named in the repository's settings does it. Returns {run}; read it with getRun.",
+      input: "object { prNumber: number, repo?: \"owner/name\" (default: this project's) }",
+      example: "daex verify run 42",
+    },
+    getRun: {
+      description: "One review: its steps, its chats and the bugs it found, each with its proof.",
+      input: "object { runId: string }",
+      example: "daex verify show <run-id> --text",
+    },
+    cancelRun: { description: "Stop a review that waits or runs. Nothing is posted.", input: "object { runId: string }", example: "daex verify cancel <run-id>" },
+    saveRepo: {
+      description: "Change a repository's Verify settings; what is left out stays. Only the person does this.",
+      input: "object { repo?: \"owner/name\", config: Partial<VerifyRepoConfig> }",
+      example: "daex --role cto verify enable",
+    },
+    testBoot: {
+      description: "Start the project the way a review does, in a copy of its default branch, and check that it answers. Left out: the saved settings. Only the person does this.",
+      input: "object { bootRecipe?: { install: string[], start: string | null, port: number | null, smoke: string[] }, readyCheckUrl?: string | null, verifySecretNames?: string[] }",
+      example: "daex --role cto verify test-boot --text",
+    },
+  },
   project_config: {
     get: {
       description: "Read the project's DAEX configuration: this computer's settings file (`local`; `daex settings path` prints where it is) and the merged effective result with the account's values. `shared` is always empty.",

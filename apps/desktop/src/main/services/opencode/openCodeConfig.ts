@@ -144,6 +144,9 @@ export const OPENCODE_SESSION_TOOL_RULES: readonly OpenCodePermissionRule[] = [
   rule("opencode_api", "deny"),
 ];
 
+/** What a Verify reviewer may not use. Code Mode's `fetch()` goes by `webfetch`. */
+const CHECKOUT_ONLY_DENIED = ["webfetch", "websearch", "external_directory", "skill"] as const;
+
 /**
  * Rules that keep a chat inside the lane ADE gave it, in every mode but Full
  * access, which keeps only the session tool rules above.
@@ -234,13 +237,18 @@ export function adeOpenCodeMode(mode: string | null | undefined): PermissionMode
  * parent's session rules, but not its parent's agent rules, so without these a
  * `general` subagent in edit mode writes files with no ask. A session on the
  * user's own config (`config-toml`) gets only the lane guard: its permission
- * policy is the user's, but the lane is still ADE's.
+ * policy is the user's, but the lane is still ADE's. `checkoutOnly` is for a
+ * Verify reviewer: it reads a stranger's text, so it gets no way out to the web.
  */
-export function openCodeSessionRulesFor(mode: string | null | undefined, options: { images?: boolean } = {}): OpenCodePermissionRule[] {
+export function openCodeSessionRulesFor(mode: string | null | undefined, options: { images?: boolean; checkoutOnly?: boolean } = {}): OpenCodePermissionRule[] {
   const effective = adeOpenCodeMode(mode);
   const rules = effective ? buildOpenCodePermissions(effective) : [...OPENCODE_LANE_GUARD_RULES];
   // Last, because the last matching rule wins.
-  return options.images === false ? [...rules, rule("generate_image", "deny")] : rules;
+  return [
+    ...rules,
+    ...(options.images === false ? [rule("generate_image", "deny")] : []),
+    ...(options.checkoutOnly ? CHECKOUT_ONLY_DENIED.map((action) => rule(action, "deny")) : []),
+  ];
 }
 
 /** The ADE agent a session runs under for a permission mode, or null when ADE sets none. */

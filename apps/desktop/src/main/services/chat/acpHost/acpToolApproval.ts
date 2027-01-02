@@ -12,7 +12,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isAllowOptionKind } from "../../../../shared/providerOptionChooser";
 import { parseMcpToolName } from "../../../../shared/permissionPolicy";
 import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel";
-import { shellInvocationIsReadOnly } from "../readOnlyShellCommand";
+import { shellInvocationIsReadOnly, type ReadOnlyShellOptions } from "../readOnlyShellCommand";
 import { WINDOWS_URL_PATH } from "./acpDialects/antigravitySessionUpdates";
 import type { AcpPendingPermission } from "./acpPermissionBridge";
 import { asksForDevinComputer } from "./devinComputerUse";
@@ -130,7 +130,7 @@ function startsInSessionFolder(provider: string, call: ShellCall): boolean {
  * known and outside DAEX's own data, with no field that DAEX does not know. A
  * side chat's own status (`daex chat note`) is no read (`refuseOwnStatus`).
  */
-export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessionCwd: string, refuseOwnStatus = false): boolean {
+export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessionCwd: string, refuseOwnStatus: ReadOnlyShellOptions["refuseOwnStatus"] = false): boolean {
   const call = shellCallOf(toolCall, sessionCwd);
   if (!call || !(call.namesFolder || startsInSessionFolder(provider, call))) return false;
   const known = call.otherInput.every(([key, value]) => {

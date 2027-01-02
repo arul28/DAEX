@@ -3749,7 +3749,8 @@ export type SpawnLineageSessionFields = {
   sideChatTurnsBehind?: number;
 };
 export type AgentChatIdentityKey = "cto";
-export type AgentChatSurface = "work" | "automation" | "personal";
+/** `verify`: a DAEX Verify reviewer (`shared/verify/`). Listed only in its run. */
+export type AgentChatSurface = "work" | "automation" | "personal" | "verify";
 /**
  * What a personal (project-less) chat is for.
  *
@@ -4106,6 +4107,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   personalProfile?: AgentChatPersonalProfile;
   automationId?: string | null;
   automationRunId?: string | null;
+  /** The DAEX Verify run this chat works for (`surface: "verify"`). */
+  verifyRunId?: string;
   capabilityMode?: CtoCapabilityMode;
   completion?: AgentChatCompletionReport | null;
   codexGoal?: CodexThreadGoal | null;
@@ -4387,6 +4390,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   personalProfile?: AgentChatPersonalProfile;
   automationId?: string | null;
   automationRunId?: string | null;
+  /** The DAEX Verify run this chat works for (`surface: "verify"`). */
+  verifyRunId?: string;
   capabilityMode?: CtoCapabilityMode;
   completion?: AgentChatCompletionReport | null;
   codexGoal?: CodexThreadGoal | null;
@@ -5468,6 +5473,8 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   personalProfile?: AgentChatPersonalProfile;
   automationId?: string | null;
   automationRunId?: string | null;
+  /** The DAEX Verify run this chat works for (`surface: "verify"`). */
+  verifyRunId?: string;
   openInUi?: boolean;
   requestedCwd?: string;
   runtimeMode?: AgentChatRuntimeMode;

@@ -101,6 +101,9 @@ const USER_SETTING_WRITES = {
   cloud: { actions: CLOUD_SIGN_IN_WRITES, entryId: "integrations.ade-cloud-sign-ins" },
   // Sharing a gh login with the account or opting a computer out is changed in Settings › Integrations › GitHub.
   github: { actions: ["setGhAccountSharing", "setAccountCredentialOnComputer"], entryId: "integrations.github" },
+  // What Verify runs on the person's computer, with which secrets, and which bugs it stops reporting.
+  // An agent may ask for a review of its pull request and read it, and never decide that its own bug is intended.
+  verify: { actions: ["saveRepo", "testBoot", "sendFeedback", "deleteMemoryRule"], entryId: null },
   remote_mcp: {
     actions: ["setEnabled", "setMachineIncluded", "createToken", "updateConnection", "setConnectionWebhook", "removeConnection"],
     entryId: "ade-mcp.server",
@@ -192,6 +195,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   github: { only: ["setToken", "clearToken", "setGhAccountSharing", "setAccountCredentialOnComputer", "startAppUserDeviceAuth", "pollAppUserDeviceAuth", "clearAppUserAuth"] },
   // Jira credentials are machine-wide and never belong in an agent's hands.
   jira: { only: ["connect", "disconnect"] },
+  verify: { only: USER_SETTING_WRITES.verify.actions },
   // Connected app permissions, disconnects, and approval resolutions are strictly
   // user-only; agents may list/catalog/requestConnect (raising a user-only card)
   // and call tools via mcpCall.
@@ -1821,6 +1825,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "getCreateMeta",
     "createIssue",
   ],
+  verify: ["getStatus", "detectEnvironment", "testBoot", "wake", "home", "saveRepo", "run", "getRun", "cancelRun", "sendFeedback", "deleteMemoryRule"],
   issues: ["list", "get", "resolve", "comment", "setState", "create"],
   usage: [
     "applyAccountRollups",

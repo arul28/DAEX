@@ -5674,6 +5674,8 @@ declare global {
         ) => Promise<PublishProjectResult>;
         onStatusChanged: (cb: (status: GitHubStatus) => void, pin?: OpenProjectBinding | null) => () => void;
       };
+      /** DAEX Verify: reviews of pull requests (`shared/verify/verifyBridge.ts`). */
+      verify: import("../shared/verify/verifyBridge").VerifyBridge;
       jira: {
         getConnectionStatus: (pin?: OpenProjectBinding | null) => Promise<JiraConnectionStatus>;
         connect: (args: JiraConnectArgs, pin?: OpenProjectBinding | null) => Promise<JiraConnectionStatus>;

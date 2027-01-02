@@ -10,6 +10,7 @@ import { deleteAccountRepoSnapshots } from "./repoSnapshots";
 import { CLOUD_REFERRAL_FRIEND_REASON, CLOUD_REFERRAL_REFERRER_REASON } from "./contract";
 import { deletedAccountKey } from "./deletedAccount";
 import { deleteScoutTexts } from "./scoutTexts";
+import { deleteVerifyStatements } from "./verify";
 import {
   isPendingId,
   listComputers,
@@ -111,6 +112,8 @@ export async function deleteCloudAccount(
     env.DB.prepare("delete from cloud_upstream_credits where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_upstream_testers where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_mac_testers where user_id = ?").bind(userId),
+    // DAEX Verify: its settings, reviews, findings and learned rules.
+    ...deleteVerifyStatements(env, userId),
     // The spend cap's counted turns (repository addresses, providers, costs) and day counts.
     env.DB.prepare("delete from account_spend_turns where user_id = ?").bind(userId),
     env.DB.prepare("delete from account_spend_days where user_id = ?").bind(userId),

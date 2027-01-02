@@ -308,6 +308,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
   add(["jira"], words(`
     help status connect disconnect projects list issues issue view show create edit comment transition assign
     label unlabel`));
+  add(["verify"], words("help status enable disable run runs show cancel detect test-boot"));
   add(["machines"], words("connect forget get info list ls reconnect remove rename repair rm share-screen show unforget unhide view"));
   add(["sync"], words("devices help list-devices name pair-device refresh refresh-discovery security status web web-pair webclient"));
   add(["sync security"], words("status show get require-dpop dpop"));

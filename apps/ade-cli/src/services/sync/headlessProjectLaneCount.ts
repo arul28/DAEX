@@ -3,6 +3,8 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { NOT_A_VERIFY_LANE_SQL } from "../../../../desktop/src/shared/laneCreator";
+import { hasColumn } from "../../../../desktop/src/main/services/projects/readOnlySqlite";
 import { retrySqliteBusy } from "../../../../desktop/src/main/services/state/sqliteErrors";
 import { unansweringRootOf } from "../../../../desktop/src/main/services/state/unansweringRoots";
 import { resolveGitMetadataDirectory } from "../../../../desktop/src/main/services/projects/worktreeParent";
@@ -103,6 +105,7 @@ async function computeHeadlessProjectLaneCount(projectRoot: string): Promise<num
             from lanes
             where coalesce(status, 'active') != 'archived'
               and archived_at is null
+              ${hasColumn(reader, "lanes", "created_by_json") ? `and ${NOT_A_VERIFY_LANE_SQL}` : ""}
           `,
         )
         .all<LaneCountRow>();

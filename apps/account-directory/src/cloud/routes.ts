@@ -41,7 +41,7 @@ import { COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, computerJobBusy, c
 import { moveFitRefusal } from "./moveFit";
 import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
-import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots } from "./repoSnapshots";
+import { enqueueRepoSnapshotForComputer, markSnapshotMissing, refreshSnapshotFromVerify, routeRepoSnapshots } from "./repoSnapshots";
 import { relayCallerOf, serverGitCheck, type RelayEnv } from "./accountVault";
 import { eligibleCloudKey, routeAccountSignIns } from "./accountSignIns";
 import { apiConnectionPath, routeApiConnections } from "./apiConnections";
@@ -198,6 +198,7 @@ import { templateDriveFor } from "./macDrives";
 import { hiddenMacInstance, isMacRow, macExecRefusal, macsStoppedByPerson, touchMac, viewMac } from "./macProvider";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
 import { routeUpstream } from "./upstream";
+import { handleVerifyEvent, isVerifyEventRequest, routeVerify } from "./verify";
 import {
   accountComputerCount,
   accountComputerCountSql,
@@ -4251,6 +4252,8 @@ async function routeCloudRequest(request: Request, env: CloudEnv, waitUntil?: Cl
     waitUntil?.(answered.catch(() => undefined));
     return answered;
   }
+  // The webhook relay's word about a pull request, for DAEX Verify: the same shared secret.
+  if (isVerifyEventRequest(path)) return handleVerifyEvent(request, env, Date.now());
   const caller = await authenticate(request, env);
   if (!caller.ok) {
     return caller.reason === "authentication unavailable"
@@ -4501,6 +4504,11 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   // DAEX Upstream (`upstream.ts`): rows and GitHub's public API only, no provider.
   const upstream = await routeUpstream(request, url, path, env, caller.userId, now, waitUntil);
   if (upstream) return upstream;
+  // DAEX Verify (`verify.ts`): rows, GitHub and the webhook relay. Only a snapshot refresh uses the provider.
+  if (path.startsWith(`${CLOUD_PATHS.verify}/`)) {
+    return providerCall(async () => (await routeVerify(request, path, env, caller.userId, now, (at, repo, { environmentConfig }, lastRefreshAt) =>
+      refreshSnapshotFromVerify(env, { userId: caller.userId, repo, at, policy: environmentConfig.snapshotRefreshPolicy, lastRefreshAt, now }, { provider, jobDeps: moveDepsFor(env, provider, ctx), waitUntil }))) ?? notFound());
+  }
   // ADE without a computer: rows and R2 only; a send wakes or launches through the provider.
   if (path === CLOUD_PATHS.projectsOverview) {
     return request.method === "GET" ? handleProjectOverview(url, env, caller.userId, now, request) : notFound();

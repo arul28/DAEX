@@ -41,6 +41,8 @@ export function useLaneEventToasts(navigate: NavigateFunction): void {
     const dispose = window.ade.lanes.onLifecycleEvent(
       (event: LaneLifecycleEvent) => {
         if (event.type === "lanes-invalidated") return;
+        // No list shows a lane of a DAEX Verify review.
+        if (event.origin === "verify") return;
         if (!namesARealLane(event)) return;
         const dot = event.color ?? undefined;
         // A new-lane launch shows its own lane's birth and cancellation.

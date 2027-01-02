@@ -42,8 +42,10 @@ export type ProjectSearchServiceArgs = {
   };
   laneService: {
     list: (args: { includeArchived: boolean; includeStatus: boolean }) => Promise<LaneSummary[]>;
+    verifyLaneIds?: () => ReadonlySet<string>;
   };
   agentChatService?: {
+    isVerifyChat?: (sessionId: string) => boolean;
     subscribeToEvents: (callback: (envelope: { sessionId: string }) => void) => unknown;
     getChatLogState?: (sessionId: string) => { historyGeneration: number } | null;
   } | null;
@@ -103,8 +105,16 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
     linkOwnership: args.linkOwnership,
     automations: args.automations,
     sessions: {
-      list: async () => sessionService.list({ limit: null }),
-      get: async (sessionId) => sessionService.get(sessionId)
+      // The chats of a DAEX Verify review are read from the review, and never found here.
+      list: async () => {
+        const hidden = laneService.verifyLaneIds?.();
+        const sessions = sessionService.list({ limit: null });
+        return hidden?.size ? sessions.filter((session) => !hidden.has(session.laneId)) : sessions;
+      },
+      get: async (sessionId) => {
+        const session = sessionService.get(sessionId);
+        return session && laneService.verifyLaneIds?.().has(session.laneId) ? null : session;
+      }
     },
     lanes: {
       list: async () => laneService.list({ includeArchived: false, includeStatus: false })
@@ -153,13 +163,14 @@ export function createProjectSearchService(args: ProjectSearchServiceArgs): Sear
   });
 
   const unsubscribeSession = sessionService.onChanged((event) => {
+    if (event.reason !== "deleted" && args.agentChatService?.isVerifyChat?.(event.sessionId)) return;
     searchService.notifySessionChanged(
       event.sessionId,
       event.reason === "deleted" ? "deleted" : "meta-updated"
     );
   });
   const unsubscribeChat = args.agentChatService?.subscribeToEvents?.((envelope) => {
-    searchService.notifyChatEvent(envelope.sessionId);
+    if (!args.agentChatService?.isVerifyChat?.(envelope.sessionId)) searchService.notifyChatEvent(envelope.sessionId);
   });
 
   const backfillTimer = setTimeout(() => searchService.startBackfill(), args.backfillDelayMs);

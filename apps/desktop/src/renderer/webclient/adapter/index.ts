@@ -43,6 +43,7 @@ import { createExternalSessionsNamespace } from "./externalSessions";
 import { createFilesNamespace } from "./files";
 import { createGitNamespaces } from "./git";
 import { createJiraNamespace } from "./jira";
+import { createVerifyNamespace } from "./verify";
 import { createAppStoreConnectNamespace } from "./appStoreConnect";
 import { CommandCaller } from "./infra/commandCaller";
 import { EventBus } from "./infra/eventBus";
@@ -341,6 +342,7 @@ export function createAdeWebAdapter(
     // browser to api.github.com; the token stays in memory (C10).
     githubDirect: githubDirect.namespace,
     jira: createJiraNamespace(infra),
+    verify: createVerifyNamespace(infra, accountClient),
     appStoreConnect: createAppStoreConnectNamespace(infra),
     rebase: misc.rebase,
     history: misc.history,

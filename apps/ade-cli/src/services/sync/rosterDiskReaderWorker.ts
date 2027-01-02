@@ -1,8 +1,10 @@
 import { Worker } from "node:worker_threads";
+import { NOT_A_VERIFY_LANE_SQL } from "../../../../desktop/src/shared/laneCreator";
 
 /** Cached table presence + projection SQL per project database schema. */
 export type RosterWorkerCachedDbSchema = {
   hasLanes: boolean;
+  hasLaneCreator: boolean;
   hasTerminalSessions: boolean;
   hasPullRequests: boolean;
   terminalSessionSelectSql: string | null;
@@ -60,6 +62,8 @@ function buildTerminalSessionSelectSql(sessionColumns) {
   \`;
 }
 
+const NOT_A_VERIFY_LANE = ${JSON.stringify(`and ${NOT_A_VERIFY_LANE_SQL}`)};
+
 function readSchema(db) {
   const present = new Set(
     db.prepare("select name from sqlite_master where type = 'table' and name in ('lanes', 'terminal_sessions', 'pull_requests')")
@@ -67,12 +71,14 @@ function readSchema(db) {
       .map((row) => row.name),
   );
   const hasLanes = present.has("lanes");
+  const hasLaneCreator = hasLanes
+    && db.prepare("pragma table_info(lanes)").all().some((row) => row.name === "created_by_json");
   const hasTerminalSessions = present.has("terminal_sessions");
   const hasPullRequests = present.has("pull_requests");
   const terminalSessionSelectSql = hasTerminalSessions
     ? buildTerminalSessionSelectSql(new Set(db.prepare("pragma table_info(terminal_sessions)").all().map((row) => row.name)))
     : null;
-  return { hasLanes, hasTerminalSessions, hasPullRequests, terminalSessionSelectSql };
+  return { hasLanes, hasLaneCreator, hasTerminalSessions, hasPullRequests, terminalSessionSelectSql };
 }
 
 parentPort.on("message", (msg) => {
@@ -96,6 +102,7 @@ parentPort.on("message", (msg) => {
         from lanes
         where coalesce(status, 'active') != 'archived'
           and archived_at is null
+          \${schema.hasLaneCreator ? NOT_A_VERIFY_LANE : ""}
       \`).all();
       const chats = schema.hasTerminalSessions && schema.terminalSessionSelectSql
         ? db.prepare(schema.terminalSessionSelectSql).all()

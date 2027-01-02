@@ -148,7 +148,7 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
       let decision: SpendCapDecision;
       try {
         decision = await deps.check({
-          surface: managed.session.surface === "automation" ? "automation" : "chat",
+          surface: managed.session.surface === "automation" || managed.session.surface === "verify" ? "automation" : "chat",
           provider: managed.session.provider ?? "any",
           modelId: managed.session.modelId ?? managed.session.model ?? null,
           billing,

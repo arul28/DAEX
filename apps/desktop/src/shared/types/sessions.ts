@@ -627,7 +627,8 @@ export type TerminalSessionSummary = {
   parentBotId?: string | null;
   /**
    * What the chat itself is, when it is not a Work chat: a CTO's or scout's
-   * chat (`identityKey`, and `botId` for a scout) or a side chat. A terminal
+   * chat (`identityKey`, and `botId` for a scout), a side chat or a DAEX
+   * Verify reviewer (`verifyRunId`). A terminal
    * such a chat opened carries its chat's. A session list leaves these rows
    * out; a read by id still answers, so it carries this and the reader can tell
    * (`isHiddenFromWork`). Absent on every Work row.
@@ -635,6 +636,7 @@ export type TerminalSessionSummary = {
   identityKey?: string | null;
   botId?: string | null;
   sideChatParentSessionId?: string | null;
+  verifyRunId?: string | null;
 };
 
 /**
@@ -719,11 +721,12 @@ export function isTerminalSessionDone(
 }
 
 /** Whose a hidden row is; see the same fields on `TerminalSessionSummary`. */
-export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId">;
+export type HiddenChatMarker = Pick<TerminalSessionSummary, "identityKey" | "botId" | "sideChatParentSessionId" | "verifyRunId">;
 
 /** The marker a chat gives its row (and its terminals' rows): null for a Work chat. */
 export function hiddenChatMarker(chat: HiddenChatMarker): HiddenChatMarker | null {
   if (chat.identityKey) return { identityKey: chat.identityKey, ...(chat.botId ? { botId: chat.botId } : {}) };
+  if (chat.verifyRunId) return { verifyRunId: chat.verifyRunId };
   return chat.sideChatParentSessionId ? { sideChatParentSessionId: chat.sideChatParentSessionId } : null;
 }
 
@@ -735,13 +738,13 @@ export function isDisposedWorkShell(row: TerminalSessionSummary): boolean {
 
 /**
  * A chat with a place of its own, never a Work row: a CTO's or scout's chat
- * (its own page) or a side chat (inside its main chat). Also a terminal one of
- * them opened, which may be an open tab but is never a row.
+ * (its own page), a side chat (inside its main chat) or a DAEX Verify reviewer
+ * (inside its run). Also a terminal one of them opened, which may be an open tab but is never a row.
  */
 export function isHiddenFromWork(
-  row: { identityKey?: string | null; sideChatParentSessionId?: string | null },
+  row: { identityKey?: string | null; sideChatParentSessionId?: string | null; verifyRunId?: string | null },
 ): boolean {
-  return Boolean(row.identityKey || row.sideChatParentSessionId);
+  return Boolean(row.identityKey || row.sideChatParentSessionId || row.verifyRunId);
 }
 
 /**

@@ -1,6 +1,6 @@
 import type { LaneCreator, LaneCreatorKind } from "./types/lanes";
 
-const LANE_CREATOR_KINDS: ReadonlySet<LaneCreatorKind> = new Set(["person", "agent", "automation", "cli"]);
+const LANE_CREATOR_KINDS: ReadonlySet<LaneCreatorKind> = new Set(["person", "agent", "automation", "cli", "verify"]);
 const LABEL_MAX_CHARS = 120;
 
 function cleanText(value: unknown, max: number): string | null {
@@ -28,8 +28,25 @@ export function normalizeLaneCreator(value: unknown): LaneCreator | null {
       provider: cleanText(record.provider, 64),
     };
   }
+  if (kind === "verify") return { kind, label, verifyRunId: cleanText(record.verifyRunId, 64) };
   return kind === "automation" ? { kind, label } : { kind };
 }
+
+/**
+ * A lane DAEX Verify made to review a pull request belongs to its run. The
+ * machine that holds it leaves it out of its lane list, so no client shows it
+ * among the person's lanes. Reads by id still answer.
+ */
+export function isVerifyLaneRow(createdByJson: string | null | undefined): boolean {
+  return parseLaneCreatorJson(createdByJson)?.kind === "verify";
+}
+
+/**
+ * The same as an SQL condition, for a reader of a project's `lanes` table that
+ * has no lane service. The stored JSON starts with its kind
+ * (`normalizeLaneCreator`). Only for a table that has the column.
+ */
+export const NOT_A_VERIFY_LANE_SQL = `coalesce(created_by_json, '') not like '{"kind":"verify"%'`;
 
 /** The creator stored in a lane row's `created_by_json`, or null for none or a bad value. */
 export function parseLaneCreatorJson(raw: string | null | undefined): LaneCreator | null {
