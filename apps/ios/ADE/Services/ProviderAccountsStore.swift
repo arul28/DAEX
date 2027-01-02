@@ -54,8 +54,8 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   var apiKeyLogin: Bool? = nil
   /// Non-key environment access without a named account (e.g. `CLAUDE_CODE_OAUTH_TOKEN`).
   var environmentLogin: Bool? = nil
-  /// This Cloud computer's account runs on a setup token saved on the DAEX
-  /// account. Its `label` is the name the person gave it.
+  /// This Cloud computer's account is signed in by the DAEX account
+  /// (`CloudPlanProvider`). Its `label` is the name saved there.
   var cloudToken: Bool? = nil
   var loginBroken: Bool?
   var sameLoginAs: String?
@@ -110,7 +110,7 @@ struct ProviderAccount: Codable, Equatable, Identifiable {
   /// refuses to remove it. Desktop `isBaseProviderInstance`.
   var isMachineLogin: Bool { id == provider }
   /// A working login of its own, so new chats can start on it: signed in (or on
-  /// a Cloud setup token), not broken, and not a copy of another account's login.
+  /// a login from the DAEX account), not broken, and not a copy of another account's login.
   var canTakeChats: Bool { (signedIn || cloudToken == true) && loginBroken != true && sameLoginAs == nil }
 
   private func nonEmpty(_ value: String?) -> String? {

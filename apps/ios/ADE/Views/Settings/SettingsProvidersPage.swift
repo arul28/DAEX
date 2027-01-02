@@ -2069,7 +2069,7 @@ struct SettingsProviderDetailPage: View {
   private func placeLine(_ place: SettingsEverywhereProvider.Place) -> (text: String, tone: ADEKitTone) {
     switch place.computer.kind {
     case .cloud:
-      if provider.id == "claude" { return ("Not shared. Sign in on each cloud computer", .neutral) }
+      if provider.id == "claude", !CloudPlan.isOn(provider.id) { return ("Not shared. Sign in on each cloud computer", .neutral) }
       return (streamerMode && place.account != nil ? place.state.label : place.fact ?? place.state.label, place.state == .connected ? .ok : .warn)
     case .offline:
       // Offline is never worded as "not signed in": nobody asked it.
@@ -2209,6 +2209,9 @@ struct SettingsProviderDetailPage: View {
           placeName: Brand.cloudName, machines: scopeMachines, onToast: { toast = $0 }
         )
       } else {
+        if let plan = CloudPlanProvider(rawValue: provider.id), CloudPlan.showsInSettings(plan) {
+          CloudPlanConnection(plan: plan, syncService: syncService).adeKitCard()
+        }
         // The key's section sits ABOVE the cloud computers list for every upgraded provider,
         // independent of catalog load. Copilot's is inside its accounts section.
         cloudKeySection(scopeMachines)

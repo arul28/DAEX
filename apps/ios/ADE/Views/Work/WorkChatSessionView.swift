@@ -2341,8 +2341,7 @@ struct WorkChatSessionView: View, Equatable {
     guard !isRetiredCursorChat, providerSignInAllowed, !isPersonalChat, cloudBillingFailure == nil else { return false }
     guard providerSignInIsAdeCloud else { return true }
     switch chatSummaryContext.provider {
-    case "claude": return CloudClaude.isOn && !cloudChatUsesKey
-    case "codex": return false
+    case "claude", "codex": return CloudPlan.isOn(chatSummaryContext.provider) && !cloudChatUsesKey
     case "antigravity": return !cloudChatUsesKey
     default: return true
     }
@@ -2354,7 +2353,7 @@ struct WorkChatSessionView: View, Equatable {
     let shown: (key: String, reason: WorkProviderSignInReason)
     if let id = workLatestSignInFailure(transcript, provider: chatSummaryContext.provider) {
       shown = (id, .failedTurn)
-    } else if !(providerSignInIsAdeCloud && CloudClaude.isOn && chatSummaryContext.provider == "claude"),
+    } else if !(providerSignInIsAdeCloud && CloudPlan.isOn(chatSummaryContext.provider)),
               let key = providerSignInCardKey, providerIsSignedOutBeforeSend(key) {
       shown = ("\(key):no-login", .noLogin)
     } else {

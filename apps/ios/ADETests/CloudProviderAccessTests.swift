@@ -3,23 +3,41 @@ import XCTest
 
 @MainActor
 final class CloudProviderAccessTests: XCTestCase {
-  /// A new Cloud computer is signed in to exactly the Claude accounts with a setup token, and to none of them while the switch is off.
-  func testAddedClaudeAccountsFollowTheServersSwitch() throws {
-    func signIns(enabled: Bool) throws -> CloudAccountSignIns {
+  /// A new Cloud computer is signed in to exactly the saved accounts whose sign-in works, and to none of them while that
+  /// provider's switch is off. Only then does a new Cloud chat stay off the free default.
+  func testSavedSubscriptionsFollowTheServersSwitches() throws {
+    func signIns(claude: Bool, codex: Bool, codexEnded: Bool = false) throws -> CloudAccountSignIns {
       try JSONDecoder().decode(CloudAccountSignIns.self, from: Data(#"""
-      {"signIns":[{"id":"claude-setup","providers":[],"enabled":\#(enabled),"saved":false,
-        "accounts":[{"id":"claude-cloud-work1234","name":"Work","savedAt":1},{"id":"../escape","name":"Bad"}]}],
-       "unknown":false,"carried":{"claude":false,"codex":true}}
+      {"signIns":[{"id":"claude-setup","providers":[],"enabled":\#(claude),"saved":false,
+        "accounts":[{"id":"claude-cloud-work1234","name":"Work","savedAt":1},{"id":"../escape","name":"Bad"},{"id":"codex-cloud-work1234","name":"Other"}]},
+       {"id":"codex-plan","providers":[],"enabled":\#(codex),"saved":true,"name":"me@example.com","needsSignIn":\#(codexEnded),
+        "accounts":[{"id":"codex-cloud-gone1234","name":"old@example.com","needsSignIn":true}]}],
+       "unknown":false,"carried":{"claude":false,"codex":false}}
       """#.utf8))
     }
-    let on = try signIns(enabled: true)
-    XCTAssertEqual(on.claudeAccounts.map(\.id), ["claude-cloud-work1234"])
+    let on = try signIns(claude: true, codex: true)
+    XCTAssertEqual(on.planRow(.claude)?.accounts.map(\.id), ["claude-cloud-work1234"])
     XCTAssertTrue(on.newComputerSignsIn("claude", selectionId: "account:claude-cloud-work1234"))
     XCTAssertFalse(on.newComputerSignsIn("claude", selectionId: "account:claude"))
     XCTAssertFalse(on.newComputerSignsIn("claude", selectionId: "account:claude-cloud-gone1234"))
     XCTAssertTrue(on.newComputerSignsIn("codex", selectionId: "account:codex"))
-    XCTAssertFalse(try signIns(enabled: false).newComputerSignsIn("claude", selectionId: "account:claude-cloud-work1234"))
-    XCTAssertTrue(CloudClaudeAccount.isId(CloudClaudeAccount.newId()))
+    XCTAssertFalse(on.newComputerSignsIn("codex", selectionId: "account:codex-cloud-gone1234"), "ChatGPT ended it")
+    XCTAssertEqual(workCloudNothingSignedIn(WorkCloudSignInFacts(on)), false)
+
+    // Each switch answers for its own provider only.
+    let claudeOnly = try signIns(claude: true, codex: false)
+    XCTAssertTrue(claudeOnly.planRuns(.claude))
+    XCTAssertFalse(claudeOnly.newComputerSignsIn("codex", selectionId: "account:codex"))
+    let off = try signIns(claude: false, codex: false)
+    XCTAssertFalse(off.newComputerSignsIn("claude", selectionId: "account:claude-cloud-work1234"))
+    XCTAssertEqual(workCloudNothingSignedIn(WorkCloudSignInFacts(off)), true, "a saved sign-in that can't run is not one")
+    XCTAssertFalse(try signIns(claude: false, codex: true, codexEnded: true).planRuns(.codex))
+
+    for plan in CloudPlanProvider.allCases {
+      XCTAssertEqual(CloudPlanAccount.provider(of: CloudPlanAccount.newId(plan)), plan)
+      XCTAssertEqual(plan.savedId(for: nil), plan.mainId)
+      XCTAssertNil(plan.savedId(for: "work"), "an account made on the computer itself")
+    }
   }
 
   /// A billed Cloud choice must identify the same eligible key through first admission.
@@ -209,6 +227,11 @@ final class CloudProviderAccessTests: XCTestCase {
     }
     XCTAssertEqual(try plan(create(cloud, other), [], key: .absent), 3)
     XCTAssertEqual(try plan(create(mac, claude), [], key: .absent), 3, "a person's computer runs the subscription")
+
+    // With its switch on, the subscription runs it, and a broken key the person didn't choose changes nothing.
+    XCTAssertEqual(try BotRegistry.planBatch(create(cloud, claude), rows: [], planOn: { $0 == .claude }, keyState: { _ in .rejected }).count, 3)
+    XCTAssertThrowsError(try BotRegistry.planBatch(create(cloud, claude), rows: [], planOn: { $0 == .codex }, keyState: { _ in .absent }))
+    XCTAssertThrowsError(try BotRegistry.planBatch(create(cloud, claudeOnKey), rows: [], planOn: { _ in true }, keyState: { _ in .rejected }))
 
     // Moving one, with or without the key chosen in the same batch.
     XCTAssertThrowsError(try plan([write(.home, cloud.json)], rows(mac, claude)))

@@ -49,8 +49,8 @@ enum WorkCloudChatRoute: Equatable {
       guard credentialId == "default" else { return .ready }
       return picked(keyState)
     }
-    // Subscription CLI runs on the subscription, whatever the saved key's state.
-    if cli || (CloudClaude.isOn && provider == "claude") { return .ready }
+    // The CLI, and Chat while the plan is on, run on the subscription whatever the saved key's state.
+    if cli || CloudPlan.isOn(provider) { return .ready }
     switch keyState {
     case .automatic: return accountId == nil ? .ready : .chooseKey
     case .explicit: return .chooseKey
@@ -91,7 +91,8 @@ enum WorkCloudChatRoute: Equatable {
 }
 
 /// Shared single-line Cloud CLI notice strip + info popover used by both
-/// `WorkNewChatScreen` and `HubComposerDrawer` for Claude and Codex on DAEX Cloud.
+/// `WorkNewChatScreen` and `HubComposerDrawer` for Claude and Codex on DAEX Cloud,
+/// while the account server's switch for that subscription is off.
 struct WorkCloudCliNoteView: View {
   let provider: String
   let paused: Bool
@@ -359,7 +360,8 @@ struct WorkCloudChatBillingNote: View {
       Spacer(minLength: 4)
       if keyPicked, let onUsePlan {
         actionButton(
-          provider == "antigravity" ? "Use Google sign-in" : provider == "grok" ? "Use Grok Build sign-in" : "Switch to CLI",
+          provider == "antigravity" ? "Use Google sign-in" : provider == "grok" ? "Use Grok Build sign-in"
+            : CloudPlan.isOn(provider) ? "Use subscription" : "Switch to CLI",
           action: onUsePlan
         )
       } else if !keyPicked, let onUseKey {
@@ -387,7 +389,9 @@ struct WorkCloudChatBillingNote: View {
 struct WorkCloudKeyIssue: View {
   let message: String
   let onSwitchModel: () -> Void
-  var onSwitchToCli: (() -> Void)? = nil
+  /// Back to the subscription: in Chat while its plan is on, else in the CLI.
+  var onUseSubscription: (() -> Void)? = nil
+  var subscriptionInChat = false
   let onRetry: () -> Void
 
   var body: some View {
@@ -402,7 +406,7 @@ struct WorkCloudKeyIssue: View {
       Spacer(minLength: 4)
       VStack(alignment: .trailing, spacing: 8) {
         Button("Check again", action: onRetry)
-        if let onSwitchToCli { Button("Switch to CLI", action: onSwitchToCli) }
+        if let onUseSubscription { Button(subscriptionInChat ? "Use subscription" : "Switch to CLI", action: onUseSubscription) }
         Button("Switch model", action: onSwitchModel)
       }
       .font(.caption.weight(.semibold))
@@ -1203,9 +1207,9 @@ final class WorkPayerModel: ObservableObject {
     case .opencode: nil
     }
     if let signIn {
-      let planBlock = place.isCloud && !cli && ((harness == .claude && !CloudClaude.isOn) || harness == .codex)
+      let planBlock = place.isCloud && !cli && (harness == .claude || harness == .codex) && !CloudPlan.isOn(harness.rawValue)
         ? WorkPayerBlock(kind: openChat == nil ? .mode : .cliOnly,
-                         reason: "On \(Brand.cloudName), \(signIn.plan) work in the CLI. Chat needs an API key, billed separately.")
+                         reason: "On \(Brand.cloudName), \(signIn.plan) only work in the CLI right now. Chat needs an API key, billed separately.")
         : nil
       func account(_ id: String, _ label: String, detail: String? = nil, isDefault: Bool = false, signedOut: Bool = false) -> WorkPayerOption {
         let selection = ConnectionSelection.account(harness, instanceId: id)
@@ -1230,12 +1234,12 @@ final class WorkPayerModel: ObservableObject {
                     signedOut: $0.loginBroken == true)
           }
       } else if place.isCloud, place.fleetKey == nil {
-        // A new DAEX Cloud computer has one account for each provider, and the Claude accounts added to all of them.
+        // A new DAEX Cloud computer has one account for each provider, and the accounts added to all of them.
         options = [account(harness.rawValue, signIn.label, isDefault: true)]
-        if harness == .claude, CloudClaude.isOn {
+        if let plan = CloudPlanProvider(rawValue: harness.rawValue), CloudPlan.isOn(plan.rawValue) {
           let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
-          options += CloudClaude.accounts.enumerated().map { index, added in
-            account(added.id, masked ? "Account \(index + 2)" : added.name)
+          options += CloudPlan.accounts(plan).enumerated().map { index, added in
+            account(added.id, masked ? "Account \(index + 2)" : added.name, signedOut: added.needsSignIn)
           }
         }
       }

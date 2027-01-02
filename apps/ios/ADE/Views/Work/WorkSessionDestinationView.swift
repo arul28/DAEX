@@ -2170,13 +2170,13 @@ struct WorkSessionDestinationContent: View {
        pick.sessionId == sessionId, let model = nonEmptyTrimmed(pick.modelId),
        !workModelIdsEquivalent(model, summary.modelId ?? summary.model),
        let target = nonEmptyTrimmed(cloudPicksForSend(pick).provider), target != summary.provider {
-      if (target == "claude" && !CloudClaude.isOn) || target == "codex" {
+      if CloudPlanProvider(rawValue: target) != nil, !CloudPlan.isOn(target) {
         return WorkCloudBillingHold(sessionId: sessionId, provider: target, failureId: "held-model",
                                     reason: .subscription, onKey: false)
       }
       return nil
     }
-    if CloudClaude.isOn && summary.provider == "claude" && !onKey { return nil }
+    if CloudPlan.isOn(summary.provider) && !onKey { return nil }
     guard summary.provider == "codex" || summary.provider == "claude" || (onKey && (summary.provider == "antigravity" || summary.provider == "grok")) else { return nil }
     let store = AccountCloudLaunchStore.shared
     let failure = WorkCloudBillingHold.latest(in: transcript, sessionId: sessionId, provider: summary.provider, onKey: onKey)

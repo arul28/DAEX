@@ -99,16 +99,14 @@ struct CloudSignInsCard: View {
   }
 
   var body: some View {
-    let tiles = store.signIns.map(providerCloudTiles) ?? []
+    // A subscription saved for every Cloud computer has its own row above.
+    let tiles = (store.signIns.map(providerCloudTiles) ?? []).filter { !$0.byPlan }
     let ready = tiles.filter { $0.state == .signedIn }
     let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
     let readyCount = ready.count + (githubReady ? 1 : 0)
     ADEKitCard(title: "Sign-ins on \(Brand.cloudName)", symbol: "key", count: readyCount == 0 ? nil : "\(readyCount)", flush: true) {
       VStack(alignment: .leading, spacing: 0) {
-        if CloudClaude.showsInSettings {
-          CloudClaudeConnection(syncService: store.syncService).padding(14)
-          ADESettingsHairline()
-        }
+        CloudPlanConnections(syncService: store.syncService)
         CloudGitHubSignInRow(syncService: store.syncService, status: store.signIns)
         if let status = store.signIns {
           ADESettingsHairline()
@@ -160,9 +158,7 @@ struct CloudSignInsCard: View {
             title: "Share my sign-ins with \(Brand.cloudName)",
             hint: status.cloud.enabled
               ? "AI provider sign-ins from your computers. GitHub is managed in Integrations."
-              : CloudClaude.isOn && CloudClaude.tokenSaved
-                ? "Off: sign in to AI providers on each cloud computer. Your Claude setup token still works there until you disconnect it."
-                : "Off: sign in to AI providers on each cloud computer. GitHub is in Integrations."
+              : sharingOffHint
           ) {
             Toggle("", isOn: Binding(
               get: { status.cloud.enabled },
@@ -185,6 +181,13 @@ struct CloudSignInsCard: View {
       }
     }
     .id("cloud-sign-ins")
+  }
+
+  /// The sharing switch does not cover a subscription saved for every Cloud computer, so its Off line says what does.
+  private var sharingOffHint: String {
+    let names = CloudPlanProvider.allCases.filter { CloudPlan.isOn($0.rawValue) && CloudPlan.holds($0) }.map(\.accountName)
+    guard !names.isEmpty else { return "Off: sign in to AI providers on each cloud computer. GitHub is in Integrations." }
+    return "Off: sign in to AI providers on each cloud computer. Your \(names.joined(separator: " and ")) sign-in saved for all Cloud computers still works there until you disconnect it."
   }
 
   private func note(_ text: String) -> some View {

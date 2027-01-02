@@ -75,6 +75,8 @@ struct ProviderCloudTile: Identifiable, Equatable {
   let source: String
   /// The sign-in in use, for its switch; nil when there is none to switch.
   let signIn: ProviderLoginsPhoneStatus.SignIn?
+  /// The account's subscription for every Cloud computer says this (`CloudPlanProvider`), not a computer's sign-in.
+  var byPlan = false
 
   var id: String { provider }
 
@@ -99,22 +101,30 @@ struct ProviderCloudTile: Identifiable, Equatable {
 /// The providers ADE Cloud can use, in the desktop's order.
 let providerCloudCatalogue: [String] = ["claude", "codex", "droid", "copilot", "opencode", "pi", "qwen", "kimi", "grok", "devin", "antigravity", "muse"]
 
-func providerCloudTiles(_ status: ProviderLoginsPhoneStatus) -> [ProviderCloudTile] {
+@MainActor func providerCloudTiles(_ status: ProviderLoginsPhoneStatus) -> [ProviderCloudTile] {
   providerCloudCatalogue.map { provider in providerCloudTile(provider, status: status) }
 }
 
-func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) -> ProviderCloudTile {
+@MainActor func providerCloudTile(_ provider: String, status: ProviderLoginsPhoneStatus) -> ProviderCloudTile {
   let label = workProviderSignInLabel(provider)
   func tile(_ state: ProviderCloudTile.State, _ account: String?, _ source: String, _ signIn: ProviderLoginsPhoneStatus.SignIn? = nil) -> ProviderCloudTile {
     ProviderCloudTile(provider: provider, label: label, state: state, account: account, source: source, signIn: signIn)
+  }
+  if provider == "codex", status.cloud.inUse[provider] == "key" {
+    return tile(.signedIn, nil, "Saved key")
+  }
+  if let plan = CloudPlanProvider(rawValue: provider), CloudPlan.isOn(provider) {
+    var answer = CloudPlan.runs(plan) ? tile(.signedIn, nil, "On all your cloud computers")
+      : CloudPlan.ended(plan) ? tile(.notSignedIn, nil, "Sign in to \(plan.accountName) again")
+      : tile(.notSignedIn, nil, "Sign in once for every cloud computer")
+    answer.byPlan = true
+    return answer
   }
   if provider == "claude" {
     return tile(.perComputer, nil, "Not shared. Sign in on each cloud computer")
   }
   if provider == "codex" {
-    return status.cloud.inUse[provider] == "key"
-      ? tile(.signedIn, nil, "Saved key")
-      : tile(.perComputer, nil, "Sign in on each cloud computer · optional OpenAI API key")
+    return tile(.perComputer, nil, "Sign in on each cloud computer · optional OpenAI API key")
   }
   if provider == "antigravity" {
     return status.cloud.inUse[provider] == "key"
@@ -176,7 +186,15 @@ struct ProviderCloudPlace: View {
           }
         }
         let ready = tiles.filter { $0.state == .signedIn }
-        let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer }
+        let rest = tiles.filter { $0.state != .signedIn && $0.state != .perComputer && !$0.byPlan }
+        let unsaved = tiles.filter { $0.state != .signedIn && $0.byPlan }
+        if !unsaved.isEmpty {
+          ADESettingsSection("Sign in once", hint: "One sign-in for every cloud computer.", symbol: "cloud", tint: .blue) {
+            ADESettingsRows {
+              ForEach(unsaved) { tile in row(tile) }
+            }
+          }
+        }
         if !rest.isEmpty {
           ADESettingsSection(
             status.cloud.enabled ? "Needs you" : "Not shared",
@@ -303,7 +321,9 @@ struct ProviderCloudProviderPage: View {
           }
         }
         let cards = status.cards(for: provider)
-        if provider == "claude" {
+        if let plan = CloudPlanProvider(rawValue: provider), CloudPlan.showsInSettings(plan) {
+          CloudPlanConnection(plan: plan, syncService: SyncMenuSafePublisher.shared.service).adeKitCard()
+        } else if provider == "claude" {
           ADESettingsNotice(message: "Sign in to Claude on each cloud computer when you start a session. The login stays on that computer.", tone: .neutral)
         } else if provider == "codex" {
           ADESettingsNotice(message: "Sign in to Codex on each cloud computer or save an OpenAI API key. Your ChatGPT login stays on the computer where you signed in.", tone: .neutral)

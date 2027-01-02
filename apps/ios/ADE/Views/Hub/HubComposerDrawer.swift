@@ -594,7 +594,8 @@ struct HubInlineComposer: View {
       } else if let issue = cloudRoute.issue {
         WorkCloudKeyIssue(
           message: issue, onSwitchModel: { modelPickerPresented = true },
-          onSwitchToCli: provider == "claude" || provider == "codex" ? switchToCloudCli : nil
+          onUseSubscription: provider == "claude" || provider == "codex" ? useCloudSubscription : nil,
+              subscriptionInChat: CloudPlan.isOn(provider)
         ) {
           cloudLaunches.signInsMayHaveChanged()
           Task { await cloudLaunches.loadCatalogIfNeeded(using: syncService) }
@@ -604,7 +605,7 @@ struct HubInlineComposer: View {
         WorkCloudCliNoteView(
           provider: provider == "codex" ? "codex" : "claude",
           paused: cloudCliBlocked,
-          onSwitchToCli: switchToCloudCli,
+          onSwitchToCli: useCloudSubscription,
           onUseKey: cloudRoute == .chooseKey ? useCloudKeyOnce : nil,
           onSwitchModel: { modelPickerPresented = true }
         )
@@ -2110,10 +2111,12 @@ struct HubInlineComposer: View {
     payers.pickNativeKey(provider: provider, modelId: modelId, cli: sessionMode == .cli)
   }
 
-  /// The plan's CLI, also when a key was chosen or is the default here.
-  private func switchToCloudCli() {
-    if draftPayer?.isKey == true { payers.pickAccount(provider, provider: provider, modelId: modelId) }
-    sessionMode = .cli
+  /// The subscription, also when a key was chosen or is the default here: in
+  /// Chat while its plan is on, else in the CLI.
+  private func useCloudSubscription() {
+    let inChat = CloudPlan.isOn(provider)
+    if inChat || draftPayer?.isKey == true { payers.pickAccount(provider, provider: provider, modelId: modelId) }
+    if !inChat { sessionMode = .cli }
   }
 
   var cloudRoute: WorkCloudChatRoute {
@@ -2186,7 +2189,7 @@ struct HubInlineComposer: View {
       onUsePlan: {
         if provider == "antigravity" { payers.pickAccount("google", provider: provider, modelId: modelId) }
         else if provider == "grok" { grokCloudDraftPayer = .account }
-        else { switchToCloudCli() }
+        else { useCloudSubscription() }
       }
     )
   }

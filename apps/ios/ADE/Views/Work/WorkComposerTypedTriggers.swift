@@ -2044,9 +2044,9 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
     if supportsConnections, place.signedIn, !place.waiting, !payers.reading,
        let key = place.machineKey, place == payers.place, saved.loaded {
       for harness in ConnectionHarness.allCases {
-        // On DAEX Cloud, Claude & Codex subscriptions launch via CLI (`daex new cli`),
-        // so read their CLI payer view to unblock subscription accounts while keeping
-        // all other blocks (disabled, signed out, checking) enforced.
+        // On DAEX Cloud a Claude or Codex subscription always runs in the CLI, and in Chat
+        // only while its plan is on. An agent can use either, so read the CLI payer view:
+        // it keeps every other block (disabled, signed out, checking).
         let useCliView = place.isCloud && (harness == .claude || harness == .codex)
         guard let view = payers.harness(harness, cli: useCliView) else { continue }
         let target = ConnectionTarget(machineKey: key, harness: harness)

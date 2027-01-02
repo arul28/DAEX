@@ -162,15 +162,17 @@ enum BotNativeProvider: String {
   case claude, codex
 
   var keyVendor: String { self == .claude ? "Anthropic" : "OpenAI" }
-  var subscription: String { self == .claude ? "Claude" : "ChatGPT or Codex" }
+  var subscription: String { self == .claude ? "Claude" : "ChatGPT" }
 }
 
-/// What a scout's model may run on when its home is DAEX Cloud. A scout there is
-/// Chat only, so a Claude or Codex subscription can't run it: the person picks
-/// the API key, or another model.
+/// What a scout's model may run on when its home is DAEX Cloud: the Claude or
+/// ChatGPT subscription, or the API key the person picked. While the account
+/// server's switch for that subscription is off, only the key or another model.
 enum BotCloudRoute: Equatable {
   /// Not a native Claude or Codex model, or none picked.
   case open
+  /// The subscription runs it. Its sign-in may still be missing.
+  case onPlan(CloudPlanProvider)
   /// The person chose the API key and it works there.
   case onKey(BotNativeProvider)
   /// A working key is there, and the person hasn't chosen it.
@@ -178,9 +180,13 @@ enum BotCloudRoute: Equatable {
   /// No key can run it: missing, rejected, or not known.
   case blocked(BotNativeProvider, CloudSignInKeyState)
 
-  init(_ brain: BotBrain?, keyState: (BotNativeProvider) -> CloudSignInKeyState) {
+  init(_ brain: BotBrain?, planOn: (CloudPlanProvider) -> Bool, keyState: (BotNativeProvider) -> CloudSignInKeyState) {
     guard let brain, let provider = BotRegistry.nativeProvider(modelId: brain.modelId) else {
       self = .open
+      return
+    }
+    if brain.useApiKey != true, let plan = CloudPlanProvider(rawValue: provider.rawValue), planOn(plan) {
+      self = .onPlan(plan)
       return
     }
     switch keyState(provider) {
@@ -194,25 +200,21 @@ enum BotCloudRoute: Equatable {
   /// Why the scout can't live on DAEX Cloud with this model, or nil when it can.
   var refusal: String? {
     switch self {
-    case .open, .onKey: return nil
+    case .open, .onPlan, .onKey: return nil
     case .offersKey(let provider):
-      return "\(Self.subscriptionLine(provider)) Use your \(provider.keyVendor) API key, billed separately, or pick another model."
+      return "\(provider.subscription) subscriptions are off for \(Brand.botsTabLabel) on \(Brand.cloudName) right now. Use your \(provider.keyVendor) API key, billed separately, or pick another model."
     case .blocked(let provider, .rejected):
       return "\(provider.keyVendor) rejected your API key. Replace it in Provider settings or pick another model."
     case .blocked(let provider, .unknown):
       return "Couldn't check your \(provider.keyVendor) API key. Try again or pick another model."
     case .blocked(let provider, _):
-      return "\(Self.subscriptionLine(provider)) Add an \(provider.keyVendor) API key in Provider settings or pick another model."
+      return "This needs an \(provider.keyVendor) API key on \(Brand.cloudName). Add one in Provider settings or pick another model."
     }
   }
 
   var keyUnknown: Bool {
     if case .blocked(_, .unknown) = self { return true }
     return false
-  }
-
-  private static func subscriptionLine(_ provider: BotNativeProvider) -> String {
-    "\(Brand.botsTabLabel) on \(Brand.cloudName) can't use a \(provider.subscription) subscription."
   }
 }
 
@@ -222,8 +224,8 @@ struct BotCloudRouteRefusal: LocalizedError {
   var errorDescription: String? { route.refusal }
 }
 
-/// The account's DAEX Cloud keys, as the scout screens and writes read them:
-/// whether one works, never the key.
+/// The account's DAEX Cloud keys and subscriptions, as the scout screens and
+/// writes read them: whether one works, never the key.
 @MainActor
 enum BotCloudKeys {
   static func state(_ provider: BotNativeProvider) -> CloudSignInKeyState {
@@ -235,7 +237,15 @@ enum BotCloudKeys {
     return store.accountSignIns?.launchKeyState(provider.rawValue) ?? .unknown
   }
 
-  static func route(_ brain: BotBrain?) -> BotCloudRoute { BotCloudRoute(brain, keyState: { state($0) }) }
+  /// Whether the subscription's switch is on for this account.
+  static func planOn(_ plan: CloudPlanProvider) -> Bool {
+    #if DEBUG
+    if fixture != nil { return false }
+    #endif
+    return CloudPlan.isOn(plan.rawValue)
+  }
+
+  static func route(_ brain: BotBrain?) -> BotCloudRoute { BotCloudRoute(brain, planOn: { planOn($0) }, keyState: { state($0) }) }
 
   /// `again`: also when an answer is held, which another device may have made old.
   static func load(again: Bool = false) async {
@@ -1214,12 +1224,13 @@ enum BotRegistry {
   ///
   /// A scout that ends on DAEX Cloud must pass `BotCloudRoute` when the batch
   /// sets its model, makes it, or moves it there. Resizing its existing
-  /// computer, clearing a dead computer and personal homes need no key check.
+  /// computer, clearing a dead computer and personal homes need no check.
   static func planBatch(
     _ writes: [BotRegistryWrite],
     rows: [BotRegistryRowInput],
     now: String = nowISO(),
     expecting expected: BotSummary? = nil,
+    planOn: (CloudPlanProvider) -> Bool = { _ in false },
     keyState: (BotNativeProvider) -> CloudSignInKeyState
   ) throws -> [BotRegistryRowWrite] {
     // A move or a key choice belongs to the home and model the person saw.
@@ -1262,7 +1273,7 @@ enum BotRegistry {
          instance == nil || instance == oldInstance,
          device == nil || device == oldDevice,
          machine == nil || machine == oldMachine { continue }
-      let route = BotCloudRoute(readBrain(value(.brain, id, in: current)), keyState: keyState)
+      let route = BotCloudRoute(readBrain(value(.brain, id, in: current)), planOn: planOn, keyState: keyState)
       if route.refusal != nil { throw BotCloudRouteRefusal(route: route) }
     }
     return planned
@@ -2459,13 +2470,13 @@ final class BotsStore: ObservableObject {
     let planned: [BotRegistryRowWrite]
     do {
       // A cached key may have been removed or rejected on another device.
-      // Only a plan that needs a Cloud key triggers a fresh sign-in read.
+      // Only a change that needs a Cloud key or subscription triggers a fresh sign-in read.
       planned = try BotRegistry.planBatch(writes, rows: rows, expecting: expected, keyState: { _ in .unknown })
     } catch let refusal as BotCloudRouteRefusal where refusal.route.keyUnknown {
       await BotCloudKeys.load(again: true)
       guard started == generation else { throw BotRegistryClient.ClientError.signedOut }
       try await readForWrite()
-      planned = try BotRegistry.planBatch(writes, rows: rows, expecting: expected, keyState: { BotCloudKeys.state($0) })
+      planned = try BotRegistry.planBatch(writes, rows: rows, expecting: expected, planOn: { BotCloudKeys.planOn($0) }, keyState: { BotCloudKeys.state($0) })
     }
     guard !planned.isEmpty else { return }
     do {
