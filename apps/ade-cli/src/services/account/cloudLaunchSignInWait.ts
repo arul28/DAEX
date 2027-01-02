@@ -825,10 +825,16 @@ export async function waitForSignIn(
       return fresh ? "unknown" : "missing";
     }
   };
+  // Claude's setup token is read over the network. A launch cancelled during a slow read never starts.
+  const cancelledSince = async (began: number): Promise<boolean> => provider === "claude"
+    && (hooks.signal?.aborted === true || (Date.now() - began > 2_000 && await hooks.isCancelled?.() === true));
+  let began = Date.now();
   let state = await readiness(true);
   const retryKey = typeof state !== "string" && state.reasonCode === "key-ineligible" && deps.waitForProviderLoginSync;
   if (typeof state !== "string" && !retryKey) return state;
-  if (typeof state === "string" && ready(state)) return { kind: "ready", waited: false };
+  if (typeof state === "string" && ready(state)) {
+    return await cancelledSince(began) ? { kind: "cancelled" } : { kind: "ready", waited: false };
+  }
   // On a fresh boot or wake, wait (bounded) for the account's synced provider
   // logins to finish applying before deciding a sign-in is
   // needed and showing a sign-in card to the person.
@@ -995,6 +1001,7 @@ export async function waitForSignIn(
     }
     if (checkingGoogle) continue;
     // The agy session probe succeeded even if the keyring cannot be read.
+    began = Date.now();
     state = verifiedGoogle ? "ready" : await readiness(false);
     if (typeof state !== "string") {
       await stopSignIn();
@@ -1003,6 +1010,10 @@ export async function waitForSignIn(
     // Once a Google sign-in is underway, an unreadable keyring cannot
     // release the wait or cancel the job before verification finishes.
     if (provider === "antigravity" ? state === "ready" : ready(state)) {
+      if (await cancelledSince(began)) {
+        await stopSignIn();
+        return { kind: "cancelled" };
+      }
       logger.info("cloud_boot_launch.signed_in", { ...meta, provider });
       await stopSignIn();
       await hooks.ready?.(signIn);

@@ -57,7 +57,7 @@ function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   if (!stop) {
     window.addEventListener("focus", load);
-    const off = window.ade.cloud?.onCloudSignInChanged?.(load);
+    const off = window.ade?.cloud?.onCloudSignInChanged?.(load);
     stop = () => {
       window.removeEventListener("focus", load);
       off?.();

@@ -28,6 +28,7 @@ import {
   onAccountMachinesRead,
 } from "../lib/account";
 import { isAdeAvailable } from "../lib/adeAvailability";
+import { useCloudClaude } from "../lib/cloudClaudeSwitch";
 import type { CloudKeyStatus } from "../lib/readCloudKeys";
 import { useStreamerMode } from "../lib/streamerMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
@@ -180,6 +181,7 @@ export function useLaunchConnections({
     preferences, connections, nativeKeys: nativeKeySources, loading, loaded, error, refresh: refreshPreferences,
   } = useConnectionPreferences();
   const owner = useAccountScope();
+  const { enabled: claudePlanInChat } = useCloudClaude();
   const hasConsoleKey = connections.some(row => row.openCodeConsole);
   // Mentions can open without the picker, even on a local computer. Only
   // prefetch for saved Console keys. The picker also loads the missing plans.
@@ -353,7 +355,7 @@ export function useLaunchConnections({
     const choices = buildPickerConnections({
       machineKey, keptSeparate, ...(needsKeptSeparate ? { retryKeptSeparate } : {}),
       mode, preferences, connections, nativeKeySources, accounts, nativeKeys, active: activeRef.current, existingChat,
-      waiting, supportsConnectionRoutes,
+      waiting, supportsConnectionRoutes, claudePlanInChat,
       ...(waiting || (loading && !loaded) ? { loading: true } : {}),
       ...(error ? { error } : {}),
     });
@@ -374,7 +376,7 @@ export function useLaunchConnections({
     return choices;
     // The two keys stand for `cloudKeys` and `active`, which are new objects on each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeKey, cloud, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
+  }, [activeKey, claudePlanInChat, cloud, cloudKeysKey, connections, consoleModels, enabled, error, existingChat, hasConsoleKey, keptSeparate, listing, listingError, load, loaded, loading, machine, machineKey, mode, nativeKeySources, needsKeptSeparate, preferences, readKey, readsMachine, retryConsoleCatalog, retryKeptSeparate, streamerMode, supportsConnectionRoutes, waiting]);
 
   const refresh = useCallback(() => {
     refreshPreferences();

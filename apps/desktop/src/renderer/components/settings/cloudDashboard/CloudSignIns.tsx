@@ -1,4 +1,5 @@
 import { CloudClaudeConnection, CloudClaudeSharingNote } from "../../chat/CloudClaudeConnection";
+import { useCloudClaude } from "../../../lib/cloudClaudeSwitch";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { CaretRight, GithubLogo, Key } from "@phosphor-icons/react";
@@ -145,6 +146,8 @@ export function CloudSignIns() {
   const perComputer = rows.filter((row) => isPerComputerTile(row.tile));
   const rest = rows.filter((row) => row.tile.state !== "connected" && !isPerComputerTile(row.tile));
   const on = cloudSignInsOn(account);
+  const cloudClaude = useCloudClaude();
+  const claudeEverywhere = cloudClaude.enabled && cloudClaude.saved;
   const githubSummary = useMemo(() => {
     const vaultStatus = account.state === "ok" ? account.status : null;
     const ghCli = vaultStatus?.gitHub?.ghCli
@@ -240,12 +243,12 @@ export function CloudSignIns() {
         ) : !on ? (
           <>
             <ul className="kit-panel adecd-signin-list">{githubRow}</ul>
-            <p className="adecd-empty">Your AI provider sign-ins aren't shared with {BRAND.CLOUD_NAME}. Each cloud computer asks you to sign in on it.</p>
+            <p className="adecd-empty">Your AI provider sign-ins aren't shared with {BRAND.CLOUD_NAME}. Each cloud computer asks you to sign in on it{claudeEverywhere ? ", except for Claude" : ""}.</p>
           </>
         ) : (
           <>
             <p className="adecd-lead">
-              {ready.length
+              {ready.length || claudeEverywhere
                 ? "Shared sign-ins reach your cloud computers in about a minute."
                 : `You haven’t shared any AI provider sign-ins with ${BRAND.CLOUD_NAME} yet.`}
             </p>
@@ -279,7 +282,7 @@ export function CloudSignIns() {
                     <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 22)}</span>
                     <span className="adecd-signin-text">
                       <b>{descriptor.label}</b>
-                      <span className="adecd-signin-wrap">{tile.chipLabel}</span>
+                      <span className="adecd-signin-wrap">{claudeEverywhere ? "Setup token saved for all Cloud computers" : tile.chipLabel}</span>
                     </span>
                   </li>
                 )
