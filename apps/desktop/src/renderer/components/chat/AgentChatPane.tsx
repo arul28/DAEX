@@ -27463,7 +27463,7 @@ function AgentChatPaneContent({
   const nativeCloudDraft = cloudChatDraft ? cloudSubscriptionProvider : null;
   // The picker can show both providers even when a different model is selected.
   const cloudConnectionTarget = selectedSessionId ? Boolean(cloudWorkChat) : adeCloudMode || directCloudDraft;
-  const draftKeys = useCloudKeyStatus(cloudConnectionTarget && !selectedSessionId && isTileVisible ? "draft" : null);
+  const draftKeys = useCloudKeyStatus(cloudConnectionTarget && !selectedSessionId && isTileVisible ? "draft" : null, true);
   const pickerKeys = cloudWorkChat ? recovery : draftKeys;
   // A Personal file owner is not a project pin. Only Work names a machine here.
   const connectionPin = activeComposerRuntimeBinding;
@@ -27806,19 +27806,18 @@ function AgentChatPaneContent({
   const directMachineRoute = directCloudDraft && nativeCloudDraft && !draftAccountId && !activeHarnessPresetId
     && connectionsByProvider?.[nativeCloudDraft]?.authMethod === "custom";
   const cloudClaudeCli = Boolean(nativeCloudDraft && !(planRunsInCloudChat(nativeCloudDraft) && !requestedCloudKey) && !useCloudKey && (!directMachineRoute || requestedCloudKey));
-  const cloudClaudePaused = cloudClaudeCli && draftKeyStatus !== "loading";
   const grokUnsettledBlock = grokDraft && !draftPayer.grokAccount && !requestedCloudKey && !draftPayer.automaticCloudKey
     && !isFreeModelId(modelId) && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
   // A saved key pays by default, so an unread one could bill without showing it.
   const planUnsettledBlock = nativeCloudDraft !== null && planRunsInCloudChat(nativeCloudDraft) && !requestedCloudKey
     && !draftPayer.chosen?.connection && !draftAccountId && !activeHarnessPresetId && !directMachineRoute
     && (draftKeyStatus === "loading" || draftKeyStatus === "unknown");
-  const cloudClaudeBlock = grokUnsettledBlock || planUnsettledBlock
+  const cloudClaudePaused = (cloudClaudeCli || planUnsettledBlock) && draftKeyStatus !== "loading";
+  const cloudClaudeBlock = grokUnsettledBlock
     ? (draftKeyStatus === "loading"
       ? "Checking saved API keys…"
-      : grokUnsettledBlock ? "Couldn’t check your Cloud xAI API key. Retry or choose Grok Build sign-in in the model picker."
-        : `Couldn’t check your Cloud ${nativeCloudDraft === "codex" ? "OpenAI" : "Anthropic"} API key. Retry or choose your subscription in the model picker.`)
-    : !cloudClaudeCli && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
+      : "Couldn’t check your Cloud xAI API key. Retry or choose Grok Build sign-in in the model picker.")
+    : !cloudClaudeCli && !planUnsettledBlock && !nativeSignInKeyBlocked ? null : draftKeyStatus === "loading"
       ? "Checking saved API keys…" : "Choose how to continue above.";
   cloudDraftBlocked.current = Boolean(cloudClaudeBlock);
   useEffect(() => {
@@ -28647,7 +28646,7 @@ function AgentChatPaneContent({
       );
     }
     if (!providerSignInShown) {
-      if (!showCloudBilling && !cloudClaudeCli && !adeCloudSignInNeed && !scopeSignInProvider && !modelUpgradeStrip && !cutShortStrip && !openCodeConnectedName) return null;
+      if (!showCloudBilling && !cloudClaudeCli && !cloudClaudePaused && !adeCloudSignInNeed && !scopeSignInProvider && !modelUpgradeStrip && !cutShortStrip && !openCodeConnectedName) return null;
       return (
         <ComposerNoticeStack>
           {scopeSignInProvider ? (

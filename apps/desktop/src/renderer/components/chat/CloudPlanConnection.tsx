@@ -179,7 +179,8 @@ function Connection({ provider, onboarding, computer, account, signIn, busy, onS
       <div className="ccc-head">
         <ProviderLogo family={provider} size={22} />
         <div className="ccc-text"><b>{onboarding ? words.name : words.plan}</b>
-          {!onboarding && <small>{!plan.enabled ? words.off : saved || accounts.length ? "On all your Cloud computers" : "Sign in once for every Cloud computer."}</small>}</div>
+          {!onboarding && <small>{!plan.enabled ? words.off : savedPlanRuns(plan) ? "On all your Cloud computers"
+            : saved || accounts.length ? "Sign in again to use it on your Cloud computers." : "Sign in once for every Cloud computer."}</small>}</div>
         {onboarding && saved && !plan.needsSignIn ? <span className="ccc-done" role="status"><CheckCircle weight="fill" />Connected</span>
         : !listed && <>
           {plan.enabled && <button type="button" className={saved ? "ccc-back" : "kit-btn"} onClick={() => go("setup")}>{saved ? words.replace : "Connect"}</button>}

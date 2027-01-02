@@ -144,7 +144,8 @@ struct CloudPlanConnection: View {
         ? "Saved ChatGPT sign-ins are off right now. Sign in on each Cloud computer."
         : "Setup tokens are off right now. Sign in on each Cloud computer."
     }
-    return listed.isEmpty ? "Sign in once for every Cloud computer." : "On all your Cloud computers"
+    if listed.isEmpty { return "Sign in once for every Cloud computer." }
+    return CloudPlan.runs(plan) ? "On all your Cloud computers" : "Sign in again to use it on your Cloud computers."
   }
 
   var body: some View {

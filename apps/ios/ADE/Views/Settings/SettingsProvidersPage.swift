@@ -602,7 +602,7 @@ struct SettingsEverywhereProvider: Identifiable, Equatable {
       if let item = catalog.first(where: { $0.provider == entry.id }) {
         provider.catalog = item
         let plan = CloudPlanProvider(rawValue: entry.id)
-        let saved = signIns?.signIns.contains { $0.saved && $0.providers.contains(entry.id) && $0.id != plan?.mainId } == true
+        let saved = signIns?.signIns.contains { $0.saved && $0.providers.contains(entry.id) } == true
         let connected = provider.isOpenCode && (hasConnection ?? item.models.contains { $0.id.hasPrefix("opencode/daex-") })
         let count = item.models.count
         let models = count > 0 ? "\(count) model\(count == 1 ? "" : "s")" : nil

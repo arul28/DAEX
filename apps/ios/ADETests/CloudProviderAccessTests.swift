@@ -33,6 +33,13 @@ final class CloudProviderAccessTests: XCTestCase {
     XCTAssertEqual(workCloudNothingSignedIn(WorkCloudSignInFacts(off)), true, "a saved sign-in that can't run is not one")
     XCTAssertFalse(try signIns(claude: false, codex: true, codexEnded: true).planRuns(.codex))
 
+    // A Cloud chat moves from an API key to the subscription only while that runs in Chat.
+    let toPlan = AgentChatUpdateSessionRequest(
+      sessionId: "chat-1", modelId: "anthropic/claude-opus-5", connection: ChatSessionConnection(id: "account:claude")
+    )
+    XCTAssertNoThrow(try toPlan.validateConnection(isCloud: true, target: .claude, currentCloudVersion: nil, cloudPlanOn: true))
+    XCTAssertThrowsError(try toPlan.validateConnection(isCloud: true, target: .claude, currentCloudVersion: nil))
+
     for plan in CloudPlanProvider.allCases {
       XCTAssertEqual(CloudPlanAccount.provider(of: CloudPlanAccount.newId(plan)), plan)
       XCTAssertEqual(plan.savedId(for: nil), plan.mainId)

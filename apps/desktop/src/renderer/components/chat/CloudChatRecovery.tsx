@@ -371,7 +371,7 @@ export function CloudDraftSignInStrip({ provider, paused, keyStatus, onPlan, onC
   }];
   const words = rejected
     ? { title: `${maker} rejected the saved API key`, why: "Test or replace it, or continue another way." }
-    : onPlan ? { title: `Check the selected ${maker} key`, why: "Choose how to continue." }
+    : onPlan ? { title: keyStatus === "unknown" ? `Couldn’t check your ${maker} API key` : `Check the selected ${maker} key`, why: "Choose how to continue." }
     : cliOnlyWords(provider);
   return (
     <CloudWaysStrip

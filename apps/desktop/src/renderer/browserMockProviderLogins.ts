@@ -448,11 +448,11 @@ export function applyBrowserMockProviderLogins(ade: any): void {
   // Plans saved for every Cloud computer: `?mockCloudClaude=` and `?mockCloudCodex=` take `off`
   // (the server switch), `saved`, `two` accounts or, for Codex, `ended`. `?mockCodexSignIn=wait`
   // keeps the code on screen, `fail` refuses it, `same` signs in to an account already saved.
-  // `?mockCloudKeys=manual`, `default` (new Cloud chats use it) or `rejected`: saved Anthropic and OpenAI keys.
+  // `?mockCloudKeys=manual`, `default` (new Cloud chats use it), `rejected` or `unknown`: saved Anthropic and OpenAI keys.
   const keyMode = new URLSearchParams(window.location.search).get("mockCloudKeys");
   const keyRows = keyMode ? PLAN_PROVIDERS.map((id) => ({
     id, saved: true, keyVersion: "a".repeat(32), rejectedAt: keyMode === "rejected" ? new Date().toISOString() : null,
-    useForCloudChats: keyMode === "default", eligibleForExplicitUse: true, eligibleForAutomaticUse: keyMode === "default",
+    useForCloudChats: keyMode === "default", eligibleForExplicitUse: keyMode !== "unknown", eligibleForAutomaticUse: keyMode === "default",
   })) : [];
   const plan = (provider: PlanProvider): PlanRow => {
     const mode = new URLSearchParams(window.location.search).get(provider === "claude" ? "mockCloudClaude" : "mockCloudCodex");
