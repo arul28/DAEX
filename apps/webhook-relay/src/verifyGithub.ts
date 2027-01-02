@@ -109,12 +109,13 @@ async function verifyThreads(api: Api, repo: string, prNumber: number): Promise<
 }
 
 type IssueComment = { id: number; body?: string | null; user?: { login?: string; type?: string } | null };
-async function summaryComment(api: Api, repo: string, prNumber: number): Promise<VerifyPriorSummary | null> {
+async function summaryComment(api: Api, repo: string, prNumber: number, runId: string): Promise<VerifyPriorSummary | null> {
   const comments = await readAll<IssueComment>(api, `${repoPath(repo)}/issues/${prNumber}/comments`, COMMENT_PAGES);
-  return comments.flatMap(({ id, body, user }): VerifyPriorSummary[] => {
+  const summaries = comments.flatMap(({ id, body, user }): VerifyPriorSummary[] => {
     const marker = user?.type === "Bot" && isApp(user.login) ? parseVerifyMarkerFromComment(body) : null;
     return marker?.kind === "summary" ? [{ commentId: id, runId: marker.runId }] : [];
-  }).at(-1) ?? null;
+  });
+  return summaries.filter((entry) => entry.runId === runId).at(-1) ?? summaries.at(-1) ?? null;
 }
 
 /** Writes the check over an earlier one of this commit. Null when GitHub says the App may not. */
@@ -143,7 +144,7 @@ async function publish(env: RelayEnv, { run, findings, config, runLink }: Verify
   const [files, threads, priorSummary] = await Promise.all([
     findings.some((finding) => finding.inDiff) ? readAll<{ filename: string; patch?: string }>(api, `${path}/pulls/${run.prNumber}/files`, FILE_PAGES) : [],
     verifyThreads(api, run.repo, run.prNumber),
-    summaryComment(api, run.repo, run.prNumber),
+    summaryComment(api, run.repo, run.prNumber, run.id),
   ]);
   // GitHub refuses a whole review when one line is not in the diff, so its own diff decides what is.
   const lines = new Map(files.map((file) => [file.filename, verifyCommentableLines(file.patch)]));

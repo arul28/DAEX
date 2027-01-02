@@ -316,12 +316,16 @@ describe("claude tool CALL fences", () => {
     for (const [tool, input] of [
       ["Read", { file_path: path.resolve("src/a.ts") }], ["Grep", { pattern: "x", path: "src" }], ["Glob", { pattern: "src/**/*.ts" }], ["Bash", { command: "git log -3 HEAD~1" }], ["Bash", { command: "git diff main..next -- src/a.ts | head -5" }],
       ["Bash", { command: `cat "${path.join(process.cwd(), "package.json").replace(/\\/g, "/")}"` }], ["Bash", { command: "grep -n 'foo' src/a.ts" }],
+      ["Bash", { command: "rg -n 'a: b|x.*y' -g '*.{ts,tsx}' src" }], ["Bash", { command: "git show HEAD:src/a.ts" }],
     ] as const) expect(may(tool, input), JSON.stringify(input)).toBe(true);
     for (const [tool, input] of [
       ["Read", { file_path: path.resolve("/home/me/.ssh/id_rsa") }], ["Read", { file_path: "../other/a.ts" }], ["Read", { file_path: "~/.aws/credentials" }], ["Grep", { pattern: "x", path: path.resolve("/") }],
       ["Glob", { pattern: "../**" }], ["Glob", { pattern: "/etc/*" }], ["Glob", { pattern: "C:\\Users\\*" }], ["Glob", { pattern: "{a,../b}/*" }],
       ["Bash", { command: "gh pr view 7" }], ["Bash", { command: "daex chat list" }], ["Bash", { command: "cat /etc/passwd" }], ["Bash", { command: "cat ~/.ssh/id_rsa" }], ["Bash", { command: "cat src/../../x" }], ["Bash", { command: "cat $HOME/x" }],
       ["Bash", { command: "grep -f/etc/passwd a" }], ["Bash", { command: `cat ${process.cwd().replace(/\\/g, "/")}-two/a` }], ["PowerShell", { command: "Get-Content \\Users\\me\\x" }], ["PowerShell", { command: "Get-Content C:\\x" }],
+      ["Bash", { command: "cat d:secret.txt" }], ["PowerShell", { command: "Get-Content d:secret.txt" }],
+      // `..` as the shell reads it, not as it is written.
+      ...["cat .''./x", 'cat ."".'  + "/x", "cat .\\./x", "cat src/.\\./.\\./x", "rg foo .''.", "cat .?/x", "cat {.,}./x", "cat .{.,x}/x", "ls {..,src}"].map((command) => ["Bash", { command }] as const),
       ["Bash", { command: "node a.js" }],
       ["WebFetch", { url: "https://x.test" }], ["WebSearch", {}], ["Skill", {}], ["Agent", {}], ["Write", { file_path: "a" }], ["mcp__mail__read", {}],
     ] as const) expect(may(tool, input), JSON.stringify(input)).toBe(false);

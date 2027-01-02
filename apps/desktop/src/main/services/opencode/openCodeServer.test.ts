@@ -959,6 +959,12 @@ describe("OpenCode lane guard", () => {
     }
   });
 
+  it("gives a Verify reviewer no way out to the web, and leaves plan mode's alone", () => {
+    const reviewer = openCodeSessionRulesFor("plan", { checkoutOnly: true });
+    for (const tool of ["webfetch", "websearch", "external_directory", "skill"]) expect(decide(reviewer, tool, "https://x.test"), tool).toBe("deny");
+    expect(decide(openCodeSessionRulesFor("plan"), "webfetch", "https://x.test")).not.toBe("deny");
+  });
+
   // Full access has no lane guard, but chats are still made the DAEX way (owner's rule).
   it.each([
     ["full-auto session", openCodeSessionRulesFor("full-auto")],

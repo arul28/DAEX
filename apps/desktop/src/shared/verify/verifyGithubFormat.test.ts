@@ -32,12 +32,13 @@ it("finds its own marker again, and takes none that is malformed, quoted or not 
 
 it("lets nothing a model wrote act in a comment", () => {
   const body = buildVerifyInlineComment(finding("f1", {
-    title: "<img src=x> @everyone", explanation: `${formatVerifyMarker({ kind: "summary", runId: "other", sha: SHA })} ![a](http://x/y.png) fixes #1` + " \\`<img src=y>` ``@everyone`",
+    title: "<img src=x> @everyone", explanation: `${formatVerifyMarker({ kind: "summary", runId: "other", sha: SHA })} ![a](http://x/y.png) fixes #1` + " \\`<img src=y>` ``@everyone`\n\n[x](https://a.example/`) <img src=z> @org/everyone `\n\n\\[y](http://x)\n```\n",
     reproScript: { fileName: "a.mjs", content: "```\n</details><script>", command: "node a.mjs" },
   }), LINK, run());
   expect(parseVerifyMarkerFromComment(body)).toMatchObject({ kind: "finding", findingId: "f1" });
   const prose = body.replace(/^<!--.*-->/, "").replace(/<details>[\s\S]*<\/details>/, "");
-  expect(prose).not.toMatch(/<img|<!--|!\[a|@everyone|#1/);
+  expect(prose).not.toMatch(/<img|<!--|\[[axy]\]|@everyone|@org|#1|`/);
+  expect(buildVerifyInlineComment(finding("f1", { explanation: "`a[0] <b>` is *kept*" }), LINK, run())).toContain("<code>a&#91;0&#93; &#60;b&#62;</code> is *kept*");
   // The script's own fence can't end the block it is in.
   expect(body).toContain("````\n```\n</details><script>\n````");
 });
@@ -60,6 +61,8 @@ it("says nothing on a clean pull request but a green check, and goes on without 
   // Nor is one where no script could run, when only what a script proved is shown.
   expect(plan([], { failedStep: "snapshot_boot" }).checkRun?.conclusion).toBe("success");
   expect(plan([], { failedStep: "snapshot_boot", config: { proofPolicy: "proven_only" } }).checkRun?.conclusion).toBe("neutral");
+  expect(plan([], { failedStep: "scientist" }).checkRun?.conclusion).toBe("success");
+  expect(plan([], { failedStep: "scientist", config: { proofPolicy: "proven_only" } }).checkRun?.conclusion).toBe("neutral");
   expect(plan([finding("f1")], { checks: false })).toMatchObject({ checkRun: null, checksPermissionMissing: true, inlineComments: [{ findingId: "f1" }] });
 });
 
@@ -75,5 +78,7 @@ it("resolves a thread only when its bug is fixed, and never repeats or reopens o
   expect(plan([], { priorSummary, change: { status: "failed" } })).toMatchObject({ checkRun: { conclusion: "neutral" }, summary: null });
   const separate = { config: { singleUpdatingSummary: false } };
   expect(plan([finding("f1")], { priorSummary, ...separate }).summary?.updateCommentId).toBeNull();
+  expect(plan([], { priorSummary, ...separate }).summary).toBeNull();
+  expect(plan([], { priorSummary }).summary?.updateCommentId).toBe(5);
   expect(plan([finding("f1")], { priorSummary: { commentId: 5, runId: "run-1" }, ...separate }).summary?.updateCommentId).toBe(5);
 });

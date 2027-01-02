@@ -15879,6 +15879,8 @@ export function createAgentChatService(args: {
         ...threadConfigArgs.config,
         ...codexThreadIdentityConfig(managed).config,
         ...(providerMakesImages("codex") ? {} : { "features.image_generation": false }),
+        // A Verify reviewer reads a stranger's text, so it gets no way out to the web.
+        ...(managed.session.surface === "verify" ? { web_search: "disabled" } : {}),
       },
     };
   };
@@ -27152,7 +27154,7 @@ export function createAgentChatService(args: {
         directory: managed.laneWorktreePath,
         agent,
         model,
-        permissions: openCodeSessionRulesFor(permMode, { images: providerMakesImages("opencode") }),
+        permissions: openCodeSessionRulesFor(permMode, { images: providerMakesImages("opencode"), checkoutOnly: managed.session.surface === "verify" }),
         title: manualSessionTitleForRuntime(managed),
         sessionId: openCodeResumeId(managed, persisted?.providerSessionId),
         requireExistingSession: Boolean(recoveryFor(managed) &&
@@ -55826,7 +55828,7 @@ export function createAgentChatService(args: {
         await applyOpenCodeSessionMode(client, current, {
           agent,
           model,
-          rules: openCodeSessionRulesFor(runtime.permissionMode, { images: providerMakesImages("opencode") }),
+          rules: openCodeSessionRulesFor(runtime.permissionMode, { images: providerMakesImages("opencode"), checkoutOnly: managed.session.surface === "verify" }),
         });
         runtime.model = model;
         const instructions = buildOpenCodeSessionInstructions(managed, runtime.permissionMode);

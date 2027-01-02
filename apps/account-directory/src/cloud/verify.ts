@@ -25,7 +25,7 @@ import { CLOUD_EVENT_WAKE_HEADER, CLOUD_PATHS, type CloudRepoSnapshotRefreshResu
 import { presentsEventWakeSecret } from "./eventWakes";
 import { badRequest, clippedText, fail, json, readJson, shortString, tooManyRequests, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import { logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
-import { CHARGE_ENDED_RUN_SQL, verifyCloudRates, verifyCreditsMilli, verifyReservation } from "./verifyCredits";
+import { CHARGE_ENDED_RUN_SQL, accruedCreditsSql, verifyCloudRates, verifyCreditsMilli, verifyReservation } from "./verifyCredits";
 import { verifyAvailableRepos, verifyPull, verifyPushAccess } from "./verifyGithubAccess";
 
 export type VerifyEnv = CloudEnv & GithubAppEnv & { CLOUD_EVENT_WAKE_SECRET?: string };
@@ -328,10 +328,11 @@ async function startRun(env: VerifyEnv, { row: repo, config }: SavedRepo, facts:
   const { rateMilli, reservedMilli, capMilli } = verifyReservation(config.computeConfig, target);
   await env.DB.batch([
     // The cap is looked at as the row is written, so two starts at once can't both take what is left of it.
-    // A live review counts with its whole time cap, unless this one is about to end it.
+    // A live review counts with its whole time cap. One that this one is about to end counts with what it used.
     env.DB.prepare(`insert into cloud_verify_runs (run_id, user_id, repo_key, repo, pr_number, pr_title, author, is_fork, head_sha, base_sha, head_ref, base_ref, trigger_kind, status, target_json, steps_json, pull_updated_at, created_at, updated_at, rate_milli, reserved_milli)
       select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?14, ?15, ?16, ?17, ?17, ?18, ?19
-      where ?19 = 0 or ?20 is null or ?19 + (select coalesce(sum(max(credits_milli, case when status in ('queued', 'running') and not (?22 and pr_number = ?5 and head_sha <> ?9) then reserved_milli else 0 end)), 0)
+      where ?19 = 0 or ?20 is null or ?19 + (select coalesce(sum(max(credits_milli, case when status not in ('queued', 'running') then 0
+          when not (?22 and pr_number = ?5 and head_sha <> ?9) then reserved_milli when status = 'running' then ${accruedCreditsSql("?17")} else 0 end)), 0)
         from cloud_verify_runs where user_id = ?2 and repo_key = ?3 and created_at >= ?21) <= ?20
       on conflict do nothing`)
       .bind(runId, userId, key, repo.repo, facts.prNumber, facts.title.slice(0, 300), facts.author, facts.isFork ? 1 : 0, facts.headSha, facts.baseSha, facts.headRef.slice(0, 250), facts.baseRef.slice(0, 250),
@@ -346,10 +347,11 @@ async function startRun(env: VerifyEnv, { row: repo, config }: SavedRepo, facts:
   return { run: runOf(made) };
 }
 
-/** Ends the live reviews of a pull request that are of another commit than `headSha`. */
+/** Ends the live reviews of a pull request that are of another commit than `headSha`; with `by`, only when that newer review was made. */
 const cancelOlder = (env: Db, userId: string, key: string, prNumber: number, headSha: string, now: number, by: string | null): D1PreparedStatement =>
   env.DB.prepare(`update cloud_verify_runs set status = 'cancelled', error = 'A newer commit was pushed.', ${CHARGE_ENDED_RUN_SQL}, superseded_by = (select run_id from cloud_verify_runs where run_id = ?), ended_at = ?, updated_at = ?
-      where user_id = ? and repo_key = ? and pr_number = ? and head_sha <> ? and status in ('queued', 'running')`).bind(now, by, now, now, userId, key, prNumber, headSha);
+      where user_id = ? and repo_key = ? and pr_number = ? and head_sha <> ? and status in ('queued', 'running')
+        and (? is null or exists (select 1 from cloud_verify_runs where run_id = ?))`).bind(now, by, now, now, userId, key, prNumber, headSha, by, by);
 
 async function startByHand(env: VerifyEnv, userId: string, repo: string, body: Record<string, unknown> | null, now: number): Promise<Response> {
   const prNumber = body?.prNumber;
@@ -610,7 +612,10 @@ async function takeEvent(env: VerifyEnv, event: VerifyIngressEvent, now: number)
   if (writes.length) await env.DB.batch(writes);
   if (!decision.run) return { enabled: true, runId: null, reason: decision.reason };
   const started = await startRun(env, saved, event, event.kind, now);
-  return "run" in started ? { enabled: true, runId: started.run.id } : { enabled: true, runId: null, reason: started.refused.message };
+  if ("run" in started) return { enabled: true, runId: started.run.id };
+  // No credits or no room for a new review: the one of the older commit is of no use any more either.
+  if (event.kind === "push" && saved.config.cancelStaleOnPush) await cancelOlder(env, userId, key, event.prNumber, event.headSha, now, null).run();
+  return { enabled: true, runId: null, reason: started.refused.message };
 }
 
 /** The account is gone: its settings, reviews and learned rules. What was posted on GitHub is the repository's. */

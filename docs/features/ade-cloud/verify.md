@@ -46,9 +46,12 @@ in the apps and the iPhone screens are not built yet.
   that needs the judge's yes. The judge drops a proven bug only as
   `INTENDED_BEHAVIOR`, `UNREALISTIC_CALLER` or `BROKEN_HARNESS`.
 - **An earlier bug is fixed only when its script says so** with its dependencies
-  installed. Otherwise, or when the code it tests is gone, the judge reads it.
+  installed. When they don't install, it stays open. When the script can no longer
+  tell, such as when its code is gone, the judge reads it, and only its `FIXED`
+  closes the bug.
 - **An unfinished review is never a clean one.** When a reviewer or the judge
-  did not get through its work and no bug was found, the check is neutral (or
+  did not get through its work and no bug was found, or a script could not run
+  where only proven bugs are shown, the check is neutral (or
   stops the merge in blocking mode) and says so, and the next push is reviewed
   whole (`verifyIsIncomplete`). A review that failed leaves the earlier summary
   and its list of bugs alone.

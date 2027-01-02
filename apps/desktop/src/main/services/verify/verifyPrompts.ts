@@ -116,7 +116,7 @@ export function judgePrompt(assignment: VerifyRunAssignment, findings: readonly 
     `id: ${finding.id}`,
     `place: ${finding.file}:${finding.line}`,
     `severity: ${finding.severity}`,
-    `evidence: ${finding.tier === "PROVEN" ? "PROVEN. A script saw it twice with the pull request and twice did not see it without." : old ? "found in an earlier review of this pull request. Check that it is still there." : "read only"}`,
+    `evidence: ${old ? "EARLIER. Found in an earlier review of this pull request. Check if it is still there." : finding.tier === "PROVEN" ? "PROVEN. A script saw it twice with the pull request and twice did not see it without." : "read only"}`,
     `title: ${finding.title}`,
     `explanation: ${finding.explanation}`,
     ...(finding.reproScript ? [`script (${finding.reproScript.command}):\n${finding.reproScript.content.slice(0, 6_000)}`, `output with the pull request:\n${(finding.headOutput ?? "").slice(-1_200)}`] : []),
@@ -131,8 +131,9 @@ export function judgePrompt(assignment: VerifyRunAssignment, findings: readonly 
       "- BROKEN_HARNESS: the script tests something other than the project's code, or its own mistake makes the result.",
       "That a PROVEN bug is rare, small or unlikely is never a reason.",
       "Keep a bug that was only read when you traced it yourself and are sure it happens. Otherwise say keep:false with a short reason.",
+      "For an EARLIER bug, say keep:false with the reason FIXED only when you read the code that fixes it, or the code with the bug is gone. In every other case say keep:true.",
     ].join("\n"),
     quoted("reports", [...findings.map((finding) => shown(finding, false)), ...earlier.map((finding) => shown(finding, true))].join("\n\n---\n\n")),
-    `Write one line of JSON for EVERY id:\n{"id":"…","keep":true,"reason":"REAL|INTENDED_BEHAVIOR|UNREALISTIC_CALLER|BROKEN_HARNESS|NOT_A_BUG","severity":"critical|high|medium"}`,
+    `Write one line of JSON for EVERY id:\n{"id":"…","keep":true,"reason":"REAL|INTENDED_BEHAVIOR|UNREALISTIC_CALLER|BROKEN_HARNESS|NOT_A_BUG|FIXED","severity":"critical|high|medium"}`,
   ].join("\n\n");
 }

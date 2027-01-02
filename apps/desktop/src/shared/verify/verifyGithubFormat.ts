@@ -47,11 +47,17 @@ export function parseVerifyMarkerFromComment(body: string | null | undefined): V
 
 const clip = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 
-/** A model's text as Markdown that keeps code spans and nothing that acts: no HTML, mention, image or `#123` that links. */
+const entity = (char: string): string => `&#${char.charCodeAt(0)};`;
+/**
+ * A model's text as Markdown where only its code spans do something: no HTML, mention, link, image,
+ * `#123` that links, or code fence that what follows could end. What would act becomes an entity, which
+ * no backslash in front of it turns back. None of its backticks is left, so GitHub can't pair them
+ * another way than here (one in a web address opens no code span): a code span is written as `<code>`.
+ */
 function safeProse(text: string): string {
-  // Only what GitHub reads as a code span too: a backtick that is escaped, or one of a longer run, opens none.
-  return text.split(/((?<![`\\])`[^`\n]+`(?!`))/).map((part, at) => (at % 2 ? part
-    : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/!\[/g, "!\\[").replace(/([@#])(?=[A-Za-z0-9])/g, "$1\u200b"))).join("");
+  return text.split(/(?<![`\\])`([^`\n]+)`(?!`)/).map((part, at) => (at % 2
+    ? `<code>${part.replace(/[^\w\s.,()/-]|_/g, (char) => (char.charCodeAt(0) < 128 ? entity(char) : char))}</code>`
+    : part.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/([@#])(?=[A-Za-z0-9])/g, "$1\u200b").replace(/[[`]|~{3,}/g, (run) => [...run].map(entity).join("")))).join("");
 }
 const oneLine = (text: string): string => safeProse(text.replace(/\s+/g, " ").trim());
 const cell = (text: string): string => oneLine(text).replace(/\|/g, "\\|");
@@ -107,13 +113,13 @@ const where = (run: VerifyRun, finding: VerifyFinding): string =>
   `[${cell(`${finding.file}:${finding.line}`).replace(/[[\]]/g, "\\$&")}](${verifyFileLink(run.repo, run.headSha, finding)})`;
 
 /**
- * Whether a reviewer or the judge did not do all of its work, or nothing could run although only what
- * ran is shown. Without a bug, that is no clean bill.
+ * Whether a reviewer or the judge did not do all of its work, or a script could not run although only
+ * what ran is shown. Without a bug, that is no clean bill.
  */
 export function verifyIsIncomplete({ steps }: Pick<VerifyRun, "steps">, proofPolicy: VerifyRepoConfig["proofPolicy"]): boolean {
   const statusOf = (id: VerifyRun["steps"][number]["id"]) => steps.find((step) => step.id === id)?.status;
   return statusOf("detectives") === "failed" || statusOf("judge") === "failed"
-    || (proofPolicy === "proven_only" && statusOf("detectives") === "done" && statusOf("snapshot_boot") !== "done");
+    || (proofPolicy === "proven_only" && (statusOf("scientist") === "failed" || (statusOf("detectives") === "done" && statusOf("snapshot_boot") !== "done")));
 }
 
 const SUMMARY_ROWS = 25;
@@ -168,7 +174,7 @@ export type VerifyPriorThread = {
   resolvedByVerify: boolean;
 };
 
-/** The newest summary comment that DAEX's GitHub App left on the pull request. */
+/** The summary comment of this same run, or else the newest, that DAEX's GitHub App left on the pull request. */
 export type VerifyPriorSummary = { commentId: number; runId: string };
 
 export type VerifyPublishPlan = {
@@ -212,11 +218,11 @@ export function planVerifyGithubPublish(
   const unshown = open.filter((finding) => !inlineIds.has(finding.id) && !threaded.has(finding.id));
   const fixedCount = priorThreads.filter((thread) => !thread.isResolved && fixed.has(thread.findingId)).length;
   const body = buildVerifySummaryComment(run, open, unshown, runLink, { fixedCount, incomplete });
-  // An older summary that lists bugs is brought up to date even when a clean pull request gets no comment.
-  // A review that did not finish knows nothing new, so it leaves that list as it is: its check says so.
-  const wantsSummary = priorSummary ? !failed : open.length > 0 || (!unsure && config.commentOnCleanPr);
   // Posting the same review again always writes over its own comment.
   const overwrites = priorSummary && (config.singleUpdatingSummary || priorSummary.runId === run.id);
+  // An older summary that lists bugs is brought up to date even when a clean pull request gets no comment.
+  // A review that did not finish knows nothing new, so it leaves that list as it is: its check says so.
+  const wantsSummary = !(failed && priorSummary) && (Boolean(overwrites) || open.length > 0 || (!unsure && config.commentOnCleanPr));
   const blocking = config.checkRunMode === "blocking";
   return {
     checkRun: hasChecksWrite ? {

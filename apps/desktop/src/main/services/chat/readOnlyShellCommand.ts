@@ -968,9 +968,29 @@ function mayLeaveCheckout(command: string, dialect: ReadOnlyShellDialect, root: 
     // The name that follows stays a relative path. `/repo-two` is not inside `/repo`.
     if (spelling.length > 3) text = text.split(spelling).map((part, at) => (at && !/^(?:[\\/\s"']|$)/.test(part) ? `/${part}` : at ? part.replace(/^[\\/]/, "./") : part)).join("");
   }
-  return /(?:^|[^\w.)\]}*@+-])[~/]|(?:^|\s)-\w+[~/]|(?:^|[^a-z])[a-z]:[\\/]|\.\.(?:[\\/\s"']|$)|\$[a-z_{(]|%\w+%/i.test(text.replace(/\/dev\/null\b/g, ""))
+  return /(?:^|[^\w.)\]}*@+-])[~/]|(?:^|\s)-\w+[~/]|(?:^|[^a-z])[a-z]:[\\/]|(?:^|[^\w%])[a-z]:[^\s:]|\.\.(?:[\\/\s"']|$)|\$[a-z_{(]|%\w+%/i.test(text.replace(/\/dev\/null\b/g, ""))
     || (dialect === "powershell" && /(?:^|[\s"'=(,])\\/.test(text));
 }
+
+/** The words a shell makes of a word's `{a,b}`, or null when there are too many to look at. */
+function braceWords(word: string): string[] | null {
+  const done: string[] = [];
+  for (const queue = [word]; queue.length;) {
+    if (done.length + queue.length > 64) return null;
+    const next = queue.pop()!;
+    const braces = /\{([^{}]*,[^{}]*)\}/.exec(next);
+    if (!braces) done.push(next);
+    else queue.push(...braces[1]!.split(",").map((part) => next.slice(0, braces.index) + part + next.slice(braces.index + braces[0].length)));
+  }
+  return done;
+}
+
+/** The same question for the words a shell makes of the command: quotes and `\\` gone, and a `..` that a pattern or `{.,}.` spells. */
+const wordsMayLeaveCheckout = (segments: Segment[] | null, dialect: ReadOnlyShellDialect, root: string): boolean =>
+  !segments || segments.some((words) => words.some(({ text, unsafe }) => {
+    const spelled = braceWords(text);
+    return !spelled || spelled.some((word) => mayLeaveCheckout(word, dialect, root) || (unsafe && /(?:^|[\\/=:])\.[?*[]/.test(word)));
+  }));
 
 export function shellCommandIsReadOnly(
   command: unknown,
@@ -983,7 +1003,11 @@ export function shellCommandIsReadOnly(
   const lines = [command];
   // More than one `bash.exe` can read the line.
   for (let next = command; dialect === "bash" && platform === "win32" && (next = lineForGitBash(next)) !== lines.at(-1);) lines.push(next);
-  return lines.every((line) => segmentsAreReadOnly(splitCommand(line, dialect), dialect, options));
+  return lines.every((line) => {
+    const segments = splitCommand(line, dialect);
+    return segmentsAreReadOnly(segments, dialect, options)
+      && !(options.refuseOwnStatus === "checkout-only" && wordsMayLeaveCheckout(segments, dialect, options.root ?? options.cwd));
+  });
 }
 
 function segmentsAreReadOnly(segments: Segment[] | null, dialect: ReadOnlyShellDialect, options: ReadOnlyShellOptions): boolean {

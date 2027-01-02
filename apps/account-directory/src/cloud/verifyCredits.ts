@@ -31,12 +31,16 @@ export const verifyReservation = (compute: Pick<VerifyComputeConfig, "monthlyCre
   capMilli: compute.monthlyCreditCap === null ? null : compute.monthlyCreditCap * SHOWN_CREDIT_MILLI,
 });
 
+/** What a running run used by `now`, an SQL expression: the same sum as `verifyCreditsMilli`, up to its time cap. */
+export const accruedCreditsSql = (now: string): string =>
+  `min(reserved_milli, ((max(0, cast(${now} as integer) - started_at) + 999) / 1000 * rate_milli + 3599) / 3600)`;
+
 /**
- * Sets a run's credits as the server ends it, for a run whose computer no longer says so itself: the
- * same sum as `verifyCreditsMilli`, up to its time cap. Binds the time. One that never started costs nothing.
+ * Sets a run's credits as the server ends it, for a run whose computer no longer says so itself.
+ * Binds the time. One that never started costs nothing.
  */
 export const CHARGE_ENDED_RUN_SQL = `credits_milli = case status when 'running'
-  then max(credits_milli, min(reserved_milli, ((max(0, cast(? as integer) - started_at) + 999) / 1000 * rate_milli + 3599) / 3600)) else credits_milli end`
+  then max(credits_milli, ${accruedCreditsSql("?")}) else credits_milli end`
 
 /** Shown credits an hour, for the pickers. */
 export function verifyCloudRates(): VerifyCloudRates {

@@ -177,7 +177,7 @@ async function detect(assignment: VerifyRunAssignment, io: VerifyPipelineIo, len
   return { candidates: candidatesIn(text), read: [...checkedFilesIn(text, paths)] };
 }
 
-type Tested = { candidate: VerifyCandidate; explanation: string; outcome: "static" | "on_head" | "dropped"; script: VerifyReproScript | null; head: ScriptRun[] | null };
+type Tested = { candidate: VerifyCandidate; explanation: string; outcome: "static" | "on_head" | "dropped"; script: VerifyReproScript | null; head: ScriptRun[] | null; /** Nobody got to an answer. */ untested?: boolean };
 
 async function test(assignment: VerifyRunAssignment, io: VerifyPipelineIo, candidate: VerifyCandidate, side: Side | null, until: number): Promise<Tested> {
   const sessionId = await io.agents.open("scientist", `${candidate.file.split("/").at(-1)}:${candidate.line}`);
@@ -186,11 +186,12 @@ async function test(assignment: VerifyRunAssignment, io: VerifyPipelineIo, candi
   for (let turn = 0; turn < 2; turn += 1) {
     const { text } = await askInTime(io, sessionId, prompt, until);
     const answer = scientistAnswerIn(text);
-    if (!answer) return tested;
+    if (!answer) return { ...tested, untested: true };
     tested = { ...tested, explanation: answer.explanation || tested.explanation };
     if (answer.verdict === "refuted") return { ...tested, outcome: "dropped" };
     if (answer.verdict === "static" || !answer.script || !side) return { ...tested, outcome: "static" };
     const head = await side.runTwice(answer.script) ?? [];
+    if (!head.length) return { ...tested, outcome: "static", untested: true };
     const verdict = verdictOfPair(head);
     if (verdict === "bug") return { ...tested, outcome: "on_head", script: answer.script, head };
     // Ran to its end twice and saw the right behavior: after a second try that is an answer.
@@ -247,10 +248,11 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         await side.openApp();
         const problem = side.problem();
         // Without the dependencies or the app, a script's `ok` may only mean that it found nothing to look at.
-        for (const finding of problem ? [] : scripted) {
-          const verdict = verdictOfPair(await side.runTwice(finding.reproScript!) ?? []);
+        for (const finding of scripted) {
+          const verdict = problem ? null : verdictOfPair(await side.runTwice(finding.reproScript!) ?? []);
+          if (!verdict) rechecks.push({ findingId: finding.id, status: "unknown" });
           // Anything else, such as code that moved away, is left to the judge.
-          if (verdict === "ok" || verdict === "bug") rechecks.push({ findingId: finding.id, status: verdict === "ok" ? "fixed" : "still_failing" });
+          else if (verdict === "ok" || verdict === "bug") rechecks.push({ findingId: finding.id, status: verdict === "ok" ? "fixed" : "still_failing" });
         }
         board.set("snapshot_boot", problem ? "failed" : "done", problem ? publicText(problem, folders).slice(0, 280) : side.hasApp() ? "The app runs" : "Ready");
         return side;
@@ -258,6 +260,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
         await (opened as Side | null)?.closeApp();
         if (!io.signal.aborted) {
           io.log("verify.checkout_failed", { runId: run.id, error: String(error) });
+          for (const finding of scripted) if (!rechecks.some((entry) => entry.findingId === finding.id)) rechecks.push({ findingId: finding.id, status: "unknown" });
           board.set("snapshot_boot", "failed", "The copy to run scripts in could not be made");
         }
         return null;
@@ -331,10 +334,11 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
           io.signal.throwIfAborted();
           io.log("verify.scientist_failed", { runId: run.id, error: String(error) });
           // Nobody confirmed it: the judge reads it, and drops it unless it can trace it.
-          tested.push({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null });
+          tested.push({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null, untested: true });
         }
       });
       const shown = tested.filter((entry) => entry.outcome === "on_head");
+      let untested = tested.filter((entry) => entry.untested).length;
       if (shown.length) {
         await side!.closeApp();
         const base = await (early ?? openBase());
@@ -344,6 +348,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
           // The same conditions on both sides, or the difference may be the conditions.
           const fair = base && base.installed === side!.installed && !base.problem() === !side!.problem();
           const runs = fair ? await base.runTwice(entry.script!) : null;
+          if (!runs?.length) untested += 1;
           const proof = classifyProof("bug", verdictOfPair(runs ?? []));
           if (proof === "proven") fresh.push(findingOf(entry, "PROVEN", runs));
           else if (proof === "static") fresh.push(findingOf(entry, "VERIFIED_STATIC", null));
@@ -351,7 +356,8 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       }
       fresh.push(...tested.filter((entry) => entry.outcome === "static").map((entry) => findingOf(entry, "VERIFIED_STATIC", null)));
       const proven = fresh.filter((finding) => finding.tier === "PROVEN").length;
-      board.set("scientist", "done", `${proven} proven, ${fresh.length - proven} read only, ${candidates.length - fresh.length} ruled out`);
+      // Not "done": where only proven bugs are shown, one that no script got to would pass as no bug (`verifyIsIncomplete`).
+      board.set("scientist", untested ? "failed" : "done", `${proven} proven, ${fresh.length - proven} read only, ${candidates.length - fresh.length} ruled out${untested ? `, ${untested} not tested to the end` : ""}`);
     } else {
       board.set("scientist", "skipped", "Nothing to test");
     }
@@ -372,7 +378,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       kept = judgedFindings(fresh, verdicts);
       for (const finding of earlier) {
         const verdict = verdicts.get(finding.id);
-        rechecks.push({ findingId: finding.id, status: !verdict ? "unknown" : verdict.keep ? "still_failing" : "fixed" });
+        rechecks.push({ findingId: finding.id, status: verdict?.keep ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
       }
       board.set("judge", verdicts.size ? "done" : "failed", verdicts.size ? `${plural(kept.length, "bug")} kept` : "The judge did not answer. Only proven bugs are kept");
     } else {

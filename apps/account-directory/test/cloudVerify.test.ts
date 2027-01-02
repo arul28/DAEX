@@ -17,6 +17,13 @@ vi.mock("../src/githubApp/grants", async (original) => ({
   serveToken: async (_rt: unknown, userId: string) => ({ kind: "token", token: { accessToken: userId } }),
 }));
 
+/** What a review holds of the month's cap. Set by a test, since only DAEX Cloud costs something and it takes no review yet. */
+const held = vi.hoisted(() => ({ now: null as null | { rateMilli: number; reservedMilli: number; capMilli: number } }));
+vi.mock("../src/cloud/verifyCredits", async (original) => {
+  const real = await original<typeof import("../src/cloud/verifyCredits")>();
+  return { ...real, verifyReservation: (...given: Parameters<typeof real.verifyReservation>) => held.now ?? real.verifyReservation(...given) };
+});
+
 const NOW = Date.UTC(2027, 0, 2, 12);
 const MINUTE = 60_000;
 const sha = (digit: string) => digit.repeat(40);
@@ -48,6 +55,7 @@ beforeEach(() => {
   canPush = new Set(["user_a", "user_b"]);
   fork = false;
   published = [];
+  held.now = null;
   sql.exec(`insert into machines (user_id, machine_key) values ('user_a', 'mac-1'), ('user_a', 'mac-2'), ('user_b', 'mac-1')`);
   env = {
     DB: sql.DB, CLOUD_EVENT_WAKE_SECRET: "s",
@@ -145,6 +153,25 @@ it("bills DAEX Cloud at the full rate for every size, and the person's own compu
   sql.exec("update cloud_verify_runs set rate_milli = 500, reserved_milli = 59 where status = 'running'");
   await call("POST", `/cloud/verify/runs/${stopped}/cancel`, {}, { at: NOW + 3 * MINUTE });
   expect(Object.fromEntries((await runs(NOW + 60 * MINUTE)).map((run) => [run.id, run.creditsMilli]))).toMatchObject({ [stopped]: verifyCreditsMilli(small, 3 * MINUTE), [lost]: 59 });
+});
+
+it("counts a review that a newer commit ends with what it used, so pushes never pass the month's cap", async () => {
+  const over = "This repository used its Verify credits for this month.";
+  await turnOn();
+  // One review holds the whole cap: 1,000 an hour for an hour.
+  held.now = { rateMilli: 1_000, reservedMilli: 1_000, capMilli: 1_000 };
+  await deliver();
+  const first = (await claim()).assignment!.run.id;
+  const statusOf = async (id: string) => (await runs()).find((run) => run.id === id)?.status;
+  // Asked for by hand on another commit, the refused review leaves the one that runs alone.
+  sql.exec(`update cloud_verify_runs set head_sha = '${sha("9")}'`);
+  expect((await call("POST", "/cloud/verify/repos/kite/app/runs", { prNumber: 7 }, { at: NOW + 9 * MINUTE })).status).toBe(402);
+  expect(await statusOf(first)).toBe("running");
+  // A push makes it useless, so it ends, though there is no room for the next.
+  expect(await read(deliver({ headSha: sha("b") }, "s", NOW + 9 * MINUTE))).toEqual({ enabled: true, runId: null, reason: over });
+  expect((await runs(NOW + 9 * MINUTE)).map((run) => [run.status, run.creditsMilli])).toEqual([["cancelled", 150]]);
+  held.now = { ...held.now, reservedMilli: 850 };
+  expect(await read(deliver({ headSha: sha("b") }, "s", NOW + 9 * MINUTE))).toMatchObject({ runId: expect.any(String) });
 });
 
 it("never gives a fork's review a secret or lets its code run, whatever the client says", async () => {

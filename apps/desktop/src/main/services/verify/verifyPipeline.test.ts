@@ -103,10 +103,16 @@ it("runs nothing of a fork, whatever the agent hands over, and marks an earlier 
   expect(again.roles).toEqual([]);
   expect(again.rechecks).toEqual([{ findingId: "open", status: "still_failing" }, { findingId: "gone", status: "fixed" }]);
   expect(again.findings.map((finding) => finding.id)).toEqual(["open"]);
+  // A script that names code which is gone says nothing, and then only the judge's FIXED closes the bug.
+  const moved = { ...earlier("moved", "false"), reproScript: { fileName: "check.cjs", content: 'require("./gone.cjs");', command: "node check.cjs" } };
+  for (const [reason, status] of [["UNREALISTIC_CALLER", "unknown"], ["FIXED", "fixed"]]) {
+    const judged = await review(assignment({ priorFindings: [moved], lastReviewedSha: head }), { judge: judge({ keep: false, reason }) });
+    expect(judged.rechecks).toEqual([{ findingId: "moved", status }]);
+  }
   // With dependencies that don't install, "ok" may only mean that there was nothing to look at.
   const broken = assignment({ priorFindings: [earlier("gone", "false")], lastReviewedSha: head });
   broken.config.environmentConfig.bootRecipe = { install: ["exit 1"], start: null, smoke: [], port: null };
-  expect((await review(broken, {})).rechecks).toEqual([{ findingId: "gone", status: "unknown" }]);
+  expect((await review(broken, { judge: judge({ keep: false, reason: "FIXED" }) })).rechecks).toEqual([{ findingId: "gone", status: "unknown" }]);
 }, 60_000);
 
 it("puts the same bug together across reviewers and keeps two bugs on one line apart", () => {
