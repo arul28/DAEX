@@ -612,6 +612,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
    * into the pane, or out of it, by a tab switch that changed no pane size.
    */
   const syncEmulationScale = (tab: BrowserTabState): void => {
+    if (tab.recording || tab.recordingStarting) return;
     if (tab.emulation && !emulationChains.has(tab) && emulationScaleIsStale(tab)) reapplyTabEmulation(tab);
   };
 
@@ -1292,8 +1293,17 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       const allowedDownloads = deps.listCompletedDownloadFiles?.(input) ?? [];
       const paths = await resolveReadableBrowserFiles(input.paths as readonly unknown[], "upload", roots, allowedDownloads);
       const triggerSelector = stringOrNull(input.triggerSelector);
+      const directSelector = !triggerSelector
+        && !stringOrNull(input.handle)
+        && !stringOrNull(input.text)
+        && !stringOrNull(input.testId)
+        && optionalFiniteNumber(input.elementIndex) == null
+        ? stringOrNull(input.selector)
+        : null;
       if (triggerSelector) {
         await attachFilesThroughOpenedChooser(tab, triggerSelector, paths);
+      } else if (directSelector) {
+        await attachFilesToSelectorInput(tab, directSelector, paths);
       } else {
         await focusElementTarget(tab, input, { select: false });
         const wc = tab.webContents;
@@ -1338,6 +1348,80 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   };
 
   /**
+   * Resolve `<input type="file">` by CSS selector directly via CDP without
+   * requiring visibility or focus hit-testing, so visually hidden file inputs
+   * (`display:none`, `opacity:0`, `sr-only`) work with `upload --selector`.
+   */
+  const attachFilesToSelectorInput = async (
+    tab: BrowserTabState,
+    selector: string,
+    paths: readonly string[],
+  ): Promise<void> => {
+    const wc = tab.webContents;
+    await withTemporaryDebugger(wc, async () => {
+      await waitForDocumentInteractive(wc);
+      await sendDebuggerCommand(wc, "DOM.enable");
+      await sendDebuggerCommand(wc, "Runtime.enable");
+      const expression = `(() => {
+        const sel = ${JSON.stringify(selector)};
+        let first = null;
+        let invalid = false;
+        const visit = (root, depth) => {
+          if (!root || depth > 5 || typeof root.querySelectorAll !== "function") return null;
+          try {
+            for (const el of root.querySelectorAll(sel)) {
+              if (!first) first = el;
+              if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "file") return el;
+            }
+          } catch {
+            invalid = true;
+            return null;
+          }
+          for (const el of Array.from(root.querySelectorAll("*"))) {
+            if (el.shadowRoot) {
+              const found = visit(el.shadowRoot, depth + 1);
+              if (found) return found;
+            }
+            if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+              try {
+                if (el.contentDocument) {
+                  const found = visit(el.contentDocument, depth + 1);
+                  if (found) return found;
+                }
+              } catch {}
+            }
+          }
+          return null;
+        };
+        const found = visit(document, 0) || first;
+        if (found) return found;
+        if (invalid) throw new SyntaxError("Invalid element selector: " + sel);
+        return null;
+      })()`;
+      const response = await sendDebuggerCommand<CdpRuntimeEvaluateObjectResponse & {
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>(wc, "Runtime.evaluate", {
+        expression,
+        returnByValue: false,
+        silent: true,
+      });
+      if (response.exceptionDetails) {
+        const detail = response.exceptionDetails.exception?.description || response.exceptionDetails.text;
+        throw new Error(detail || `Invalid element selector: ${selector}`);
+      }
+      const objectId = response.result?.objectId;
+      if (!objectId) {
+        throw new Error(`No browser element matches selector ${selector}.`);
+      }
+      try {
+        await sendDebuggerCommand(wc, "DOM.setFileInputFiles", { files: paths, objectId });
+      } finally {
+        await sendDebuggerCommand(wc, "Runtime.releaseObject", { objectId }).catch(() => {});
+      }
+    });
+  };
+
+  /**
    * Hand files to a chooser the page opens from a click.
    *
    * X's composer is the shape that made this necessary: the media button never
@@ -1361,7 +1445,24 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       // Not a loaded page: a button whose handler is attached at the end of
       // the body exists before it works.
       await waitForDocumentInteractive(wc);
-      const { x, y } = await resolveClickTarget(tab, { selector: triggerSelector });
+      const resolveTriggerClickTarget = async (): Promise<{ x: number; y: number }> => {
+        try {
+          return await resolveClickTarget(tab, { selector: triggerSelector });
+        } catch (selectorError) {
+          const message = errorMessage(selectorError);
+          if (!/Invalid element selector|No matching browser element/i.test(message)) {
+            throw selectorError;
+          }
+          try {
+            return await resolveClickTarget(tab, { text: triggerSelector });
+          } catch (textError) {
+            const textMessage = errorMessage(textError);
+            if (/Ambiguous|disabled|covered|blocked/i.test(textMessage)) throw textError;
+            throw new Error(`No trigger element matches CSS selector or text ${JSON.stringify(triggerSelector)}.`);
+          }
+        }
+      };
+      const { x, y } = await resolveTriggerClickTarget();
       await sendDebuggerCommand(wc, "Page.enable");
       await sendDebuggerCommand(wc, "Page.setInterceptFileChooserDialog", { enabled: true });
       let settle: (chooser: { backendNodeId: number | null }) => void = () => {};

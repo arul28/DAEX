@@ -29,6 +29,20 @@ export type AcquireXcodeBuildGateOptions = {
   onWaitingError?: (error: unknown) => void;
 };
 
+export const XCODE_TEST_RUN_WAIT_DEFAULT_MS = 10 * 60_000;
+
+export type ClaimXcodeTestRunOptions = {
+  signal?: AbortSignal;
+  /** Maximum ms to wait in FIFO queue behind an active test run before returning null. Defaults to 10 minutes. */
+  waitTimeoutMs?: number;
+  /** When true, return null immediately if another test run is active (no waiting). */
+  noWait?: boolean;
+  /** Invoked once when this caller must wait behind an active test run. */
+  onWaiting?: (active: { label: string }) => void;
+  /** Optional error hook when `onWaiting` throws so queue ownership stays intact without hiding failures. */
+  onWaitingError?: (error: unknown) => void;
+};
+
 export type XcodeTestRunClaim = {
   updateLabel: (label: string) => void;
   release: () => void;
@@ -44,10 +58,13 @@ export type XcodeBuildGate = {
   /** Active `xcodebuild test` claim across all projects in this process, if any. */
   activeTestRun(): { label: string } | null;
   /**
-   * Claim the single process-wide `xcodebuild test` slot (`APPLE_TEST_RUN_BUSY`).
-   * Returns null if another test run is already claimed anywhere in this process.
+   * Claim the single process-wide `xcodebuild test` slot. Waiters queue in
+   * strict FIFO order up to `waitTimeoutMs` (default 10 minutes) unless
+   * `noWait: true` is passed. Returns null if `noWait` is set or the wait
+   * timeout expires while another test run is still active; rejects with
+   * `AbortError` if `signal` aborts.
    */
-  claimTestRun(label: string): XcodeTestRunClaim | null;
+  claimTestRun(label: string, options?: ClaimXcodeTestRunOptions): Promise<XcodeTestRunClaim | null>;
   /** Reset all state (intended for test isolation). */
   reset(): void;
 };
@@ -143,11 +160,21 @@ type QueuedWaiter = {
   reject: (error: Error) => void;
 };
 
+type QueuedTestWaiter = {
+  label: string;
+  signal?: AbortSignal;
+  timer?: NodeJS.Timeout;
+  onAbort: () => void;
+  resolve: (claim: XcodeTestRunClaim | null) => void;
+  reject: (error: Error) => void;
+};
+
 export function createXcodeBuildGate(): XcodeBuildGate {
   let current: XcodeBuildGateOwner | null = null;
   let activeToken: symbol | null = null;
   const queue: QueuedWaiter[] = [];
   let testRun: { token: symbol; label: string } | null = null;
+  const testQueue: QueuedTestWaiter[] = [];
 
   const makeRelease = (token: symbol): (() => void) => {
     let released = false;
@@ -208,10 +235,7 @@ export function createXcodeBuildGate(): XcodeBuildGate {
     });
   };
 
-  const claimTestRun = (label: string): XcodeTestRunClaim | null => {
-    if (testRun) return null;
-    const token = Symbol("xcodebuild-test-claim");
-    testRun = { token, label };
+  const makeTestClaim = (token: symbol): XcodeTestRunClaim => {
     let released = false;
     return {
       updateLabel: (nextLabel: string) => {
@@ -221,9 +245,68 @@ export function createXcodeBuildGate(): XcodeBuildGate {
       release: () => {
         if (released) return;
         released = true;
-        if (testRun?.token === token) testRun = null;
+        if (testRun?.token !== token) return;
+        let next: QueuedTestWaiter | undefined;
+        while ((next = testQueue.shift()) !== undefined) {
+          if (next.timer) clearTimeout(next.timer);
+          next.signal?.removeEventListener("abort", next.onAbort);
+          if (next.signal?.aborted) {
+            next.reject(abortErrorFromSignal(next.signal, "xcodebuild test was cancelled while waiting in queue."));
+            continue;
+          }
+          const nextToken = Symbol("xcodebuild-test-claim");
+          testRun = { token: nextToken, label: next.label };
+          next.resolve(makeTestClaim(nextToken));
+          return;
+        }
+        testRun = null;
       },
     };
+  };
+
+  const claimTestRun = (label: string, options: ClaimXcodeTestRunOptions = {}): Promise<XcodeTestRunClaim | null> => {
+    if (options.signal?.aborted) {
+      return Promise.reject(abortErrorFromSignal(options.signal, "xcodebuild test was cancelled before starting."));
+    }
+    if (!testRun) {
+      const token = Symbol("xcodebuild-test-claim");
+      testRun = { token, label };
+      return Promise.resolve(makeTestClaim(token));
+    }
+    const waitTimeoutMs = options.waitTimeoutMs ?? XCODE_TEST_RUN_WAIT_DEFAULT_MS;
+    if (options.noWait === true || !Number.isFinite(waitTimeoutMs) || waitTimeoutMs <= 0) {
+      return Promise.resolve(null);
+    }
+    const activeOwner = { label: testRun.label };
+    return new Promise<XcodeTestRunClaim | null>((resolve, reject) => {
+      const waiter: QueuedTestWaiter = {
+        label,
+        signal: options.signal,
+        resolve,
+        reject,
+        onAbort: () => {
+          const index = testQueue.indexOf(waiter);
+          if (index >= 0) testQueue.splice(index, 1);
+          if (waiter.timer) clearTimeout(waiter.timer);
+          reject(abortErrorFromSignal(options.signal, "xcodebuild test was cancelled while waiting in queue."));
+        },
+      };
+      waiter.timer = setTimeout(() => {
+        const index = testQueue.indexOf(waiter);
+        if (index >= 0) testQueue.splice(index, 1);
+        options.signal?.removeEventListener("abort", waiter.onAbort);
+        resolve(null);
+      }, waitTimeoutMs);
+      waiter.timer.unref?.();
+      testQueue.push(waiter);
+      options.signal?.addEventListener("abort", waiter.onAbort, { once: true });
+      try {
+        options.onWaiting?.(activeOwner);
+      } catch (error) {
+        // Progress callback failures must not disrupt queue ownership.
+        options.onWaitingError?.(error);
+      }
+    });
   };
 
   const reset = (): void => {
@@ -231,6 +314,11 @@ export function createXcodeBuildGate(): XcodeBuildGate {
     current = null;
     testRun = null;
     for (const waiter of queue.splice(0)) {
+      waiter.signal?.removeEventListener("abort", waiter.onAbort);
+      waiter.reject(makeAbortError("Xcode build gate was reset."));
+    }
+    for (const waiter of testQueue.splice(0)) {
+      if (waiter.timer) clearTimeout(waiter.timer);
       waiter.signal?.removeEventListener("abort", waiter.onAbort);
       waiter.reject(makeAbortError("Xcode build gate was reset."));
     }

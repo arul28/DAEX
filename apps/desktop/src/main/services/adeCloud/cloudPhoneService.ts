@@ -3392,7 +3392,10 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
 
   const textArg = (value: unknown, name: string, max = 4_000): string | undefined => {
     if (value === undefined || value === null || value === "") return undefined;
-    if (typeof value !== "string" || value.length > max) throw new CloudPhoneError(`${name} must be text.`, "bad_request");
+    if (typeof value !== "string") throw new CloudPhoneError(`${name} must be text.`, "bad_request");
+    if (value.length > max) {
+      throw new CloudPhoneError(`${name} must be at most ${max.toLocaleString("en-US")} characters.`, "bad_request");
+    }
     return value;
   };
 

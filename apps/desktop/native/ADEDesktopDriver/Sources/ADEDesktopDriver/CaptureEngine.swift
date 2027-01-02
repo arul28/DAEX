@@ -364,15 +364,13 @@ final class CaptureEngine {
             }
         }
         let content = try shareableContent(deadline: deadline)
-        if let windowId, let window = content.windows.first(where: { $0.windowID == windowId }) {
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            return (filter, Int(window.frame.width), Int(window.frame.height), false)
-        }
-        // A window capture with no display to fall back to (App Control records
-        // one app window, not a lane display). A window that is not listed yet
-        // is a race worth retrying; one that closed is not, and the retry
-        // budget runs out on it.
-        if let windowId, displayId == 0 {
+        if let windowId {
+            if let window = content.windows.first(where: { $0.windowID == windowId }) {
+                let filter = SCContentFilter(desktopIndependentWindow: window)
+                return (filter, Int(window.frame.width), Int(window.frame.height), false)
+            }
+            // A requested window capture must never silently fall through to
+            // the full lane display when the window is missing or closed.
             throw CaptureError.noSurface("Window \(windowId) is not available to ScreenCaptureKit. It may have closed.")
         }
         if displayId != 0, let display = content.displays.first(where: { $0.displayID == displayId }) {

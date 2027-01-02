@@ -194,8 +194,9 @@ describe("CLI reopen after restart", () => {
 const quietLogger = { debug() {}, info() {}, warn() {}, error() {} };
 const conversationCleanups: Array<() => void> = [];
 afterEach(() => {
-  while (conversationCleanups.length) conversationCleanups.pop()!();
+  // First: a folder Windows still holds fails the cleanup below, and must not leave its env behind.
   vi.unstubAllEnvs();
+  while (conversationCleanups.length) conversationCleanups.pop()!();
 });
 
 // Losing this loses the person's conversation: after `/clear` (Codex: `/new`)

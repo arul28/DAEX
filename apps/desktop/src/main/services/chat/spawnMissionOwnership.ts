@@ -281,15 +281,16 @@ export type ActivePrWatchIdentity = {
 };
 
 /**
- * Snapshot of DAEX-guaranteed continuations armed on a child chat (PR watches
- * and scheduled future one-shot wakeups). In-memory background shells and
- * passive monitors are deliberately excluded because they do not guarantee a
- * follow-up turn.
+ * Snapshot of DAEX-guaranteed continuations armed on a child chat (PR watches,
+ * active terminal watches, and scheduled future one-shot wakeups). Passive
+ * monitors and unguarded background shells are deliberately excluded because
+ * they do not guarantee a follow-up turn.
  */
 export type ReportContinuationSnapshot = {
   prWatchToken: string | null;
   prWatches: readonly ActivePrWatchIdentity[];
   wakeups: ReadonlySet<string>;
+  terminalWatches?: ReadonlySet<string>;
 };
 
 const normalizedRepoKey = (
@@ -364,6 +365,11 @@ export const didTurnArmNewContinuation = (
   }
   for (const token of atEnd.wakeups) {
     if (!atStart.wakeups.has(token)) return true;
+  }
+  if (atEnd.terminalWatches) {
+    for (const token of atEnd.terminalWatches) {
+      if (!atStart.terminalWatches?.has(token)) return true;
+    }
   }
   return false;
 };

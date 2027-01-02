@@ -1,9 +1,13 @@
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { symlinksSupported } from "../../../test/symlinks";
 import type { BuiltInBrowserNetworkLogEntry } from "../../../shared/types";
+import { readTextSource } from "./builtInBrowserCdpPage";
+import { createBuiltInBrowserRecordingViewport } from "./builtInBrowserRecordingViewport";
+import type { BrowserTabState } from "./builtInBrowserService";
 import {
   resolveBuiltInBrowserEmulation,
 } from "../../../shared/builtInBrowserEmulation";
@@ -391,5 +395,72 @@ describe("built-in browser console log redaction and bounds", () => {
     expect(filterBuiltInBrowserConsoleLog(entries, { level: "warn" })).toHaveLength(1);
     expect(filterBuiltInBrowserConsoleLog(entries, { level: "log" })).toHaveLength(1);
     expect(filterBuiltInBrowserConsoleLog(entries, { filter: "boom" })).toHaveLength(1);
+  });
+});
+
+describe("recording viewport scale lock and modal text extraction", () => {
+  type PageDom = { window: { document: Document; eval: (code: string) => unknown } };
+  const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
+    JSDOM: new (html: string, options: { runScripts: "outside-only"; url: string }) => PageDom;
+  };
+
+  it("locks recording viewport scale while recording is active so pane resizes do not shift scale mid-video", async () => {
+    const sentScales: number[] = [];
+    const tab = {
+      id: "tab-rec",
+      emulation: null,
+      devToolsMode: null,
+      handoff: null,
+      recording: null as unknown,
+      recordingStarting: true,
+      debuggerHolds: new Set<string>(),
+      webContents: {
+        isDestroyed: () => false,
+        debugger: { isAttached: () => true },
+        invalidate: vi.fn(),
+      },
+    } as unknown as BrowserTabState;
+    const viewport = createBuiltInBrowserRecordingViewport({
+      tabs: () => [tab],
+      reattachViews: vi.fn(),
+      acquireDebuggerHold: async (t, owner) => { t.debuggerHolds.add(owner); },
+      releaseDebuggerHold: (t, owner) => { t.debuggerHolds.delete(owner); },
+      sendDebuggerCommand: async (_wc, method, params) => {
+        if (method === "Emulation.setDeviceMetricsOverride" && typeof params?.scale === "number") {
+          sentScales.push(params.scale);
+        }
+      },
+      logger: () => null,
+    });
+
+    viewport.sync(tab, { width: 1280, height: 800 });
+    await viewport.settle(tab);
+    expect(sentScales).toEqual([1]);
+
+    tab.recordingStarting = false;
+    tab.recording = { id: "rec-1" } as unknown as BrowserTabState["recording"];
+    viewport.sync(tab, { width: 640, height: 400 });
+    await viewport.settle(tab);
+    expect(sentScales).toEqual([1]);
+    expect(viewport.inputScale(tab)).toBe(1);
+  });
+
+  it("appends visible open modal/dialog text in browser text even when <main> has >= 500 chars", () => {
+    const longMain = "Main article content. ".repeat(40);
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <main>${longMain}</main>
+        <div role="dialog" aria-modal="true">Confirm deletion of project Alpha</div>
+        <dialog open>Session expires in 2 minutes</dialog>
+        <div role="dialog" style="display:none">Hidden modal text</div>
+      </body></html>`,
+      { runScripts: "outside-only", url: "https://app.test/" },
+    );
+    const res = dom.window.eval(readTextSource(null)) as { source: string; text: string };
+    expect(res.source).toBe("main");
+    expect(res.text).toContain("Main article content.");
+    expect(res.text).toContain("Confirm deletion of project Alpha");
+    expect(res.text).toContain("Session expires in 2 minutes");
+    expect(res.text).not.toContain("Hidden modal text");
   });
 });

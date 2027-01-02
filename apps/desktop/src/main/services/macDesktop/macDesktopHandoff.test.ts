@@ -5,8 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { MAC_DESKTOP_DRIVER_UNAVAILABLE_CODE } from "../../../shared/types/macDesktop";
+import { MAC_DESKTOP_DRIVER_UNAVAILABLE_CODE, type MacDesktopObservation, type MacDesktopWindow } from "../../../shared/types/macDesktop";
+import { withPurchaseGuard } from "../../../shared/purchaseGuard";
 import { createMacDesktopHandoff, type MacDesktopHandoffDeps } from "./macDesktopHandoff";
+import { createMacDesktopInput } from "./macDesktopInput";
+import { createMacDesktopLeaseRegistry } from "./macDesktopLease";
+import { createMacDesktopObservations } from "./macDesktopObservations";
+import { createMacDesktopOwnershipRegistry } from "./macDesktopOwnership";
 
 const logger = {
   debug: () => {},
@@ -208,5 +213,146 @@ describe("createMacDesktopHandoff", () => {
     expect(adopt.mock.calls[0][0].pid).toBe(process.pid);
     expect(fs.existsSync(file)).toBe(false);
     handoff.dispose();
+  });
+});
+
+describe("macDesktopInput purchase confirmation guard", () => {
+  function makeBrowserWindow(overrides: Partial<MacDesktopWindow> = {}): MacDesktopWindow {
+    return {
+      id: 42,
+      pid: 1001,
+      appName: "Google Chrome",
+      bundleId: "com.google.Chrome",
+      title: "Checkout — Acme Store - Google Chrome",
+      frame: { x: 0, y: 0, width: 1280, height: 800 },
+      laneId: "lane-1",
+      origin: "ade_launched",
+      onDisplayId: 1,
+      minimized: false,
+      singleInstance: false,
+      layer: 0,
+      ...overrides,
+    };
+  }
+
+  function makeInputHarness(observation: MacDesktopObservation) {
+    const observations = createMacDesktopObservations({ projectRoot: "/tmp/project" });
+    observations.remember(observation);
+    const seatInput = vi.fn().mockResolvedValue({ ok: true });
+    const input = createMacDesktopInput({
+      now: () => 1_700_000_000_000,
+      platform: "darwin",
+      isCloudMac: true,
+      takeCloudMacLease: vi.fn().mockResolvedValue(undefined),
+      takeSharedSeatLease: vi.fn().mockResolvedValue(undefined),
+      emit: vi.fn(),
+      ensureProvider: vi.fn().mockResolvedValue({
+        input: seatInput,
+        observe: vi.fn().mockResolvedValue({ elements: [], windows: [] }),
+      }),
+      requireDisplay: () => ({
+        displayId: 1,
+        laneId: "lane-1",
+        name: "Lane 1",
+        mode: "virtual",
+        origin: { x: 0, y: 0 },
+        width: 1280,
+        height: 800,
+        scale: 2,
+        seatKind: "mac",
+        windowCount: 1,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        lastActivityAt: "2026-01-01T00:00:00.000Z",
+      }),
+      assertPermission: vi.fn(),
+      observations,
+      ownership: createMacDesktopOwnershipRegistry(),
+      leases: createMacDesktopLeaseRegistry(),
+      noteStreamActivity: vi.fn(),
+      toServiceError: (error) => (error instanceof Error ? error : new Error(String(error))),
+      serviceError: (_code, message) => new Error(message),
+    });
+    return { input, seatInput };
+  }
+
+  function baseObservation(overrides: Partial<MacDesktopObservation> = {}): MacDesktopObservation {
+    return {
+      id: "obs-1",
+      laneId: "lane-1",
+      capturedAt: "2026-01-01T00:00:00.000Z",
+      screenshotPath: null,
+      mapPath: null,
+      display: { width: 1280, height: 800, scale: 2 },
+      windows: [makeBrowserWindow()],
+      elements: [],
+      elementCount: 0,
+      truncated: false,
+      warnings: [],
+      caption: null,
+      ...overrides,
+    };
+  }
+
+  it("fails closed on coordinate clicks in Chromium over a checkout page even with a named coarse AXWebArea container or no elements", async () => {
+    const namedContainer = makeInputHarness(baseObservation({
+      windows: [makeBrowserWindow({ title: "Checkout - Stripe — Google Chrome" })],
+      elements: [
+        {
+          index: 0, handle: "obs-1:e:0", role: "AXWebArea", subrole: null, title: "Stripe Checkout", label: null, value: null, identifier: null, help: null,
+          enabled: true, focused: false, actions: [], frame: { x: 0, y: 80, width: 1280, height: 720 }, center: { x: 640, y: 440 }, windowId: 42, pid: 1001, parentIndex: null,
+        },
+        {
+          index: 1, handle: "obs-1:e:1", role: "AXTextField", subrole: null, title: null, label: "Address and search bar",
+          value: "https://checkout.stripe.com/c/pay/cs_live_123 Order total $49.00", identifier: null, help: null,
+          enabled: true, focused: false, actions: [], frame: { x: 100, y: 40, width: 600, height: 28 }, center: { x: 400, y: 54 }, windowId: 42, pid: 1001, parentIndex: null,
+        },
+      ],
+      elementCount: 2,
+    }));
+
+    const result = await withPurchaseGuard({ purchaseGuard: { approved: [] } }, (checkPurchase) =>
+      namedContainer.input.click({ laneId: "lane-1", x: 500, y: 500, chatSessionId: "scout-1" }, checkPurchase));
+    expect(namedContainer.seatInput).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: true, purchase: { where: "Checkout - Stripe — Google Chrome", total: "$49.00", label: expect.stringContaining("500, 500") } });
+
+    const emptyAx = makeInputHarness(baseObservation({ windows: [makeBrowserWindow({ title: "Shopping Cart — Amazon - Google Chrome" })] }));
+    const emptyResult = await withPurchaseGuard({ purchaseGuard: { approved: [] } }, (checkPurchase) =>
+      emptyAx.input.click({ laneId: "lane-1", x: 600, y: 400, chatSessionId: "scout-1" }, checkPurchase));
+    expect(emptyAx.seatInput).not.toHaveBeenCalled();
+    expect(emptyResult).toMatchObject({ ok: true, purchase: { where: "Shopping Cart — Amazon - Google Chrome" } });
+  });
+
+  it("cannot be bypassed by passing a spoofed non-browser windowId over a browser checkout window", async () => {
+    const notesWindow: MacDesktopWindow = {
+      id: 99, pid: 2002, appName: "Notes", bundleId: "com.apple.Notes", title: "Scratchpad",
+      frame: { x: 0, y: 0, width: 400, height: 400 }, laneId: "lane-1", origin: "ade_launched", onDisplayId: 1, minimized: false, singleInstance: false, layer: 0,
+    };
+    const { input, seatInput } = makeInputHarness(baseObservation({
+      windows: [makeBrowserWindow({ id: 42, title: "Checkout — Stripe - Google Chrome", layer: 1 }), notesWindow],
+    }));
+
+    const result = await withPurchaseGuard({ purchaseGuard: { approved: [] } }, (checkPurchase) =>
+      input.click({ laneId: "lane-1", x: 300, y: 300, windowId: 99, chatSessionId: "scout-1" }, checkPurchase));
+    expect(seatInput).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: true, purchase: { where: "Checkout — Stripe - Google Chrome" } });
+  });
+
+  it("allows clicks on non-checkout browser pages and on named non-buy pressable buttons", async () => {
+    const nonCheckout = makeInputHarness(baseObservation({ windows: [makeBrowserWindow({ title: "TypeScript Handbook - Google Chrome" })] }));
+    await withPurchaseGuard({ purchaseGuard: { approved: [] } }, (checkPurchase) =>
+      nonCheckout.input.click({ laneId: "lane-1", x: 300, y: 300, chatSessionId: "scout-1" }, checkPurchase));
+    expect(nonCheckout.seatInput).toHaveBeenCalledTimes(1);
+
+    const namedBackButton = makeInputHarness(baseObservation({
+      windows: [makeBrowserWindow({ title: "Checkout — Acme Store - Google Chrome" })],
+      elements: [{
+        index: 0, handle: "obs-1:e:0", role: "AXButton", subrole: null, title: "Back to catalog", label: "Back to catalog", value: null, identifier: null, help: null,
+        enabled: true, focused: false, actions: ["AXPress"], frame: { x: 480, y: 480, width: 120, height: 36 }, center: { x: 540, y: 498 }, windowId: 42, pid: 1001, parentIndex: null,
+      }],
+      elementCount: 1,
+    }));
+    await withPurchaseGuard({ purchaseGuard: { approved: [] } }, (checkPurchase) =>
+      namedBackButton.input.click({ laneId: "lane-1", x: 500, y: 490, chatSessionId: "scout-1" }, checkPurchase));
+    expect(namedBackButton.seatInput).toHaveBeenCalledTimes(1);
   });
 });
