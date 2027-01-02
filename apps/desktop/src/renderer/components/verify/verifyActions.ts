@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { BRAND } from "../../../shared/brand";
 import type { AdeCloudAccountAnswer } from "../../../shared/adeCloud/accountCalls";
-import type { OpenProjectBinding } from "../../../shared/types";
-import type { VerifyFeedback, VerifyFinding, VerifyRepoConfig, VerifyRepoConfigChange, VerifyRepoSummary, VerifyRun } from "../../../shared/verify/verifyTypes";
+import type { ModelConfig, OpenProjectBinding } from "../../../shared/types";
+import type {
+  VerifyFeedback, VerifyFinding, VerifyMachineTarget, VerifyRepoConfig, VerifyRepoConfigChange, VerifyRepoSummary, VerifyRun, VerifyTriggerPreset,
+} from "../../../shared/verify/verifyTypes";
 import { ipcErrorMessage } from "../../lib/format";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { addVerifyRepo, patchVerifyConfig, patchVerifyRun, readVerifyHome, reportVerifyFailure, verifyConfigNow, whileChangingVerify } from "../../state/verifyHomeStore";
 import { showToast } from "../app/toast/toastStore";
+import { proofModeConfigChange, proofModeInChange, rememberVerifyProofMode, withProofMode, type VerifyProofMode } from "./verifyProofMode";
 
 /** What the person does on Verify's pages. Each answers what the account said, or null after it told the person why not. */
 
@@ -26,12 +29,27 @@ async function told<T>(title: string, answer: Promise<AdeCloudAccountAnswer<T>>)
   return null;
 }
 
-/** One click: on, with the defaults, on the computer that has the repository. */
-export async function enableVerify(repo: string, machineKey: string, pin: OpenProjectBinding | null): Promise<boolean> {
+type EnableVerifyOptions = {
+  target: VerifyMachineTarget;
+  modelConfig: ModelConfig | null;
+  trigger: VerifyTriggerPreset;
+  proofMode: VerifyProofMode;
+};
+
+/** Turn on Verify for a repository with the user's explicit computer, model, visual proof mode, and trigger choices. */
+export async function enableVerify(repo: string, options: EnableVerifyOptions, pin: OpenProjectBinding | null): Promise<boolean> {
   const stamp = accountReadStamp();
-  const saved = await told(`Couldn't turn on ${BRAND.VERIFY_TAB_LABEL}`, window.ade.verify.saveRepo({ repo, config: { enabled: true, computeConfig: { target: { kind: "own_machine", machineKey } } } }, pin));
+  const payload: VerifyRepoConfigChange = {
+    enabled: true,
+    trigger: options.trigger,
+    modelConfig: options.modelConfig,
+    computeConfig: { target: options.target },
+    ...proofModeConfigChange(options.proofMode, null),
+  };
+  const saved = await told(`Couldn't turn on ${BRAND.VERIFY_TAB_LABEL}`, window.ade.verify.saveRepo({ repo, config: payload }, pin));
   if (!saved || !isAccountReadCurrent(stamp)) return false;
-  addVerifyRepo(saved);
+  rememberVerifyProofMode(repo, options.proofMode);
+  addVerifyRepo({ repo: saved.repo, config: withProofMode(saved.config, options.proofMode) });
   await readVerifyHome({ available: true });
   return true;
 }
@@ -70,10 +88,15 @@ export async function deleteVerifyRule(repo: string, ruleId: string): Promise<bo
 
 export function applyVerifyChange(config: VerifyRepoConfig, change: VerifyRepoConfigChange): VerifyRepoConfig {
   const { filters, computeConfig, environmentConfig, ...rest } = change;
-  return {
-    ...config, ...rest,
-    filters: { ...config.filters, ...filters }, computeConfig: { ...config.computeConfig, ...computeConfig }, environmentConfig: { ...config.environmentConfig, ...environmentConfig },
+  const next: VerifyRepoConfig = {
+    ...config,
+    ...rest,
+    filters: { ...config.filters, ...filters },
+    computeConfig: { ...config.computeConfig, ...computeConfig },
+    environmentConfig: { ...config.environmentConfig, ...environmentConfig },
   };
+  const proofMode = proofModeInChange(change);
+  return proofMode ? withProofMode(next, proofMode) : next;
 }
 
 export type VerifySaveState = { kind: "idle" | "saving" | "saved" | "error"; message?: string };
@@ -126,6 +149,7 @@ export function useVerifySettings(summary: VerifyRepoSummary, pin: OpenProjectBi
     const shown = () => verifyConfigNow(repo) ?? summary.config;
     const saves = savesOf(repo);
     if (!saves.waiting || !saves.kept) saves.kept = shown();
+    const requestedProofMode = proofModeInChange(change);
     patchVerifyConfig(repo, applyVerifyChange(shown(), change));
     saves.waiting += 1;
     setState({ kind: "saving" });
@@ -137,7 +161,10 @@ export function useVerifySettings(summary: VerifyRepoSummary, pin: OpenProjectBi
       });
       saves.waiting -= 1;
       if (!isAccountReadCurrent(stamp)) return false;
-      if (answer.ok) saves.kept = answer.result.config;
+      if (answer.ok) {
+        if (requestedProofMode) rememberVerifyProofMode(repo, requestedProofMode);
+        saves.kept = requestedProofMode ? withProofMode(answer.result.config, requestedProofMode) : answer.result.config;
+      }
       for (const part of partsOf(change)) {
         if (answer.ok) failed.current.delete(part);
         else failed.current.set(part, answer.message);

@@ -1,6 +1,6 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { CaretLeft, CircleNotch, GithubLogo, Lightning, Play } from "@phosphor-icons/react";
+import { CaretLeft, GithubLogo, Lightning } from "@phosphor-icons/react";
 import { cloudHoursLeftMilli } from "../../../shared/adeCloud";
 import { BRAND } from "../../../shared/brand";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
@@ -9,14 +9,11 @@ import { VERIFY_ROUTE, verifyRunRoute } from "../../../shared/verify/verifyRoute
 import { isVerifyRunLive, type VerifyRepoSummary, type VerifyRun } from "../../../shared/verify/verifyTypes";
 import { formatAgo } from "../../lib/format";
 import { useCloudAccount } from "../../state/cloudAccountStore";
-import { verifyHomeNow } from "../../state/verifyHomeStore";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
-import { cn } from "../ui/cn";
-import { startVerify } from "./verifyActions";
 import type { VerifyPlaces } from "./verifyPlaces";
-import { modelName, runDurationMs, runNow, spanWords, verdictOf, type VerifyTone } from "./verifyWords";
+import { modelName, runComputerLabel, runDurationMs, runNow, spanWords, verdictOf, type VerifyTone } from "./verifyWords";
 
-/** The pieces that more than one of Verify's pages draws. */
+/** Shared UI primitives used across DAEX Verify views. */
 
 export function VerifyPill({ tone, title, children }: { tone: VerifyTone; title?: string; children: ReactNode }) {
   return <span className="vf-pill" data-tone={tone} title={title}>{tone === "live" ? <i className="vf-live" aria-hidden /> : null}{children}</span>;
@@ -75,91 +72,42 @@ export function pullNumberOf(text: string, repo: string): number | null {
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
-const RECENT_PULLS = 4;
-
-/** "Run on PR": a number or a link, or one of the pull requests it checked lately. */
-export function RunOnPrButton({ summary, places, primary = false }: { summary: VerifyRepoSummary; places: VerifyPlaces; primary?: boolean }) {
-  const navigate = useNavigate();
-  const ref = useRef<HTMLButtonElement>(null);
-  const field = useRef<HTMLInputElement>(null);
-  const id = useId();
-  const [open, setOpen] = useState(false);
-  const [text, setText] = useState("");
-  const [starting, setStarting] = useState(false);
-  const mounted = useMounted();
-  const { repo, config } = summary;
-  const number = pullNumberOf(text, repo);
-  const recent: VerifyRun[] = [];
-  if (open) {
-    for (const run of verifyHomeNow()?.recentRuns ?? []) {
-      if (run.repo.toLowerCase() === repo.toLowerCase() && !isVerifyRunLive(run.status) && recent.length < RECENT_PULLS && !recent.some((entry) => entry.prNumber === run.prNumber)) recent.push(run);
-    }
-  }
-  const start = async (prNumber: number) => {
-    if (starting) return;
-    setStarting(true);
-    const target = config.computeConfig.target;
-    const pin = target.kind === "own_machine" ? places.of(repo).find((place) => place.machineKey === target.machineKey)?.pin ?? null : null;
-    const run = await startVerify(repo, prNumber, pin);
-    setStarting(false);
-    if (!run || !mounted.current) return;
-    setOpen(false);
-    navigate(verifyRunRoute(run.id));
-  };
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    if (number) void start(number);
-  };
-  useEffect(() => { if (open) field.current?.focus(); }, [open]);
-  return (
-    <>
-      <button ref={ref} type="button" className={cn("kit-btn", primary && "kit-btn-primary")} data-size="sm" disabled={!config.enabled} title={config.enabled ? undefined : `Turn on ${BRAND.VERIFY_TAB_LABEL} first`} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
-        <Play size={11} weight="fill" aria-hidden />Run on PR
-      </button>
-      <AnchoredMenu id={id} open={open} anchorRef={ref} onClose={() => setOpen(false)} role="dialog" aria-label={`Check a pull request of ${repo}`} className="kit-popover vf-pr-pop">
-        <form onSubmit={submit}>
-          <label htmlFor={`${id}-pr`}>Pull request</label>
-          <div className="vf-pr-line">
-            <input ref={field} id={`${id}-pr`} className="kit-input" value={text} placeholder="Number or link" autoComplete="off" aria-invalid={text.trim() !== "" && !number} onChange={(event) => setText(event.target.value)} />
-            <button type="submit" className="kit-btn kit-btn-primary" disabled={!number || starting}>{starting ? <CircleNotch size={12} className="animate-spin" aria-label="Starting" /> : "Check it"}</button>
-          </div>
-        </form>
-        {recent.length ? (
-          <div role="group" aria-label="Checked lately" className="vf-pr-recent">
-            <span className="vf-pop-head">Check again</span>
-            {recent.map((run) => (
-              <button key={run.id} type="button" className="kit-row" disabled={starting} onClick={() => void start(run.prNumber)}>
-                <span className="kit-num vf-dim">#{run.prNumber}</span><span className="vf-cut">{run.prTitle}</span>
-              </button>
-            ))}
-          </div>
-        ) : null}
-      </AnchoredMenu>
-    </>
-  );
-}
-
-/** One review: what it checks, what it does now or came to, and where and how long it ran. */
-export function VerifyRunRow({ run, proofPolicy, places, now }: { run: VerifyRun; proofPolicy: VerifyRepoSummary["config"]["proofPolicy"]; places: VerifyPlaces; now: number }) {
+/** One review row: what it checks, live milestone or outcome, model/computer, and duration. */
+export function VerifyRunRow({
+  run,
+  proofPolicy,
+  places,
+  now,
+  fallbackModel,
+}: {
+  run: VerifyRun;
+  proofPolicy: VerifyRepoSummary["config"]["proofPolicy"];
+  places: VerifyPlaces;
+  now: number;
+  fallbackModel?: string | null;
+}) {
   const navigate = useNavigate();
   const verdict = verdictOf(run, run.bugs ?? null, proofPolicy);
   const live = isVerifyRunLive(run.status);
-  const computer = places.nameOf(run.machineKey ?? (run.target.kind === "own_machine" ? run.target.machineKey : null));
+  const computer = runComputerLabel(run, places);
   const took = runDurationMs(run, now);
+  const shownModel = modelName(run.modelId) ?? fallbackModel ?? null;
   return (
-    <button type="button" role="listitem" className="kit-row ade-welcome-item vf-run" onClick={() => navigate(verifyRunRoute(run.id))} title={`#${run.prNumber} ${run.prTitle}`}>
-      <VerifyRepoAvatar repo={run.repo} size={26} />
-      <span className="ade-welcome-item-text">
-        <span className="ade-welcome-item-title"><span className="kit-num vf-dim">#{run.prNumber}</span> {run.prTitle}</span>
-        <span className="ade-welcome-item-sub" data-live={run.status === "running" || undefined}>{live ? `${run.repo} · ${runNow(run, computer)}` : `${run.repo} · ${formatAgo(run.endedAt ?? run.updatedAt, now)}${run.status === "failed" ? ` · ${runNow(run, computer)}` : ""}`}</span>
-      </span>
-      <span className="vf-run-facts">
-        {modelName(run.modelId) ? <span className="vf-chip">{modelName(run.modelId)}</span> : null}
-        <span className="vf-chip">{computer}</span>
-      </span>
-      <span className="vf-run-time kit-num" data-face="ui">{took === null ? "" : spanWords(took)}</span>
-      <span className="vf-run-verdict"><VerifyPill tone={verdict.tone}>{verdict.label}</VerifyPill></span>
-    </button>
+    <li>
+      <button type="button" className="kit-row ade-welcome-item vf-run" onClick={() => navigate(verifyRunRoute(run.id))} title={`#${run.prNumber} ${run.prTitle}`}>
+        <VerifyRepoAvatar repo={run.repo} size={26} />
+        <span className="ade-welcome-item-text">
+          <span className="ade-welcome-item-title"><span className="kit-num vf-dim">#{run.prNumber}</span> {run.prTitle}</span>
+          <span className="ade-welcome-item-sub" data-live={run.status === "running" || undefined}>{live ? `${run.repo} · ${runNow(run, computer)}` : `${run.repo} · ${formatAgo(run.endedAt ?? run.updatedAt, now)}${run.status === "failed" ? ` · ${runNow(run, computer)}` : ""}`}</span>
+        </span>
+        <span className="vf-run-facts">
+          {shownModel ? <span className="vf-chip">{shownModel}</span> : null}
+          <span className="vf-chip">{computer}</span>
+        </span>
+        <span className="vf-run-time kit-num" data-face="ui">{took === null ? "—" : spanWords(took)}</span>
+        <span className="vf-run-verdict"><VerifyPill tone={verdict.tone}>{verdict.label}</VerifyPill></span>
+      </button>
+    </li>
   );
 }
 

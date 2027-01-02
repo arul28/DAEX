@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Check, CircleNotch, Code, Key, MagicWand, Minus, Play, X, AppWindow } from "@phosphor-icons/react";
+import { Check, CircleNotch, Cube, Key, MagicWand, Minus, Play, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { OpenProjectBinding, ProjectSecretSummary } from "../../../shared/types";
-import { VERIFY_LIMITS, type VerifyBootRecipe, type VerifyBootTest, type VerifyBootTier, type VerifyEnvironmentConfig, type VerifyEnvironmentMode, type VerifySnapshotRefreshPolicy } from "../../../shared/verify/verifyTypes";
+import { VERIFY_LIMITS, type VerifyBootRecipe, type VerifyBootTest, type VerifyBootTier, type VerifyEnvironmentConfig, type VerifySnapshotRefreshPolicy } from "../../../shared/verify/verifyTypes";
 import { ipcErrorMessage } from "../../lib/format";
 import { readVerifyHome, verifyConfigNow } from "../../state/verifyHomeStore";
 import { ModernRow, ModernRows, SettingsSelect } from "../settings/primitives";
@@ -12,59 +12,74 @@ import "../settings/providers/computers/computerSignIns.css";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { Group, ListField, useDraft, type VerifySettingsProps } from "./VerifyRepoConfig";
 import { CodeWords } from "./VerifyFindingCard";
-import { VerifyPill, onRadioKeys } from "./verifyParts";
+import { VerifyPill, useMounted, useNow } from "./verifyParts";
+import { ProofModeChoices } from "./verifyPickers";
+import { proofModeConfigChange, readVerifyProofMode } from "./verifyProofMode";
 import { NOT_REACHED, snapshotWords } from "./verifyWords";
 
-const MODES: Array<{ id: VerifyEnvironmentMode; title: string; text: string; icon: typeof Code }> = [
-  { id: "code_only", title: "Code", text: "Reads the change and runs small scripts. Ready now.", icon: Code },
-  { id: "code_and_ui", title: "Code + UI", text: "Also starts your app and uses it, with screenshots.", icon: AppWindow },
-];
 const POLICIES: Array<{ value: VerifySnapshotRefreshPolicy; label: string }> = [
-  { value: "piggyback_on_drift", label: "When it falls behind (Recommended)" }, { value: "weekly", label: "Once a week" }, { value: "manual", label: "Only by hand" },
+  { value: "piggyback_on_drift", label: "When it falls behind (Recommended)" },
+  { value: "weekly", label: "Once a week" },
+  { value: "manual", label: "Manual only" },
 ];
+
 const TIERS: Record<VerifyBootTier["tier"], { name: string; hint: string }> = {
-  port: { name: "It starts", hint: "The app listens on its port" },
-  content: { name: "It shows a page", hint: "The first page has content" },
-  health: { name: "It says it is ready", hint: "The ready address answers" },
-  smoke: { name: "It works", hint: "Your own check commands pass" },
+  port: { name: "App starts", hint: "The app listens on its port" },
+  content: { name: "Page loads", hint: "The initial route renders content" },
+  health: { name: "Ready check passes", hint: "The ready URL answers successfully" },
+  smoke: { name: "Smoke checks pass", hint: "Your custom check commands pass" },
 };
 const TIER_IDS = Object.keys(TIERS) as Array<VerifyBootTier["tier"]>;
 const EMPTY_RECIPE: VerifyBootRecipe = { install: [], start: null, smoke: [], port: null };
-/** Null for no text, undefined for text that is no port. */
+/** Null for no text, undefined for text that is not a valid port. */
 const portOf = (text: string): number | null | undefined => {
   const value = Number(text);
   return !text.trim() ? null : Number.isInteger(value) && value > 0 && value < 65_536 ? value : undefined;
 };
 
 export function VerifyAppSettings(props: VerifySettingsProps) {
-  const { config, save } = props;
+  const { summary, config, save } = props;
   const app = config.environmentConfig;
+  const proofMode = readVerifyProofMode(config, summary.repo);
   const set = (environmentConfig: Partial<VerifyEnvironmentConfig>) => save({ environmentConfig });
-  const withApp = app.mode === "code_and_ui";
+
   return (
     <>
-      <Group title="What to test">
-        <div className="vf-choices" data-count="2" role="radiogroup" aria-label="What to test" onKeyDown={onRadioKeys}>
-          {MODES.map(({ id, title, text, icon: Glyph }) => (
-            <button key={id} type="button" role="radio" aria-checked={app.mode === id} tabIndex={app.mode === id ? 0 : -1} onClick={() => { if (app.mode !== id) void set({ mode: id }); }}>
-              <Glyph size={18} weight={app.mode === id ? "fill" : "regular"} aria-hidden /><b>{title}</b><span>{text}</span>
-            </button>
-          ))}
-        </div>
+      <Group
+        title="Visual proof mode"
+        hint="Control whether reviews boot your app to capture live screenshots and video proof."
+      >
+        <ProofModeChoices value={proofMode} onChange={(next) => void save(proofModeConfigChange(next, app))} />
       </Group>
-      {withApp ? <AppGroup {...props} set={set} /> : null}
+
+      {proofMode === "code_only" ? (
+        <div className="kit-panel vf-rules-none">
+          <Cube size={18} weight="duotone" aria-hidden />
+          <span>App snapshot booting is paused in Code only mode. Switch to <b>Auto</b> or <b>Always attach visual proof</b> above to configure a live snapshot.</span>
+        </div>
+      ) : (
+        <AppGroup {...props} set={set} />
+      )}
+
       <SecretsGroup pin={props.pin} picked={app.verifySecretNames} onChange={(verifySecretNames) => void set({ verifySecretNames })} />
     </>
   );
 }
 
 function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (change: Partial<VerifyEnvironmentConfig>) => Promise<boolean> }) {
+  const mounted = useMounted();
+  const now = useNow(false);
   const app = config.environmentConfig;
   const recipe = app.bootRecipe ?? EMPTY_RECIPE;
   const setRecipe = (change: Partial<VerifyBootRecipe>) => {
-    // Two fields can be saved in one go, as the page closes: each adds to what the other just changed.
-    const next = { ...(verifyConfigNow(summary.repo) ?? config).environmentConfig.bootRecipe ?? EMPTY_RECIPE, ...change };
-    return set({ bootRecipe: next.install.length || next.start || next.smoke.length || next.port ? next : null });
+    const current = verifyConfigNow(summary.repo) ?? config;
+    const next = { ...current.environmentConfig.bootRecipe ?? EMPTY_RECIPE, ...change };
+    const cleaned = next.install.length || next.start || next.smoke.length || next.port ? next : null;
+    const proofMode = readVerifyProofMode(current, summary.repo);
+    return set({
+      bootRecipe: cleaned,
+      mode: proofMode !== "code_only" && Boolean(cleaned?.start) ? "code_and_ui" : "code_only",
+    });
   };
   const [busy, setBusy] = useState<"detect" | "test" | null>(null);
   const [found, setFound] = useState<string[] | null>(null);
@@ -74,19 +89,40 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
     if (!pin || busy) return;
     setBusy(what);
     setProblem(null);
-    try { await work(pin); } catch (error) { setProblem(ipcErrorMessage(error)); } finally { setBusy(null); }
+    try {
+      await work(pin);
+    } catch (error) {
+      if (mounted.current) setProblem(ipcErrorMessage(error));
+    } finally {
+      if (mounted.current) setBusy(null);
+    }
   };
   const detect = () => run("detect", async (at) => {
     const { evidence, mode: _mode, ...proposal } = await window.ade.verify.detectEnvironment(at);
+    if (!mounted.current) return;
     setFound(evidence);
     if (!proposal.bootRecipe) return;
-    // The person's own notes are never written over.
-    const notesNow = verifyConfigNow(summary.repo)?.environmentConfig.verifyMd;
-    await set({ bootRecipe: proposal.bootRecipe, readyCheckUrl: proposal.readyCheckUrl, ...(notesNow?.trim() ? {} : { verifyMd: proposal.verifyMd }) });
+    const current = verifyConfigNow(summary.repo) ?? config;
+    const notesNow = current.environmentConfig.verifyMd;
+    const proofMode = readVerifyProofMode(current, summary.repo);
+    await set({
+      bootRecipe: proposal.bootRecipe,
+      readyCheckUrl: proposal.readyCheckUrl,
+      mode: proofMode !== "code_only" && Boolean(proposal.bootRecipe.start) ? "code_and_ui" : "code_only",
+      ...(notesNow?.trim() ? {} : { verifyMd: proposal.verifyMd }),
+    });
   });
   const boot = () => run("test", async (at) => {
     setTest(null);
-    setTest(await window.ade.verify.testBoot({ bootRecipe: app.bootRecipe, readyCheckUrl: app.readyCheckUrl, verifySecretNames: app.verifySecretNames }, at));
+    // Read latest config from store in case a field blurred right before clicking Build & verify.
+    const liveEnv = verifyConfigNow(summary.repo)?.environmentConfig ?? app;
+    const result = await window.ade.verify.testBoot({
+      bootRecipe: liveEnv.bootRecipe,
+      readyCheckUrl: liveEnv.readyCheckUrl,
+      verifySecretNames: liveEnv.verifySecretNames,
+    }, at);
+    if (!mounted.current) return;
+    setTest(result);
     await readVerifyHome({ available: false });
   });
   const notes = useDraft(app.verifyMd ?? "", (text) => set({ verifyMd: text.trim() ? text : null }));
@@ -94,55 +130,61 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
   const ready = useDraft(app.readyCheckUrl ?? "", (text) => set({ readyCheckUrl: text.trim() || null }));
   const port = useDraft(recipe.port ? String(recipe.port) : "", (text) => {
     const value = portOf(text);
-    // What is no port stays in the field, and the saved one stays saved.
     return value === undefined ? Promise.resolve(false) : setRecipe({ port: value });
   });
   const badPort = portOf(port.value) === undefined;
-  const health = snapshotWords(summary.snapshot, Date.now());
+  const health = snapshotWords(summary.snapshot, now);
   const offline = pin ? undefined : NOT_REACHED;
+
   return (
     <>
       <Group
-        title="Start your app"
-        hint="Press Auto-detect, then Test boot."
+        title="Environment snapshot setup"
+        hint="Click Auto-detect to fill in your start recipe, then Build & verify snapshot."
         aside={(
           <div className="vf-group-actions">
-            <button type="button" className="kit-btn" disabled={!pin || busy !== null} title={offline} onClick={() => void detect()}>{busy === "detect" ? <CircleNotch size={13} className="animate-spin" aria-hidden /> : <MagicWand size={13} aria-hidden />}Auto-detect</button>
-            <button type="button" className="kit-btn kit-btn-primary" disabled={!pin || busy !== null} title={offline} onClick={() => void boot()}>{busy === "test" ? <CircleNotch size={13} className="animate-spin" aria-hidden /> : <Play size={12} weight="fill" aria-hidden />}{busy === "test" ? "Testing…" : "Test boot"}</button>
+            <button type="button" className="kit-btn" disabled={!pin || busy !== null} title={offline} onClick={() => void detect()}>
+              {busy === "detect" ? <CircleNotch size={13} className="animate-spin" aria-hidden /> : <MagicWand size={13} aria-hidden />}Auto-detect
+            </button>
+            <button type="button" className="kit-btn kit-btn-primary" disabled={!pin || busy !== null} title={offline} onClick={() => void boot()}>
+              {busy === "test" ? <CircleNotch size={13} className="animate-spin" aria-hidden /> : <Play size={12} weight="fill" aria-hidden />}
+              {busy === "test" ? "Building…" : "Build & verify"}
+            </button>
           </div>
         )}
       >
         {problem ? <p className="vf-note" data-tone="crit" role="alert">{problem}</p> : null}
-        {found ? <ul className="vf-found" aria-label="What was found">{found.length ? found.map((line) => <li key={line}><Check size={12} weight="bold" aria-hidden /><span><CodeWords text={line} /></span></li>) : <li>Nothing here says how the app starts. Fill it in below.</li>}</ul> : null}
+        {found ? <ul className="vf-found" aria-label="Detected setup">{found.length ? found.map((line) => <li key={line}><Check size={12} weight="bold" aria-hidden /><span><CodeWords text={line} /></span></li>) : <li>Couldn&apos;t detect how your app starts. Enter the commands below.</li>}</ul> : null}
         {busy === "test" || test ? <BootResult test={test} /> : null}
         <div className="vf-fields">
-          <ListField id="vf-install" label="Install" lines placeholder="npm ci" value={recipe.install} onSave={(install) => setRecipe({ install })} />
-          <ListField id="vf-smoke" label="Check commands (optional)" lines placeholder="npm run smoke" value={recipe.smoke} onSave={(smoke) => setRecipe({ smoke })} />
-          <div className="vf-field"><label htmlFor="vf-start">Start</label><input id="vf-start" className="kit-input vf-mono" value={start.value} placeholder="npm run dev" spellCheck={false} autoComplete="off" onChange={(event) => start.onChange(event.target.value)} onBlur={start.onBlur} /></div>
+          <ListField id="vf-install" label="Install commands" lines placeholder="npm ci" value={recipe.install} onSave={(install) => setRecipe({ install })} />
+          <ListField id="vf-smoke" label="Smoke check commands (optional)" lines placeholder="npm run smoke" value={recipe.smoke} onSave={(smoke) => setRecipe({ smoke })} />
+          <div className="vf-field"><label htmlFor="vf-start">Start command</label><input id="vf-start" className="kit-input vf-mono" value={start.value} placeholder="npm run dev" spellCheck={false} autoComplete="off" onChange={(event) => start.onChange(event.target.value)} onBlur={start.onBlur} /></div>
           <div className="vf-field-pair">
             <div className="vf-field"><label htmlFor="vf-port">Port</label><input id="vf-port" className="kit-input vf-mono" inputMode="numeric" value={port.value} placeholder="5173" autoComplete="off" aria-invalid={badPort || undefined} onChange={(event) => port.onChange(event.target.value)} onBlur={port.onBlur} />{badPort ? <small className="vf-crit" role="alert">1 to 65535</small> : null}</div>
-            <div className="vf-field"><label htmlFor="vf-ready">Ready address (optional)</label><input id="vf-ready" className="kit-input vf-mono" value={ready.value} placeholder="http://localhost:5173/" spellCheck={false} autoComplete="off" onChange={(event) => ready.onChange(event.target.value)} onBlur={ready.onBlur} /></div>
+            <div className="vf-field"><label htmlFor="vf-ready">Ready URL (optional)</label><input id="vf-ready" className="kit-input vf-mono" value={ready.value} placeholder="http://localhost:5173/" spellCheck={false} autoComplete="off" onChange={(event) => ready.onChange(event.target.value)} onBlur={ready.onBlur} /></div>
           </div>
-          <div className="vf-field" data-wide><label htmlFor="vf-notes">How to use your app (VERIFY.md)</label><textarea id="vf-notes" className="kit-input vf-area" rows={5} maxLength={VERIFY_LIMITS.verifyMd} value={notes.value} placeholder="Sign in as demo@example.com. The cart is at /cart." onChange={(event) => notes.onChange(event.target.value)} onBlur={notes.onBlur} /></div>
+          <div className="vf-field" data-wide><label htmlFor="vf-notes">App testing notes (VERIFY.md)</label><textarea id="vf-notes" className="kit-input vf-area" rows={5} maxLength={VERIFY_LIMITS.verifyMd} value={notes.value} placeholder="Sign in as demo@example.com. The dashboard is at /overview." onChange={(event) => notes.onChange(event.target.value)} onBlur={notes.onBlur} /></div>
         </div>
       </Group>
-      <Group title="Saved setup" hint="Your main branch, installed and ready to start.">
+
+      <Group title="Snapshot status" hint="Pre-installed environment on your main branch for faster runs and live UI proof.">
         <ModernRows>
-          <ModernRow title={<span className="vf-health">Health<VerifyPill tone={health.tone}>{health.label}</VerifyPill></span>} hint={summary.snapshot.health === "none" ? "Press Test boot to check it." : undefined}>
+          <ModernRow title={<span className="vf-health">Status<VerifyPill tone={health.tone}>{health.label}</VerifyPill></span>} hint={summary.snapshot.health === "none" ? "Click Build & verify above to test and save your snapshot." : undefined}>
             {summary.snapshot.detail ? <pre className="vf-detail-text" tabIndex={0}>{summary.snapshot.detail}</pre> : null}
           </ModernRow>
-          <ModernRow title="Refresh it" hint={`For ${BRAND.CLOUD_NAME}. Your own computers always start from the newest code.`} control={<SettingsSelect ariaLabel="Refresh it" value={app.snapshotRefreshPolicy} options={POLICIES} onChange={(snapshotRefreshPolicy) => void set({ snapshotRefreshPolicy })} />} />
+          <ModernRow title="Refresh schedule" hint={`Applies to ${BRAND.CLOUD_NAME} snapshots. Your own computers always use the latest checkout.`} control={<SettingsSelect ariaLabel="Refresh schedule" value={app.snapshotRefreshPolicy} options={POLICIES} onChange={(snapshotRefreshPolicy) => void set({ snapshotRefreshPolicy })} />} />
         </ModernRows>
       </Group>
     </>
   );
 }
 
-/** The four checks of a start, in order. While it runs, none has an answer yet. */
+/** The four checks of a snapshot boot, in order. */
 function BootResult({ test }: { test: VerifyBootTest | null }) {
   const byId = new Map(test?.tiers.map((tier) => [tier.tier, tier]) ?? []);
   return (
-    <div className="kit-panel vf-boot" role="status" aria-label="Test boot">
+    <div className="kit-panel vf-boot" role="status" aria-label="Snapshot verification">
       <ol>
         {TIER_IDS.map((id) => {
           const tier = byId.get(id);
@@ -150,12 +192,12 @@ function BootResult({ test }: { test: VerifyBootTest | null }) {
           return (
             <li key={id} data-status={status}>
               <i>{status === "running" ? <CircleNotch size={12} className="animate-spin" aria-label="Testing" /> : status === "passed" ? <Check size={11} weight="bold" aria-label="Passed" /> : status === "failed" ? <X size={11} weight="bold" aria-label="Failed" /> : <Minus size={11} weight="bold" aria-label="Not tested" />}</i>
-              <b>{TIERS[id].name}</b><span>{tier?.detail ?? (test && status === "skipped" ? (id === "smoke" ? "No check commands yet" : "Not tested") : TIERS[id].hint)}</span>
+              <b>{TIERS[id].name}</b><span>{tier?.detail ?? (test && status === "skipped" ? (id === "smoke" ? "No smoke commands configured" : "Not tested") : TIERS[id].hint)}</span>
             </li>
           );
         })}
       </ol>
-      {test ? <p data-ok={test.ok || undefined}><b>{!test.ok ? "Your app didn't start." : byId.get("port")?.status === "passed" ? "Your app starts." : "Installed. Add a start command and a port to test your app."}</b></p> : <p>Installing and starting your main branch. This can take a few minutes.</p>}
+      {test ? <p data-ok={test.ok || undefined}><b>{!test.ok ? "Your app didn't start." : byId.get("port")?.status === "passed" ? "Snapshot verified — your app starts cleanly." : "Installed. Add a start command and port to capture UI proof."}</b></p> : <p>Installing dependencies and starting your main branch. This can take a few minutes.</p>}
       {test?.detail ? <pre className="vf-detail-text" tabIndex={0}>{test.detail}</pre> : null}
     </div>
   );
@@ -176,11 +218,10 @@ function SecretsGroup({ pin, picked, onChange }: { pin: OpenProjectBinding | nul
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the computer, not the object that names it.
   }, [key]);
   const known = key !== null && read.key === key;
-  // A picked name that the computer does not list (any more) stays visible, so it can be taken off.
   const names = [...new Set([...picked, ...(known ? read.secrets.map((secret) => secret.name) : [])])].sort();
   const has = new Set(read.secrets.map((secret) => secret.name));
   return (
-    <Group title="Secrets" hint="Given to your app when it starts. Never saved with the setup, never for forks." aside={<Link className="kit-btn" data-size="sm" to={settingsRouteFor("passwords.secrets")}><Key size={12} aria-hidden />Manage secrets</Link>}>
+    <Group title="Secrets" hint="Passed to your app when it boots. Never baked into snapshots, never exposed to forks." aside={<Link className="kit-btn" data-size="sm" to={settingsRouteFor("passwords.secrets")}><Key size={12} aria-hidden />Manage secrets</Link>}>
       {names.length ? (
         <div className="kit-panel vf-secrets" role="group" aria-label="Secrets for your app">
           {names.map((name) => {

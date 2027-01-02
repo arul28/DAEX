@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ArrowSquareOut, CaretRight, CheckCircle, CircleNotch, Copy, FileCode, HandPalm, Play } from "@phosphor-icons/react";
 import { verifyFileLink } from "../../../shared/verify/verifyGithubFormat";
 import type { VerifyFeedback, VerifyFinding, VerifyProofMedia, VerifyRun } from "../../../shared/verify/verifyTypes";
@@ -127,10 +127,13 @@ function Output({ tone, title, side, text }: { tone: "good" | "bad"; title: stri
 
 function CopyButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (timerRef.current !== null) window.clearTimeout(timerRef.current); }, []);
   const copy = async () => {
     if (!await copyTextToClipboard(text)) return;
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1_500);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1_500);
   };
   return <button type="button" className="vf-link" onClick={() => void copy()}><Copy size={12} aria-hidden />{copied ? "Copied" : label}</button>;
 }
