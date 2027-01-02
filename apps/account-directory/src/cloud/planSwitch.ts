@@ -52,8 +52,8 @@ export async function planProvidersOn(env: PlanEnv, userId: string, now: number)
   const claude = providerPlanSwitchOn(env.CLOUD_CLAUDE_SUBSCRIPTION);
   const codex = providerPlanSwitchOn(env.CLOUD_CODEX_SUBSCRIPTION);
   if (!claude && !codex) return { claude, codex };
-  const ready = await readyChannels(env);
-  return ready.stable || (ready.beta && await accountOnBeta(env, userId, now)) ? { claude, codex } : { claude: false, codex: false };
+  const [ready, onBeta] = await Promise.all([readyChannels(env), accountOnBeta(env, userId, now)]);
+  return (onBeta ? ready.beta : ready.stable) ? { claude, codex } : { claude: false, codex: false };
 }
 
 export async function planRunsInCloudChat(env: PlanEnv, userId: string, provider: string, now: number): Promise<boolean> {

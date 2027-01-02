@@ -9039,11 +9039,14 @@ export function createPtyService({
    * it. The launch's first message goes in again (it never went in, or the
    * CLI refused it).
    */
-  const relaunchCliAfterSignIn = async (entry: PtyEntry): Promise<void> => {
-    const original = entry.signInRelaunchArgs;
+  const relaunchCliAfterSignIn = async (
+    entry: PtyEntry,
+    override?: { args: PtyCreateArgs; wake?: AgentChatEventMetadata; connectionAdmission?: CliConnectionAdmission },
+  ): Promise<void> => {
+    const original = override?.args ?? entry.signInRelaunchArgs;
     if (original === undefined || entry.disposed) return;
     await relaunchCli(liveEntryBySessionId(entry.sessionId), async () => {
-      if (entry.refusedSubmit) {
+      if (!override && entry.refusedSubmit) {
         const row = sessionService.get(entry.sessionId);
         if (original && entry.signInRelaunchMode === "fresh" && row && !resumeTargetIdForProvider(row, entry.refusedSubmit.provider)) {
           // If sign-in interrupted the first prompt, reopen
@@ -9067,7 +9070,12 @@ export function createPtyService({
       }
       await service.create(
         { ...original, sessionId: entry.sessionId, allowNewSessionId: true, freshRun: true },
-        { signInRelaunch: entry.signInRelaunchMode ?? "resume", openingSubmit: entry.unconfirmedOpening },
+        {
+          signInRelaunch: entry.signInRelaunchMode ?? "resume",
+          openingSubmit: entry.unconfirmedOpening,
+          ...(override?.wake ? { wake: override.wake } : {}),
+          ...(override?.connectionAdmission ? { connectionAdmission: override.connectionAdmission } : {}),
+        },
       );
     });
   };
@@ -13177,7 +13185,9 @@ export function createPtyService({
               if (entry.disposed) return false;
               if (pending.download && injectedCloudClaudeToken) {
                 // Relaunch directly so the Cloud Claude setup token is passed only to the CLI process, never the interactive shell.
-                await relaunchCliAfterSignIn(entry);
+                // Pass `args` and `wake` explicitly so an automation wake (`signInRelaunchArgs === null`) keeps its launch prompt
+                // while preserving `signInRelaunchArgs === null` on the relaunched entry.
+                await relaunchCliAfterSignIn(entry, { args, wake: internal.wake, connectionAdmission });
                 return false;
               }
               const cli = await requirePinnedProviderCli(pending.provider);

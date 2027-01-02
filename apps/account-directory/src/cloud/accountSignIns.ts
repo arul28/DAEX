@@ -436,19 +436,27 @@ function signInIdOf(raw: string | undefined): CloudAccountSignInId | null {
   return CLOUD_SIGN_INS.find((spec) => spec.id === raw)?.id ?? null;
 }
 
+type WaitUntil = (promise: Promise<unknown>) => void;
+
+/** Keeps an upstream exchange, refresh-token rotation, or revocation running to completion even if the caller disconnects. */
+function runToCompletion<T>(promise: Promise<T>, waitUntil?: WaitUntil): Promise<T> {
+  waitUntil?.(promise.then(() => undefined, () => undefined));
+  return promise;
+}
+
 /**
  * `/cloud/sign-ins/<codex id>/...`: the ChatGPT sign-in and, for a registered
  * Cloud computer only, its current access token. Disconnecting is in
  * `routeAccountSignIns`, and works with the switch off.
  */
-async function routeCodexPlan(request: Request, rest: string[], env: RelayEnv, userId: string, now: number): Promise<Response> {
+async function routeCodexPlan(request: Request, rest: string[], env: RelayEnv, userId: string, now: number, waitUntil?: WaitUntil): Promise<Response> {
   const [id, action, signInId] = rest;
   const notFound = () => fail("not_found", "DAEX Cloud has no such sign-in.", 404);
   if (request.method !== "POST" || !id || (rest.length !== 2 && rest.length !== 3)) return notFound();
   // A computer that asks for a token knows the plans, so only the switch counts.
   if (!(action === "token" ? codexPlansOn(env) : (await planProvidersOn(env, userId, now)).codex)) return fail("switched_off", "ChatGPT sign-ins for all Cloud computers are off right now. Sign in to Codex on each Cloud computer.", 410);
   if (action === "sign-in" && rest.length === 3 && signInId) {
-    const status = /^[0-9a-f]{32}$/.test(signInId) ? await readCodexSignIn(env, userId, id, signInId, now) : null;
+    const status = /^[0-9a-f]{32}$/.test(signInId) ? await runToCompletion(readCodexSignIn(env, userId, id, signInId, now), waitUntil) : null;
     return status ? json(status) : notFound();
   }
   if (action === "sign-in" && rest.length === 2) {
@@ -481,7 +489,7 @@ async function routeCodexPlan(request: Request, rest: string[], env: RelayEnv, u
   }
   const body = await readJson(request);
   const rejected = typeof body?.rejectedSha256 === "string" && /^[0-9a-f]{64}$/.test(body.rejectedSha256) ? body.rejectedSha256 : null;
-  const outcome = await serveCodexToken(env, userId, id, rejected, now);
+  const outcome = await runToCompletion(serveCodexToken(env, userId, id, rejected, now), waitUntil);
   if (outcome.kind === "token") return json(outcome.token);
   if (outcome.kind === "not_connected") return fail("not_connected", "No ChatGPT account is saved here.", 404);
   if (outcome.kind === "needs_sign_in") return fail("needs_sign_in", "ChatGPT ended this sign-in. Sign in again.", 409);
@@ -491,13 +499,13 @@ async function routeCodexPlan(request: Request, rest: string[], env: RelayEnv, u
 }
 
 /** `/cloud/sign-ins[/:id]`. */
-export async function routeAccountSignIns(request: Request, path: string, env: RelayEnv, userId: string, now: number): Promise<Response> {
+export async function routeAccountSignIns(request: Request, path: string, env: RelayEnv, userId: string, now: number, waitUntil?: WaitUntil): Promise<Response> {
   const authorization = request.headers.get("authorization");
   if (!authorization) return fail("unauthorized", "Sign in to DAEX to use DAEX Cloud.", 401);
   const rest = path.split("/").slice(3);
   if (isCodexPlanId(rest[0])) {
-    if (request.method !== "DELETE" || rest.length !== 1) return routeCodexPlan(request, rest, env, userId, now);
-    await removeCodexPlan(env, userId, rest[0], now);
+    if (request.method !== "DELETE" || rest.length !== 1) return routeCodexPlan(request, rest, env, userId, now, waitUntil);
+    await runToCompletion(removeCodexPlan(env, userId, rest[0], now), waitUntil);
     return json(await statusOf(env, authorization, userId, now));
   }
   const id = rest.length === 1 ? signInIdOf(rest[0]) : null;

@@ -205,6 +205,11 @@ describe("Claude CLI launch sign-in", () => {
     expect(await offered(), "Stable ade@60 is still below floor ade@61").toEqual([false, false]);
     harness.exec("update cloud_settings set value = 'ade@61' where key = 'template_version_stable'");
     expect(await offered()).toEqual([true, true]);
+    // A Beta account follows Beta's floor, even while Stable is ready.
+    harness.exec("update account_update_tracks set track = 'beta' where user_id = ?", OWNER);
+    harness.exec("update cloud_settings set value = 'ade@69' where key = 'template_version_beta'");
+    expect(await offered(), "Beta rolled back below ade@70 turns plans off for Beta accounts even when Stable is ready").toEqual([false, false]);
+    harness.exec("update account_update_tracks set track = 'stable' where user_id = ?", OWNER);
     Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
     expect(await offered(), "the switch still wins").toEqual([false, true]);
   });
