@@ -860,7 +860,8 @@ const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
     "github_checking", "computer_limit", "disk_limit", "tier_limit", "owner_limit",
     "over_plan_limits", "creates_paused", "free_cap", "missing_origin",
     "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
-    "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+    "no_destination", "cloud_gate", "account_notice", "project_create_failed", "git_missing", "initial_push_failed",
+    "project_open_failed", "launch_not_applied", "launch_mismatch", "send_blocked",
     "push_too_large", "file_too_large", "storage_quota", "other",
   ]),
 };

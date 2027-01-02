@@ -21,6 +21,9 @@ const ROOT_PATH_DELIMITER = String.fromCharCode(0);
  */
 export const GIT_UNTRUSTED_FOLDER_CODE = "git_untrusted_folder";
 
+/** This computer can't run git at all: not installed, or macOS's developer tools are missing (`assertGitRuns`). */
+export const GIT_MISSING_CODE = "git_missing";
+
 /**
  * The brain refused to open a project because opening it froze ADE until its
  * freeze guard restarted it, more than once: the folder's drive is too slow

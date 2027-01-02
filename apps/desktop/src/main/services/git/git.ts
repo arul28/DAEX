@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import type { ConflictFileType } from "../../../shared/types";
 import { DAEX_GIT_HOSTS } from "../../../shared/codeHost";
-import { GIT_UNTRUSTED_FOLDER_CODE } from "../../../shared/codedError";
+import { codedError, GIT_MISSING_CODE, GIT_UNTRUSTED_FOLDER_CODE } from "../../../shared/codedError";
 import { markExpected } from "../../../shared/expectedError";
 import { quoteShellArg } from "../../../shared/shell";
 import { GIT_TOOLCHAIN_MISSING, XCODE_LICENSE_NOT_AGREED } from "../../../shared/xcodeToolchain";
@@ -1332,6 +1332,18 @@ export function gitCommandError(raw: string, message: string = formatGitExecutio
   if (noGit) return markExpected(error, "environment");
   // The remote never answered: no network, a firewall on SSH's port, DNS.
   return GIT_REMOTE_UNREACHABLE.test(raw) ? markExpected(error, "network") : error;
+}
+
+/**
+ * Throws {@link GIT_MISSING_CODE} when this computer cannot run git at
+ * all (not installed, or macOS's developer tools missing), so a caller that
+ * makes something elsewhere first can ask before it starts.
+ */
+export async function assertGitRuns(cwd: string): Promise<void> {
+  const res = await runGit(["--version"], { cwd, timeoutMs: 10_000 });
+  const raw = res.stderr.trim();
+  if (res.exitCode === 0 || !(GIT_TOOLCHAIN_MISSING.test(raw) || raw.startsWith(GIT_EXECUTABLE_NOT_FOUND))) return;
+  throw markExpected(codedError("This computer doesn't have Git, which a project here needs. Install it from git-scm.com, then try again.", GIT_MISSING_CODE), "environment");
 }
 
 /** Git's (and ssh's) words for a remote host it could not reach at all. */

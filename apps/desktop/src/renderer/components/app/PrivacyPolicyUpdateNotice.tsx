@@ -4,7 +4,6 @@ import { ShieldCheck } from "@phosphor-icons/react";
 import { PRIVACY_CHANGES_URL } from "../../../shared/legalLinks";
 import { openExternalUrl } from "../../lib/openExternal";
 import { markPrivacyPolicyNoticeSeen, privacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
-import { BRAND } from "../../../shared/brand";
 import { dismissToast, showToast } from "./toast/toastStore";
 
 const PRIVACY_POLICY_TOAST_ID = "privacy-policy-updated";
@@ -23,7 +22,7 @@ export function PrivacyPolicyUpdateNotice(): null {
       tone: "info",
       icon: <ShieldCheck size={14} weight="bold" />,
       title: "We updated our Privacy Policy",
-      message: `${BRAND.NAME} Free Models now start on in most of the US, and Antigravity sign-ins stay on each computer. See all changes.`,
+      message: "Our website, daex.dev, now counts which parts of a page people see and click. See all changes.",
       durationMs: 0,
       actions: [
         {

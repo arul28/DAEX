@@ -98,6 +98,7 @@ import {
   captureHomePromptFunnel,
   captureHomePromptSent,
   coarseHomeModelFamily,
+  homeLaunchRejectionReason,
 } from "./homeAnalytics";
 import { useHomeComposerDraftStore } from "./homeLayout";
 import type { HomePromptDestination } from "../../../shared/types/productAnalytics";
@@ -1015,13 +1016,15 @@ export default function HomeComposer({
         setDraft("");
         setAttachments([]);
       };
-      const onLaunchRejected = () => {
+      // Until `onSubmit` answers, a refusal is about making the project; after it, about the chat.
+      let making = isNewProject;
+      const onLaunchRejected = (reason: string | null) => {
         if (settled) return;
         settled = true;
         captureHomePromptFunnel({
           stage: "blocked",
           ...about,
-          reason: "other",
+          reason: homeLaunchRejectionReason(reason, making),
         });
       };
       const ok = await onSubmit({
@@ -1055,12 +1058,14 @@ export default function HomeComposer({
         onLaunchAccepted,
         onLaunchRejected,
       });
+      making = false;
       if (ok) {
         if (useHomeComposerDraftStore.getState().requestedModelId) {
           useHomeComposerDraftStore.getState().requestModel(null);
           setMachine(null);
         }
-      } else {
+      } else if (!settled) {
+        settled = true;
         captureHomePromptFunnel({
           stage: "blocked",
           ...about,

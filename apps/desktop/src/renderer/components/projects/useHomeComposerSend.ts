@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
+import { GIT_MISSING_CODE } from "../../../shared/codedError";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { askBeforeLeaving } from "../../lib/askBeforeLeaving";
 import { notePendingHomeOperation, peekHomePromptHandoff, queueHomePromptHandoff, readPendingHomeOperation, setPendingWorktreeHomeSend, type HomePromptHandoffAction } from "../../lib/homePromptHandoff";
@@ -108,6 +109,8 @@ export function useHomeComposerSend(args: {
   setRowError: (message: string | null, action?: NoticeAction) => void;
   /** The synced project couldn't be made: keep the prompt and work on this computer alone. */
   onContinueLocally: (target: HomePickerNewItem) => void;
+  /** This computer can't make a project (no Git): keep the prompt and point it at DAEX Cloud. */
+  onUseCloud: (target: HomePickerNewItem) => void;
   /** A send held for a worktree prompt went out: clear Home's box. */
   onWorktreeSendConsumed: () => void;
 }): {
@@ -124,6 +127,7 @@ export function useHomeComposerSend(args: {
     projectRootPath,
     setRowError,
     onContinueLocally,
+    onUseCloud,
     onWorktreeSendConsumed,
   } = args;
   const navigate = useNavigate();
@@ -192,7 +196,14 @@ export function useHomeComposerSend(args: {
         const matchesProject = activeRootPath != null && arePathsEqual(activeRootPath, requestedRootPath);
         const matchesBinding = activeBinding == null
           || (activeBinding.kind === "local" && arePathsEqual(activeBinding.rootPath, requestedRootPath));
-        if (!matchesProject || !matchesBinding) return false;
+        if (!matchesProject || !matchesBinding) {
+          // The folder was made, but another project is in front: say so, and a retry opens this one.
+          if (target.kind === "new") {
+            onLaunchRejected?.("project_open_failed");
+            setRowError("Your project was made, but it didn't open. Send your prompt again.");
+          }
+          return false;
+        }
         const activeBindingKey = activeBinding?.key ?? null;
         if (!openHomeWorkDraft(laneId ?? "", THIS_MACHINE_ID)) return false;
         queueHomePromptHandoff({
@@ -295,7 +306,10 @@ export function useHomeComposerSend(args: {
           const code = extractCodeFromMessage(error);
           const message = plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`);
           let action: NoticeAction | undefined;
-          if (code === "verification_required" || code === "unverified_ip_rate_limited") {
+          onLaunchRejected?.(code);
+          if (code === GIT_MISSING_CODE) {
+            action = { label: `Use ${BRAND.CLOUD_NAME}`, onClick: () => onUseCloud(target) };
+          } else if (code === "verification_required" || code === "unverified_ip_rate_limited") {
             const account = cloudAccountNow();
             const isDeviceCreditRefusal = code === "verification_required" && (
               account?.freePlan?.state === "refused"
@@ -450,6 +464,7 @@ export function useHomeComposerSend(args: {
     cancelNewTab,
     navigate,
     onContinueLocally,
+    onUseCloud,
     onWorktreeSendConsumed,
     projectRootPath,
     setRowError,

@@ -116,13 +116,24 @@ export function captureHomeSamplePrompt(sample: HomeSamplePrompt): void {
   capture("home_sample_prompt_used", { outcome: "started", sample_prompt: sample }, `home_sample_prompt_used:${sample}`, MINUTE_MS);
 }
 
+/** Why a prompt that left the box didn't start a chat, in a closed set: never the message itself. */
+const HOME_LAUNCH_REJECTIONS = ["git_missing", "initial_push_failed", "project_open_failed", "expired", "launch_not_applied", "launch_mismatch"] as const;
+export type HomePromptBlockReason =
+  | "no_destination" | "cloud_gate" | "account_notice" | "project_create_failed" | "send_blocked" | "other"
+  | typeof HOME_LAUNCH_REJECTIONS[number];
+
+export function homeLaunchRejectionReason(reason: string | null, making: boolean): HomePromptBlockReason {
+  const known = HOME_LAUNCH_REJECTIONS.find((entry) => entry === reason);
+  return known ?? (making ? "project_create_failed" : reason ? "send_blocked" : "other");
+}
+
 /** Focus Home prompt funnel: attempted, blocked, or sent. */
 export function captureHomePromptFunnel(args: {
   stage: "attempted" | "blocked" | "sent";
   destination: HomePromptDestination;
   checkoutMode: HomeCheckoutMode;
   modelFamily: string;
-  reason?: "no_destination" | "cloud_gate" | "account_notice" | "project_create_failed" | "other";
+  reason?: HomePromptBlockReason;
 }): void {
   const action = args.stage === "attempted"
     ? "home_prompt_attempted"

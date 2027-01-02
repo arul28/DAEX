@@ -50,6 +50,8 @@ final class NativeAppleSignInCoordinator: NSObject, ASAuthorizationControllerDel
       let provider = ASAuthorizationAppleIDProvider()
       let request = provider.createRequest()
       request.requestedScopes = requestedScopes
+      // Clerk refuses an Apple token without a one-time nonce (`authorization_invalid`).
+      request.nonce = UUID().uuidString
       let controller = ASAuthorizationController(authorizationRequests: [request])
       controller.delegate = self
       controller.presentationContextProvider = self

@@ -127,6 +127,7 @@ import {
   captureWebNoMachineHomeSeen,
   type WebNoMachineHomeSurface,
 } from "../home/homeAnalytics";
+import { HOME_CLOUD_OPTION_ID } from "../home/homeCloudTarget";
 import { UpstreamMark } from "../upstream/UpstreamMark";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
@@ -992,6 +993,15 @@ export function ProjectWelcomePage() {
     setManualSelection({ ...target, keepLocalOnly: true, publishToGithub: false });
     setComposerSendRequested(true);
   }, [setRowError]);
+  // No Git here: the same prompt stays in the box, now set to run on DAEX Cloud.
+  const moveNewProjectToCloud = useCallback((target: HomePickerNewItem) => {
+    setRowError(null);
+    const next = { ...target, keepLocalOnly: false };
+    setManualSelection(next);
+    useHomeComposerDraftStore.setState({
+      restoredDestination: { target: next, machine: { project: next.id, key: HOME_CLOUD_OPTION_ID } },
+    });
+  }, [setRowError]);
   const {
     submit: handleHomeComposerSubmit,
     openShelfAction: handleHomeShelfAction,
@@ -1005,6 +1015,7 @@ export function ProjectWelcomePage() {
     projectRootPath: project?.rootPath ?? null,
     setRowError,
     onContinueLocally: continueNewProjectLocally,
+    onUseCloud: moveNewProjectToCloud,
     onWorktreeSendConsumed: clearComposerAfterWorktreeSend,
   });
 

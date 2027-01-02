@@ -1282,6 +1282,7 @@ import { validateProjectDestination, projectCloneFailureKind, type createProject
 import type { createAdeCliService } from "../cli/adeCliService";
 import { getErrorMessage, isPathEscapeError, isRecord, nowIso, resolvePathWithinRoot } from "../shared/utils";
 import { withDeadline, withTimeout } from "../shared/withTimeout";
+import { assertGitRuns } from "../git/git";
 import { createComputerUseArtifactPath, toProjectArtifactUri } from "../computerUse/localComputerUse";
 import { prepareMcpAppDocument, prepareSceneDocument } from "../scenes/sceneDocumentStore";
 import {
@@ -5317,7 +5318,12 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
-        if ("validateOnly" in arg && arg.validateOnly === true) return validateProjectDestination(arg);
+        if ("validateOnly" in arg && arg.validateOnly === true) {
+          const destination = validateProjectDestination(arg);
+          // Asked now: a synced project is made on the account before anything here runs git.
+          await assertGitRuns(parentDir);
+          return destination;
+        }
         return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template, ...projectSyncOptions(arg) });
       } catch (error) {
         return surfaceCodedError(error);

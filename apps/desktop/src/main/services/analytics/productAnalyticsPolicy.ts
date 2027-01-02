@@ -1535,7 +1535,8 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   // Voice call end reasons (`voice_conversation_ended`, feature "chat").
   "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",
   // Focus Home prompt block & instant project failure reasons, plus Artifacts auto-save cap reasons.
-  "no_destination", "cloud_gate", "account_notice", "project_create_failed",
+  "no_destination", "cloud_gate", "account_notice", "project_create_failed", "git_missing", "initial_push_failed",
+  "project_open_failed", "launch_not_applied", "launch_mismatch", "send_blocked",
   "push_too_large", "file_too_large", "storage_quota",
 ]);
 

@@ -30344,7 +30344,11 @@ function AgentChatPaneContent({
     ? findPrimaryDraftLane(draftShelfLanes.filter((lane) => lane.laneType == null || lane.laneType === "primary"))
     : null, [homeHandoffWork, adeCloudMode, draftShelfLanes]);
   const homeHandoffSendBlockedReason = payerBlock ?? cloudClaudeBlock ?? sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
+  // A reason that ends in "…" is a check still running (saved keys, a computer
+  // connecting). The prompt waits for its answer; it is not a refusal.
+  const homeHandoffChecking = homeHandoffSendBlockedReason?.trim().endsWith("…") === true;
   const homeHandoffReady = hasComposerSurface
+    && !homeHandoffChecking
     && !waitingForConnections
     && (!cloudConnectionTarget || !Object.values(pickerKeys).includes("loading"))
     && preferencesReady
