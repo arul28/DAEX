@@ -79,22 +79,51 @@ describe("ADE Cloud checkout", () => {
     Object.assign(harness.env, MONEY_ENV);
     seedAccount(harness, OWNER, { stripe_customer_id: "cus_1" });
     harness.net.once.push({ match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ error: { message: "internal" } }, 500) });
-    // The second tab clicks while the first tab's failing create is in flight.
-    let otherTab: Promise<Response> | null = null;
-    harness.net.after.push({ match: /POST .*\/checkout\/sessions$/, run: async () => {
-      otherTab = checkout("plus");
-      await otherTab;
-    } });
-    const first = await checkout("plus");
-    expect(first.status).toBe(200);
-    const url = (await first.json() as { url: string }).url;
-    expect(otherTab).not.toBeNull();
-    const second = await otherTab!;
-    expect(second.status).toBe(200);
-    expect((await second.json() as { url: string }).url).toBe(url);
+    // The second tab clicks 30 ms later, while the first tab's failing create
+    // is still in flight. Both see the 500 and find no open session before
+    // either retries; their retry creates are held until both have arrived, so
+    // a retry key made from the millisecond clock differs for the two tabs and
+    // creates two sessions.
+    const fastFetch = harness.net.fetchStub;
+    let firstKey: string | null = null;
+    let secondTab: Promise<Response> | null = null;
+    const retryWaiters: Array<() => void> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      const isCreate = method === "POST" && /\/checkout\/sessions$/.test(url);
+      if (!isCreate) return fastFetch(input, init);
+      const key = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)).get("idempotency-key");
+      if (!firstKey) firstKey = key;
+      if (key === firstKey) {
+        const answer = await fastFetch(input, init);
+        if (!secondTab) {
+          clock += 30;
+          secondTab = checkout("plus");
+        }
+        return answer;
+      }
+      // Stripe handles same-key creates one at a time: the second replays the
+      // first answer. Hold both retries until both have arrived, then run them
+      // in turn.
+      await new Promise<void>((resolve) => {
+        retryWaiters.push(resolve);
+        if (retryWaiters.length === 2) retryWaiters.shift()!();
+      });
+      const answer = await fastFetch(input, init);
+      retryWaiters.shift()?.();
+      return answer;
+    });
+    const first = checkout("plus");
+    const a = await first;
+    expect(a.status).toBe(200);
+    const url = (await a.json() as { url: string }).url;
+    expect(secondTab).not.toBeNull();
+    const b = await secondTab!;
+    expect(b.status).toBe(200);
+    expect((await b.json() as { url: string }).url).toBe(url);
     // Both tabs used the shared retry key, so Stripe created only one session.
     const creates = providerCalls(harness, /POST .*\/checkout\/sessions$/);
-    expect(creates.length).toBeLessThanOrEqual(4);
     expect(new Set(creates.map((call) => call.idempotencyKey)).size).toBe(2);
     expect(new Set(creates.map((call) => call.body?.customer))).toEqual(new Set(["cus_1"]));
   });

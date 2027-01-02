@@ -3982,17 +3982,14 @@ export function registerIpc({
   // exists, falling back to the validated canonical target.
   const appRevealPath = (normalized: string, canonical: string): string => {
     if (pathsEqual(canonical, normalized)) return canonical;
-    let resolvedParent: string | null = null;
+    // The parent folder itself is validated against the allowed folders; a
+    // parent that is missing or outside them falls back to the checked target.
     try {
-      resolvedParent = resolveAllowedRendererPath(path.dirname(normalized));
+      const resolvedParent = resolveAllowedRendererPath(path.dirname(normalized));
+      return path.join(resolvedParent, path.basename(normalized));
     } catch {
-      try {
-        resolvedParent = fs.realpathSync(path.dirname(normalized));
-      } catch {
-        // Missing parent: fall back to the validated canonical target.
-      }
+      return canonical;
     }
-    return resolvedParent ? path.join(resolvedParent, path.basename(normalized)) : canonical;
   };
 
   // Directories open in the file manager, whatever name they were given: only
