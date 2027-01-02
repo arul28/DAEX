@@ -157,7 +157,14 @@ export function prepareAcpScratchDir(dir: string): void {
       throw new Error(`Refusing to use unsafe ACP scratch root: ${root}`);
     }
   }
-  fs.mkdirSync(dir, { mode: 0o700 });
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+  }
+  if (!isOwnedSafeDirectory(dir)) {
+    throw new Error(`Refusing to use unsafe ACP scratch dir: ${dir}`);
+  }
   startAcpScratchSweepOnce();
 }
 
