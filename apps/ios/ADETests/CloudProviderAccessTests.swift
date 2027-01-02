@@ -210,6 +210,413 @@ final class CloudProviderAccessTests: XCTestCase {
     XCTAssertEqual(try plan([write(.bot, record), write(.home, cloud.json)], rows(cloud, claude), key: .absent), 2)
   }
 
+  private func decodeTestMachine(_ json: String) throws -> AccountMachine {
+    try JSONDecoder().decode(AccountMachine.self, from: Data(json.utf8))
+  }
+
+  private func makeTestEntry(
+    _ modelId: String, title: String, subtitle: String, provider: String, brandKey: String? = nil,
+    tiers: [String] = ["medium", "high"], defaultEffort: String? = "medium", rawModelId: String? = nil,
+    sourceId: String? = nil, sourceLabel: String? = nil, accountLabel: String? = nil,
+    maskedAccountLabel: String? = nil, availability: WorkModelMentionDirectory.Availability = .ready,
+    isDefaultPayer: Bool = false
+  ) -> WorkModelMentionDirectory.Entry {
+    WorkModelMentionDirectory.Entry(
+      modelId: modelId, title: title, subtitle: subtitle, provider: provider, brandKey: brandKey ?? provider,
+      reasoningTiers: tiers, defaultEffort: defaultEffort, isAvailable: true, rawModelId: rawModelId,
+      sourceId: sourceId, sourceLabel: sourceLabel, accountLabel: accountLabel,
+      maskedAccountLabel: maskedAccountLabel, availability: availability, isDefaultPayer: isDefaultPayer
+    )
+  }
+
+  private func makeTestAccount(
+    id: String, provider: String = "claude", label: String, email: String, plan: String = "Max", isDefault: Bool = false
+  ) -> ProviderAccount {
+    ProviderAccount(
+      id: id, provider: provider, label: label, configHome: "/tmp/\(id)", isDefault: isDefault,
+      createdAt: "2026-01-01T00:00:00Z", account: ProviderAccount.Identity(email: email, plan: plan),
+      signedIn: true, loginBroken: false, sameLoginAs: nil
+    )
+  }
+
+  private func makeEverywhereNativeKey(_ provider: String, revChar: String) -> NativeKeySource {
+    NativeKeySource(
+      nativeKeyRef: NativeKeyRef(provider: provider, credentialId: "default", revision: String(repeating: revChar, count: 64)),
+      whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: [])
+    )
+  }
+
+  func testMentionModelRefCanonicalWireParityAndFailClosedValidation() throws {
+    let ref = WorkMentionConnection.MentionModelRef(
+      reason: .otherMachine, harness: "claude", modelId: "anthropic/claude-opus-5",
+      machines: [.init(machineKey: "mac-1", name: "MacBook Pro", online: true), .init(machineKey: "mac-2", name: "Studio", online: false)]
+    )
+    let token = try XCTUnwrap(WorkMentionConnection.encodeRef(ref))
+    XCTAssertTrue(WorkMentionConnection.reserved(token))
+    XCTAssertTrue(WorkMentionConnection.isRef(token))
+    XCTAssertFalse(WorkMentionConnection.isBound(token))
+    XCTAssertEqual(WorkMentionConnection.decodeRef(token), ref)
+    XCTAssertEqual(WorkMentionConnection.recordedHarness(token), .claude)
+    XCTAssertEqual(ref.badgeLabel, "on MacBook Pro +1")
+    let twoOffline = WorkMentionConnection.MentionModelRef(
+      reason: .otherMachine, harness: "claude", modelId: "anthropic/claude-opus-5",
+      machines: [.init(machineKey: "mac-2", name: "Studio", online: false), .init(machineKey: "mac-3", name: "Mini", online: false)]
+    )
+    XCTAssertEqual(twoOffline.badgeLabel, "last seen on Studio +1")
+
+    let expectedPayload = #"["other-machine","claude","anthropic/claude-opus-5",[["mac-1","MacBook Pro","online"],["mac-2","Studio","offline"]]]"#
+    let expectedB64 = Data(expectedPayload.utf8).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    XCTAssertEqual(token, "pick.ref.v1.\(expectedB64).end")
+
+    let mentions = WorkModelMentionDetector.mentions(in: "Use @model:\(token)?effort=high&perm=plan please." as NSString)
+    XCTAssertEqual(mentions.count, 1)
+    XCTAssertEqual(mentions.first?.modelId, token)
+    XCTAssertEqual(mentions.first?.effort, "high")
+    XCTAssertEqual(mentions.first?.permission, "plan")
+
+    let signInRef = WorkMentionConnection.MentionModelRef(reason: .notSignedIn, harness: "codex", modelId: "openai/gpt-5.3-codex", machines: [])
+    XCTAssertEqual(WorkMentionConnection.decodeRef(try XCTUnwrap(WorkMentionConnection.encodeRef(signInRef))), signInRef)
+    XCTAssertNil(WorkMentionConnection.encodeRef(.init(reason: .notSignedIn, harness: "codex", modelId: "openai/gpt-5.3-codex", machines: [.init(machineKey: "mac-1", name: "Mac", online: true)])))
+    XCTAssertNil(WorkMentionConnection.encodeRef(.init(reason: .otherMachine, harness: "codex", modelId: "openai/gpt-5.3-codex", machines: [])))
+    XCTAssertNil(WorkMentionConnection.encodeRef(.init(reason: .notSignedIn, harness: "BadHarness!", modelId: "openai/gpt-5.3-codex", machines: [])))
+    XCTAssertNil(WorkMentionConnection.encodeRef(.init(reason: .notSignedIn, harness: "claude", modelId: "pick.v1.nested.end", machines: [])))
+
+    let cloudClaudeSub = try XCTUnwrap(WorkMentionConnection.encode(target: ConnectionTarget(machineKey: IntegrationWhereScope.cloudKey, harness: .claude), selection: .account(.claude, instanceId: "claude"), modelId: "anthropic/claude-opus-5"))
+    XCTAssertEqual(WorkMentionConnection.decodePick(cloudClaudeSub)?.modelId, "anthropic/claude-opus-5")
+    let cloudClaudeKey = try XCTUnwrap(WorkMentionConnection.encode(target: ConnectionTarget(machineKey: IntegrationWhereScope.cloudKey, harness: .claude), selection: .key(.anthropic, keyVersion: "rev-1"), modelId: "anthropic/claude-opus-5"))
+    XCTAssertEqual(WorkMentionConnection.decodePick(cloudClaudeKey)?.selection.keyVersion, "rev-1")
+    let cloudAntigravity = try XCTUnwrap(WorkMentionConnection.encode(target: ConnectionTarget(machineKey: IntegrationWhereScope.cloudKey, harness: .antigravity), selection: .account(.antigravity, instanceId: "google"), modelId: "antigravity/gemini-2.5-pro"))
+    XCTAssertEqual(WorkMentionConnection.decodePick(cloudAntigravity)?.target.harness, .antigravity)
+  }
+
+  func testCrossMachineAvailabilityRespectsKeptSeparateAndOfflineStateWithoutWaking() throws {
+    let onlineMac = try decodeTestMachine(#"{"machineKey":"mac-online","name":"MacBook Pro","online":true,"sleepState":"awake","keptSeparate":false,"lastSeenAt":2000,"inventory":{"providers":[{"provider":"anthropic","accounts":1,"models":3},{"provider":"github-copilot","accounts":1,"models":2}],"presets":0}}"#)
+    let sleepingMac = try decodeTestMachine(#"{"machineKey":"mac-asleep","name":"Studio Mac","online":true,"sleepState":"asleep","keptSeparate":true,"lastSeenAt":3000,"inventory":{"providers":[{"provider":"claude","accounts":1,"models":3}],"presets":0}}"#)
+    let separateKeyMac = try decodeTestMachine(#"{"machineKey":"mac-separate","name":"Work Laptop","online":true,"sleepState":"awake","keptSeparate":true,"lastSeenAt":2500}"#)
+    let sharedKeyMac = try decodeTestMachine(#"{"machineKey":"mac-shared","name":"Home Mini","online":true,"sleepState":"awake","keptSeparate":false,"lastSeenAt":1500}"#)
+    let sharedOpenAiKey = NativeKeySource(nativeKeyRef: NativeKeyRef(provider: "openai", credentialId: "default", revision: "rev-1"), whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []))
+
+    let snapshot = WorkCrossMachineModelAvailability.Snapshot(
+      currentMachineKey: "mac-current", currentIsCloud: false,
+      machines: [sleepingMac, onlineMac, separateKeyMac, sharedKeyMac],
+      apiConnections: [], nativeKeys: [sharedOpenAiKey], cloudSignIns: nil
+    )
+    let claudeMachines = snapshot.machines(forHarness: "claude", modelId: "anthropic/claude-opus-5")
+    XCTAssertEqual(claudeMachines.map(\.machineKey), ["mac-online", "mac-asleep"])
+    XCTAssertEqual(claudeMachines.map(\.online), [true, false])
+    XCTAssertEqual(snapshot.machines(forHarness: "copilot", modelId: "copilot/gpt-5").map(\.machineKey), ["mac-online"])
+
+    let codexKeys = Set(snapshot.machines(forHarness: "codex", modelId: "openai/gpt-5.3-codex").compactMap(\.machineKey))
+    XCTAssertTrue(codexKeys.contains("mac-online") && codexKeys.contains("mac-shared"))
+    XCTAssertFalse(codexKeys.contains("mac-separate") || codexKeys.contains("mac-asleep"))
+  }
+
+  func testModelMentionDeduplicationAndBareAtRanking() {
+    let dir = WorkModelMentionDirectory()
+    let opusPersonal = makeTestEntry("pick.v1.a.end", title: "Claude Opus 5", subtitle: "Claude Code", provider: "claude", rawModelId: "claude-opus-5", sourceId: "claude", sourceLabel: "Claude", accountLabel: "personal@example.com", maskedAccountLabel: "Account 1", availability: .ready, isDefaultPayer: true)
+    let opusWork = makeTestEntry("pick.v1.b.end", title: "Claude Opus 5", subtitle: "Claude Code", provider: "claude", rawModelId: "claude-opus-5", sourceId: "claude", sourceLabel: "Claude", accountLabel: "work@example.com", maskedAccountLabel: "Account 2", availability: .ready)
+    let opusApi = makeTestEntry("pick.v1.c.end", title: "Claude Opus 5", subtitle: "Claude Code · Anthropic API", provider: "claude", rawModelId: "claude-opus-5", sourceId: "anthropic", sourceLabel: "Anthropic API", accountLabel: "Anthropic key", maskedAccountLabel: "Anthropic API", availability: .apiKey)
+    let otherMachineCodex = makeTestEntry("pick.ref.v1.other.end", title: "GPT-5.3 Codex", subtitle: "Codex", provider: "codex", rawModelId: "gpt-5.3-codex", availability: .otherMachine([.init(machineKey: "mac-1", name: "MacBook", online: true)]))
+    let unsignedGemini = makeTestEntry("pick.ref.v1.unsigned.end", title: "Gemini 2.5 Pro", subtitle: "Antigravity", provider: "antigravity", tiers: [], defaultEffort: nil, rawModelId: "antigravity/gemini-2.5-pro", availability: .notSignedIn)
+    dir.replace([opusWork, opusApi, opusPersonal, otherMachineCodex, unsignedGemini])
+
+    let deduped = dir.deduplicatedMenuEntries
+    XCTAssertEqual(deduped.count, 3)
+    XCTAssertEqual(deduped.first { $0.provider == "claude" }?.modelId, "pick.v1.a.end")
+    XCTAssertEqual(deduped.first { $0.provider == "claude" }?.alternateCount, 3)
+    XCTAssertEqual(dir.options(forRawModelId: "claude-opus-5", provider: "claude").count, 3)
+    XCTAssertEqual(WorkModelMentionDetector.rank(deduped, query: "").rows.map(\.modelId), ["pick.v1.a.end", "pick.ref.v1.other.end"])
+    XCTAssertEqual(WorkModelMentionDetector.rank(deduped, query: "gemini").rows.map(\.modelId), ["pick.ref.v1.unsigned.end"])
+    XCTAssertEqual(WorkComposerSuggestionSection.bareAtMenuOrder.first, .models)
+    XCTAssertFalse(WorkComposerSuggestionSection.bareAtMenuOrder.contains(.files))
+    XCTAssertFalse(WorkComposerSuggestionSection.bareAtMenuOrder.contains(.terminals))
+    XCTAssertFalse(WorkComposerSuggestionSection.bareAtMenuOrder.contains(.mcpServers))
+  }
+
+  func testTagPickEncodesCloudCliAndCrossMachineRefsWithoutForgingBilling() throws {
+    let cloudPlace = WorkPayerPlace(machineKey: IntegrationWhereScope.cloudKey, fleetKey: nil, name: Brand.cloudName, keptSeparate: .known(false), signedIn: true, waiting: false)
+    var cloudClaudeModel = WorkModelOption(
+      id: "anthropic/claude-opus-5", displayName: "Claude Opus 5", tier: .flagship, tagline: "", provider: "claude",
+      reasoningEfforts: [AgentChatModelReasoningEffort(effort: "high", description: "")], defaultReasoningEffort: "high", isAvailable: true
+    )
+    cloudClaudeModel.payer = WorkPayerOption(
+      harness: .claude, kind: .account, selection: .account(.claude, instanceId: "claude"),
+      sourceLabel: "Claude", label: "Claude", isDefaultAccount: true,
+      block: WorkPayerBlock(kind: .cliOnly, reason: "CLI only on Cloud")
+    )
+    let cloudSubPick = try XCTUnwrap(WorkModelMentionDirectory.tagPick(option: cloudClaudeModel, effort: "high", runtimeProvider: "claude", place: cloudPlace, crossMachine: nil))
+    XCTAssertEqual(cloudSubPick.entry.availability, .ready)
+    XCTAssertNil(cloudSubPick.entry.availability.badgeLabel)
+    XCTAssertTrue(WorkMentionConnection.isBound(cloudSubPick.entry.modelId))
+    XCTAssertFalse(cloudSubPick.token.contains("mode=cli"))
+
+    var emailAccountModel = cloudClaudeModel
+    emailAccountModel.payer = WorkPayerOption(harness: .claude, kind: .account, selection: .account(.claude, instanceId: "acct-1"), sourceLabel: "Claude", label: "secret@example.com", isDefaultAccount: true)
+    let emailPick = try XCTUnwrap(WorkModelMentionDirectory.tagPick(
+      option: emailAccountModel, effort: "high", runtimeProvider: "claude",
+      place: WorkPayerPlace(machineKey: "mac-1", fleetKey: "mac-1", name: "Mac", keptSeparate: .known(false), signedIn: true, waiting: false), crossMachine: nil
+    ))
+    XCTAssertEqual(emailPick.entry.displayAccountHandle(masked: false), "secret@example.com")
+    XCTAssertEqual(emailPick.entry.displayAccountHandle(masked: true), "Account")
+
+    let mac = try decodeTestMachine(#"{"machineKey":"mac-pro","name":"Mac Pro","online":true,"sleepState":"awake","keptSeparate":false,"inventory":{"providers":[{"provider":"codex","accounts":1,"models":2}],"presets":0}}"#)
+    let snapshot = WorkCrossMachineModelAvailability.Snapshot(currentMachineKey: IntegrationWhereScope.cloudKey, currentIsCloud: true, machines: [mac], apiConnections: [], nativeKeys: [], cloudSignIns: nil)
+    let unavailableCodex = WorkModelOption(id: "openai/gpt-5.3-codex", displayName: "GPT-5.3 Codex", tier: .balanced, tagline: "", provider: "codex", isAvailable: false)
+    let crossPick = try XCTUnwrap(WorkModelMentionDirectory.tagPick(option: unavailableCodex, effort: nil, runtimeProvider: "codex", place: cloudPlace, crossMachine: snapshot))
+    XCTAssertTrue(WorkMentionConnection.isRef(crossPick.entry.modelId))
+    let decodedCross = try XCTUnwrap(WorkMentionConnection.decodeRef(crossPick.entry.modelId))
+    XCTAssertEqual(decodedCross.reason, .otherMachine)
+    XCTAssertEqual(decodedCross.machines.first?.name, "Mac Pro")
+  }
+
+  func testDoubleAtModelsOnlyTriggerEdgeCasesAndCleanReplacement() throws {
+    let bare = try XCTUnwrap(WorkComposerTriggerDetector.detect(in: "@@" as NSString, cursor: 2))
+    XCTAssertEqual(bare.kind, .at)
+    XCTAssertTrue(bare.modelsOnly)
+    XCTAssertEqual(bare.query, "")
+    XCTAssertEqual(bare.range, NSRange(location: 0, length: 2))
+    XCTAssertEqual(bare.prefixLength, 2)
+
+    let midSentence = try XCTUnwrap(WorkComposerTriggerDetector.detect(in: "Use @@neon" as NSString, cursor: 10))
+    XCTAssertTrue(midSentence.modelsOnly)
+    XCTAssertEqual(midSentence.query, "neon")
+    XCTAssertEqual(midSentence.range, NSRange(location: 4, length: 6))
+
+    let singleAt = try XCTUnwrap(WorkComposerTriggerDetector.detect(in: "Use @" as NSString, cursor: 5))
+    XCTAssertFalse(singleAt.modelsOnly)
+    XCTAssertEqual(singleAt.range, NSRange(location: 4, length: 1))
+
+    for negative in ["user@example.com", "a@@b", "@@@", "use @@@neon", "@@a@b", "@@neon\nnext line"] {
+      let ns = negative as NSString
+      XCTAssertNil(WorkComposerTriggerDetector.detect(in: ns, cursor: ns.length), "should not trigger on: \(negative)")
+    }
+
+    let draftWithProse = "Ask @@Claude Opus 5 please review" as NSString
+    let proseMatch = try XCTUnwrap(WorkComposerTriggerDetector.detect(in: draftWithProse, cursor: draftWithProse.length))
+    let suggestion = WorkComposerSuggestion(
+      id: "model:anthropic/claude-opus-5", kind: .at, title: "Claude Opus 5", subtitle: "Claude Code",
+      insertText: "@model:anthropic/claude-opus-5?effort=high&perm=default", modelId: "anthropic/claude-opus-5", modelEffort: "high"
+    )
+    let commitMatch = WorkComposerTriggerDetector.matchForSelection(proseMatch, suggestion: suggestion)
+    let replaced = draftWithProse.replacingCharacters(in: commitMatch.range, with: suggestion.insertText + " ")
+    XCTAssertEqual(replaced, "Ask @model:anthropic/claude-opus-5?effort=high&perm=default please review")
+
+    let openCodeEntry = makeTestEntry("opencode/openrouter/deepseek-r1", title: "DeepSeek R1", subtitle: "OpenCode · OpenRouter", provider: "opencode", brandKey: "deepseek")
+    XCTAssertEqual(WorkModelMentionDetector.rank([openCodeEntry], query: "opencode", allowEmptyOrShortQuery: true).rows.map(\.modelId), ["opencode/openrouter/deepseek-r1"])
+    XCTAssertEqual(WorkModelMentionDetector.rank([openCodeEntry], query: "d", allowEmptyOrShortQuery: true).rows.map(\.modelId), ["opencode/openrouter/deepseek-r1"])
+
+    let opusEntry = makeTestEntry("pick.v1.eyJvcHVzIjp0cnVlfQ.end", title: "Claude Opus 5", subtitle: "Claude Code", provider: "claude", rawModelId: "anthropic/claude-opus-5")
+    let sonnetEntry = makeTestEntry("pick.v1.b3B1c25lb24.end", title: "Claude Sonnet 4.5", subtitle: "OpenCode · OpenRouter", provider: "opencode", brandKey: "claude", tiers: ["medium"], rawModelId: "opencode/daex-11111111-1111-4111-8111-111111111111/claude-sonnet-4-5")
+    let neonEntry = makeTestEntry("antigravity/gemini-4-neon", title: "Gemini 4 Neon", subtitle: "Antigravity", provider: "antigravity")
+    XCTAssertEqual(WorkModelMentionDetector.rank([sonnetEntry, neonEntry, opusEntry], query: "opus", allowEmptyOrShortQuery: true).rows.map(\.title), ["Claude Opus 5"])
+    XCTAssertEqual(WorkModelMentionDetector.rank([sonnetEntry, opusEntry, neonEntry], query: "neon", allowEmptyOrShortQuery: true).rows.map(\.title), ["Gemini 4 Neon"])
+    XCTAssertEqual(WorkModelMentionDetector.rank([sonnetEntry, opusEntry, neonEntry], query: "opus 5", allowEmptyOrShortQuery: true).rows.map(\.title), ["Claude Opus 5"])
+
+    let opus56 = makeTestEntry("anthropic/claude-opus-5-6", title: "Claude Opus 5.6", subtitle: "Claude Code", provider: "claude")
+    let opus55 = makeTestEntry("anthropic/claude-opus-5-5", title: "Claude Opus 5.5", subtitle: "Claude Code", provider: "claude")
+    XCTAssertEqual(WorkModelMentionDetector.rank([opus56, opus55, opusEntry], query: "opus", allowEmptyOrShortQuery: true).rows.map(\.title), ["Claude Opus 5.6", "Claude Opus 5.5", "Claude Opus 5"])
+
+    let sonnetKey2 = makeTestEntry("pick.v1.key2.end", title: "Claude Sonnet 4.5", subtitle: "OpenCode · OpenRouter", provider: "opencode", brandKey: "claude", tiers: ["medium"], rawModelId: "opencode/daex-22222222-2222-4222-8222-222222222222/claude-sonnet-4-5")
+    let openCodeDir = WorkModelMentionDirectory()
+    openCodeDir.replace([sonnetEntry, sonnetKey2])
+    XCTAssertEqual(openCodeDir.deduplicatedMenuEntries.count, 1)
+    XCTAssertEqual(openCodeDir.options(forRawModelId: "opencode/daex-11111111-1111-4111-8111-111111111111/claude-sonnet-4-5", provider: "opencode").count, 2)
+  }
+
+  func testModelMentionTokenPurityPillSizingAndBrowseGuards() throws {
+    XCTAssertEqual(WorkModelMentionDetector.formatToken(modelId: "anthropic/claude-opus-5", effort: "high", permission: "plan"), "@model:anthropic/claude-opus-5?effort=high&perm=plan")
+    XCTAssertEqual(WorkModelMentionDetector.formatToken(modelId: "anthropic/claude-opus-5", effort: nil, permission: nil), "@model:anthropic/claude-opus-5")
+
+    let legacy = try XCTUnwrap(WorkModelMentionDetector.mentions(in: "Run @model:anthropic/claude-opus-5?mode=cli&effort=medium&perm=auto." as NSString).first)
+    XCTAssertEqual(legacy.modelId, "anthropic/claude-opus-5")
+    XCTAssertEqual(legacy.effort, "medium")
+    XCTAssertEqual(legacy.permission, "auto")
+
+    let localClaudeToken = try XCTUnwrap(WorkMentionConnection.encode(target: ConnectionTarget(machineKey: "mac-1", harness: .claude), selection: .account(.claude, instanceId: "personal"), modelId: "anthropic/claude-opus-5"))
+    let unresolvedLocalMention = try XCTUnwrap(WorkModelMentionDetector.mentions(in: "@model:\(localClaudeToken)" as NSString).first)
+    let emptyDir = WorkModelMentionDirectory()
+    XCTAssertEqual(WorkModelPillParts(mention: unresolvedLocalMention, directory: emptyDir, currentMachineKey: "mac-1").payerLabel, "Unavailable")
+    XCTAssertEqual(WorkModelPillParts(mention: unresolvedLocalMention, directory: emptyDir, currentMachineKey: "mac-other").payerLabel, "Other machine")
+
+    let multiDir = WorkModelMentionDirectory()
+    multiDir.replace([
+      makeTestEntry(localClaudeToken, title: "Claude Sonnet 5.6", subtitle: "Claude Code", provider: "claude", rawModelId: "anthropic/claude-sonnet-5-6", sourceId: "claude", sourceLabel: "Claude", accountLabel: "arulsharma90@gmail.com", isDefaultPayer: true),
+      makeTestEntry("pick.v1.second.end", title: "Claude Sonnet 5.6", subtitle: "Claude Code", provider: "claude", rawModelId: "anthropic/claude-sonnet-5-6", sourceId: "claude", sourceLabel: "Claude", accountLabel: "work@example.com"),
+    ])
+    let localMention = try XCTUnwrap(WorkModelMentionDetector.mentions(in: WorkModelMentionDetector.formatToken(modelId: localClaudeToken, effort: "high", permission: "default") as NSString).first)
+    let multiPill = WorkModelPillParts(mention: localMention, directory: multiDir)
+    XCTAssertEqual(multiPill.payerLabel, "arulsharma90")
+    XCTAssertLessThanOrEqual(WorkComposerPillRenderer.renderModel(multiPill, font: UIFont.systemFont(ofSize: 16), traits: UITraitCollection(userInterfaceStyle: .dark)).bounds.width, 314)
+
+    let soloAntigravity = makeTestEntry("antigravity/gemini-4-neon", title: "Gemini 4 Neon", subtitle: "Antigravity", provider: "antigravity", tiers: ["medium"], sourceId: "google", sourceLabel: "Google", accountLabel: "user@gmail.com", isDefaultPayer: true)
+    XCTAssertNil(soloAntigravity.compactChipPayerLabel(masked: false, hasMultipleOptions: false))
+
+    let browseMatch = WorkComposerTriggerMatch(kind: .at, query: "opus", range: NSRange(location: 4, length: 6), modelsOnly: true)
+    XCTAssertEqual(WorkComposerPillEngine.verifiedTagReplacementRange(in: "Use @@opus" as NSString, caret: 10, explicitRange: browseMatch.range, expectedMatch: browseMatch), NSRange(location: 4, length: 6))
+    XCTAssertEqual(WorkComposerPillEngine.verifiedTagReplacementRange(in: "Use @@opus" as NSString, caret: 10, explicitRange: nil, expectedMatch: nil), NSRange(location: 4, length: 6))
+    XCTAssertNil(WorkComposerPillEngine.verifiedTagReplacementRange(in: "Use something else" as NSString, caret: 18, explicitRange: nil, expectedMatch: browseMatch))
+
+    let localPlace = WorkPayerPlace(machineKey: "mac-1", fleetKey: "mac-1", name: "Mac", keptSeparate: .known(false), signedIn: true, waiting: false)
+    var localClaudeOption = WorkModelOption(id: "anthropic/claude-opus-5", displayName: "Claude Opus 5", tier: .flagship, tagline: "", provider: "claude", reasoningEfforts: [AgentChatModelReasoningEffort(effort: "high", description: "")], defaultReasoningEffort: "high", isAvailable: true)
+    localClaudeOption.payer = WorkPayerOption(harness: .claude, kind: .account, selection: .account(.claude, instanceId: "personal"), sourceLabel: "Claude", label: "personal", isDefaultAccount: true)
+    XCTAssertNil(WorkModelMentionDirectory.tagPick(option: localClaudeOption, effort: "high", runtimeProvider: "claude", place: localPlace, crossMachine: nil, supportsConnections: false))
+
+    let controller = WorkComposerSuggestionController()
+    controller.onBrowseModels = { _ in }
+    controller.update(match: WorkComposerTriggerMatch(kind: .at, query: "", range: NSRange(location: 0, length: 1)))
+    XCTAssertTrue(controller.isVisible)
+    controller.update(match: WorkComposerTriggerMatch(kind: .at, query: "sam about the release", range: NSRange(location: 5, length: 22)))
+    XCTAssertFalse(controller.isVisible)
+    controller.update(match: WorkComposerTriggerMatch(kind: .at, query: "zzz", range: NSRange(location: 0, length: 5), modelsOnly: true))
+    XCTAssertTrue(controller.isVisible)
+  }
+
+  func testChatAccountNoteVisibleForAllProvidersMaskedKeysAndPendingSwitch() throws {
+    XCTAssertEqual(workFormatStarredKeyTail("••••4816", masked: false), "••••••••4816")
+    XCTAssertEqual(workFormatStarredKeyTail("••••4816", masked: true), "••••••••")
+    XCTAssertEqual(workFormatStarredKeyTail(nil, masked: false), "••••••••")
+
+    let copilot = try XCTUnwrap(workChatAccountNoteModel(provider: "copilot", modelId: "copilot/claude-sonnet-4.6", instanceId: nil, presetId: nil, credentialId: nil, accounts: nil))
+    XCTAssertEqual(copilot.primary, "GitHub sign-in")
+    XCTAssertNil(copilot.maskedKey)
+    XCTAssertEqual(workChatAccountNoteModel(provider: "grok", modelId: "xai/grok-4-6", instanceId: nil, presetId: nil, credentialId: nil, accounts: nil)?.primary, "Grok Build")
+    let grokKey = try XCTUnwrap(workChatAccountNoteModel(provider: "grok", modelId: "xai/grok-4-6", instanceId: nil, presetId: nil, credentialId: "default", accounts: nil))
+    XCTAssertEqual(grokKey.primary, "xAI API")
+    XCTAssertEqual(grokKey.maskedKey, "••••••••")
+
+    // Keyed Claude chat routes signed-in accounts via `.providerAccount` (never `targets`) and populates `currentCancelTarget`.
+    let claudeAcct = makeTestAccount(id: "work", label: "Work", email: "work@example.com", isDefault: true)
+    let anthropicKey = makeEverywhereNativeKey("anthropic", revChar: "c")
+    let keyedClaude = try XCTUnwrap(workChatAccountNoteModel(
+      provider: "claude", modelId: "anthropic/claude-opus-5", instanceId: nil, presetId: nil, credentialId: "default",
+      accounts: [claudeAcct], nativeKeys: [anthropicKey], machineKey: "mac-1", isCloud: false, keptSeparate: false, allowConnectionSwitches: true
+    ))
+    XCTAssertTrue(keyedClaude.targets.isEmpty)
+    XCTAssertEqual(keyedClaude.connectionTargets.first?.kind, .providerAccount(harness: .claude, instanceId: "work"))
+    XCTAssertEqual(keyedClaude.currentCancelTarget?.kind, .nativeKey(harness: .claude, provider: .anthropic, revision: String(repeating: "c", count: 64), isCloud: false))
+
+    // Streamer Mode redacts custom API connection names and queued switch labels.
+    let customConn = ApiConnectionItem(
+      id: "11111111-1111-4111-8111-111111111111", name: "Secret Corp OpenRouter", format: "openai",
+      baseUrl: "https://openrouter.ai/api/v1", whereScope: IntegrationWhereScope(whereMode: .everywhere, machines: []),
+      models: ["anthropic/claude-opus-5"], keyTail: "••••9876", revision: String(repeating: "a", count: 64), harnesses: [.claude]
+    )
+    let directRoute = try XCTUnwrap(ConnectionRoute(harness: .claude, id: customConn.id, revision: String(repeating: "a", count: 64), model: "anthropic/claude-opus-5"))
+    let directStreamer = try XCTUnwrap(workChatAccountNoteModel(
+      provider: "claude", modelId: "anthropic/claude-opus-5", instanceId: nil, presetId: directRoute.presetId, credentialId: nil,
+      accounts: [claudeAcct], apiConnections: [customConn], machineKey: "mac-1", isCloud: false, keptSeparate: false, allowConnectionSwitches: true, streamerMode: true
+    ))
+    XCTAssertEqual(directStreamer.primary, "Custom API")
+    XCTAssertEqual(directStreamer.maskedKey, "••••••••")
+    XCTAssertNotNil(directStreamer.currentCancelTarget)
+    XCTAssertEqual(workFormatPendingAccountSwitchLabel(AgentChatPendingAccountSwitch(targetId: "api:1", label: "Secret Corp OpenRouter", maskedTail: "••••9876"), streamerMode: true), "API key · ••••••••")
+    XCTAssertEqual(workFormatPendingAccountSwitchLabel(AgentChatPendingAccountSwitch(targetId: "account:work", label: "Work Personal", maskedTail: nil), streamerMode: true), "Queued switch")
+
+    // Cross-machine availability maps synced `xai` native keys to `grok`.
+    let macWithXai = try decodeTestMachine(#"{"machineKey":"mac-grok","name":"Studio","online":true,"sleepState":"awake","keptSeparate":false,"lastSeenAt":1000}"#)
+    let xaiSnapshot = WorkCrossMachineModelAvailability.Snapshot(currentMachineKey: "mac-local", currentIsCloud: false, machines: [macWithXai], apiConnections: [], nativeKeys: [makeEverywhereNativeKey("xai", revChar: "d")], cloudSignIns: nil)
+    XCTAssertEqual(xaiSnapshot.machines(forHarness: "grok", modelId: "xai/grok-4-6").map(\.machineKey), ["mac-grok", IntegrationWhereScope.cloudKey])
+
+    // Antigravity Google email + Streamer Mode + `keptSeparate` Gemini API key scope.
+    let statusPayload: [String: Any] = ["providerConnections": ["antigravity": ["accountEmail": "arulsharma90@gmail.com"]]]
+    let agyEmail = workProviderConnectionAccountEmail(from: statusPayload, provider: "antigravity")
+    XCTAssertEqual(agyEmail, "arulsharma90@gmail.com")
+    XCTAssertEqual(workChatAccountNoteModel(provider: "antigravity", modelId: "antigravity/gemini-2.5-pro", instanceId: nil, presetId: nil, credentialId: nil, antigravityGoogle: true, providerAccountEmail: agyEmail, accounts: nil, streamerMode: false)?.primary, "arulsharma90@gmail.com")
+    XCTAssertEqual(workChatAccountNoteModel(provider: "antigravity", modelId: "antigravity/gemini-2.5-pro", instanceId: nil, presetId: nil, credentialId: nil, antigravityGoogle: true, providerAccountEmail: agyEmail, accounts: nil, streamerMode: true)?.primary, "Google sign-in")
+
+    let geminiKey = makeEverywhereNativeKey("antigravity-gemini", revChar: "a")
+    let agyShared = try XCTUnwrap(workChatAccountNoteModel(provider: "antigravity", modelId: "antigravity/gemini-2.5-pro", instanceId: nil, presetId: nil, credentialId: nil, antigravityGoogle: true, accounts: nil, nativeKeys: [geminiKey], machineKey: "mac-1", isCloud: false, keptSeparate: false, allowConnectionSwitches: true))
+    XCTAssertEqual(agyShared.connectionTargets.map(\.id), ["key:antigravity-gemini:default"])
+    let agyKeptSeparate = try XCTUnwrap(workChatAccountNoteModel(provider: "antigravity", modelId: "antigravity/gemini-2.5-pro", instanceId: nil, presetId: nil, credentialId: nil, antigravityGoogle: true, accounts: nil, nativeKeys: [geminiKey], machineKey: "mac-separate", isCloud: false, keptSeparate: true, allowConnectionSwitches: true))
+    XCTAssertTrue(agyKeptSeparate.connectionTargets.isEmpty)
+
+    let claudeKey = try XCTUnwrap(workChatAccountNoteModel(provider: "claude", modelId: "anthropic/claude-opus-5", instanceId: nil, presetId: nil, credentialId: "default", accounts: nil))
+    XCTAssertEqual(claudeKey.primary, "Anthropic API")
+    XCTAssertEqual(claudeKey.maskedKey, "••••••••")
+
+    // `session_meta_updated` decodes `pendingAccountSwitch` & `presetId` clears cleanly.
+    let setUpdate = try JSONDecoder().decode(AgentChatSessionMetaModeUpdate.self, from: Data(#"{"pendingAccountSwitch":{"targetId":"account:work","label":"work@example.com","maskedTail":"••••4816"}}"#.utf8))
+    XCTAssertEqual(setUpdate.pendingAccountSwitch?.targetId, "account:work")
+    XCTAssertEqual(setUpdate.pendingAccountSwitch?.maskedTail, "••••4816")
+    XCTAssertTrue(setUpdate.hasAnyField)
+
+    let clearUpdate = try JSONDecoder().decode(AgentChatSessionMetaModeUpdate.self, from: Data(#"{"pendingAccountSwitch":null,"presetId":"connection.abc","instanceId":"work","credentialId":null}"#.utf8))
+    XCTAssertTrue(clearUpdate.pendingAccountSwitchWasCleared && clearUpdate.credentialIdWasCleared)
+    XCTAssertEqual(clearUpdate.presetId, "connection.abc")
+    let clearPresetUpdate = try JSONDecoder().decode(AgentChatSessionMetaModeUpdate.self, from: Data(#"{"presetId":null}"#.utf8))
+    XCTAssertTrue(clearPresetUpdate.presetIdWasCleared && clearPresetUpdate.hasAnyField)
+
+    var summary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: Data(#"{"sessionId":"s1","laneId":"lane-1","provider":"claude","model":"claude-opus-5","status":"running","startedAt":"2026-03-25T00:00:00.000Z","lastActivityAt":"2026-03-25T00:00:01.000Z"}"#.utf8))
+    summary.applyModeUpdate(clearUpdate)
+    XCTAssertEqual(summary.presetId, "connection.abc")
+    var merged = summary
+    summary.applyModeUpdate(clearPresetUpdate)
+    merged.mergeModeFields(from: summary)
+    XCTAssertNil(summary.presetId)
+    XCTAssertNil(merged.presetId)
+
+    // Queued mid-turn `confirmAppliedConnection` accepts valid `pendingAccountSwitch.targetId`
+    // receipts (subscription → API key & key → Google) and rejects mismatched targetId or immediate drift.
+    let keyRev = String(repeating: "a", count: 64)
+    let subToKeyReq = AgentChatUpdateSessionRequest(
+      sessionId: "s1", modelId: "anthropic/claude-opus-5",
+      connection: ChatSessionConnection(id: "key:anthropic:default", keyVersion: keyRev), queueIfBusy: true
+    )
+    let queuedKeySession = try JSONDecoder().decode(AgentChatSession.self, from: Data(#"{"sessionId":"s1","laneId":"l1","provider":"claude","model":"claude-opus-5","modelId":"anthropic/claude-opus-5","instanceId":"work","status":"active","createdAt":"2026-03-25T00:00:00Z","lastActivityAt":"2026-03-25T00:00:01Z","queued":true,"pendingAccountSwitch":{"targetId":"key:anthropic:default","label":"Anthropic API"}}"#.utf8))
+    XCTAssertNoThrow(try subToKeyReq.confirmAppliedConnection(in: queuedKeySession, registryVersion: nil, target: .claude))
+
+    let wrongTargetSession = try JSONDecoder().decode(AgentChatSession.self, from: Data(#"{"sessionId":"s1","laneId":"l1","provider":"claude","model":"claude-opus-5","modelId":"anthropic/claude-opus-5","instanceId":"work","status":"active","createdAt":"2026-03-25T00:00:00Z","lastActivityAt":"2026-03-25T00:00:01Z","queued":true,"pendingAccountSwitch":{"targetId":"account:other","label":"Other"}}"#.utf8))
+    XCTAssertThrowsError(try subToKeyReq.confirmAppliedConnection(in: wrongTargetSession, registryVersion: nil, target: .claude))
+
+    let keyToGoogleReq = AgentChatUpdateSessionRequest(
+      sessionId: "s2", modelId: "antigravity/gemini-2.5-pro",
+      connection: ChatSessionConnection(id: "account:google", keyVersion: nil), queueIfBusy: true
+    )
+    let queuedGoogleSession = try JSONDecoder().decode(AgentChatSession.self, from: Data(#"{"sessionId":"s2","laneId":"l1","provider":"antigravity","model":"gemini-2.5-pro","modelId":"antigravity/gemini-2.5-pro","credentialId":"default","status":"active","createdAt":"2026-03-25T00:00:00Z","lastActivityAt":"2026-03-25T00:00:01Z","queued":true,"pendingAccountSwitch":{"targetId":"account:google","label":"Google sign-in"}}"#.utf8))
+    XCTAssertNoThrow(try keyToGoogleReq.confirmAppliedConnection(in: queuedGoogleSession, registryVersion: nil, target: .antigravity))
+    let immediateUnappliedSession = try JSONDecoder().decode(AgentChatSession.self, from: Data(#"{"sessionId":"s2","laneId":"l1","provider":"antigravity","model":"gemini-2.5-pro","modelId":"antigravity/gemini-2.5-pro","credentialId":"default","status":"active","createdAt":"2026-03-25T00:00:00Z","lastActivityAt":"2026-03-25T00:00:01Z","queued":false}"#.utf8))
+    XCTAssertThrowsError(try keyToGoogleReq.confirmAppliedConnection(in: immediateUnappliedSession, registryVersion: nil, target: .antigravity))
+  }
+
+  func testSwitchingComputersReconcilesAccountPayerAndPayerBarCommitsValidSelection() throws {
+    let placeB = WorkPayerPlace(machineKey: "mac-b", fleetKey: "mac-b", name: "Mac B", keptSeparate: .known(false), signedIn: true, waiting: false)
+    let cloudPlace = WorkPayerPlace(machineKey: IntegrationWhereScope.cloudKey, fleetKey: "cloud-1", name: Brand.cloudName, keptSeparate: .known(false), signedIn: true, waiting: false)
+    let acctA = WorkDraftPayer(harness: .claude, selection: .account(.claude, instanceId: "acct-a"), machineKey: "mac-a", byPerson: true, baseProvider: "claude", baseModelId: "anthropic/claude-opus-5", accountEmail: "arul@example.com")
+
+    let matchingAccountB = makeTestAccount(id: "acct-b", label: "Work", email: "arul@example.com")
+    let validOptionB = WorkPayerOption(harness: .claude, kind: .account, selection: .account(.claude, instanceId: "acct-b"), sourceLabel: "Claude", label: "arul@example.com", isDefaultAccount: false, block: nil)
+    let harnessViewB = WorkPayerHarness(harness: .claude, sources: [WorkPayerSource(id: "claude", label: "Claude", kind: .account, options: [validOptionB])], defaultSelection: nil, preferred: [:])
+    let rematched = workReconcileMovedDraftAccountPayer(acctA, to: placeB, targetAccounts: [matchingAccountB], targetHarnessView: harnessViewB)
+    XCTAssertEqual(rematched?.machineKey, "mac-b")
+    XCTAssertEqual(rematched?.selection, ConnectionSelection.account(.claude, instanceId: "acct-b"))
+
+    let otherAccountB = makeTestAccount(id: "acct-other", label: "Other", email: "other@example.com", plan: "Pro", isDefault: true)
+    XCTAssertNil(workReconcileMovedDraftAccountPayer(acctA, to: placeB, targetAccounts: [otherAccountB], targetHarnessView: harnessViewB))
+    XCTAssertEqual(workReconcileMovedDraftAccountPayer(acctA, to: cloudPlace, targetAccounts: [], targetHarnessView: harnessViewB), acctA)
+
+    let paidDefaultViewB = WorkPayerHarness(harness: .claude, sources: [WorkPayerSource(id: "claude", label: "Claude", kind: .account, options: [validOptionB])], defaultSelection: .key(.anthropic, keyVersion: String(repeating: "b", count: 64)), preferred: [:])
+    XCTAssertEqual(workReconcileMovedDraftAccountPayer(acctA, to: placeB, targetAccounts: [otherAccountB], targetHarnessView: paidDefaultViewB), acctA)
+    XCTAssertEqual(workReconcileMovedDraftAccountPayer(acctA, to: placeB, targetAccounts: nil, targetHarnessView: harnessViewB, targetSettled: false), acctA)
+
+    let localKeyA = WorkDraftPayer(harness: .claude, selection: .key(.anthropic, keyVersion: String(repeating: "a", count: 64)), machineKey: "mac-a", byPerson: true, baseProvider: "claude", baseModelId: "anthropic/claude-opus-5")
+    XCTAssertEqual(workReconcileMovedDraftAccountPayer(localKeyA, to: cloudPlace, targetAccounts: [], targetHarnessView: nil), localKeyA)
+
+    var opusRow = WorkModelOption(id: "anthropic/claude-opus-5", displayName: "Claude Opus 5", tier: .flagship, tagline: "", provider: "claude", isAvailable: true)
+    opusRow.payer = validOptionB
+    let committed = workModelPickerRowToCommitOnPayerChange(option: validOptionB, rowsForOption: [opusRow], selectedModelId: "anthropic/claude-opus-5", selectedRuntimeProvider: "claude", pickerMode: .use, isBusy: false)
+    XCTAssertEqual(committed?.id, "anthropic/claude-opus-5")
+    XCTAssertEqual(committed?.payer?.selection, validOptionB.selection)
+
+    var blockedOption = validOptionB
+    blockedOption.block = WorkPayerBlock(kind: .signedOut, reason: "Signed out")
+    XCTAssertNil(workModelPickerRowToCommitOnPayerChange(option: blockedOption, rowsForOption: [opusRow], selectedModelId: "anthropic/claude-opus-5", selectedRuntimeProvider: "claude", pickerMode: .use, isBusy: false))
+    XCTAssertNil(workModelPickerRowToCommitOnPayerChange(option: validOptionB, rowsForOption: [opusRow], selectedModelId: "anthropic/claude-opus-5", selectedRuntimeProvider: "opencode", pickerMode: .use, isBusy: false))
+    XCTAssertNil(workModelPickerRowToCommitOnPayerChange(option: validOptionB, rowsForOption: [opusRow], selectedModelId: "anthropic/claude-opus-5", selectedRuntimeProvider: "claude", isDirectActive: true, pickerMode: .use, isBusy: false))
+    XCTAssertNil(workModelPickerRowToCommitOnPayerChange(option: validOptionB, rowsForOption: [opusRow], selectedModelId: "openai/gpt-5.2", selectedRuntimeProvider: "codex", pickerMode: .use, isBusy: false))
+    XCTAssertNil(workModelPickerRowToCommitOnPayerChange(option: validOptionB, rowsForOption: [opusRow], selectedModelId: "anthropic/claude-opus-5", selectedRuntimeProvider: "claude", pickerMode: .tag, isBusy: false))
+  }
+
   /// Grok Build key switching uses `connection: { id: "key:xai:default", keyVersion }`
   /// (never Claude/Codex `cloudApiKey`), pins `keyVersion` on launch/switch/retry,
   /// and disables automatic xAI billing on explicit Cloud subscription chats.

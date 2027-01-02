@@ -3315,7 +3315,17 @@ export type AgentChatEvent =
       /** The chain's live state changed (a move, a return, a pending move). */
       fallbackChainState?: AgentChatFallbackChainState | null;
       /** The chat moved to this provider account (a user switch or a usage-limit move). */
-      instanceId?: string;
+      instanceId?: string | null;
+      /** Active API credential id changed via a connection switch; null clears it. */
+      credentialId?: string | null;
+      /** Explicit Google sign-in flag for Antigravity; null clears it. */
+      antigravityGoogle?: true | null;
+      /** Revision confirmed for this session's native key or OpenCode provider; null clears it. */
+      connectionKeyVersion?: string | null;
+      /** Explicit OpenCode login or Console plan; null clears it. */
+      openCodeSelection?: import("../connectionPreferences").ConnectionSelection | null;
+      /** Account or connection switch queued mid-turn; null clears it. */
+      pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
       spawnKind?: AgentChatSpawnKind;
       subagentTakeoverPromptShownAt?: string | null;
       /** The chat's parent changed; null means it no longer has one. */
@@ -4336,6 +4346,12 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
    * restart.
    */
   mcpServersPending?: boolean;
+  /**
+   * An account or connection switch queued mid-turn (`queueIfBusy: true`) that
+   * applies automatically as soon as the current turn finishes (or before the
+   * next turn starts). In memory only.
+   */
+  pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
   acpPermissionMode?: AgentChatAcpPermissionMode;
   acpConfigSnapshot?: AgentChatAcpConfigSnapshot | null;
   autoContinueAtUsageLimit?: boolean;
@@ -7901,18 +7917,45 @@ export type AgentChatContinueUsageLimitOnAlternateResult =
  * `fallbackChainRemoved` when the update changed the chat's model and so
  * removed its fallback chain (the chain as it was). Absent otherwise.
  */
+/** An account or connection switch queued mid-turn to apply as soon as the turn settles. */
+export type AgentChatPendingAccountSwitch = {
+  /** Connection target id, e.g. `"account:<instanceId>"`, `"key:<provider>:<credentialId>"`, `"api:<id>"`. */
+  targetId: string;
+  /** Display label (email, key label, or source name). */
+  label: string;
+  /** Optional masked key tail (never raw secret) when switching to an API key. */
+  maskedTail?: string | null;
+};
+
 export type AgentChatUpdateSessionResult = AgentChatSession & {
   fallbackChainRemoved?: AgentChatFallbackChain;
+  /** True when `queueIfBusy` held the connection switch until the active turn ends. */
+  queued?: boolean;
+  /** Present when a connection switch was queued or cleared by this update. */
+  pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
 };
 
 /** Move a chat to another account of its provider, keeping its thread. */
 export type AgentChatSwitchAccountArgs = {
   sessionId: string;
   instanceId: string;
+  /**
+   * When true and a turn is currently running, validate the target account now
+   * and queue the move to run automatically as soon as the turn ends (instead
+   * of refusing with `reason: "busy"`). Picking the current account cancels a
+   * queued switch.
+   */
+  queueIfBusy?: boolean;
 };
 
 export type AgentChatSwitchAccountResult =
-  | { ok: true; instanceId: string }
+  | {
+      ok: true;
+      instanceId: string;
+      /** True when the switch was queued to run as soon as the running turn ends. */
+      queued?: boolean;
+      pendingAccountSwitch?: AgentChatPendingAccountSwitch | null;
+    }
   | {
       ok: false;
       reason: "busy" | "signed_out" | "failed";
@@ -8746,6 +8789,11 @@ export type AgentChatUpdateSessionArgs = {
   cloudApiKey?: "claude" | "codex";
   /** Reject a model switch if the selected Cloud key has since been replaced. */
   cloudKeyVersion?: string;
+  /**
+   * When true on a payer/connection switch while a turn is running, validate
+   * the connection now and queue the switch to apply as soon as the turn ends.
+   */
+  queueIfBusy?: boolean;
   sessionId: string;
   /** Who made the call; see `AgentChatRuntimeActor`. Absent means a person. */
   runtimeActor?: AgentChatRuntimeActor;

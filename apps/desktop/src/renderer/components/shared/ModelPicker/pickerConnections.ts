@@ -874,3 +874,55 @@ export function pickerRowBlockLine(block: PickerBlock, routeLabel: string | null
   const reason = block.kind === "missing" && needsSignIn ? "Signed out" : ROW_BLOCK_LINES[block.kind];
   return [routeLabel, reason].filter(Boolean).join(" · ");
 }
+
+/**
+ * When the user picks a valid, unblocked account or key in `ConnectionSelector`,
+ * check whether the currently selected model (`value`) is valid and unblocked
+ * under `connection`. If so, return the target row and selection route so the
+ * picker can commit immediately (without closing the popover).
+ */
+export function connectionSelectorModelTarget(args: {
+  connection: PickerConnection;
+  value: string;
+  harnessLaunchMode: "chat" | "cli";
+  rowsForConnection: readonly ModelDescriptor[];
+  activePresetId?: string | null;
+  activeConnectionId?: string | null;
+  activeModelFamily?: ProviderFamily | null;
+  targetFamily?: ProviderFamily | null;
+}): {
+  target: ModelDescriptor;
+  route: NonNullable<ReturnType<typeof pickerConnectionSelection>>;
+} | null {
+  const {
+    connection,
+    value,
+    harnessLaunchMode,
+    rowsForConnection,
+    activePresetId,
+    activeConnectionId,
+    activeModelFamily,
+    targetFamily,
+  } = args;
+  if (!value || connection.blocked || connection.needsSignIn || connection.disabledForNewChats) {
+    return null;
+  }
+  // Never overwrite an active harness preset or direct-API connection route when
+  // picking a non-API account/key in ConnectionSelector.
+  if (connection.kind !== "api" && (Boolean(activePresetId) || activeConnectionId?.startsWith("api:"))) {
+    return null;
+  }
+  const expectedFamily = targetFamily ?? connectionHarnessFamily(connection.harness);
+  if (activeModelFamily && expectedFamily && activeModelFamily !== expectedFamily) {
+    return null;
+  }
+  const target = rowsForConnection.find((row) => pickerModelId(row) === value || row.id === value);
+  if (!target) return null;
+  if (pickerRowBlock(target, harnessLaunchMode) !== null) return null;
+  try {
+    const route = pickerConnectionSelection(target);
+    return route ? { target, route } : null;
+  } catch {
+    return null;
+  }
+}

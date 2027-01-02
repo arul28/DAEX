@@ -3,7 +3,7 @@ import { FREE_MODEL_BADGE_LABELS, type FreeModelBadge as FreeModelBadgeKind } fr
 import { FreeModelBadge, FreeModelUsageGauge, NoBarFreeModelBadge } from "./FreeModelBadge";
 import { ADE_FREE_MODEL_MAKER_LABELS, adeFreeModelById } from "../../../../shared/adeFreeModels";
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { Brain, Check, ImageSquare, Lightning, LockSimple, SignIn, Star } from "@phosphor-icons/react";
+import { At, Brain, Check, ImageSquare, Lightning, LockSimple, SignIn, Star } from "@phosphor-icons/react";
 import {
   modelSupportsFastMode,
   modelSupportsUltrafast,
@@ -69,6 +69,10 @@ export type ModelListRowProps = {
    */
   reservesSpeedSlot?: boolean;
   onSelect: (modelId: string) => void;
+  /** When set, exposes a hover `@` button (and Tag mode click behavior) to insert a `@model:` chip into the prompt. */
+  onTagModel?: (rowKey: string) => void;
+  /** True when the Model Picker is in `Tag @` mode (clicking the row inserts a `@` tag instead of switching models). */
+  tagMode?: boolean;
   /** Omit it for a row whose model ID means nothing without its connection: it then has no star. */
   onToggleFavorite?: (modelId: string) => void;
   /** The row's position in its list, handed back to `onFocus`. */
@@ -162,6 +166,8 @@ export const ModelListRow = memo(function ModelListRow({
   reservesSignInSlot = false,
   reservesSpeedSlot: reservesSpeedSlotProp,
   onSelect,
+  onTagModel,
+  tagMode = false,
   onToggleFavorite,
   index = 0,
   onFocus,
@@ -241,13 +247,37 @@ export const ModelListRow = memo(function ModelListRow({
   const showSignInButton = (!isAvailable || needsSignIn) && Boolean(onSignIn);
 
   const handleSelect = useCallback(() => {
+    if (tagMode && onTagModel) {
+      onTagModel(rowKey);
+      return;
+    }
     if (meteredExhausted) return;
     if (!isAvailable) {
       onSignIn?.();
       return;
     }
     onSelect(rowKey);
-  }, [isAvailable, meteredExhausted, onSelect, onSignIn, rowKey]);
+  }, [isAvailable, meteredExhausted, onSelect, onSignIn, onTagModel, rowKey, tagMode]);
+
+  const handleTagClick = useCallback(
+    (event: React.MouseEvent) => {
+      event.stopPropagation();
+      event.preventDefault();
+      onTagModel?.(rowKey);
+    },
+    [onTagModel, rowKey],
+  );
+
+  const handleTagKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        onTagModel?.(rowKey);
+      }
+    },
+    [onTagModel, rowKey],
+  );
 
   const handleToggleFavorite = useCallback(
     (event: React.MouseEvent | React.KeyboardEvent) => {
@@ -623,6 +653,26 @@ export const ModelListRow = memo(function ModelListRow({
             >
               {effectiveFastLabel}
             </span>
+          ) : null}
+
+          {onTagModel ? (
+            <button
+              type="button"
+              tabIndex={isFocused ? 0 : -1}
+              data-model-picker-tag-button="true"
+              aria-label={`Tag ${model.displayName} in prompt`}
+              title={tagMode ? `Tag @${model.displayName} in prompt` : `Tag @${model.displayName} in prompt (⇧↵)`}
+              onClick={handleTagClick}
+              onKeyDown={handleTagKeyDown}
+              className={cn(
+                "inline-flex h-6 w-5 shrink-0 items-center justify-center rounded transition-opacity duration-150",
+                tagMode
+                  ? "text-violet-300/85 opacity-85 hover:bg-violet-500/20 hover:text-violet-200 hover:opacity-100"
+                  : "text-muted-fg/75 opacity-0 focus-visible:opacity-100 group-hover:opacity-70 hover:!opacity-100 hover:bg-violet-500/15 hover:text-violet-300",
+              )}
+            >
+              <At size={12} weight="bold" aria-hidden />
+            </button>
           ) : null}
 
           {onToggleFavorite ? (

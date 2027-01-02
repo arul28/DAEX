@@ -16,7 +16,15 @@ import { useRemoteTargetMachineKey } from "../../state/projectMachines";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import { useCloudLaunchKeys } from "../../hooks/useCloudLaunchKeys";
-import { EMPTY_PAYER, pickedPayer, workDraftDefault, workPayerProblem, type WorkDraftPayer } from "../chat/workDraftConnections";
+import {
+  EMPTY_PAYER,
+  pickedPayer,
+  pickerActiveConnectionForMachine,
+  reconcileDraftPayerForMachine,
+  workDraftDefault,
+  workPayerProblem,
+  type WorkDraftPayer,
+} from "../chat/workDraftConnections";
 import type { ModelPickerConnections } from "./ModelPicker/pickerConnections";
 import { batchLaunchSupportsFastMode, issueConnectionProblem, type BatchLaunchSessionType } from "../../lib/linearBatchLaunch";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
@@ -327,7 +335,9 @@ export function useSessionLaunchConnections({
     const terminal = base.sessionType === "cli";
     const launch = terminal ? cli : chat;
     const picker = pickers[base.sessionType];
-    const previous = base.payer ?? EMPTY_PAYER;
+    const rawPrevious = base.payer ?? EMPTY_PAYER;
+    const reconciled = reconcileDraftPayerForMachine(rawPrevious, picker);
+    const previous = reconciled ?? rawPrevious;
     const descriptor = base.presetId || previous.chosen?.connection?.id.startsWith("api:")
       ? undefined : resolveModelDescriptorWithRuntimeCatalog(base.modelId, catalogScopeKey, newCloud) ?? getModelById(base.modelId);
     const provider = descriptor ? resolveProviderGroupForModel(descriptor) : "opencode";
@@ -346,11 +356,11 @@ export function useSessionLaunchConnections({
       && cloudKeys.grok !== "loading" && cloudKeys.grok !== "unknown" && cloudKeys.grok !== "saved"
       ? { payer: { brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY }, modelId: base.modelId }
       : null;
-    const start = settings ?? automatic?.start ?? grokCloudAccountStart;
+    const start = settings ?? automatic?.start ?? grokCloudAccountStart ?? (reconciled ? { payer: reconciled, modelId: base.modelId } : null);
     const config = { ...base, catalogScopeKey, ...(start ? { ...start, presetId: start.payer.brain.presetId ?? null } : {}) };
     const payer = config.payer ?? EMPTY_PAYER;
     const choice = payer.chosen?.connection;
-    const connections = picker && { ...picker, active: choice ?? null };
+    const connections = picker && { ...picker, active: pickerActiveConnectionForMachine(payer, picker.machineKey) };
     const needsCheck = choice || Boolean(payer.automaticCloudKey) || (!config.presetId && isConnectionHarness(provider) && !isFreeModelId(config.modelId));
     let problem = automatic?.problem ?? workPayerProblem(payer, config.modelId, choice?.harness ?? provider, connections, launch.reading);
     if (!problem && payer.automaticCloudKey) {
@@ -472,7 +482,7 @@ export function SessionLaunchModelControls({
         value={config.modelId}
         onChange={(modelId, options) => onChange({
           modelId,
-          payer: pickedPayer(options, connections?.machineKey ?? null),
+          payer: pickedPayer(options, connections?.machineKey ?? null, connections),
           ...(options ? { fastMode: options.fastMode } : {}),
           // Every pick says whether it is a Custom one, so a plain model row
           // clears a preset chosen earlier instead of launching under it.

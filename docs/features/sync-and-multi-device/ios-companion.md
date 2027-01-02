@@ -222,9 +222,12 @@ The phone sends `mobileChatSlimV1`; the host applies
   `canInvokeChatRemoteAction` confirms `chat.cancelScheduledWork` (not
   queueable). Pause/Resume use `chat.setScheduledWorkPaused`. Personal chats map
   to `personalChats.*`.
-- **Account row** (`WorkChatAccountNote`): provider and account from the chat's
-  `instanceId`, read from `providerAccounts.list` on the chat's machine; may
-  open "Run this chat on" (`chat.switchAccount`).
+- **Account row** (`WorkChatAccountNote`): always visible at the bottom of Chat
+  Info with the chat's active account, starred API key (`••••••••<last4>`,
+  redacted in Streamer Mode), or provider source (`providerConnections` email or
+  sign-in label); opens "Run this chat on" with `queueIfBusy: true` mid-turn
+  switching (`chat.switchAccount` for account-to-account and `chat.updateSession`
+  for key/connection switches, displaying `Next turn → …` while queued).
 - **Sections** mirror the desktop drawer (Subagents, Background, Schedule; caps
   12 / 8 / 10; a Completed fold).
 - **Subagents.** An in-thread subagent (native Task) has a card, not a

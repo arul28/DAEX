@@ -25777,7 +25777,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     manuallyNamed: Bool? = nil,
     spawnKind: String? = nil,
     subagentTakeoverPromptShown: Bool? = nil,
-    autoContinueAtUsageLimit: Bool? = nil
+    autoContinueAtUsageLimit: Bool? = nil,
+    queueIfBusy: Bool? = nil
   ) async throws -> AgentChatSession {
     let scope = chatCommandScope(for: sessionId)
     let action = chatActionName("chat.updateSession", sessionId: sessionId)
@@ -25812,7 +25813,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       manuallyNamed: manuallyNamed,
       spawnKind: spawnKind,
       subagentTakeoverPromptShown: subagentTakeoverPromptShown,
-      autoContinueAtUsageLimit: autoContinueAtUsageLimit
+      autoContinueAtUsageLimit: autoContinueAtUsageLimit,
+      queueIfBusy: queueIfBusy
     )
     let registryVersion = try request.registryKeyVersion(current: chatSummaryCache[sessionId])
     if request.changesConnection || registryVersion != nil {
@@ -25918,7 +25920,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// login. Hosts allow it from the owner's phone, not from other peers. A
   /// refusal comes back as `ok: false` with the host's sentence, not as a
   /// thrown error.
-  func switchChatAccount(sessionId: String, instanceId: String) async throws -> AgentChatSwitchAccountResult {
+  func switchChatAccount(
+    sessionId: String,
+    instanceId: String,
+    queueIfBusy: Bool = false
+  ) async throws -> AgentChatSwitchAccountResult {
+    struct SwitchAccountPayload: Encodable {
+      let sessionId: String
+      let instanceId: String
+      let queueIfBusy: Bool?
+    }
     let action = chatActionName("chat.switchAccount", sessionId: sessionId)
     if remoteChatConnection(for: sessionId) == nil {
       try requireInvokableRemoteAction(action)
@@ -25926,7 +25937,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let scope = chatCommandScope(for: sessionId)
     return try await sendDecodableChatCommand(
       action: action,
-      payload: ["sessionId": sessionId, "instanceId": instanceId],
+      payload: SwitchAccountPayload(
+        sessionId: sessionId,
+        instanceId: instanceId,
+        queueIfBusy: queueIfBusy ? true : nil
+      ),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath,
       as: AgentChatSwitchAccountResult.self

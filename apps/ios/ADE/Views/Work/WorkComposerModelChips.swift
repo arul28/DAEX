@@ -99,6 +99,9 @@ enum WorkModelChipStyle {
 struct WorkModelPillParts: Equatable {
   var logoAssetName: String?
   var name: String
+  /// Compact payer/availability segment (`API`, `on MacBook`, `Sign in`, or
+  /// compact account/source handle when helpful). Nil when solo & obvious.
+  var payerLabel: String?
   /// Nil when the model has no thinking levels, so the pill has no such part.
   var effortLabel: String?
   var effortTint: UIColor
@@ -107,13 +110,40 @@ struct WorkModelPillParts: Equatable {
   /// The part lit while its list is open, as the desktop chip does.
   var active: WorkModelChipSegment?
 
-  init(mention: WorkModelMention, active: WorkModelChipSegment? = nil, directory: WorkModelMentionDirectory = .shared) {
+  init(
+    mention: WorkModelMention,
+    active: WorkModelChipSegment? = nil,
+    directory: WorkModelMentionDirectory = .shared,
+    currentMachineKey: String? = nil
+  ) {
+    let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
     let entry = directory.entry(for: mention.modelId)
+    let decodedRef = entry == nil ? WorkMentionConnection.decodeRef(mention.modelId) : nil
+    let decodedPick = (entry == nil && decodedRef == nil) ? WorkMentionConnection.decodePick(mention.modelId) : nil
     let tiers = entry?.reasoningTiers ?? []
-    let provider = entry?.provider
+    let provider = entry?.provider ?? decodedRef?.harness ?? decodedPick?.target.harness.rawValue
     let permissionValue = mention.permission ?? WorkModelMentionDetector.defaultPermission(provider: provider)
-    logoAssetName = WorkModelChipStyle.logoAssetName(entry: entry)
-    name = entry?.chipName ?? mention.fallbackName
+
+    if let entry {
+      logoAssetName = WorkModelChipStyle.logoAssetName(entry: entry)
+      name = entry.title
+      let optionCount = directory.options(forRawModelId: entry.canonicalRawModelId, provider: entry.provider).count
+      payerLabel = entry.compactChipPayerLabel(masked: masked, hasMultipleOptions: optionCount > 1)
+    } else if let ref = decodedRef {
+      logoAssetName = providerAssetName(ref.harness)
+      name = WorkMentionConnection.refDisplayName(ref)
+      payerLabel = ref.badgeLabel
+    } else if let pick = decodedPick {
+      logoAssetName = providerAssetName(pick.target.harness.rawValue)
+      name = workKnownModelDisplayName(pick.modelId) ?? workPrettyModelNameFromId(pick.modelId) ?? pick.modelId
+      let sameMachine = currentMachineKey != nil && pick.target.machineKey == currentMachineKey
+      payerLabel = sameMachine ? "Unavailable" : "Other machine"
+    } else {
+      logoAssetName = nil
+      name = mention.fallbackName
+      payerLabel = nil
+    }
+
     effortLabel = tiers.isEmpty && mention.effort == nil
       ? nil
       : WorkModelMentionDetector.effortLabel(mention.effort)
@@ -123,13 +153,18 @@ struct WorkModelPillParts: Equatable {
     self.active = active
   }
 
-  init?(token: String, active: WorkModelChipSegment? = nil, directory: WorkModelMentionDirectory = .shared) {
+  init?(
+    token: String,
+    active: WorkModelChipSegment? = nil,
+    directory: WorkModelMentionDirectory = .shared,
+    currentMachineKey: String? = nil
+  ) {
     guard let mention = WorkModelMentionDetector.mentions(in: token as NSString).first else { return nil }
-    self.init(mention: mention, active: active, directory: directory)
+    self.init(mention: mention, active: active, directory: directory, currentMachineKey: currentMachineKey)
   }
 
   var accessibilityLabel: String {
-    [name, effortLabel.map { "\($0) thinking" }, permissionLabel].compactMap { $0 }.joined(separator: ", ")
+    [name, payerLabel, effortLabel.map { "\($0) thinking" }, permissionLabel].compactMap { $0 }.joined(separator: ", ")
   }
 }
 
@@ -166,7 +201,15 @@ extension WorkComposerPillRenderer {
     let nameAttributes: [NSAttributedString.Key: Any] = [
       .font: nameFont, .foregroundColor: textColor, .paragraphStyle: paragraph,
     ]
-    let nameWidth = min(ceil(nameText.size(withAttributes: nameAttributes).width), 150)
+    var nameWidth = min(ceil(nameText.size(withAttributes: nameAttributes).width), 132)
+    let payerParagraph = NSMutableParagraphStyle()
+    payerParagraph.lineBreakMode = .byTruncatingTail
+    let payerColor = UIColor(ADEColor.textSecondary).resolvedColor(with: traits)
+    let payerText = parts.payerLabel.flatMap { $0.isEmpty ? nil : $0 } as NSString?
+    let payerAttributes: [NSAttributedString.Key: Any] = [
+      .font: segmentFont, .foregroundColor: payerColor, .paragraphStyle: payerParagraph,
+    ]
+    var payerWidth = payerText.map { min(ceil($0.size(withAttributes: payerAttributes).width), 96) } ?? 0
     let effortText = parts.effortLabel as NSString?
     let effortAttributes: [NSAttributedString.Key: Any] = [
       .font: segmentFont, .foregroundColor: parts.effortTint.resolvedColor(with: traits),
@@ -178,16 +221,40 @@ extension WorkComposerPillRenderer {
     let margin: CGFloat = 1.5
     let logoSide: CGFloat = iconSide
     let height = ceil(nameFont.lineHeight) + 7
-    let nameSpanWidth = pad + logoSide + gap + nameWidth + pad
     let effortSpanWidth = effortText == nil ? 0 : pad + effortWidth + pad
     let permSpanWidth = pad + 12 + pad
-    let pillWidth = nameSpanWidth + effortSpanWidth + permSpanWidth
+    // Keep 4-segment chips within standard iPhone composer widths so the
+    // trailing effort label and permission shield never clip off the right edge.
+    let maxPillWidth: CGFloat = 310
+    func computePillWidth() -> CGFloat {
+      let nameSpan = pad + logoSide + gap + nameWidth + pad
+      let payerSpan = payerText == nil ? 0 : pad + payerWidth + pad
+      return nameSpan + payerSpan + effortSpanWidth + permSpanWidth
+    }
+    var overflow = computePillWidth() - maxPillWidth
+    if overflow > 0, payerText != nil {
+      let shrink = min(overflow, max(0, payerWidth - 44))
+      payerWidth -= shrink
+      overflow -= shrink
+    }
+    if overflow > 0 {
+      let shrink = min(overflow, max(0, nameWidth - 72))
+      nameWidth -= shrink
+    }
+    let nameSpanWidth = pad + logoSide + gap + nameWidth + pad
+    let payerSpanWidth = payerText == nil ? 0 : pad + payerWidth + pad
+    let pillWidth = nameSpanWidth + payerSpanWidth + effortSpanWidth + permSpanWidth
     let size = CGSize(width: pillWidth + margin * 2, height: height)
 
     var spans: [WorkModelPillSpan] = []
     var x = margin
     spans.append(WorkModelPillSpan(segment: nil, minX: x, maxX: x + nameSpanWidth))
     x += nameSpanWidth
+    let payerMinX = x
+    if payerText != nil {
+      spans.append(WorkModelPillSpan(segment: nil, minX: x, maxX: x + payerSpanWidth))
+      x += payerSpanWidth
+    }
     if effortText != nil {
       spans.append(WorkModelPillSpan(segment: .effort, minX: x, maxX: x + effortSpanWidth))
       x += effortSpanWidth
@@ -250,6 +317,20 @@ extension WorkComposerPillRenderer {
         attributes: nameAttributes,
         context: nil
       )
+
+      if let payerText {
+        payerText.draw(
+          with: CGRect(
+            x: payerMinX + pad,
+            y: (height - segmentFont.lineHeight) / 2,
+            width: payerWidth,
+            height: ceil(segmentFont.lineHeight)
+          ),
+          options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+          attributes: payerAttributes,
+          context: nil
+        )
+      }
 
       if let effortText, let span = spans.first(where: { $0.segment == .effort }) {
         effortText.draw(
@@ -510,5 +591,509 @@ struct WorkModelChipEditorBar: View {
         controller.advanceEditingSegment()
       }
     }
+  }
+}
+
+// MARK: - Native Model Chip Editor Sheet
+
+/// Native iOS sheet for editing an inserted `@model:` chip's Source, Account,
+/// Thinking level, and Permissions (matching Desktop's editable chip popover).
+struct WorkModelChipEditorSheet: View {
+  @ObservedObject var controller: WorkComposerSuggestionController
+  let chip: WorkModelMention
+  @Environment(\.dismiss) private var dismiss
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
+  @State private var selectedSourceId: String?
+
+  private var activeChip: WorkModelMention {
+    controller.presentedChipForSheet ?? chip
+  }
+
+  private var entry: WorkModelMentionDirectory.Entry? {
+    controller.modelDirectory.entry(for: activeChip.modelId)
+  }
+
+  private var decodedRef: WorkMentionConnection.MentionModelRef? {
+    WorkMentionConnection.decodeRef(activeChip.modelId)
+  }
+
+  private var decodedPick: WorkMentionConnection.DecodedPick? {
+    WorkMentionConnection.decodePick(activeChip.modelId)
+  }
+
+  private var resolvedIdentity: (rawModelId: String, provider: String)? {
+    controller.modelDirectory.identity(for: activeChip.modelId)
+  }
+
+  private var provider: String {
+    entry?.provider ?? resolvedIdentity?.provider ?? ""
+  }
+
+  private var brandKey: String {
+    entry?.brandKey ?? provider
+  }
+
+  private var displayTitle: String {
+    if let entry { return entry.title }
+    if let ref = decodedRef { return WorkMentionConnection.refDisplayName(ref) }
+    if let pick = decodedPick {
+      return workKnownModelDisplayName(pick.modelId) ?? workPrettyModelNameFromId(pick.modelId) ?? pick.modelId
+    }
+    return activeChip.fallbackName
+  }
+
+  private var localOptions: [WorkModelMentionDirectory.Entry] {
+    guard let id = resolvedIdentity else { return [] }
+    return controller.modelDirectory.options(forRawModelId: id.rawModelId, provider: id.provider)
+  }
+
+  private struct SourceGroup: Identifiable {
+    let id: String
+    let label: String
+    let options: [WorkModelMentionDirectory.Entry]
+  }
+
+  private var sourceGroups: [SourceGroup] {
+    var order: [String] = []
+    var grouped: [String: (label: String, options: [WorkModelMentionDirectory.Entry])] = [:]
+    for opt in localOptions {
+      let key = opt.sourceId ?? opt.sourceLabel ?? opt.provider
+      let label = opt.sourceLabel ?? WorkModelMentionDetector.harnessDisplayName(opt.provider)
+      if grouped[key] == nil {
+        order.append(key)
+        grouped[key] = (label, [opt])
+      } else {
+        grouped[key]?.options.append(opt)
+      }
+    }
+    return order.compactMap { key in
+      guard let value = grouped[key] else { return nil }
+      return SourceGroup(id: key, label: value.label, options: value.options)
+    }
+  }
+
+  private var activeSourceId: String? {
+    if let selectedSourceId, sourceGroups.contains(where: { $0.id == selectedSourceId }) {
+      return selectedSourceId
+    }
+    if let currentSource = entry?.sourceId, sourceGroups.contains(where: { $0.id == currentSource }) {
+      return currentSource
+    }
+    return sourceGroups.first?.id
+  }
+
+  private var activeSourceOptions: [WorkModelMentionDirectory.Entry] {
+    guard let id = activeSourceId else { return localOptions }
+    return sourceGroups.first(where: { $0.id == id })?.options ?? localOptions
+  }
+
+  private var tiers: [String] {
+    if let tiers = entry?.reasoningTiers, !tiers.isEmpty { return tiers }
+    return localOptions.first?.reasoningTiers ?? []
+  }
+
+  private var currentPermission: String {
+    activeChip.permission ?? WorkModelMentionDetector.defaultPermission(provider: provider)
+  }
+
+  private var availabilityBadge: String? {
+    if let badge = entry?.availability.badgeLabel { return badge }
+    if let ref = decodedRef { return ref.badgeLabel }
+    return nil
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          headerCard
+          if let statusNote = availabilityStatusCard {
+            statusNote
+          }
+          if !localOptions.isEmpty {
+            sourceAndAccountSection
+          }
+          if !tiers.isEmpty {
+            thinkingSection
+          }
+          permissionsSection
+          removeButton
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 24)
+      }
+      .adeAtmosphericBackground(.sheet)
+      .navigationTitle("Model Tag")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Done") {
+            controller.presentedChipForSheet = nil
+            dismiss()
+          }
+          .fontWeight(.semibold)
+        }
+      }
+    }
+    .presentationDetents([.medium, .large])
+    .presentationDragIndicator(.visible)
+  }
+
+  private var headerCard: some View {
+    HStack(spacing: 12) {
+      WorkProviderLogo(provider: brandKey, fallbackSymbol: "cpu", tint: ADEColor.purpleAccent, size: 36)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(displayTitle)
+          .font(.headline)
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(2)
+        HStack(spacing: 6) {
+          if !provider.isEmpty {
+            Text(WorkModelMentionDetector.harnessDisplayName(provider))
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          if let badge = availabilityBadge {
+            Text(badge)
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(ADEColor.accentText)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 2)
+              .background(ADEColor.accent.opacity(0.14), in: Capsule(style: .continuous))
+          }
+        }
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(12)
+    .adeKitCard(padding: nil)
+  }
+
+  private var availabilityStatusCard: AnyView? {
+    if let ref = decodedRef {
+      switch ref.reason {
+      case .otherMachine:
+        return AnyView(
+          VStack(alignment: .leading, spacing: 6) {
+            Label("Available on another \(Brand.name) machine", systemImage: "desktopcomputer")
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
+            ForEach(Array(ref.machines.enumerated()), id: \.offset) { _, machine in
+              HStack(spacing: 6) {
+                Circle()
+                  .fill(machine.online ? ADEColor.success : ADEColor.textMuted)
+                  .frame(width: 7, height: 7)
+                Text(machine.name)
+                  .font(.caption.weight(.medium))
+                  .foregroundStyle(ADEColor.textPrimary)
+                Text(machine.online ? "Online" : "Last seen offline")
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.textSecondary)
+              }
+            }
+            Text("The agent will ask before running there or setting up sign-in here.")
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(12)
+          .adeKitCard(padding: nil)
+        )
+      case .notSignedIn:
+        let isCloud = controller.currentPlace?.isCloud == true
+        let placeLabel = isCloud ? Brand.cloudName : "this computer"
+        return AnyView(
+          VStack(alignment: .leading, spacing: 4) {
+            Label("Not signed in on \(placeLabel)", systemImage: "person.badge.key")
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(ADEColor.warningText)
+            Text("The agent will offer to sign in on \(placeLabel) or pick another machine before running this model.")
+              .font(.caption)
+              .foregroundStyle(ADEColor.textSecondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(12)
+          .adeKitCard(padding: nil)
+        )
+      }
+    }
+    if entry == nil, let pick = decodedPick {
+      let sameMachine = controller.currentPlace?.machineKey != nil
+        && pick.target.machineKey == controller.currentPlace?.machineKey
+      let placeLabel = controller.currentPlace?.isCloud == true ? Brand.cloudName : "this computer"
+      return AnyView(
+        VStack(alignment: .leading, spacing: 4) {
+          Label(
+            sameMachine ? "Saved account or key unavailable" : "Saved for another computer or account",
+            systemImage: "arrow.triangle.2.circlepath"
+          )
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.warningText)
+          Text(localOptions.isEmpty
+            ? "This exact account or key is not available on \(placeLabel)."
+            : "Pick an account or key below to re-bind this chip on \(placeLabel).")
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .adeKitCard(padding: nil)
+      )
+    }
+    return nil
+  }
+
+  private var sourceAndAccountSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      sectionHeader(title: "SOURCE & ACCOUNT", symbol: "person.crop.circle")
+
+      if sourceGroups.count > 1 {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 4) {
+            ForEach(sourceGroups) { group in
+              let isSelected = group.id == activeSourceId
+              Button {
+                selectedSourceId = group.id
+                if let first = group.options.first,
+                   !group.options.contains(where: { $0.modelId == activeChip.modelId }) {
+                  selectPayer(first)
+                }
+              } label: {
+                Text(group.label)
+                  .font(.caption.weight(isSelected ? .semibold : .medium))
+                  .foregroundStyle(isSelected ? ADEColor.textPrimary : ADEColor.textSecondary)
+                  .padding(.horizontal, 10)
+                  .frame(minHeight: 32)
+                  .background {
+                    if isSelected { ADEKitSegmentThumb() }
+                  }
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+            }
+          }
+          .adeKitSegmentTrack()
+        }
+      }
+
+      VStack(spacing: 0) {
+        ForEach(Array(activeSourceOptions.enumerated()), id: \.element.modelId) { index, option in
+          if index > 0 { Divider().overlay(ADEKit.rule) }
+          let isPicked = option.modelId == activeChip.modelId
+          let handle = option.displayAccountHandle(masked: streamerMode)
+            ?? option.sourceLabel
+            ?? WorkModelMentionDetector.harnessDisplayName(option.provider)
+          Button {
+            selectPayer(option)
+          } label: {
+            HStack(spacing: 10) {
+              Image(systemName: option.availability == .apiKey ? "key.fill" : "person.crop.circle")
+                .font(.footnote)
+                .foregroundStyle(isPicked ? ADEColor.accentText : ADEColor.textSecondary)
+                .frame(width: 20)
+              VStack(alignment: .leading, spacing: 2) {
+                Text(handle)
+                  .font(.subheadline.weight(isPicked ? .semibold : .regular))
+                  .foregroundStyle(ADEColor.textPrimary)
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+                if !streamerMode, let detail = option.payerDetail, !detail.isEmpty {
+                  Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(ADEColor.textSecondary)
+                    .lineLimit(1)
+                }
+              }
+              Spacer(minLength: 6)
+              if let badge = option.availability.badgeLabel {
+                Text(badge)
+                  .font(.caption2.weight(.semibold))
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .padding(.horizontal, 6)
+                  .padding(.vertical, 2)
+                  .background(ADEColor.textMuted.opacity(0.14), in: Capsule(style: .continuous))
+              }
+              if isPicked {
+                Image(systemName: "checkmark")
+                  .font(.caption.weight(.bold))
+                  .foregroundStyle(ADEColor.accentText)
+              }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .adeKitCard(padding: nil)
+    }
+  }
+
+  private var thinkingSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      sectionHeader(
+        title: "THINKING",
+        symbol: "brain",
+        value: WorkModelMentionDetector.effortLabel(activeChip.effort)
+      )
+      HStack(spacing: 0) {
+        ForEach(tiers, id: \.self) { tier in
+          let isSelected = activeChip.effort == tier
+          let tint = Color(uiColor: WorkModelChipStyle.effortTint(tier, tiers: tiers))
+          Button {
+            controller.rewriteEditingModelChip(
+              modelId: activeChip.modelId,
+              effort: tier,
+              permission: activeChip.permission
+            )
+          } label: {
+            Text(WorkModelChipStyle.effortShortLabel(tier))
+              .font(.caption.weight(.semibold))
+              .lineLimit(1)
+              .minimumScaleFactor(0.75)
+              .foregroundStyle(isSelected ? tint : ADEColor.textSecondary)
+              .frame(maxWidth: .infinity)
+              .frame(height: 38)
+              .background {
+                if isSelected {
+                  RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(tint.opacity(0.18))
+                    .overlay(
+                      RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(tint.opacity(0.55), lineWidth: 1)
+                    )
+                }
+              }
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(3)
+      .background(
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+          .fill(ADEColor.textPrimary.opacity(0.06))
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+          .stroke(ADEColor.glassBorder, lineWidth: 0.75)
+      )
+    }
+  }
+
+  private var permissionsSection: some View {
+    let options = WorkModelMentionDetector.permissionOptions(provider: provider)
+    let activeOpt = options.first { $0.value == currentPermission }
+    return VStack(alignment: .leading, spacing: 10) {
+      sectionHeader(
+        title: "PERMISSIONS",
+        symbol: "checkmark.shield",
+        value: activeOpt?.label ?? WorkModelMentionDetector.permissionLabel(activeChip.permission, provider: provider)
+      )
+      HStack(spacing: 0) {
+        ForEach(options, id: \.value) { option in
+          let isSelected = option.value == currentPermission
+          let tint = Color(uiColor: WorkModelChipStyle.tint(for: option.tone))
+          Button {
+            controller.rewriteEditingModelChip(
+              modelId: activeChip.modelId,
+              effort: activeChip.effort,
+              permission: option.value
+            )
+          } label: {
+            VStack(spacing: 3) {
+              Image(systemName: option.symbol)
+                .font(.footnote.weight(.semibold))
+              Text(option.shortLabel)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            }
+            .foregroundStyle(isSelected ? tint : ADEColor.textSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 50)
+            .background {
+              if isSelected {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                  .fill(tint.opacity(0.18))
+                  .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                      .stroke(tint.opacity(0.55), lineWidth: 1)
+                  )
+              }
+            }
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(3)
+      .background(
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+          .fill(ADEColor.textPrimary.opacity(0.06))
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+          .stroke(ADEColor.glassBorder, lineWidth: 0.75)
+      )
+
+      if let detail = activeOpt?.detail {
+        Text(detail)
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+      }
+    }
+  }
+
+  private var removeButton: some View {
+    Button(role: .destructive) {
+      controller.removePresentedModelChip()
+      dismiss()
+    } label: {
+      Label("Remove model tag", systemImage: "trash")
+        .font(.subheadline.weight(.medium))
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 44)
+    }
+    .buttonStyle(.bordered)
+    .tint(ADEColor.danger)
+    .padding(.top, 4)
+  }
+
+  private func sectionHeader(title: String, symbol: String, value: String? = nil) -> some View {
+    HStack(spacing: 6) {
+      Image(systemName: symbol)
+        .font(.caption2.weight(.semibold))
+        .foregroundStyle(ADEColor.textMuted)
+      Text(title)
+        .font(.caption2.weight(.bold))
+        .tracking(0.6)
+        .foregroundStyle(ADEColor.textMuted)
+      if let value, !value.isEmpty {
+        Text("·")
+          .font(.caption2.weight(.bold))
+          .foregroundStyle(ADEColor.textMuted)
+        Text(value)
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.textPrimary)
+      }
+    }
+  }
+
+  private func selectPayer(_ option: WorkModelMentionDirectory.Entry) {
+    let nextEffort: String?
+    if let existing = activeChip.effort, option.reasoningTiers.contains(existing) {
+      nextEffort = existing
+    } else {
+      nextEffort = option.defaultEffort
+    }
+    controller.rewriteEditingModelChip(
+      modelId: option.modelId,
+      effort: nextEffort,
+      permission: activeChip.permission
+    )
   }
 }
