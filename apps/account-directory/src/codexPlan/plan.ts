@@ -253,6 +253,7 @@ async function saveLogin(
       // When renewing an existing identity in a different slot, require that slot to still exist so a concurrent disconnect cannot be resurrected.
       const existingByIdentity = rows.find((row) => row.identity_hash === identity);
       const redirected = existingByIdentity && existingByIdentity.account_id !== signIn.account_id;
+      const sealed = await sealedFor(accountId);
       const [written] = await env.DB.batch([
         env.DB.prepare(`
           insert into codex_plans (user_id, account_id, identity_hash, login_sealed, access_expires_at, renew_at, issued_at, saved_at, created_at)
@@ -267,12 +268,18 @@ async function saveLogin(
             state = 'active', generation = codex_plans.generation + 1,
             lease_id = null, lease_until = null, refresh_not_before = null, refresh_failures = 0
         `).bind(
-          userId, accountId, identity, await sealedFor(accountId), login.accessExpiresAt, renewAtOf(login, now), now, now, now,
+          userId, accountId, identity, sealed, login.accessExpiresAt, renewAtOf(login, now), now, now, now,
           signIn.id,
           redirected ? 1 : 0, userId, accountId,
           userId, accountId, userId, MAX_PLAN_ACCOUNTS,
         ),
-        env.DB.prepare("update codex_plan_sign_ins set state = 'done', code_sealed = null, saved_account_id = ? where id = ? and state = 'waiting'").bind(accountId, signIn.id),
+        // Only mark the sign-in done if the insert above actually wrote this attempt's sealed login.
+        env.DB.prepare(`
+          update codex_plan_sign_ins
+          set state = 'done', code_sealed = null, saved_account_id = ?
+          where id = ? and state = 'waiting'
+            and exists (select 1 from codex_plans where user_id = ? and account_id = ? and login_sealed = ?)
+        `).bind(accountId, signIn.id, userId, accountId, sealed),
       ]);
       if (written?.meta.changes === 0) {
         const committedAccountId = await committedOnEarlierAttempt();
