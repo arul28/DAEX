@@ -1259,7 +1259,7 @@ private struct PrDetailPage: View, Equatable {
       if let nextCapabilities { data.capabilities = nextCapabilities }
       if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
         data.snapshot = merged
-        if !unavailable.contains("status") { data.checksAreNewerThanStatus = false }
+        if statusTask != nil, !unavailable.contains("status") { data.checksAreNewerThanStatus = false }
         data.derive()
         if let snapshotPrId {
           await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
@@ -1576,17 +1576,15 @@ private struct PrDetailPage: View, Equatable {
     guard !Task.isCancelled, requestedPrId == effectivePrId, var current = data.snapshot else { return }
     guard current.checks != fresh else { return }
     let wasRunning = checksAreRunning
-    // A check that is gone was an earlier commit's (or ran again): the rest of
-    // the page is behind too.
-    let replaced = !Set(current.checks.map(\.id)).isSubset(of: fresh.map(\.id))
-    if replaced { data.checksAreNewerThanStatus = true }
+    data.checksAreNewerThanStatus = true
     current.checks = fresh
     data.snapshot = current
     data.derive()
-    if replaced || (wasRunning && !checksAreRunning) {
+    if wasRunning && !checksAreRunning {
       // Settling clears the poll key, which cancels this task: the reload
-      // runs on its own so it is not cancelled with it.
-      Task { await reload(includeLiveSidecars: true) }
+      // runs on its own so it is not cancelled with it. It joins no earlier
+      // read, which could know only the commit before.
+      Task { await reload(includeLiveSidecars: true, minRemoteRevision: .max) }
     }
   }
 

@@ -91,10 +91,10 @@ final class PrDetailData: ObservableObject {
   /// The reviews of DAEX Verify, newest first, read by `derive()`.
   var verifySummaries: [PrVerifyPayload] { digest.verifySummaries }
 
-  /// The checks were read again alone and are another commit's than the status.
+  /// The checks were read again without the status, so they can be for a commit
+  /// it does not know. The next full read, at the latest when they end, clears it.
   @Published var checksAreNewerThanStatus = false
-  /// The commit the checks are for, or nil when the status read with them may
-  /// name an earlier one.
+  /// The commit the checks are for, or nil when the status may name another.
   var checksHeadSha: String? {
     checksAreNewerThanStatus || unavailableDetailParts.contains("status") ? nil : snapshot?.status?.headSha
   }

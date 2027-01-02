@@ -328,6 +328,7 @@ private struct PrVerifyBugView: View {
           .fixedSize(horizontal: false, vertical: true)
       }
     }
+    .task(id: ref) { await feedback.restore(runId: ref.runId) }
   }
 }
 

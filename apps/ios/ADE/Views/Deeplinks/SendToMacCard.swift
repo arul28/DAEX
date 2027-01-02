@@ -579,6 +579,10 @@ struct SendToMacCard: View {
     case .queued:
       return "Queued until \(computer) reconnects."
     case .dropped(let message):
+      // A computer with an older app does not know these links.
+      if case .verify = target.kind, message.contains("Invalid deeplink") {
+        return "\(Brand.name) on \(computer) can't open Verify reviews yet. Update it and try again."
+      }
       return message.isEmpty ? "Couldn’t send link." : message
     }
   }

@@ -264,10 +264,10 @@ final class PrVerifyTests: XCTestCase {
     defer { CloudAccountStubProtocol.reset() }
     let finding = PrVerifyFindingRef(runId: "run_42", findingId: "f-lane")
     var failure: CloudServerClient.Failure?
-    let store = VerifyFeedbackStore { finding, intended in
+    let store = VerifyFeedbackStore(send: { finding, intended in
       if let failure { throw failure }
       try await client.verifyFeedback(finding, intended: intended)
-    }
+    }, read: { _ in [] })
     func sent() throws -> [String: Any]? {
       try JSONSerialization.jsonObject(with: XCTUnwrap(CloudAccountStubProtocol.body)) as? [String: Any]
     }
@@ -296,11 +296,14 @@ final class PrVerifyTests: XCTestCase {
     let finding = PrVerifyFindingRef(runId: "run_42", findingId: "f-lane")
     var signsOut = false
     var store: VerifyFeedbackStore!
-    store = VerifyFeedbackStore { _, _ in
+    store = VerifyFeedbackStore(send: { _, _ in
       guard signsOut else { return }
       store.reset()
       throw CloudServerClient.Failure.unauthorized
-    }
+    }, read: { _ in
+      store.reset()
+      return [finding]
+    })
     await store.setIntended(true, for: finding)
     XCTAssertEqual(store.intended, [finding])
     // Taking it back fails after the account is gone: it must not come back.
@@ -309,5 +312,23 @@ final class PrVerifyTests: XCTestCase {
     XCTAssertTrue(store.intended.isEmpty)
     XCTAssertTrue(store.errors.isEmpty)
     XCTAssertTrue(store.sending.isEmpty)
+    // Nor do the last account's saved answers arrive late.
+    await store.restore(runId: "run_42")
+    XCTAssertTrue(store.intended.isEmpty)
+  }
+
+  @MainActor
+  func testASavedAnswerComesBackAndNeverUndoesANewerOne() async {
+    let old = PrVerifyFindingRef(runId: "run_42", findingId: "f-old")
+    let changed = PrVerifyFindingRef(runId: "run_42", findingId: "f-changed")
+    var store: VerifyFeedbackStore!
+    store = VerifyFeedbackStore(send: { _, _ in }, read: { _ in
+      // Answered and taken back while the older copy is on its way.
+      await store.setIntended(true, for: changed)
+      await store.setIntended(false, for: changed)
+      return [old, changed]
+    })
+    await store.restore(runId: "run_42")
+    XCTAssertEqual(store.intended, [old])
   }
 }
