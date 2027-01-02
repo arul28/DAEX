@@ -118,6 +118,8 @@ func prChecksInListOrder(_ checks: [PrCheck]) -> [String] {
 /// The Checks tab's sections, emitted as List sections.
 struct PrChecksSections: View {
   let checks: [PrCheck]
+  /// Newest first. Joined with Verify's check by the review both name.
+  var verifySummaries: [PrVerifyPayload] = []
   let overallChecksStatus: String?
   let checksReason: String?
   let missingRequired: [String]
@@ -188,6 +190,18 @@ struct PrChecksSections: View {
               .adeFlatRow(separator: .hidden)
           }
         }
+      }
+
+      if let verify = prVerifyCheckSection(checks: checks, summaries: verifySummaries) {
+        Section {
+          switch verify {
+          case .summary(let summary):
+            PrVerifyCardView(payload: summary, folds: $place.verify)
+              .adeFlatRow(insets: EdgeInsets(top: 2, leading: 16, bottom: 10, trailing: 16), separator: .hidden)
+          case .check(let check):
+            row(check)
+          }
+        } header: { ADEFlatSectionHeader("Verify") }
       }
 
       if !failing.isEmpty {
@@ -627,7 +641,7 @@ struct PrCheckDetailSections: View {
       if let logURL {
         Section {
           Link(destination: logURL) {
-            Label("Open log on GitHub", systemImage: "arrow.up.right.square")
+            Label(prVerifyRunId(of: check) == nil ? "Open log on GitHub" : "Open Verify run", systemImage: "arrow.up.right.square")
               .font(.subheadline.weight(.medium))
               .foregroundStyle(ADEColor.accent)
           }

@@ -2008,6 +2008,7 @@ private struct PrDetailPage: View, Equatable {
       author: snapshot?.detail?.author.login ?? githubItem?.author,
       description: cleanedDescription,
       digest: digest,
+      verifySummaries: data.verifySummaries,
       threadsById: threadsById,
       isLoadingDescription: isAwaitingPrDetail,
       descriptionState: descriptionState,
@@ -2320,6 +2321,7 @@ struct PrDuoDetailModel {
   var author: String?
   var description: String
   var digest: PrConversationDigest
+  var verifySummaries: [PrVerifyPayload] = []
   var threadsById: [String: PrReviewThread]
   var isLoadingDescription = false
   var descriptionState: PrDescriptionState? = nil
@@ -3328,6 +3330,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
         }
         PrChecksSections(
           checks: model.checks,
+          verifySummaries: model.verifySummaries,
           overallChecksStatus: model.overallChecksStatus,
           checksReason: model.checksReason,
           missingRequired: model.missingRequired,

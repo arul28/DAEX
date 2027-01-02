@@ -163,6 +163,10 @@ struct PrOverviewSections: View {
               PrPushDividerRow(push: push)
                 .adeFlatRow(insets: EdgeInsets(top: 10, leading: 16, bottom: 4, trailing: 16), separator: .hidden)
                 .listPlaceRow(item.id, in: onScreen)
+            case .verify(let summary, let entry):
+              PrVerifyCardView(payload: summary, at: entry.at, folds: $place.verify)
+                .adeFlatRow(insets: EdgeInsets(top: 6, leading: 16, bottom: 8, trailing: 16), separator: .hidden)
+                .listPlaceRow(item.id, in: onScreen)
             case .bot(let group):
               botRows(group)
             case .entry(let entry, let identity):
@@ -257,7 +261,7 @@ struct PrOverviewSections: View {
     let threadId = entry.id.hasPrefix("thread:") ? String(entry.id.dropFirst("thread:".count)) : entry.id
     if let thread = threadsById[threadId] {
       NavigationLink {
-        PrThreadPage(thread: thread, canAct: canAct, onReply: { onReply(threadId, $0) }, onResolve: { onResolve(threadId, $0) })
+        PrThreadPage(thread: thread, verify: digest.verifyFindings[entry.id], canAct: canAct, onReply: { onReply(threadId, $0) }, onResolve: { onResolve(threadId, $0) })
       } label: {
         label()
       }
@@ -297,7 +301,7 @@ struct PrOpenThreadRow: View {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 11)).foregroundStyle(ADEColor.success)
           }
         }
-        let preview = prDigestPreview(entry.body)
+        let preview = entry.preview ?? prDigestPreview(entry.body)
         Text(preview.isEmpty ? "Review comment" : preview)
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)
@@ -406,7 +410,7 @@ struct PrDigestEntryLine: View {
   }
 
   private var text: String {
-    let preview = prDigestPreview(entry.body)
+    let preview = entry.preview ?? prDigestPreview(entry.body)
     if !preview.isEmpty { return preview }
     switch entry.kind {
     case .review: return entry.reviewState == "approved" ? "Approved" : "Reviewed"
@@ -543,6 +547,8 @@ struct PrStoryRow: View {
 /// One review thread: every comment, a reply box, and Resolve.
 struct PrThreadPage: View {
   let thread: PrReviewThread
+  /// The bug the thread starts with, when Verify opened it.
+  var verify: PrVerifyPayload? = nil
   let canAct: Bool
   let onReply: (String) -> Void
   let onResolve: (Bool) -> Void
@@ -550,6 +556,7 @@ struct PrThreadPage: View {
   @Environment(\.dismiss) private var dismiss
   @State private var draft = ""
   @State private var sentCount = 0
+  @State private var verifyFolds = PrVerifyFolds()
   @FocusState private var composerFocused: Bool
 
   private var location: String {
@@ -589,9 +596,13 @@ struct PrThreadPage: View {
               Spacer(minLength: 0)
               Text(prCompactRelativeTime(comment.createdAt)).font(.adeMono(10.5)).foregroundStyle(ADEColor.textMuted)
             }
-            let body = prCleanBody(comment.body).body
-            if !body.isEmpty {
-              PrMarkdownRenderer(markdown: body)
+            if let verify, comment.id == thread.comments.first?.id {
+              PrVerifyCardView(payload: verify, folds: $verifyFolds)
+            } else {
+              let body = prCleanBody(comment.body).body
+              if !body.isEmpty {
+                PrMarkdownRenderer(markdown: body)
+              }
             }
           }
           .adeFlatRow(insets: EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))

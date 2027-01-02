@@ -1,0 +1,356 @@
+import Foundation
+
+// What DAEX Verify writes on a pull request, read back into a native card. The
+// format is the desktop's `shared/verify/verifyGithubFormat.ts` (the marker and
+// both comments) and `verifyRoutes.ts` (the run link); change them together.
+
+// MARK: - The marker
+
+enum PrVerifyTier: String, Equatable {
+  /// A script failed twice on the pull request and passed twice without it.
+  case proven = "PROVEN"
+  /// Read and confirmed. Nothing was run.
+  case verifiedStatic = "VERIFIED_STATIC"
+}
+
+enum PrVerifySeverity: String, Equatable {
+  case critical, high, medium
+}
+
+struct PrVerifyMarker: Equatable {
+  struct Finding: Equatable {
+    let id: String
+    let tier: PrVerifyTier
+    let severity: PrVerifySeverity
+  }
+
+  let runId: String
+  let sha: String
+  /// Nil on a summary.
+  let finding: Finding?
+}
+
+/// The marker a comment starts with, or nil (`parseVerifyMarkerFromComment`).
+/// Only the start counts, so a reply that quotes the comment has none. Anyone
+/// can type one: ask `prIsVerifyAuthor` before showing a comment as Verify's.
+func prVerifyMarker(in body: String?) -> PrVerifyMarker? {
+  guard let body, let text = body.prefixMatch(of: #/\s*<!--\s*daex:verify\s([^<>]{1,600}?)-->/#)?.1 else { return nil }
+  var fields: [String: String] = [:]
+  for word in text.split(whereSeparator: \.isWhitespace) {
+    guard let field = word.wholeMatch(of: #/([a-z][a-z0-9_]{0,30})=([A-Za-z0-9_.\-]{1,100})/#),
+          fields.updateValue(String(field.2), forKey: String(field.1)) == nil else { return nil }
+  }
+  guard fields["v"] == "1",
+        let runId = fields["run"], ADEDeepLinkURLParsing.isVerifyId(runId),
+        let sha = fields["sha"], sha.wholeMatch(of: #/[0-9a-f]{40}/#) != nil else { return nil }
+  switch fields["kind"] {
+  case "summary":
+    return PrVerifyMarker(runId: runId, sha: sha, finding: nil)
+  case "finding":
+    guard let id = fields["finding"], ADEDeepLinkURLParsing.isVerifyId(id),
+          let tier = fields["tier"].flatMap(PrVerifyTier.init(rawValue:)),
+          let severity = fields["severity"].flatMap(PrVerifySeverity.init(rawValue:)) else { return nil }
+    return PrVerifyMarker(runId: runId, sha: sha, finding: .init(id: id, tier: tier, severity: severity))
+  default:
+    return nil
+  }
+}
+
+/// Whether GitHub says DAEX's GitHub App wrote this. Stricter than
+/// `PrAuthorIdentity.kind`, which also names a few logins a person can register
+/// and takes a distinctive login without GitHub's word that it is an app.
+func prIsVerifyAuthor(_ login: String?, accountIsBot: Bool?) -> Bool {
+  let identity = PrAuthorIdentity.classify(login, accountIsBot: accountIsBot)
+  // No person's login can hold a bracket.
+  let isApp = accountIsBot == true || identity.login.lowercased().hasSuffix("[bot]")
+  return isApp && identity.kind == "ade" && Brand.githubAppSlugs.contains(identity.normalizedLogin)
+}
+
+// MARK: - The card's content
+
+/// Which bug an answer ("this is intended") is about.
+struct PrVerifyFindingRef: Hashable {
+  let runId: String
+  let findingId: String
+}
+
+struct PrVerifyBug: Equatable, Identifiable {
+  let id: String
+  /// Nil when no line comment shows the bug: a summary names no finding.
+  var ref: PrVerifyFindingRef?
+  let severity: PrVerifySeverity
+  let tier: PrVerifyTier
+  let title: String
+  var file: String?
+  var line: Int?
+  var explanation: AttributedString?
+  var media: [PrDescriptionMedia] = []
+  var script: String?
+  var command: String?
+  /// What the script printed with the pull request. The output without it is
+  /// kept only in the run.
+  var output: String?
+
+  /// `SyncService.swift:42`, or the file name alone.
+  var location: String? {
+    guard let file, !file.isEmpty else { return nil }
+    return line.map { "\(prFileName(file)):\($0)" } ?? prFileName(file)
+  }
+}
+
+enum PrVerifyOutcome: Equatable {
+  case bugs(total: Int, proven: Int)
+  case clean
+  /// No bug found, but the review did not finish or did not check everything.
+  case incomplete
+}
+
+/// One Verify comment: the summary of a review, or one bug on a line.
+struct PrVerifyPayload: Equatable {
+  let marker: PrVerifyMarker
+  let outcome: PrVerifyOutcome
+  /// The summary's own sentence, without the commit: "Found 2 bugs, 1 proven…".
+  let verdict: String
+  var bugs: [PrVerifyBug]
+
+  var isSummary: Bool { marker.finding == nil }
+  var shortSha: String { String(marker.sha.prefix(7)) }
+
+  /// Bugs the comment had no room to list.
+  var unlistedBugs: Int {
+    if case .bugs(let total, _) = outcome { return max(0, total - bugs.count) }
+    return 0
+  }
+}
+
+/// The comment as a card, or nil for one that is not Verify's or that this
+/// version cannot read, which then shows as the plain comment it is. Parse the
+/// raw body: cleaning it for display drops the marker.
+func parsePrVerifyMarker(_ body: String?) -> PrVerifyPayload? {
+  guard let body, let marker = prVerifyMarker(in: body) else { return nil }
+  let text = body.replacingOccurrences(of: "\r\n", with: "\n")
+  guard let finding = marker.finding else { return prVerifySummaryPayload(text, marker: marker) }
+  return prVerifyFindingPayload(text, marker: marker, finding: finding)
+}
+
+/// `parsePrVerifyMarker` for a comment of the conversation, if the App wrote it.
+func prVerifyPayload(_ entry: PrDigestEntry) -> PrVerifyPayload? {
+  guard prIsVerifyAuthor(entry.author, accountIsBot: entry.authorIsBot),
+        var payload = parsePrVerifyMarker(entry.body) else { return nil }
+  // A line comment says where it is only through its thread.
+  if !payload.isSummary, !payload.bugs.isEmpty {
+    payload.bugs[0].file = entry.path
+    payload.bugs[0].line = entry.line
+  }
+  return payload
+}
+
+/// Gives a summary's bugs what their own line comments say: the finding's id,
+/// the explanation, the script and its proof.
+func prVerifyJoin(_ summary: PrVerifyPayload, findings: [PrVerifyPayload]) -> PrVerifyPayload {
+  var joined = summary
+  for index in joined.bugs.indices {
+    let bug = joined.bugs[index]
+    let matches = findings.compactMap(\.bugs.first).filter { $0.title == bug.title && $0.file == bug.file }
+    guard let found = matches.first(where: { $0.line == bug.line }) ?? matches.first else { continue }
+    joined.bugs[index].ref = found.ref
+    joined.bugs[index].explanation = found.explanation ?? bug.explanation
+    joined.bugs[index].media = found.media.isEmpty ? bug.media : found.media
+    joined.bugs[index].script = found.script
+    joined.bugs[index].command = found.command
+    joined.bugs[index].output = found.output
+  }
+  return joined
+}
+
+// MARK: - Reading the two comments
+
+/// The line that says how a bug was checked (`tierLine`).
+private func prVerifyTierLine(_ tier: PrVerifyTier) -> String {
+  switch tier {
+  case .proven: "**Proven.** A script failed on this pull request both times and passed without it both times."
+  case .verifiedStatic: "**Confirmed by reading.** No script was run for this one."
+  }
+}
+
+private func prVerifyFindingPayload(
+  _ text: String,
+  marker: PrVerifyMarker,
+  finding: PrVerifyMarker.Finding
+) -> PrVerifyPayload? {
+  guard let heading = text.firstMatch(of: #/\n\n\*\*(?:Critical|High|Medium): ([^\n]+)\*\*(?=\n|$)/#) else { return nil }
+  let parts = prVerifySplit(text[heading.range.upperBound...], tier: finding.tier)
+  let script = prVerifyFold(parts.proof, "Script that shows it").flatMap(prVerifyFence)
+  let bug = PrVerifyBug(
+    id: finding.id,
+    ref: PrVerifyFindingRef(runId: marker.runId, findingId: finding.id),
+    severity: finding.severity,
+    tier: finding.tier,
+    title: prVerifyPlainText(heading.1),
+    explanation: prVerifyProse(parts.explanation),
+    media: prVerifyMedia(parts.proof),
+    script: script?.code,
+    command: script.flatMap { prVerifyFence($0.rest)?.code },
+    output: prVerifyFold(parts.proof, "Output with this pull request").flatMap(prVerifyFence)?.code
+  )
+  return PrVerifyPayload(
+    marker: marker,
+    outcome: .bugs(total: 1, proven: finding.tier == .proven ? 1 : 0),
+    verdict: "",
+    bugs: [bug]
+  )
+}
+
+private func prVerifySummaryPayload(_ text: String, marker: PrVerifyMarker) -> PrVerifyPayload? {
+  guard let line = text.firstMatch(of: #/\n\n([^\n]+) Reviewed `[0-9a-f]{7}`\.(?=\n|$)/#) else { return nil }
+  let verdict = String(line.1)
+  let outcome: PrVerifyOutcome
+  // Only the exact sentence of a clean review may say "Clean".
+  if verdict.hasPrefix("The review did not finish") || verdict.hasPrefix("Found no bugs, but") {
+    outcome = .incomplete
+  } else if verdict.hasPrefix("Found no bugs.") {
+    outcome = .clean
+  } else if let count = verdict.prefixMatch(of: #/Found (\d{1,6}) bugs?(?:, (\d{1,6}) proven by running the code)?\./#),
+            let total = Int(count.1), total > 0 {
+    outcome = .bugs(total: total, proven: count.2.flatMap { Int($0) } ?? 0)
+  } else {
+    return nil
+  }
+
+  let row = #/\| (Critical|High|Medium) \| ([^\n]+?) \| \[([^\n]+)\]\((https://github\.com/[^\s()]+)\) \| (Proven|Confirmed by reading) \|/#
+  let written = text.range(of: "\n\n### Not on a changed line\n\n").map { text[$0.upperBound...] }
+  var bugs: [PrVerifyBug] = []
+  for line in text[line.range.upperBound...].split(separator: "\n") {
+    if line.hasPrefix("### ") { break }
+    guard let match = line.wholeMatch(of: row), let severity = PrVerifySeverity(rawValue: match.1.lowercased()) else { continue }
+    let tier: PrVerifyTier = match.5 == "Proven" ? .proven : .verifiedStatic
+    let heading = match.2.replacingOccurrences(of: #"\|"#, with: "|")
+    let place = prVerifyPlainText(match.3.replacing(#/\\([\[\]|])/#) { $0.1 })
+    let location = place.wholeMatch(of: #/(.+):(\d{1,9})/#)
+    var bug = PrVerifyBug(
+      id: "\(marker.runId):\(bugs.count)",
+      severity: severity,
+      tier: tier,
+      title: prVerifyPlainText(heading),
+      file: location.map { String($0.1) } ?? place,
+      line: location.flatMap { Int($0.2) }
+    )
+    // A bug that is on no changed line is written out below the table.
+    if let written, let start = written.range(of: "#### \(heading)\n\n[\(match.3)](\(match.4))\n") {
+      let parts = prVerifySplit(written[written.index(before: start.upperBound)...], tier: tier)
+      bug.explanation = prVerifyProse(parts.explanation)
+      bug.media = prVerifyMedia(parts.proof)
+    }
+    bugs.append(bug)
+  }
+  return PrVerifyPayload(marker: marker, outcome: outcome, verdict: verdict, bugs: bugs)
+}
+
+/// What stands before the line that says how the bug was checked, and after it.
+private func prVerifySplit(_ text: Substring, tier: PrVerifyTier) -> (explanation: Substring, proof: Substring) {
+  guard let line = text.range(of: "\n\n\(prVerifyTierLine(tier))") else { return ("", "") }
+  return (text[..<line.lowerBound], text[line.upperBound...])
+}
+
+/// The pictures and recordings that directly follow.
+private func prVerifyMedia(_ text: Substring) -> [PrDescriptionMedia] {
+  var media: [PrDescriptionMedia] = []
+  for line in text.split(separator: "\n") {
+    guard let match = line.wholeMatch(of: #/(!?)\[([^\]]*)\]\((https://[^\s()<>"'\\]+)\)/#),
+          let url = URL(string: String(match.3)),
+          // The comment's last line is the link to the run.
+          ADEDeepLinkURLParsing.verifyRunId(fromLink: String(match.3)) == nil else { break }
+    media.append(PrDescriptionMedia(kind: match.1.isEmpty ? .video : .image, url: url, label: prVerifyPlainText(match.2)))
+  }
+  return media
+}
+
+/// The text from inside a `<details>` on.
+private func prVerifyFold(_ text: Substring, _ summary: String) -> Substring? {
+  text.range(of: "<details><summary>\(summary)</summary>\n\n").map { text[$0.upperBound...] }
+}
+
+/// The code block the text starts with (after "Run it with:", for a command),
+/// and what follows it. Its fence is longer than any run of backticks inside,
+/// so a script that holds ``` or `</details>` stays whole. A fold that holds a
+/// sentence instead of a block has none.
+private func prVerifyFence(_ text: Substring) -> (code: String, rest: Substring)? {
+  guard let open = text.prefixMatch(of: #/(?:\n\nRun it with:\n\n)?(`{3,})\n/#),
+        let close = text[open.range.upperBound...].range(of: "\n\(open.1)") else { return nil }
+  return (String(text[open.range.upperBound..<close.lowerBound]), text[close.upperBound...])
+}
+
+// MARK: - Text
+
+/// `safeProse` undone for a place that shows no Markdown: its entities, its
+/// `<code>` and the zero-width spaces that keep a mention from linking.
+private func prVerifyPlainText<Text: StringProtocol>(_ text: Text) -> String {
+  String(text)
+    .replacing(#/</?code>/#, with: "")
+    .replacing("\u{200B}", with: "")
+    .replacing(#/&(?:#(\d{1,6})|(amp|lt|gt));/#) { match -> String in
+      if let code = match.1 { return UInt32(code).flatMap(UnicodeScalar.init).map { String(Character($0)) } ?? "" }
+      return match.2 == "amp" ? "&" : match.2 == "lt" ? "<" : ">"
+    }
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// An explanation as styled text. It is parsed once, as GitHub does, so an
+/// entity stays the character it stands for and never becomes Markdown. What
+/// could still act (a link, a picture) is text here too.
+private func prVerifyProse(_ text: Substring) -> AttributedString? {
+  let source = text.trimmingCharacters(in: .whitespacesAndNewlines).replacing("\u{200B}", with: "")
+  guard !source.isEmpty else { return nil }
+  guard let parsed = try? AttributedString(
+    markdown: source,
+    options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible)
+  ) else { return AttributedString(prVerifyPlainText(source)) }
+  var prose = AttributedString()
+  var inCode = false
+  for run in parsed.runs {
+    let piece = String(parsed[run.range].characters)
+    var intent = run.inlinePresentationIntent ?? []
+    if intent.contains(.inlineHTML) {
+      if piece == "<code>" { inCode = true; continue }
+      if piece == "</code>" { inCode = false; continue }
+    }
+    if inCode { intent.insert(.code) }
+    var styled = AttributedString(piece)
+    if !intent.isEmpty { styled.inlinePresentationIntent = intent }
+    prose.append(styled)
+  }
+  return prose
+}
+
+// MARK: - The run and its check
+
+/// The web link to a review (`verifyDeeplink`), made from the marker's id and
+/// never read from the comment.
+func prVerifyRunURL(_ runId: String) -> URL? {
+  guard ADEDeepLinkURLParsing.isVerifyId(runId) else { return nil }
+  return URL(string: "https://\(ADEDeepLinkURLParsing.canonicalWebHost)/open?type=verify&run=\(runId)")
+}
+
+/// The review a check is about (`VERIFY_CHECK_NAME` and its details link), or nil.
+func prVerifyRunId(of check: PrCheck) -> String? {
+  guard check.name == "\(Brand.name) Verify" else { return nil }
+  return ADEDeepLinkURLParsing.verifyRunId(fromLink: check.detailsUrl)
+}
+
+/// What the Checks tab shows of Verify.
+enum PrVerifyCheckSection: Equatable {
+  case summary(PrVerifyPayload)
+  /// A check whose review left no summary: a clean one may post none, and one
+  /// that failed keeps the last. An older summary must not speak for it, and
+  /// any workflow can make a check with this name, so it is shown as a check.
+  case check(PrCheck)
+}
+
+func prVerifyCheckSection(checks: [PrCheck], summaries: [PrVerifyPayload]) -> PrVerifyCheckSection? {
+  for check in checks {
+    guard let runId = prVerifyRunId(of: check) else { continue }
+    return summaries.first { $0.marker.runId == runId }.map(PrVerifyCheckSection.summary) ?? .check(check)
+  }
+  // The App may post a review without the right to write checks.
+  return summaries.first.map(PrVerifyCheckSection.summary)
+}

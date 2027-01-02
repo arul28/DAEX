@@ -88,6 +88,8 @@ final class PrDetailData: ObservableObject {
   /// rebuilt once per data change, never inside `body`.
   @Published private(set) var digest: PrConversationDigest = .empty
   @Published private(set) var threadsById: [String: PrReviewThread] = [:]
+  /// The reviews of DAEX Verify, newest first, read by `derive()`.
+  var verifySummaries: [PrVerifyPayload] { digest.verifySummaries }
 
   /// The page opened on a copy of an earlier full load.
   private(set) var seededFromWarmCache = false
@@ -554,6 +556,7 @@ final class PrOverviewPlace: ObservableObject {
   @Published var expandedBots: Set<String> = []
   @Published var expandedEntries: Set<String> = []
   @Published var descriptionExpanded = false
+  @Published var verify = PrVerifyFolds()
 
   let list = ListPlace()
 }
@@ -562,6 +565,7 @@ final class PrOverviewPlace: ObservableObject {
 @MainActor
 final class PrChecksPlace: ObservableObject {
   @Published var passedExpanded = false
+  @Published var verify = PrVerifyFolds()
 
   let list = ListPlace()
 }

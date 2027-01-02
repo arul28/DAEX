@@ -16,6 +16,7 @@ struct SendToMacTarget: Equatable, Identifiable {
     case pr(owner: String, repo: String, number: Int)
     case linearIssue(identifier: String, branch: String?)
     case automationRun(ruleId: String, runId: String)
+    case verify
     case other
   }
 
@@ -109,6 +110,9 @@ struct SendToMacTarget: Equatable, Identifiable {
       } else {
         self.kind = .other
       }
+    case "verify":
+      let query = URLComponents(url: url, resolvingAgainstBaseURL: false).map(ADEDeepLinkURLParsing.adeQueryValues(from:)) ?? [:]
+      self.kind = ADEDeepLinkURLParsing.verifyLink(path: parts, query: query) == nil ? .other : .verify
     case "linear-issue":
       // `ade://linear-issue/<ADE-123>[?branch=<branch>]` — Linear hand-off.
       // The branch hint is optional; the desktop resolves the actual lane
@@ -170,6 +174,8 @@ struct SendToMacTarget: Equatable, Identifiable {
       guard let rule = query["rule"], ADEDeepLinkURLParsing.isValidOpaqueId(rule),
             let run = query["id"], ADEDeepLinkURLParsing.isValidOpaqueId(run) else { return .other }
       return .automationRun(ruleId: rule, runId: run)
+    case "verify":
+      return ADEDeepLinkURLParsing.verifyLink(query: query) == nil ? .other : .verify
     case "linear-issue":
       guard let identifier = query["issue"], !identifier.isEmpty else { return .other }
       let branch = query["branch"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -195,6 +201,7 @@ struct SendToMacTarget: Equatable, Identifiable {
     case .pr: return "Pull request shared with you"
     case .linearIssue: return "Linear issue shared with you"
     case .automationRun: return "Automation run"
+    case .verify: return "\(Brand.name) Verify"
     case .other: return "Shared from your computer"
     }
   }
@@ -234,6 +241,8 @@ struct SendToMacTarget: Equatable, Identifiable {
       return identifier
     case .automationRun:
       return "Open in Automations on your computer."
+    case .verify:
+      return envelope?.repoSlug.map { "Reviews of \($0)" } ?? "Open this review on your computer."
     case .other:
       return url.absoluteString
     }
@@ -257,7 +266,7 @@ struct SendToMacTarget: Equatable, Identifiable {
       return envelope?.repoSlug == nil
     case .file, .repoBranch, .pr, .linearIssue, .other:
       return true
-    case .automationRun:
+    case .automationRun, .verify:
       return false
     }
   }
@@ -376,6 +385,7 @@ struct SendToMacCard: View {
     case .pr: return "arrow.triangle.merge"
     case .linearIssue: return "smallcircle.filled.circle"
     case .automationRun: return "bolt.circle"
+    case .verify: return "checkmark.shield"
     case .other: return "link"
     }
   }
