@@ -1,6 +1,6 @@
 /**
  * Shared pieces of the startup sweeps that reap processes a dead owner left
- * behind (the OpenCode server sweep and the Cursor SDK worker sweep).
+ * behind.
  *
  * Each sweep keeps its own listing and its own rule for what counts as an
  * orphan. What they share is how a listing parses and how an orphan dies:

@@ -498,6 +498,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
       }
       return service.wait({
         laneId: requiredLaneId(args, "wait"),
+        windowId: optionalNumber(args, "windowId"),
         text,
         gone,
         windowTitle,

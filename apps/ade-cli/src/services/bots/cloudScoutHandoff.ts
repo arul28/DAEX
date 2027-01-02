@@ -36,6 +36,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { cloudSizeFields, cloudSizeIdOf, type CloudSizeId } from "../../../../desktop/src/shared/cloudTiers";
 import type { CtoAdoptFromHomeHint } from "../../../../desktop/src/shared/ctoAccountCopy";
@@ -333,7 +334,12 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
     ];
     if (toHost.length) writeFileAtomic(fromFile, JSON.stringify({ instanceId: ask.from.instanceId, deviceIds: [...fromDevices], taken: toHost }), { mode: 0o600 });
     if (writes.length) {
-      await registry.write(writes).catch((error: unknown) => { throw new NotYet(errorText(error)); });
+      // A cloud-to-cloud transfer: the Cloud subscription rule does not apply to a legacy scout's home move (`cloudTransfer`).
+      // A refusal of the batch repeats on every try, so it is final (no homes changed), not a retry.
+      await registry.write(writes, null, { cloudTransfer: true }).catch((error: unknown) => {
+        if (error instanceof AdeExpectedError) throw new NotWhole(errorText(error));
+        throw new NotYet(errorText(error));
+      });
       logger.info("bots.cloud_handoff_homes_written", { botIds: taken.map(({ bot }) => bot.id), from: ask.from.instanceId });
     }
     // Also when an earlier run wrote them and never heard back.
@@ -409,10 +415,12 @@ export function createCloudScoutHandoff(deps: CloudScoutHandoffDeps) {
         logger.warn("bots.cloud_handoff_failed", { from: ask.from.instanceId, retry, error: errorText(error) });
         return { ok: false, retry, error: errorText(error) };
       })
-      .finally(() => {
+      .then((result) => {
         running = null;
-        // Still there: the run didn't get to its end (`clearArriving`).
-        finishLeftLater();
+        // Still there: the run didn't get to its end (`clearArriving`). A final
+        // refusal (`retry: false`) is not asked again: the same ask would be refused again.
+        if (result.ok || result.retry) finishLeftLater();
+        return result;
       });
     return running;
   };

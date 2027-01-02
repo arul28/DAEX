@@ -22,7 +22,7 @@ import { Banner } from "../../ui/notice";
 import { readAppleRecordingsTotalBytes } from "../appleRecordingsFootprint";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { ModernRow, SettingsMore, SettingsNumber, SettingsSelect, SettingsToggle } from "../primitives";
-import { useThisComputerCopyPin } from "../../../state/repositoryScope";
+import { useSettingsProjectPin } from "../ProjectCopyScope";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import { isSettingAvailable, SETTINGS_ENTRIES } from "../settingsManifest";
 import { SharedSettingsButton } from "../where/SharedSettingsButton";
@@ -58,9 +58,9 @@ const androidWarnGib = (bytes: number) =>
   Math.max(ANDROID_RECORDINGS_WARN_GIB_MIN, Math.min(ANDROID_RECORDINGS_WARN_GIB_MAX, Math.round(bytes / GIB)));
 
 function useAppleRecordingsBytes(): number | null {
-  const projectRoot = useAppStore((s) => s.project?.rootPath ?? null);
-  const copyPin = useThisComputerCopyPin();
-  const pin = useSettingsMachineScope().pin ?? copyPin;
+  const storeProjectRoot = useAppStore((s) => s.project?.rootPath ?? null);
+  const pin = useSettingsProjectPin();
+  const projectRoot = pin?.rootPath?.trim() || storeProjectRoot;
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
@@ -68,7 +68,7 @@ function useAppleRecordingsBytes(): number | null {
   useEffect(() => {
     let cancelled = false;
     setBytes(null);
-    if (!projectRoot) return;
+    if (!projectRoot || !pinKey) return;
     void readAppleRecordingsTotalBytes(projectRoot, pinRef.current)
       .then((total) => { if (!cancelled) setBytes(total); }, () => undefined);
     return () => { cancelled = true; };

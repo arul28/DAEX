@@ -25,6 +25,7 @@ export class CloudProviderError extends Error {
     message: string,
     readonly code: string,
     readonly status: number,
+    readonly operation?: "list_instances" | "get_instance" | "create_instance" | "add_public_port" | "fork_instance" | "signed_url" | "snapshot_instance",
   ) {
     super(message);
     this.name = "CloudProviderError";
@@ -298,7 +299,12 @@ export type CloudBilling = {
   autoTopUpEnabled: boolean;
 };
 
+/** `at`: seconds. */
 export type CloudEvent = { type: string; at: number };
+
+/** Days that one read of a computer's events asks for: Agent 37 answers at most 90. */
+const EVENTS_WINDOW_DAYS = 90;
+const DAY_MS = 86_400_000;
 
 /** The provider's health readout of a computer's container (`GET .../logs`); null fields when it has none. */
 export type CloudInstanceHealth = {
@@ -439,8 +445,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
       const read = async (): Promise<CloudInstance[]> => {
         const body = await api("GET", "/instances") as Record<string, unknown> | null;
         // A list with no `data` is an answer DAEX can't read, never "no computers": nothing is kept of it.
-        // 502: a provider fault, so `providerCall` reports it (a 200 would reach the person unreported).
-        if (!Array.isArray(body?.data)) throw new CloudProviderError("DAEX Cloud answered with a list DAEX could not read.", "bad_response", 502);
+        if (!Array.isArray(body?.data)) throw new CloudProviderError("DAEX Cloud answered with a list DAEX could not read.", "bad_response", 502, "list_instances");
         const list = body.data.map(toInstance).filter((instance): instance is CloudInstance => instance != null);
         if (list.length < body.data.length) {
           console.warn(JSON.stringify({ ts: new Date().toISOString(), svc: "ade-account-directory", kind: "cloud.instance_list_unreadable_rows", level: "warn", count: body.data.length - list.length }));
@@ -452,7 +457,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
 
     async getInstance(id: string): Promise<CloudInstance> {
       const instance = toInstance(await api("GET", instancePath(id)));
-      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 200);
+      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 200, "get_instance");
       return instance;
     },
 
@@ -469,7 +474,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         ...(input.metadata ? { metadata: input.metadata } : {}),
         ...(input.publicPorts?.length ? { public_ports: input.publicPorts } : {}),
       }, CREATE_TIMEOUT_MS));
-      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201);
+      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201, "create_instance");
       return instance;
     },
 
@@ -516,7 +521,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
     async addPublicPort(id: string, input: { port: number; label: string }): Promise<{ port: number; url: string }> {
       const body = await api("POST", instancePath(id, "public-ports"), input) as Record<string, unknown> | null;
       const url = str(body?.url);
-      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a public port DAEX could not read.", "bad_response", 201);
+      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a public port DAEX could not read.", "bad_response", 201, "add_public_port");
       return { port: num(body?.port) ?? input.port, url };
     },
 
@@ -530,7 +535,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         ...(input.metadata ? { metadata: input.metadata } : {}),
         auto_sleep: false,
       }, CREATE_TIMEOUT_MS));
-      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201);
+      if (!instance) throw new CloudProviderError("DAEX Cloud answered with a computer DAEX could not read.", "bad_response", 201, "fork_instance");
       return instance;
     },
 
@@ -538,7 +543,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
     async signedUrl(id: string, input: { port: number; ttlSeconds: number }): Promise<{ url: string; expiresAt: number | null }> {
       const body = await api("POST", instancePath(id, "signed-url"), { port: input.port, ttl_seconds: input.ttlSeconds }) as Record<string, unknown> | null;
       const url = str(body?.url);
-      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a link DAEX could not read.", "bad_response", 200);
+      if (!url || !/^https:\/\//.test(url)) throw new CloudProviderError("DAEX Cloud answered with a link DAEX could not read.", "bad_response", 200, "signed_url");
       return { url, expiresAt: num(body?.expires_at) };
     },
 
@@ -579,15 +584,24 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
       return { instances };
     },
 
-    /** Oldest first. Read this before a delete: the history goes with the instance. */
-    async instanceEvents(id: string): Promise<CloudEvent[]> {
-      const body = await api("GET", instancePath(id, "events")) as Record<string, unknown> | null;
+    /** Oldest first, from the day of `since` on, else of the last 30 days. Read this before a delete: the history goes with the instance. */
+    async instanceEvents(id: string, since?: number): Promise<CloudEvent[]> {
+      const now = Date.now();
+      const day = (at: number) => new Date(at).toISOString().slice(0, 10);
+      const windows = since == null ? [""] : [];
+      for (let from = since == null ? now + 1 : Math.floor(since / DAY_MS) * DAY_MS; from <= now; from += EVENTS_WINDOW_DAYS * DAY_MS) {
+        windows.push(`?${new URLSearchParams({ from: day(from), to: day(Math.min(now, from + (EVENTS_WINDOW_DAYS - 1) * DAY_MS)) }).toString()}`);
+      }
       const out: CloudEvent[] = [];
-      for (const entry of Array.isArray(body?.events) ? body.events : []) {
-        const record = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
-        const type = str(record?.type);
-        const at = num(record?.at);
-        if (type && at != null) out.push({ type, at });
+      for (const window of windows) {
+        const body = await api("GET", `${instancePath(id, "events")}${window}`) as Record<string, unknown> | null;
+        if (!Array.isArray(body?.events)) throw new CloudProviderError("DAEX Cloud couldn't read when this computer started.", "bad_events", 502);
+        for (const entry of body.events) {
+          const record = entry && typeof entry === "object" ? entry as Record<string, unknown> : null;
+          const type = str(record?.type);
+          const at = num(record?.at);
+          if (type && at != null) out.push({ type, at });
+        }
       }
       return out;
     },
@@ -634,7 +648,7 @@ export function createCloudProvider(apiKey: string, fetcher: typeof fetch = fetc
         ...(input.description ? { description: input.description } : {}),
       }, LIFECYCLE_TIMEOUT_MS) as Record<string, unknown> | null;
       const parsed = parseSnapshotTemplate(body, input.name);
-      if (!parsed) throw new CloudProviderError("DAEX Cloud answered with a snapshot DAEX could not read.", "bad_response", 201);
+      if (!parsed) throw new CloudProviderError("DAEX Cloud answered with a snapshot DAEX could not read.", "bad_response", 201, "snapshot_instance");
       return parsed;
     },
 

@@ -6,6 +6,7 @@ import {
   type JWTPayload,
 } from "jose";
 import { sha256Hex } from "../../worker-common/src/crypto";
+import { reportRelayFailure } from "./sentry";
 
 export type AttentionAuthEnv = {
   CLERK_JWKS_URL?: string;
@@ -139,7 +140,9 @@ async function relayAccountKey(issuer: string, subject: string): Promise<string>
 export async function relayAccountKeysForClerkUser(env: AttentionAuthEnv, clerkUserId: string): Promise<string[]> {
   const subject = clerkUserId.trim();
   if (!subject) return [];
-  return await Promise.all(configuredClerkVerifiers(env).map((config) => relayAccountKey(config.issuer, subject)));
+  const verifiers = configuredClerkVerifiers(env);
+  if (verifiers.length === 0) reportRelayFailure("account_auth_not_configured", "directory", "no_issuer");
+  return await Promise.all(verifiers.map((config) => relayAccountKey(config.issuer, subject)));
 }
 
 /**

@@ -31,9 +31,9 @@ struct LaneDetailInputs: Equatable {
     func allowed(_ connectionState: RemoteConnectionState, fleet isFleetMachineLive: (String) -> Bool) -> Bool {
       laneAllowsLiveActions(
         laneId: lane.id,
-        focusedConnectionState: connectionState,
-        focusedLaneStatus: status,
-        focusedMachineKey: sync.focusedMachineKey,
+        workspaceConnectionState: connectionState,
+        workspaceLaneStatus: status,
+        workspaceMachineKey: sync.workspaceMachineKey,
         isFleetMachineLive: isFleetMachineLive
       )
     }
@@ -41,7 +41,7 @@ struct LaneDetailInputs: Equatable {
     canRunLiveActions = allowed(sync.presentedConnectionState) { sync.machineFleet?.isLive($0) == true }
     canAskComputer = allowed(sync.connectionState) { sync.machineFleet?.hasLink($0) == true }
     let isOnLiveFleetMachine = workParseRemoteLaneId(lane.id).map { remote in
-      remote.machineKey != sync.focusedMachineKey && sync.machineFleet?.isLive(remote.machineKey) == true
+      remote.machineKey != sync.workspaceMachineKey && sync.machineFleet?.isLive(remote.machineKey) == true
     } ?? false
     problem = laneDetailEmptyState(
       connectionState: sync.presentedConnectionState,
@@ -60,7 +60,7 @@ struct LaneDetailInputs: Equatable {
       )
     }
     supportsBranchDiff = sync.supportsBranchDiff
-    if sync.canShareLane(lane, focusedLive: canRunLiveActions),
+    if sync.canShareLane(lane, workspaceLinkLive: canRunLiveActions),
        let target = sync.laneShareTarget(laneId: lane.id, laneName: lane.displayName, isPrimary: lane.laneType == "primary") {
       shareTarget = target
       isShared = LaneShareStatusStore.shared.shares(laneId: target.laneId, on: target.machine, sync: sync).contains(where: \.isLive)
@@ -73,7 +73,7 @@ struct LaneDetailInputs: Equatable {
 @MainActor
 private func laneOfflineComputerName(_ laneId: String, sync: SyncService) -> String? {
   guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
-        machineKey != sync.focusedMachineKey, !sync.isCloudFleetKey(machineKey),
+        machineKey != sync.workspaceMachineKey, !sync.isCloudFleetKey(machineKey),
         let fleet = sync.machineFleet, fleet.hasReadPairings else { return nil }
   let machine = fleet.machine(for: machineKey)
   guard machine?.rowState.countsOnline != true else { return nil }
@@ -833,7 +833,7 @@ private struct LaneDetailContent: View, Equatable {
   /// changes. This lane keeps its changes.
   private func openNewLaneWithChanges() {
     // A lane of another machine must reach that machine; never fall back to
-    // the focused one.
+    // the workspace owner.
     if workParseRemoteLaneId(laneId) != nil, newLaneTarget == nil {
       ADEHaptics.error()
       model.toast = ADEToastMessage(

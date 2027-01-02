@@ -106,7 +106,7 @@ import {
   type AcpToolCall,
 } from "./acpProtocolTypes";
 import { acpSessionIdHeldByAnother, holdAcpSessionId } from "./acpSessionIdHolders";
-import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
+import { acpSessionPool, requiresPrivateAcpProcess, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
 
 /** A turn is bounded by the user, not by a timer. Cancel is the way out. */
 const ACP_PROMPT_NO_TIMEOUT = 0;
@@ -365,6 +365,8 @@ export type AcpPromptArgs = {
    * never started, so the one resend is safe.
    */
   pathOnlyBlocks?: () => Promise<AcpContentBlock[]>;
+  /** Called directly before the prompt goes to the agent. A Stop or a failure ahead of that never calls it. */
+  onSending?: () => void;
   /**
    * The agent has the prompt, called once: at its first `session/update`, or
    * when it refused nothing for `ACP_PROMPT_TAKEN_AFTER_MS`. `session/prompt`
@@ -1157,7 +1159,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
     sendMidTurn: (message) => midTurn.send(message),
 
-    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks, onTaken }) => {
+    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks, onSending, onTaken }) => {
       let takenTimer: ReturnType<typeof setTimeout> | null = null;
       const settlePromptTaken = (): void => {
         if (takenTimer) clearTimeout(takenTimer);
@@ -1224,7 +1226,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         // the prompt is then never sent.
         turnPhase = "preparing";
         const outcomeCheck = dialect.turnOutcome
-          ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env }).catch(() => null)
+          ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env, cliDir: args.spawnPlan.cliDir }).catch(() => null)
           : null;
         turnPhase = cancelRequested ? "idle" : "prompting";
         try {
@@ -1239,6 +1241,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
               takenTimer = setTimeout(notePromptTaken, ACP_PROMPT_TAKEN_AFTER_MS);
               takenTimer.unref?.();
             }
+            onSending?.();
             try {
               response = await midTurn.followSteers(await sendPromptWithMediaFallback());
             } catch (primaryError) {
@@ -1300,7 +1303,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             // Re-snapshot the session log baseline before sending the 404
             // `continue` prompt so we do not re-read the first prompt's error step.
             const resumedOutcomeCheck = dialect.turnOutcome
-              ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env }).catch(() => null)
+              ? await dialect.turnOutcome({ sessionId, env: args.spawnPlan.env, cliDir: args.spawnPlan.cliDir }).catch(() => null)
               : null;
             permissionBridge.setTurnId(turnId);
             turnPhase = "prompting";
@@ -1465,7 +1468,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       // DAEX sends this agent no `session/close`. A shared process must
       // stay alive for its other sessions; only a private process is safe to
       // evict here, after the agent's own close when it has one.
-      const isPrivateProcess = dialect.oneProcessPerSession || args.privateProcess === true;
+      const isPrivateProcess = requiresPrivateAcpProcess(args);
       if (isPrivateProcess && dialect.closeBeforeKill) {
         const call = dialect.closeBeforeKill({ sessionId });
         try {

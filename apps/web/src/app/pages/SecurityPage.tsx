@@ -3,6 +3,7 @@ import { CLOUD_BACKUP_ABOUT_SENTENCES } from "../../../../account-directory/src/
 import { Container } from "../../components/Container";
 import { Page } from "../../components/Page";
 import { Reveal } from "../../components/Reveal";
+import { LINKS } from "../../lib/links";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { CONTACT_EMAIL } from "./PrivacyPage";
 
@@ -36,7 +37,7 @@ const sections: Section[] = [
     body: [
       "DAEX lets agents use your logins and secrets without showing them the values. An agent signs in to a site with a saved login, and DAEX types the password. It runs a command with your secrets through daex secrets exec: the values go only into that command's environment, and DAEX masks them in the command's output.",
       "DAEX's commands for an agent in a chat do not return a saved password or secret value, and do not edit or delete saved logins. An agent that makes an account for you can save its new login.",
-      "Two things you choose work differently. An AI app you give full access to in Settings › DAEX MCP works like you: it can read your passwords and secrets, and save them. And the secrets you pick for a Cursor Cloud agent are sent to Cursor and become part of that agent's environment.",
+      "An AI app you give full access to in Settings › DAEX MCP works like you: it can read your passwords and secrets, and save them.",
       "This keeps values out of chats and agents' normal work. It is not a wall around an agent: an agent on your computer runs with your own user's permissions, so it can reach what you can reach there. Give full access only to agents you trust.",
       "Masking is best effort. DAEX masks each value as it is, and its base64 and URL-encoded forms. A value shorter than 8 characters is not masked, and neither is a value the command changes in any other way.",
     ],
@@ -99,6 +100,32 @@ export function SecurityPage() {
               </Link>
               .
             </p>
+            <div className="mt-6 rounded-[22px] border border-border bg-card/60 p-6 shadow-glass-sm">
+              <h2 className="text-sm font-semibold text-fg">Open source &amp; who builds DAEX</h2>
+              <p className="mt-3 text-sm leading-relaxed text-muted-fg">
+                DAEX is built by{" "}
+                <a
+                  className="focus-ring rounded-md text-fg underline underline-offset-2"
+                  href="https://github.com/arul28"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Arul Sharma
+                </a>{" "}
+                and published as open-source software (AGPL-3.0) on{" "}
+                <a
+                  className="focus-ring rounded-md text-fg underline underline-offset-2"
+                  href={LINKS.github}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  GitHub ({LINKS.repo})
+                </a>
+                . You can inspect the desktop app, CLI, cloud workers and relay directly in the repository. When you sign in
+                to providers like Claude, Codex, Copilot or GitHub, DAEX connects directly to those providers using your
+                account — it does not resell or proxy your paid subscriptions.
+              </p>
+            </div>
           </Reveal>
 
           <div className="mt-10 grid gap-6">

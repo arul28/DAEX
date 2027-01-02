@@ -23,7 +23,9 @@ struct WorkSessionSettingsSheet: View {
   @State var selectedCodexFastMode: Bool
   /// The Lead as last read here, for a sheet whose computer has no row for it.
   @State var knownLead: SessionLeadConfig?
-  @State var customizeLeadTarget: TerminalSessionSummary?
+  @State var customizeLeadTarget: WorkSessionTarget?
+  /// Where the chat was as this sheet opened: its Lead changes go there or nowhere.
+  @State var leadPlace: SyncPlace?
   @State var leadBusy = false
   @State var leadError: String?
   @State var busy = false
@@ -44,6 +46,7 @@ struct WorkSessionSettingsSheet: View {
     _selectedReasoningEffort = State(initialValue: summary.reasoningEffort ?? "")
     _selectedRuntimeMode = State(initialValue: workInitialRuntimeMode(summary))
     _selectedCodexFastMode = State(initialValue: summary.effectiveFastMode)
+    _leadPlace = State(initialValue: SyncService.shared?.place(ofSession: sessionId))
     _knownLead = State(initialValue: SyncService.shared?.currentLead(sessionId: sessionId))
     let resolvedToolType = SyncService.shared?.ownLocalSession(id: sessionId)?.toolType
       ?? SyncService.shared?.remoteMachineRosterChat(sessionId: sessionId)?.toolType
@@ -93,11 +96,7 @@ struct WorkSessionSettingsSheet: View {
           ADEKitCard(title: "Session") {
             VStack(alignment: .leading, spacing: 12) {
               HStack(spacing: 12) {
-                Image(systemName: providerIcon(summary.provider))
-                  .font(.system(size: 18, weight: .semibold))
-                  .foregroundStyle(providerTint(summary.provider))
-                  .frame(width: 34, height: 34)
-                  .background(providerTint(summary.provider).opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                ADEBrandTile(brand: .provider(summary.provider), size: 34)
 
                 VStack(alignment: .leading, spacing: 4) {
                   Text(providerLabel(summary.provider))
@@ -123,21 +122,10 @@ struct WorkSessionSettingsSheet: View {
           }
 
           ADEKitCard(title: "Title") {
-            if CursorCloudNaming.ownsName(summary.cursorCloudAgentId) {
-              VStack(alignment: .leading, spacing: 6) {
-                Text(summary.title ?? defaultWorkChatTitle(provider: summary.provider))
-                  .font(.subheadline.weight(.semibold))
-                  .foregroundStyle(ADEColor.textPrimary)
-                Text(CursorCloudNaming.renameBlockedMessage)
-                  .font(.caption)
-                  .foregroundStyle(ADEColor.textSecondary)
-              }
-            } else {
               TextField("Name this chat", text: $titleText)
                 .textInputAutocapitalization(.sentences)
                 .autocorrectionDisabled()
                 .adeInsetField(cornerRadius: 14, padding: 12)
-            }
           }
 
           ADEKitCard(title: "Model") {
@@ -356,13 +344,6 @@ private func workRuntimeModeSubtitle(provider: String, mode: String) -> String {
     case "config-toml": return "Use OpenCode config."
     default: return "Allow edits; ask for the rest."
     }
-  case "cursor":
-    switch mode {
-    case "plan": return "Read-only planning mode."
-    case "edit": return "Read-only Q&A mode."
-    case "full-auto": return "Cursor full auto mode."
-    default: return "Cursor Agent's normal approval flow."
-    }
   case "droid", "factory":
     switch mode {
     case "read-only", "plan": return "Droid without autonomy."
@@ -387,6 +368,31 @@ private func workRuntimeModeSubtitle(provider: String, mode: String) -> String {
     case "edit": return "Allow Pi to edit and write files."
     case "full-auto": return "Allow Pi's full native tool set without prompts."
     default: return "Switch this session to \(mode.capitalized)."
+    }
+  case "qwen", "kimi", "grok", "antigravity":
+    switch workNormalizedAcpRuntimeMode(mode) {
+    case "plan": return "Read-only planning mode."
+    case "edit": return "Auto-approve file edits; shell commands ask."
+    case "auto": return "Let the agent decide which tool calls need approval."
+    case "full-auto": return "Approve all tool calls without asking."
+    default: return "Auto-approve file edits; shell commands ask."
+    }
+  case "copilot":
+    switch workCopilotPermissionLevel(mode) {
+    case "plan": return "Read-only planning mode."
+    case "ask": return "Ask before running tools or edits."
+    case "assisted": return "Copilot reviews tool calls before asking."
+    case "auto-edit": return "Auto-approve reads and edits in this lane; ask for the rest."
+    case "full-auto": return "Approve tool calls without asking."
+    default: return "Ask before running tools or edits."
+    }
+  case "devin":
+    switch workDevinChatPermissionMode(mode) {
+    case "plan": return "Read-only planning mode."
+    case "ask": return "Ask before running tools or edits."
+    case "smart": return "Devin decides which tool calls need approval."
+    case "bypass": return "Approve all tool calls without asking."
+    default: return "Auto-approve file edits; shell commands ask."
     }
   default:
     return "Switch this session to \(mode.capitalized)."

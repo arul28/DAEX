@@ -1,6 +1,8 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { CloudModelCatalog } from "../../shared/accountCloudLaunches";
-import { listModelDescriptorsForProvider } from "../../shared/modelRegistry";
+import { connectionModelName, hasTestedApiKey, type ApiConnection } from "../../shared/apiConnections";
+import { encodeOpenCodeRegistryId, listCuratedModelDescriptors } from "../../shared/modelRegistry";
+import { whereAllowsMachine } from "../../shared/whereScope";
 import { rememberAccountModels } from "../components/shared/ModelPicker/modelCatalog";
 import { clearAccountModelDescriptors } from "../components/shared/ModelPicker/runtimeCatalogCache";
 import { isAdeAvailable } from "../lib/adeAvailability";
@@ -11,14 +13,13 @@ import { isWebClientMode } from "../lib/webClientMode";
 
 /**
  * The model list for a chat on ADE Cloud before any computer exists
- * (`GET /cloud/models?freeModels=1`), read once per page and kept. The same
- * for every account except the DAEX Free Models rows, which come only where
- * their switch reaches the account (the picker also checks the account
- * state). Plus the person's last pick, so the next chat starts on it.
+ * (`GET /cloud/models?freeModels=1`). Account-specific rows include shared
+ * API connections and DAEX Free Models. Keep the person's last pick too.
  */
 
 type CatalogState = { catalog: CloudModelCatalog | null; error: string | null; loading: boolean };
 
+let reloadAfterRead: "always" | readonly ApiConnection[] | null = null;
 let state: CatalogState = { catalog: null, error: null, loading: false };
 const listeners = new Set<() => void>();
 
@@ -28,6 +29,7 @@ function set(next: CatalogState): void {
 }
 
 registerAccountOwnedCache("cloud: model catalog", () => {
+  reloadAfterRead = null;
   clearAccountModelDescriptors();
   set({ catalog: null, error: null, loading: false });
 });
@@ -41,21 +43,61 @@ function catalogReader(): (() => Promise<CloudModelCatalog | null>) | null {
   return isAdeAvailable(desktop) ? desktop : null;
 }
 
+// A different device can edit these rows. Compare with the actual catalog,
+// which can predate even the first visit to Providers in this window.
+function matchesConnections(catalog: CloudModelCatalog, rows: readonly ApiConnection[]): boolean {
+  const models = catalog.providers.find(p => p.provider === "opencode")?.models ?? [];
+  const cached = new Map(models.filter(m => m.id.startsWith("opencode/daex-")).map(m => [m.id, m]));
+  for (const row of rows) {
+    if (row.openCodeConsole || !whereAllowsMachine(row.where, null, true) || (row.harnesses && !row.harnesses.includes("opencode"))) continue;
+    for (const model of row.models) {
+      const id = encodeOpenCodeRegistryId("daex-" + row.id, model);
+      const item = cached.get(id);
+      if (!item || item.displayName !== connectionModelName(row, model) || item.apiConnectionName !== row.name
+        || !!item.apiKeyTested !== hasTestedApiKey(row)) return false;
+      cached.delete(id);
+    }
+  }
+  return cached.size === 0;
+}
+
+/** Compare after a concurrent read settles. A local write always forces a fresh read. */
+export function refreshCloudModelCatalog(rows?: readonly ApiConnection[]): void {
+  if (state.loading) {
+    if (reloadAfterRead !== "always") reloadAfterRead = rows ?? "always";
+  } else if (state.catalog && (!rows || !matchesConnections(state.catalog, rows))) {
+    void load();
+  }
+}
+
 async function load(): Promise<void> {
   const read = catalogReader();
-  if (!read || state.loading) return;
+  if (state.loading) return;
+  if (!read) {
+    set({ ...state, error: `${BRAND.CLOUD_NAME} models are unavailable.` });
+    return;
+  }
   const stamp = accountReadStamp();
   set({ ...state, loading: true, error: null });
   try {
-    const catalog = await read();
+    const response = await read();
     if (!isAccountReadCurrent(stamp)) return;
-    if (!catalog) throw new Error(`${BRAND.CLOUD_NAME} didn't list its models.`);
+    if (!response) throw new Error(`${BRAND.CLOUD_NAME} didn't list its models.`);
+    // Older account servers may still return the retired agent.
+    const catalog = { ...response, providers: response.providers.filter(({ provider }) => provider !== "cursor") };
     // The lists below carry ids only: a model this build does not know keeps the server's name and effort levels.
     rememberAccountModels(null, catalog.providers.flatMap(({ provider, models }) => models.map((model) => ({ ...model, provider }))));
     set({ catalog, error: null, loading: false });
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;
     set({ ...state, error: error instanceof Error ? error.message : String(error), loading: false });
+  } finally {
+    if (reloadAfterRead && isAccountReadCurrent(stamp)) {
+      const refresh = reloadAfterRead;
+      reloadAfterRead = null;
+      if (refresh === "always") void load();
+      else refreshCloudModelCatalog(refresh);
+    }
   }
 }
 
@@ -66,6 +108,8 @@ function subscribe(listener: () => void): () => void {
 
 const read = () => state;
 
+const retryCatalog = () => void load();
+
 export function useCloudModelCatalog(enabled: boolean): CatalogState & { retry: () => void } {
   const snapshot = useSyncExternalStore(subscribe, read, read);
   const dropEpoch = useAccountOwnedDropEpoch();
@@ -74,7 +118,7 @@ export function useCloudModelCatalog(enabled: boolean): CatalogState & { retry: 
     // re-fetch so mounted panels (e.g. AccountCloudProvidersPanel) recover.
     if (enabled && !state.catalog && !state.loading) void load();
   }, [dropEpoch, enabled]);
-  return { ...snapshot, retry: () => void load() };
+  return { ...snapshot, retry: retryCatalog };
 }
 
 const LAST_MODEL_KEY_BASE = "ade.cloudChat.lastModel.v1";
@@ -119,9 +163,14 @@ export function defaultCloudModel(catalog: CloudModelCatalog | null): CloudModel
     const provider = catalog.providers.find((entry) => entry.provider === last.provider);
     if (provider?.models.some((model) => model.id === last.modelId)) return last;
   }
-  // Providers that sign in on the computer come first; a key or desktop sign-in needs a step before.
-  const first = catalog.providers.find((entry) => entry.remoteSignIn === "device" || entry.remoteSignIn === "url_paste")
-    ?? catalog.providers[0];
+  // Providers that sign in directly on the cloud computer (device code or pasted
+  // code) come first; a key or desktop sign-in needs a step before. `"terminal"`
+  // providers (Claude/Codex) are deliberately excluded here because callers such
+  // as `useUpstreamLaunchSetup` launch Cloud `chat` sessions, whereas Claude and
+  // Codex subscriptions only run in Cloud CLI sessions.
+  const first = catalog.providers.find(
+    (entry) => entry.remoteSignIn === "device" || entry.remoteSignIn === "url_paste",
+  ) ?? catalog.providers[0];
   // The default only when the list has it: the picker shows and sends the same model.
   const modelId = (first?.models.some((model) => model.id === first.defaultModelId) ? first.defaultModelId : null)
     ?? first?.models[0]?.id
@@ -143,10 +192,11 @@ export function resolveAdeCloudDraftModelIds(
   if (!catalog) return [];
   const ids: string[] = [];
   for (const provider of catalog.providers) {
+    if (provider.provider === "cursor") continue;
     if (provider.provider === "antigravity" && provider.models.length === 0) {
-      for (const descriptor of listModelDescriptorsForProvider("antigravity")) {
-        if (!descriptor.deprecated) ids.push(descriptor.id);
-      }
+      // There is no target account yet. A local Antigravity login may have
+      // access to previews the future Cloud computer won't have.
+      for (const descriptor of listCuratedModelDescriptors("antigravity")) ids.push(descriptor.id);
       continue;
     }
     for (const model of provider.models) ids.push(model.id);

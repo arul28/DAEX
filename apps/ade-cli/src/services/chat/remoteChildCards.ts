@@ -103,6 +103,7 @@ export function readRemoteCard(value: unknown): RemoteCard | null {
     childSessionId,
     childItemId,
     ...(text(value.childTurnId) ? { childTurnId: text(value.childTurnId) } : {}),
+    ...(value.fromPeer === true ? { fromPeer: true as const } : {}),
     eventKind: value.eventKind as OpenEvent["eventKind"],
     ...(CARD_KINDS.has(text(value.requestKind)) ? { requestKind: value.requestKind as PendingInputKind } : {}),
     description: typeof value.description === "string" ? value.description : "",
@@ -213,6 +214,11 @@ export function createRemoteCardSender(deps: {
       if (known) Object.assign(known, { event, queuedAt: at, nextAttemptAt: at, attempts: 0 });
       else cards.set(key, { event, ...target, attempts: 0, queuedAt: at, nextAttemptAt: at, sending: false });
       void flush(key);
+    },
+    /** The parent id an open card went to, by the chat that brought it there. */
+    openParentOf(childSessionId: string, childItemId: string): string | null {
+      const card = cards.get(`${childSessionId}\0${childItemId}`);
+      return card?.event.kind === "open" ? card.event.parentSessionId : null;
     },
     /** Sends what is due: a card that did not arrive, or an open one worth saying again. */
     async retryDue(): Promise<void> {

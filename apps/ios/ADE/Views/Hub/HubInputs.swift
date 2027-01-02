@@ -21,10 +21,10 @@ struct HubInputs: Equatable {
     let accountMachines: [String]
     let projects: [MobileProjectSummary]
     let activeProjectId: String?
-    let focusedKey: String?
-    let focusedListsWork: Bool
+    let workspaceLinkKey: String?
+    let workspaceListsWork: Bool
     /// Its chats and lanes are on the cards (`MachineRowState`).
-    let focusedShowsWork: Bool
+    let workspaceShowsWork: Bool
     let link: SyncPresentedLink
     let rosterIsLive: Bool
     let dialFailed: Bool
@@ -38,7 +38,7 @@ struct HubInputs: Equatable {
 
   /// Roster traffic of any computer. O(machines): the rows are not compared.
   struct RostersKey: Equatable {
-    let focusedRevision: Int
+    let workspaceRevision: Int
     let machines: [HubFleetMachineTaskToken]
     let restingCloud: [MachineFleet.Machine]
   }
@@ -83,7 +83,7 @@ struct HubInputs: Equatable {
   let isUnreachable: Bool
   let hasProjects: Bool
   let status: HubAccountStatusInputs
-  let focusedRowState: MachineRowState
+  let workspaceRowState: MachineRowState
   /// The other computers whose agents show dimmed.
   let awayMachines: [String: WorkAwayMachine]
   let chatsAvailable: Bool
@@ -92,7 +92,7 @@ struct HubInputs: Equatable {
   let cloudLaunchIsReady: Bool
   let wakingCloudName: String?
   let cloudWakeFailure: CloudWakeFailure?
-  let focusedCanStoreIcon: Bool
+  let workspaceCanStoreIcon: Bool
   let iconMachineKeys: Set<String>
   let layoutKey: String?
   let machineLayoutKey: String?
@@ -158,7 +158,7 @@ struct HubInputs: Equatable {
       // The account list adds a GitHub project with no computer connected.
       canAddProject: showsLive || accountProjects.governsHub
     )
-    focusedRowState = sync.focusedRowState
+    workspaceRowState = sync.workspaceRowState
     awayMachines = hubAwayMachines(fleet.machines)
     // Scouts live on the account, so the entry shows with or without a machine
     // that has personal chats.
@@ -171,7 +171,7 @@ struct HubInputs: Equatable {
       && AccountCloudStore.shared.account.map { cloudFreeGithubHoldLine($0) == nil } == true
     wakingCloudName = sync.anyWakingCloudMachineName
     cloudWakeFailure = sync.anyCloudWakeFailure.map { CloudWakeFailure(fleetKey: $0.fleetKey, message: $0.message) }
-    focusedCanStoreIcon = sync.supportsProjectIcon
+    workspaceCanStoreIcon = sync.supportsProjectIcon
     iconMachineKeys = Set(
       fleet.machines.map(\.machineKey).filter { fleet.connection(for: $0)?.supportsProjectIcon == true }
     )
@@ -207,9 +207,9 @@ struct HubInputs: Equatable {
       accountMachines: account.machines.map { "\($0.machineKey):\($0.deviceId ?? ""):\($0.online)" },
       projects: sync.projects,
       activeProjectId: sync.activeProjectId,
-      focusedKey: sync.focusedMachineKey,
-      focusedListsWork: sync.focusedMachineListsWork,
-      focusedShowsWork: sync.focusedRowState != .off,
+      workspaceLinkKey: sync.workspaceMachineKey,
+      workspaceListsWork: sync.workspaceMachineListsWork,
+      workspaceShowsWork: sync.workspaceRowState != .off,
       link: sync.presentedLink,
       rosterIsLive: sync.rosterLiveOnConnection,
       dialFailed: !showsLive && (sync.lastError != nil || sync.connectionState == .error)
@@ -222,7 +222,7 @@ struct HubInputs: Equatable {
       lanesRevision: sync.lanesProjectionRevision
     )
     rosters = RostersKey(
-      focusedRevision: sync.rosterRevision,
+      workspaceRevision: sync.rosterRevision,
       machines: HubFleetMachineTaskToken.tokens(for: fleet.machines),
       restingCloud: fleet.restingCloudMachines
     )

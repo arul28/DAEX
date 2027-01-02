@@ -2,18 +2,19 @@
  * In-memory map of absolute file path → unsaved editor text for workspace file UIs.
  * The main process reads this via `window.__ADE_GET_DIRTY_FILE_TEXT__` during provider file reads.
  */
-import { isPathEqualOrDescendant, isWindowsAbsolutePath, normalizePath, normalizePathForComparison } from "./pathUtils";
+import { isWindowsAbsolutePath, normalizePath, normalizePathForComparison } from "./pathUtils";
 import { captureError } from "../../shared/sentry/capture";
 
-const dirtyByAbsPath = new Map<string, string>();
-const remoteDirtyCountByScope = new Map<string, number>();
+// Files and the Work pane can mount for the same root. Each owns only
+// its own models, even when another pane publishes under the same path.
+const editors = new Set<{ count: number; textByPath: Map<string, string> }>();
 let lastReportedDirtyCount = 0;
 let flushScheduled = false;
 let reportErrorCaptured = false;
 
 function currentTotalDirtyCount(): number {
-  let total = dirtyByAbsPath.size;
-  for (const count of remoteDirtyCountByScope.values()) total += count;
+  let total = 0;
+  for (const editor of editors) total += editor.count;
   return total;
 }
 
@@ -60,66 +61,32 @@ function joinDirtyPath(rootPath: string, relativePath: string): string {
   return normalizeDirtyPath(root.length ? `${root}/${rel}` : rel);
 }
 
-function clearWorkspaceEntries(rootPath: string): void {
-  const rootNorm = normalizePath(rootPath);
-  if (!rootNorm.length) return;
-  for (const key of [...dirtyByAbsPath.keys()]) {
-    if (isPathEqualOrDescendant(key, rootNorm)) {
-      dirtyByAbsPath.delete(key);
-    }
-  }
-}
-
-/**
- * Replace dirty entries for paths under `rootPath` using the current open tab set for that workspace.
- */
-export function replaceDirtyBuffersForWorkspace(
-  rootPath: string,
-  tabs: ReadonlyArray<{ path: string; content: string; savedContent: string }>,
-): void {
-  replaceDirtyBufferValuesForWorkspace(
-    rootPath,
-    tabs.flatMap((tab) => (
-      tab.content !== tab.savedContent ? [{ path: tab.path, content: tab.content }] : []
-    )),
-  );
-}
-
-export function replaceDirtyBufferValuesForWorkspace(
-  rootPath: string,
-  buffers: ReadonlyArray<{ path: string; content: string }>,
-): void {
-  const rootNorm = normalizeDirtyPath(rootPath);
-  clearWorkspaceEntries(rootNorm);
+/** Count every unsaved editor for quit and update protection. Only text with
+ * a confirmed local workspace is available to local agent reads. */
+export function registerDirtyEditors(
+  count: number,
+  buffers: ReadonlyArray<{ rootPath: string; path: string; content: string }>,
+): () => void {
+  const textByPath = new Map<string, string>();
   for (const buffer of buffers) {
     const abs = isAbsolutePath(buffer.path)
       ? normalizeDirtyPath(buffer.path)
-      : joinDirtyPath(rootNorm, buffer.path);
-    dirtyByAbsPath.set(abs, buffer.content);
+      : joinDirtyPath(buffer.rootPath, buffer.path);
+    textByPath.set(abs, buffer.content);
   }
+  const editor = { count, textByPath };
+  editors.add(editor);
   scheduleDirtyBufferCountSync();
-}
-
-export function clearDirtyBuffersForWorkspace(rootPath: string): void {
-  clearWorkspaceEntries(rootPath);
-  scheduleDirtyBufferCountSync();
-}
-
-/**
- * Report the unsaved editor count for a remote-pinned workspace scope.
- * Remote dirty text is intentionally excluded from `dirtyByAbsPath` so local
- * agent file reads never receive another machine's buffer, while main still
- * needs the count so auto-updates and quit prompts never discard unsaved edits.
- */
-export function setRemoteDirtyEditorCountForScope(scopeKey: string, count: number): void {
-  const normalized = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
-  if (normalized > 0) remoteDirtyCountByScope.set(scopeKey, normalized);
-  else remoteDirtyCountByScope.delete(scopeKey);
-  scheduleDirtyBufferCountSync();
+  return () => {
+    editors.delete(editor);
+    scheduleDirtyBufferCountSync();
+  };
 }
 
 /** Called from main via executeJavaScript — must stay synchronous. */
 export function getDirtyFileTextForWindow(absPath: string): string | undefined {
-  const n = normalizeDirtyPath(absPath);
-  return dirtyByAbsPath.get(n);
+  const key = normalizeDirtyPath(absPath);
+  let text: string | undefined;
+  for (const editor of editors) text = editor.textByPath.get(key) ?? text;
+  return text;
 }

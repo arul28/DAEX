@@ -54,12 +54,12 @@ struct SettingsMachinePage: View {
           // Not for a DAEX Cloud computer: its Delete erases the whole disk.
           wipeFromAccount: machine.account == nil || isCloud ? nil : { confirmWipe = true },
           forgetOnAccount: machine.account == nil || isCloud ? nil : { confirmForgetOnAccount = true },
-          accountsPage: settingsMachineCanManageAccounts(machine, fleet: fleet)
+          accountsPage: settingsMachineCanManageAccounts(machine, syncService: service, fleet: fleet)
             ? { provider in
               SettingsProviderAccountsPage(
                 syncService: syncService,
                 provider: provider,
-                machineKey: machine.isPrimary ? nil : machine.machineKey,
+                machineKey: machine.machineKey,
                 showsMachinePicker: false
               )
             }
@@ -74,10 +74,9 @@ struct SettingsMachinePage: View {
           error: controller.errors[machine.id],
           updateOrigin: updateOrigin,
           actions: actions,
-          memoryFleetKey: machine.isPrimary ? (service.focusedMachineKey ?? machine.machineKey) : machine.machineKey,
+          memoryFleetKey: machine.machineKey,
           loadStats: { [syncService] in
-            let fleetKey = machine.isPrimary ? nil : machine.machineKey
-            if !machine.isPrimary, fleetKey == nil { return nil }
+            guard let fleetKey = machine.machineKey else { return nil }
             return try? await syncService.fetchMachineStats(fleetKey: fleetKey)
           },
           onRefresh: {
@@ -377,19 +376,23 @@ struct SettingsMachinePageActions {
   var accountsPage: ((ProviderAccountProvider) -> SettingsProviderAccountsPage)?
 }
 
-/// A live machine whose accounts the phone can manage: the primary over its
-/// main connection, any other over its roster connection.
+/// A live machine whose accounts the phone can manage.
 @MainActor
-func settingsMachineCanManageAccounts(_ machine: SettingsMachine, fleet: MachineFleet) -> Bool {
-  switch machine.link {
-  case .primary(let live, _):
-    return live
-  case .connected(.live, _):
-    guard let key = machine.machineKey else { return false }
-    return fleet.connection(for: key)?.supportsProviderAccounts == true
-  default:
-    return false
-  }
+func settingsMachineCanManageAccounts(
+  _ machine: SettingsMachine,
+  syncService: SyncService,
+  fleet: MachineFleet
+) -> Bool {
+  guard machine.isLive, let key = machine.machineKey else { return false }
+  // The fleet can retain a stopped connection after this computer opens a project.
+  if key == syncService.workspaceMachineKey { return syncService.connectionState == .connected }
+  return fleet.connection(for: key)?.supportsProviderAccounts == true
+}
+
+private struct MachineTerminalSignInItem: Identifiable {
+  let id = UUID()
+  let provider: String
+  let host: ProviderAccountsHost
 }
 
 /// The unified per-computer page body: compact flat inline status header on top,
@@ -400,6 +403,13 @@ struct SettingsMachinePageContent<Screens: View>: View {
   let machine: SettingsMachine
   var isCloud = false
   var syncService: SyncService? = nil
+  @State private var terminalSignIn: MachineTerminalSignInItem? = nil
+
+  private var claudeHost: ProviderAccountsHost? {
+    guard let key = machine.machineKey else { return nil }
+    if key == syncService?.workspaceMachineKey { return syncService }
+    return syncService?.machineFleet?.connection(for: key)
+  }
   var busy = false
   var error: SettingsMachineError?
   /// Where "Update & restart" asks from; nil leaves the updates card off.
@@ -461,6 +471,22 @@ struct SettingsMachinePageContent<Screens: View>: View {
           syncService: syncService
         )
 
+        if machine.isLive, let claudeHost {
+          let antigravity = claudeHost.supportsProviderAccountsAction(settingsProviderSignInAction(.antigravity)) ? ["antigravity"] : []
+          ForEach(["claude", "codex"] + antigravity, id: \.self) { signInProvider in
+            let signedIn = (machine.account?.inventory?.providers.first { $0.provider == signInProvider }?.accounts ?? 0) > 0
+            HStack {
+              WorkProviderLogo(provider: signInProvider, tint: providerTint(signInProvider), size: 22)
+              Text(signInProvider == "claude" ? "Claude" : workProviderSignInLabel(signInProvider))
+              Spacer()
+              Button(signedIn ? "Sign in again" : "Sign in") {
+                terminalSignIn = MachineTerminalSignInItem(provider: signInProvider, host: claudeHost)
+              }
+              .buttonStyle(ADEKitButtonStyle())
+            }
+          }
+        }
+
         if let inventory = machine.account?.inventory {
           VStack(alignment: .leading, spacing: 0) {
             ADEFlatSectionHeader("AI accounts")
@@ -504,6 +530,16 @@ struct SettingsMachinePageContent<Screens: View>: View {
     }
     .refreshable {
       if let onRefresh { await onRefresh() }
+    }
+    .sheet(item: $terminalSignIn) { item in
+      if item.provider == "antigravity" {
+        AntigravitySheet(route: .init(step: .google, host: item.host, machineName: machine.title))
+          .onDisappear { Task { await onRefresh?() } }
+      } else {
+        ClaudeTerminalSignInSheet(provider: item.provider, host: item.host, machineName: machine.title) { _ in
+          Task { await onRefresh?() }
+        }
+      }
     }
     .onChange(of: machine.id) { _, _ in
       showsMachineDetails = false
@@ -1021,7 +1057,7 @@ private struct SettingsMachineChecksSection: View {
   @ObservedObject private var account = AccountService.shared
   @State private var loaded = false
   @State private var loadError: String? = nil
-  @State private var allowed = true
+  @State private var allowed = false
   @State private var saving = false
   @State private var saveError: String? = nil
 
@@ -1117,7 +1153,7 @@ private struct SettingsMachineChecksSection: View {
     guard !isCloud, signedIn, let key = validKey else {
       loaded = true
       loadError = nil
-      allowed = !isCloud
+      allowed = false
       return
     }
     loaded = false
@@ -1258,6 +1294,6 @@ private struct SettingsMachineChecksSection: View {
   private static func parseAllowed(_ raw: Any?) -> Bool {
     if let flag = raw as? Bool { return flag }
     if let dict = raw as? [String: Any], let flag = dict["allowed"] as? Bool { return flag }
-    return true
+    return false
   }
 }

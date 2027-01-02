@@ -1,17 +1,20 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireSyncHostSingleton,
+  acquireSyncHostSingletonAsync,
   defaultProcessMatchesOwner,
   buildQuitCommand,
   detectSyncHostSingletonConflict,
   detectSyncHostSingletonConflictAsync,
   formatSyncHostSingletonConflictMessage,
+  hasOtherSyncHostLease,
   holdsSyncHostSingleton,
   isSameChannelSyncHostOwner,
   onSyncHostSingletonAuthorityChanged,
+  syncHostSingletonLockPath,
   type SyncHostSingletonOwner,
   WINDOWS_OWN_START_TIME_TIMEOUT_MS,
 } from "./syncHostSingleton";
@@ -80,6 +83,18 @@ function writeLock(lockPath: string, lockOwner: SyncHostSingletonOwner): void {
 }
 
 describe("sync host singleton", () => {
+  it.runIf(process.platform === "win32")("keeps the Windows sync lock name without querying the account", () => {
+    const lookup = vi.spyOn(os, "userInfo").mockImplementation(() => {
+      throw new Error("Profile unavailable");
+    });
+    try {
+      expect(syncHostSingletonLockPath()).toBe(path.join(os.tmpdir(), "ade-sync-host--1.json"));
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it("reports an active lock conflict with the command to stop the existing brain", () => {
     const lockPath = tempLockPath();
     const lockOwner = owner();
@@ -329,9 +344,11 @@ describe("sync host authority", () => {
       (JSON.parse(fs.readFileSync(lockPath, "utf8")) as { owner: SyncHostSingletonOwner }).owner.id;
     const scope = acquire(lockPath);
     const brain = acquire(lockPath);
+    expect(hasOtherSyncHostLease(brain.owner.id)).toBe(true);
     expect(lockOwnerId()).toBe(brain.owner.id);
 
     brain.dispose();
+    expect(hasOtherSyncHostLease(scope.owner.id)).toBe(false);
     expect(lockOwnerId()).toBe(scope.owner.id);
 
     scope.dispose();
@@ -491,6 +508,72 @@ describe("Windows sync-host listener scan", () => {
     else process.env.ADE_SYNC_HOST_LEGACY_SCAN = beforeEachEnv;
   });
 
+  it.each([true, false])("takes an uncontended Windows lease without a synchronous lock read (skip scan %s)", async (skipListenerScan) => {
+    const lockPath = tempLockPath();
+    const birth = "2026-06-09T00:00:00.000Z";
+    const reads = vi.spyOn(fs, "readFileSync");
+    let lease: ReturnType<typeof acquireSyncHostSingleton> | undefined;
+    try {
+      lease = await acquireSyncHostSingletonAsync({}, { platform: "win32", lockPath, skipListenerScan }, {
+        runProbe: async (_, args) => ({ stdout: args.join(" ").includes("Get-NetTCPConnection") ? "[]" : birth, failed: false }),
+      });
+      expect(reads.mock.calls.some(([file]) => file === lockPath)).toBe(false);
+      expect(holdsSyncHostSingleton()).toBe(true);
+      expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).owner).toMatchObject({ id: lease.owner.id, processStartedAt: birth });
+    } finally {
+      reads.mockRestore();
+      lease?.dispose();
+    }
+    expect(holdsSyncHostSingleton()).toBe(false);
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("keeps a replacement Windows owner when the probe rules out the previous one", async () => {
+    const lockPath = tempLockPath();
+    const pid = process.pid + 1;
+    writeLock(lockPath, owner({ pid }));
+    const replacement = owner({ pid, id: "replacement" });
+    await expect(acquireSyncHostSingletonAsync({}, {
+      platform: "win32", lockPath, skipListenerScan: true, pidAlive: () => true,
+      processMatchesOwner: (candidate) => candidate.id === replacement.id,
+    }, {
+      runProbe: async () => {
+        writeLock(lockPath, replacement);
+        return { stdout: JSON.stringify({ startedAt: "2026-06-10T12:00:00.000Z" }), failed: false };
+      },
+    })).rejects.toMatchObject({ conflict: { reason: "lock", owner: { id: replacement.id } } });
+    expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).owner).toEqual(replacement);
+    expect(holdsSyncHostSingleton()).toBe(false);
+  });
+
+  it("respects a Windows listener found before a scan timed out even with no lock", async () => {
+    const lockPath = tempLockPath();
+    const pid = process.pid + 1;
+    const listener = { pid, port: 8790, command: String.raw`"C:\Program Files\ADE\ade.exe" "C:\ADE\cli.cjs" "serve"` };
+    await expect(acquireSyncHostSingletonAsync({}, { platform: "win32", lockPath, pidAlive: () => true }, {
+      runProbe: async () => ({ stdout: JSON.stringify([listener]), failed: true }),
+    })).rejects.toMatchObject({ conflict: { reason: "listener", owner: { pid } } });
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(holdsSyncHostSingleton()).toBe(false);
+  });
+
+  it.each(["read", "probe"])("does not take Windows sync authority if cancelled during the %s", async (stage) => {
+    const lockPath = tempLockPath();
+    const controller = new AbortController();
+    const runProbe = vi.fn(async () => {
+      controller.abort();
+      return { stdout: "", failed: true };
+    });
+    const pending = acquireSyncHostSingletonAsync({}, { platform: "win32", lockPath, skipListenerScan: true }, {
+      signal: controller.signal, runProbe,
+    });
+    if (stage === "read") controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(runProbe).toHaveBeenCalledTimes(stage === "read" ? 0 : 1);
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(holdsSyncHostSingleton()).toBe(false);
+  });
+
   it("recognises ADE brains in Windows-quoted command lines", () => {
     expect(looksLikeAdeWindowsSyncHostProcess(
       String.raw`"C:\Program Files\ADE\ade.exe" "C:\Program Files\ADE\resources\ade-cli\cli.cjs" "serve"`,
@@ -602,20 +685,74 @@ describe("macOS sync-host listener scan", () => {
   });
 
   it.each(["DAEX Brain", "ADE Brain"])("finds the brain running as its own signed program (%s)", async (brainName) => {
-    const conflict = await detectSyncHostSingletonConflictAsync(
-      { platform: "darwin", lockPath: tempLockPath(), pidAlive: () => true },
-      {
-        runProbe: async (command) => ({
-          stdout: command === "lsof"
-            ? `${brainName} 4242 me   23u  IPv4 0x1      0t0  TCP *:8787 (LISTEN)`
-            : `4242 /Applications/ADE.app/Contents/MacOS/${brainName} /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs serve`,
-          failed: false,
-        }),
-      },
-    );
-    expect(conflict?.reason).toBe("listener");
-    expect(conflict?.owner.pid).toBe(4242);
-    expect(conflict?.owner.port).toBe(8787);
+    const pid = process.pid + 1;
+    const deps = { platform: "darwin" as const, lockPath: tempLockPath(), pidAlive: () => true, readOwnProcessStartTimeMs };
+    const listener = `${brainName} ${pid} me   23u  IPv4 0x1      0t0  TCP *:8787 (LISTEN)`;
+    const commandLine = `/Applications/ADE.app/Contents/MacOS/${brainName} /Applications/ADE.app/Contents/Resources/ade-cli/cli.cjs serve`;
+    await expect(detectSyncHostSingletonConflictAsync(deps, {
+      runProbe: async (command) => ({ stdout: command === "lsof" ? listener : `${pid} ${commandLine}`, failed: false }),
+    })).resolves.toMatchObject({ reason: "listener", owner: { pid, port: 8787, commandLine } });
+    // Keep the complete row excluding the test machine. The next row was
+    // cut short, so only its lsof name can identify the real host.
+    const testPid = pid + 1;
+    await expect(acquireSyncHostSingletonAsync({}, deps, {
+      runProbe: async (command) => ({
+        stdout: command === "lsof"
+          ? `${brainName} ${testPid} me 21u IPv4 0x1 0t0 TCP *:8788 (LISTEN)\n${listener}\n`
+          : `${testPid} ${commandLine} --dev-test-machine\n${pid} /Applications/AD`,
+        failed: true,
+      }),
+    })).rejects.toMatchObject({ conflict: { reason: "listener", owner: { pid, port: 8787, commandLine: null } } });
+    expect(fs.existsSync(deps.lockPath)).toBe(false);
+  });
+
+  it("never takes sync authority if stopped during the macOS listener scan", async () => {
+    const lockPath = tempLockPath();
+    const controller = new AbortController();
+    const transitions: boolean[] = [];
+    const unsubscribe = onSyncHostSingletonAuthorityChanged((held) => transitions.push(held));
+    const probes: string[] = [];
+    try {
+      const pending = acquireSyncHostSingletonAsync({}, {
+        platform: "darwin", lockPath, readOwnProcessStartTimeMs,
+      }, {
+        signal: controller.signal,
+        runProbe: async (command) => {
+          probes.push(command);
+          return { stdout: `node ${process.pid + 1} me 23u IPv4 0x1 0t0 TCP *:8787 (LISTEN)\n`, failed: false };
+        },
+      });
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(probes).toEqual(["lsof"]);
+      expect(transitions).toEqual([]);
+      expect(fs.existsSync(lockPath)).toBe(false);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("preserves a lock acquired by another brain during the macOS listener scan", async () => {
+    const lockPath = tempLockPath();
+    const other = owner({ pid: process.pid + 1 });
+    const deps = {
+      platform: "darwin" as const, lockPath, readOwnProcessStartTimeMs,
+      pidAlive: (pid: number) => pid === other.pid, processMatchesOwner: () => true,
+    };
+    let scans = 0;
+    const runProbe = async () => {
+      scans++;
+      return { stdout: "", failed: false };
+    };
+    const pending = acquireSyncHostSingletonAsync({}, deps, { runProbe });
+    // The probe has started, but its continuation cannot run until we yield.
+    writeLock(lockPath, other);
+    const conflict = { conflict: { reason: "lock", owner: { id: other.id } } };
+    await expect(pending).rejects.toMatchObject(conflict);
+    expect(scans).toBe(1);
+    await expect(acquireSyncHostSingletonAsync({}, deps, { runProbe })).rejects.toMatchObject(conflict);
+    expect(scans).toBe(1);
+    expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).owner).toEqual(other);
   });
 
   // The installed brain stops the owner this scan names. A lane's folder is

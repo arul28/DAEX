@@ -6,7 +6,7 @@ import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 import { captureError } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { codedError } from "../../../shared/codedError";
-import { containsSecretContent, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "../git/gitHistorySafety";
+import { containsSecretContentAsync, forEachGitObject, isIgnoredAutoSavePath, isSecretFileName } from "../git/gitHistorySafety";
 import { runGit, runGitMergeTree } from "../git/git";
 import { removeWorktreeCheckout } from "./laneFolderRemoval";
 import { isNonFastForward, isOnBranch } from "../git/branchSafety";
@@ -357,8 +357,8 @@ export function createLaneFinishService(deps: LaneFinishServiceDeps) {
         if (status !== "D" && mode !== "160000") blobs.add(sha);
       }
       if (!blobs.size) return;
-      await forEachGitObject(cwd, [...blobs], (_oid, content) => {
-        if (content !== "too_large" && !containsSecretContent(content.toString("utf8"))) return;
+      await forEachGitObject(cwd, [...blobs], async (_oid, content) => {
+        if (content !== "too_large" && !await containsSecretContentAsync(content)) return;
         throw codedError("Cannot safely commit these files. Check staged and unstaged changes for secret tokens.", "uncommitted_secret_files");
       }, { maxObjectBytes: 100 * 1024 * 1024 });
     };

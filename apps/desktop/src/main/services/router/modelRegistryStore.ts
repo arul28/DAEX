@@ -4,9 +4,9 @@
  * The account directory Worker builds one registry snapshot a day and serves
  * it only to signed-in ADE accounts (`GET /router/registry`). This store keeps
  * the newest copy on disk at `<adeHome>/router/registry.json`, so the router
- * works offline and after a restart, and asks the Worker again at most every
- * 12 hours (30 minutes after a failure). A conditional request (ETag) makes an
- * unchanged day cost almost nothing.
+ * works offline and after a restart. By default it refreshes every 12 hours
+ * and retries after 30 minutes on failure. A conditional request (ETag)
+ * makes an unchanged day cost almost nothing.
  *
  * `ADE_MODEL_REGISTRY_FILE` points the store at a local snapshot file instead
  * of the Worker, for development before a deploy.
@@ -43,11 +43,15 @@ export type ModelRegistryStore = {
   /** The newest snapshot on this machine, or null when there is none yet. */
   getSnapshot(): ModelRegistrySnapshot | null;
   /** Fetches when due (or when `force`). Never throws. */
-  refresh(options?: { force?: boolean }): Promise<ModelRegistryStatus>;
+  refresh(options?: {
+    force?: boolean;
+    /** Retry a failed check even on a fresh cache. Also throttles forced retries. */
+    retryAfterFailureMs?: number;
+  }): Promise<ModelRegistryStatus>;
   status(): ModelRegistryStatus;
 };
 
-type CacheFile = { etag: string | null; fetchedAt: string; snapshot: ModelRegistrySnapshot };
+type CacheFile = { etag: string | null; fetchedAt: string | null; snapshot: ModelRegistrySnapshot };
 
 export function createModelRegistryStore(args: {
   dir: string;
@@ -61,6 +65,7 @@ export function createModelRegistryStore(args: {
   const cachePath = path.join(args.dir, "registry.json");
   let cache: CacheFile | null | undefined;
   let lastAttemptMs = 0;
+  let lastFailureMs = 0;
   let lastError: string | null = null;
   let inFlight: Promise<ModelRegistryStatus> | null = null;
 
@@ -79,8 +84,13 @@ export function createModelRegistryStore(args: {
     if (cache !== undefined) return cache;
     try {
       const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Partial<CacheFile>;
+      // Only trust the timestamp format written by save(). Date.parse alone
+      // accepts partial dates and silently rolls invalid days into next month.
+      const at = parsed?.fetchedAt;
+      const fetchedAt = typeof at === "string" && Number.isFinite(Date.parse(at)) && new Date(at).toISOString() === at
+        ? at : null;
       cache = parsed && isModelRegistrySnapshot(parsed.snapshot)
-        ? { etag: parsed.etag ?? null, fetchedAt: parsed.fetchedAt ?? new Date(0).toISOString(), snapshot: parsed.snapshot }
+        ? { etag: parsed.etag ?? null, fetchedAt, snapshot: parsed.snapshot }
         : null;
     } catch {
       cache = null;
@@ -137,12 +147,17 @@ export function createModelRegistryStore(args: {
         lastError = `the registry answer is not a snapshot this ${BRAND.NAME} version reads`;
       }
     } else if (result.status === "not_modified") {
-      if (current) await save({ ...current, fetchedAt: new Date(now()).toISOString() });
-      lastError = null;
+      if (current) {
+        await save({ ...current, fetchedAt: new Date(now()).toISOString() });
+        lastError = null;
+      } else {
+        lastError = "the registry returned no snapshot";
+      }
     } else {
       lastError = result.message;
       args.logger?.info("router.registry_refresh_failed", { error: result.message });
     }
+    if (lastError !== null) lastFailureMs = now();
     return status();
   };
 
@@ -153,14 +168,20 @@ export function createModelRegistryStore(args: {
     },
     refresh(options = {}) {
       if (args.overrideFile) return Promise.resolve(status());
-      const current = load();
-      const fetchedMs = current ? Date.parse(current.fetchedAt) : 0;
-      const due = options.force
-        || !current
-        || now() - fetchedMs >= REFRESH_INTERVAL_MS;
-      const backingOff = !options.force && lastError != null && now() - lastAttemptMs < RETRY_AFTER_FAILURE_MS;
-      if (!due || backingOff) return Promise.resolve(status());
-      inFlight ??= doRefresh().finally(() => {
+      if (inFlight) return inFlight;
+      const time = now();
+      if (lastError !== null && options.retryAfterFailureMs !== undefined) {
+        // A failed forced check leaves a fresh timestamp. Retry from failure
+        // completion, even when the request itself outlasted this interval.
+        if (time - lastFailureMs < options.retryAfterFailureMs) return Promise.resolve(status());
+      } else if (!options.force) {
+        const fetchedAt = load()?.fetchedAt;
+        const age = fetchedAt ? time - Date.parse(fetchedAt) : NaN;
+        const fresh = age >= 0 && age < REFRESH_INTERVAL_MS;
+        const backingOff = lastError !== null && time - lastAttemptMs < RETRY_AFTER_FAILURE_MS;
+        if (fresh || backingOff) return Promise.resolve(status());
+      }
+      inFlight = doRefresh().finally(() => {
         inFlight = null;
       });
       return inFlight;

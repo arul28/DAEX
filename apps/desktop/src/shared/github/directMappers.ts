@@ -14,6 +14,7 @@ import type {
   GithubDirectIssueDetail,
   GithubDirectPull,
   GithubDirectPullDetail,
+  GithubDirectPullFile,
   GithubDirectRepository,
   GithubDirectReview,
   GithubDirectUser,
@@ -133,6 +134,7 @@ export function mapPullDetail(value: unknown): GithubDirectPullDetail | null {
   const reviewers = Array.isArray(value.requested_reviewers) ? value.requested_reviewers : [];
   return {
     ...pull,
+    nodeId: str(value.node_id),
     body: str(value.body) ?? "",
     mergeable: typeof value.mergeable === "boolean" ? value.mergeable : null,
     mergeableState: str(value.mergeable_state),
@@ -143,6 +145,25 @@ export function mapPullDetail(value: unknown): GithubDirectPullDetail | null {
     comments: num(value.comments),
     reviewComments: num(value.review_comments),
     requestedReviewers: reviewers.map((reviewer) => user(reviewer)?.login ?? null).filter((login): login is string => Boolean(login)),
+  };
+}
+
+export function mapPullFile(value: unknown): GithubDirectPullFile | null {
+  if (!isRecord(value)) return null;
+  const filename = str(value.filename);
+  if (!filename) return null;
+  const rawStatus = str(value.status)?.toLowerCase();
+  const status: GithubDirectPullFile["status"] =
+    rawStatus === "added" || rawStatus === "removed" || rawStatus === "renamed" || rawStatus === "copied"
+      ? rawStatus
+      : "modified";
+  return {
+    filename,
+    status,
+    previousFilename: str(value.previous_filename),
+    additions: num(value.additions) ?? 0,
+    deletions: num(value.deletions) ?? 0,
+    patch: str(value.patch),
   };
 }
 

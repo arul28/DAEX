@@ -24,7 +24,7 @@ import { isWindowsTransientLockError, retryWindowsSyncLock } from "../../../../d
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { findMoveInProgress, readMovedMarker, type MovedMarker } from "./projectMove/moveJournal";
 import { statIdentity } from "./fileIdentity";
-import { isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
+import { forgetProjectRealpath, isAdeInstallHome, normalizeProjectRootPath, realpathIfExists } from "./projectRoots";
 import { readProjectFolderMarks, readProjectFolderStates } from "./projectFolderPresence";
 import { assertProjectRootReadable } from "./projectRootAccess";
 import { copyProjectHomeFrom, findProjectHome, openProjectHome, openProjectHomeAsync, relocateProjectHome, type OpenProjectHomeOptions } from "./projectHome";
@@ -1079,6 +1079,8 @@ export class ProjectRegistry {
   relocate(oldRoots: string[], newRoot: string, options: { listAnyway?: boolean } = {}): ProjectRecord {
     // The old folder is gone by now, so it can't be resolved to its real
     // path: match every spelling the caller knew (`/tmp` and `/private/tmp`).
+    for (const root of oldRoots) forgetProjectRealpath(root);
+    forgetProjectRealpath(newRoot);
     const oldCandidates = oldRoots.map((root) => path.resolve(root));
     const newNormalized = normalizeRoot(newRoot);
     const newId = deriveProjectId(newNormalized);

@@ -21,14 +21,12 @@ import type {
 import { laneSetupScriptIsConfigured } from "../../../shared/types";
 import { diskFullLine, LANE_SETUP_DISK_FULL_ERROR, laneSetupDiskFullError, laneSetupOutOfMemoryError } from "../../../shared/types/storage";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
-import {
-  canSkipJsInstallForWarmSnapshot,
-  computeRepoLockfileFingerprint,
-  isPureJsInstallCommand,
-  readCloudSnapshotEnv,
-  seedWorktreeNodeModulesFromSnapshot,
-  wasWorktreeSeededFromSnapshot,
-} from "../projects/cloudPartialClone";
+import { forgetRestoredFiles, recordSetupFiles, restoredFilesAtSetupStart } from "../git/setupFiles";
+import { readCloudSnapshotEnv } from "../projects/cloudPartialClone";
+import { snapshotDependencies } from "../projects/snapshotDependencies";
+
+/** A setup that starts this soon after its lane was made is the lane's first. */
+const NEW_LANE_SETUP_MS = 10 * 60_000;
 
 /** What a command's output keeps past its 10 MB start: the end, where a tool says why it stopped. */
 const OUTPUT_TAIL_CHARS = 64 * 1024;
@@ -364,6 +362,19 @@ export type LaneEnvInitOptions = {
   templateName?: string | null;
   /** Parts of that template that can't be read. They are left out, and a last step names them. */
   unreadableParts?: string[];
+  /**
+   * How a snapshot's warm primary `node_modules` reaches this worktree.
+   * `move` (default, a Cloud lane's own machine): move it in O(1).
+   * `clone` (a managed work copy sharing the primary computer): an isolated
+   * copy-on-write clone, never shared or moved, falling back to a normal install.
+   */
+  snapshotSeed?: "move" | "clone" | "none";
+  /** Setup input fingerprint (manifests, lockfiles, toolchain...) the warm seed was verified for. */
+  warmDependencyFingerprint?: string;
+  /** Let managed copies revalidate precisely the groups they received. */
+  onSnapshotGroup?: (group: string) => void;
+  /** Called once, at the blocking boundary (only for runs that have background steps). */
+  onBlockingDone?: (progress: LaneEnvInitProgress) => void;
 };
 
 /** A step planned for one init run, with the work it does. */
@@ -380,6 +391,21 @@ type PlannedInitStep = {
 
 /** `exitCode` is the command's own (its shell's). `leftRunning`: something it started still held its output open when it ended. */
 type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; leftRunning?: boolean; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
+
+/**
+ * Whether verified snapshot dependencies can be pre-seeded before setup steps run:
+ * true when there are no configured `dependencies` commands and either no setup script
+ * runs on this platform or its commands contain no script file and no Node package manager.
+ */
+export function canPreSeedSnapshotWithoutInstall(
+  config: LaneEnvInitConfig | undefined,
+  resolvedSetupScript: ResolvedSetupScript | null,
+): boolean {
+  if (config?.dependencies?.length) return false;
+  if (!resolvedSetupScript) return true;
+  if (resolvedSetupScript.scriptPath) return false;
+  return !resolvedSetupScript.steps.some((step) => step.commands.some((command) => mayInstallNodePackages([command])));
+}
 
 export function createLaneEnvironmentService({
   projectRoot,
@@ -800,9 +826,9 @@ export function createLaneEnvironmentService({
     return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
-  function seedSnapshotWorktree(worktreePath: string): boolean {
-    if (!isAdeCloudComputer() || !readCloudSnapshotEnv()) return false;
-    return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
+  async function seedSnapshotWorktree(worktreePath: string, mode: LaneEnvInitOptions["snapshotSeed"] = "move") {
+    if (!isAdeCloudComputer() || mode === "none") return null;
+    return snapshotDependencies(projectRoot, worktreePath, readCloudSnapshotEnv()?.lockfileFingerprint, mode, logger);
   }
 
   // Any command runs here, like the setup script beside it. Both come only
@@ -815,17 +841,10 @@ export function createLaneEnvironmentService({
     progress: LaneEnvInitProgress,
     step: LaneEnvInitStep,
     laneId: string,
+    seedMode: LaneEnvInitOptions["snapshotSeed"],
+    onSnapshotGroup?: LaneEnvInitOptions["onSnapshotGroup"],
   ): Promise<{ failures: string[] }> {
     const failures: string[] = [];
-    seedSnapshotWorktree(worktreePath);
-    const snapshotLockHash = readCloudSnapshotEnv()?.lockfileFingerprint ?? null;
-    const warmNodeModulesUpToDate = Boolean(
-      isAdeCloudComputer()
-      && snapshotLockHash
-      && wasWorktreeSeededFromSnapshot(worktreePath)
-      && canSkipJsInstallForWarmSnapshot(worktreePath)
-      && computeRepoLockfileFingerprint(worktreePath) === snapshotLockHash,
-    );
     for (const dep of deps) {
       if (processes.isCleanupRequested(laneId)) {
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
@@ -840,16 +859,24 @@ export function createLaneEnvironmentService({
         failures.push("An install step has no command.");
         continue;
       }
-      const depCwd = (dep.cwd ?? ".").trim();
-      if (warmNodeModulesUpToDate && (depCwd === "" || depCwd === "." || depCwd === "./") && isPureJsInstallCommand(dep.command)) {
+      const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
+      const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
+      const relative = path.relative(worktreePath, cwd).split(path.sep).join("/") || ".";
+      // Decide immediately before this command. An ineligible install must
+      // start clean, particularly when npm needs to build a native package.
+      const snapshot = seedMode !== "none" && isAdeCloudComputer() && readCloudSnapshotEnv();
+      if (snapshot && snapshot.lockfileFingerprint && installClass.isPure && installClass.manager === "npm"
+        && (installClass.ignoreScripts || !hasInstallLifecycleScripts(cwd))
+        && !npmSettingsChangeInstall(cwd, worktreePath, await laneSetupProcessEnv(), true)
+        && (await snapshotDependencies(projectRoot, worktreePath, snapshot.lockfileFingerprint,
+          seedMode ?? "move", logger, relative, installClass.ignoreScripts))?.has(relative)) {
+        onSnapshotGroup?.(relative);
         logger.info("lane_env_init.dependency_skipped_warm_snapshot", {
           command: commandLabel(dep.command.join(" ")),
           worktreePath,
         });
         continue;
       }
-      const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
-      const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
       if (hotSparePool && mayInstallNodePackages(dep.command)) {
         const nodeModulesRel = installedDepRoot(dep.cwd);
         const npmInstall = { ignoreScripts: installClass.ignoreScripts };
@@ -1270,8 +1297,14 @@ export function createLaneEnvironmentService({
       }
 
       const laneVars = buildLaneVars(lane, overrides);
-      // On a snapshot-born cloud computer, move harvested primary node_modules into the lane worktree before any setup step runs.
-      seedSnapshotWorktree(lane.worktreePath);
+      // Resolved up front so pre-seeding and step planning see the same platform script.
+      const resolvedSetupScript = resolveSetupScriptConfig(config.setupScript);
+      const seedMode = options?.snapshotSeed === "clone" && !options.warmDependencyFingerprint
+        ? "none" : options?.snapshotSeed ?? "move";
+      if (canPreSeedSnapshotWithoutInstall(config, resolvedSetupScript)) {
+        const seeded = await seedSnapshotWorktree(lane.worktreePath, seedMode);
+        for (const name of seeded?.keys() ?? []) options?.onSnapshotGroup?.(name);
+      }
       let copiesStuck: string | null = null;
       try {
         await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
@@ -1352,7 +1385,7 @@ export function createLaneEnvironmentService({
           kind: "dependencies",
           label: `Install dependencies (${dependencies.length} command(s))`,
           run: async (progress, step) => {
-            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step, lane.id);
+            const { failures } = await installDependencies(lane.worktreePath, dependencies, progress, step, lane.id, seedMode, options?.onSnapshotGroup);
             return failures.length > 0 ? failures.join("; ") : null;
           },
         });
@@ -1381,9 +1414,6 @@ export function createLaneEnvironmentService({
           },
         });
       }
-      // Resolved up front so an unconfigured (or platform-empty) setup script
-      // never shows up as an empty step.
-      const resolvedSetupScript = resolveSetupScriptConfig(config.setupScript);
       if (resolvedSetupScript) {
         if (resolvedSetupScript.macosOnlyOnLinux) {
           // Still run: such templates usually fall back on Linux, just slower. The label says how to fix it.
@@ -1419,6 +1449,7 @@ export function createLaneEnvironmentService({
       };
 
       if (planned.length === 0) {
+        forgetRestoredFiles(lane.worktreePath);
         const progress: LaneEnvInitProgress = {
           laneId: lane.id,
           steps: [],
@@ -1501,8 +1532,21 @@ export function createLaneEnvironmentService({
         return "ok";
       };
 
+      const restoredFilesFailed = (error: unknown): void =>
+        logger.warn("lane_env_init.restored_files_not_put_back", { laneId: lane.id, code: (error as NodeJS.ErrnoException).code ?? "unknown" });
+      let putBackRestored: ReturnType<typeof restoredFilesAtSetupStart> | null = null;
+      try {
+        putBackRestored = restoredFilesAtSetupStart(lane.worktreePath);
+      } catch (error) {
+        restoredFilesFailed(error);
+      }
       const blockingOutcome = await runPhase(blocking, "blocking");
       if (blockingOutcome === "cancelled") return progress;
+      try {
+        putBackRestored?.(blockingOutcome);
+      } catch (error) {
+        restoredFilesFailed(error);
+      }
       if (blockingOutcome === "failed") {
         // The background steps never started: nothing runs behind the lane.
         delete progress.backgroundStatus;
@@ -1511,6 +1555,12 @@ export function createLaneEnvironmentService({
       }
 
       progress.blockingDoneAt = new Date().toISOString();
+      // Only a new lane's: a setup run again on an older one can overlap with someone's edits.
+      if (Date.parse(progress.startedAt) - Date.parse(lane.createdAt) < NEW_LANE_SETUP_MS) {
+        void recordSetupFiles(lane.worktreePath, Date.parse(progress.startedAt), Date.parse(progress.blockingDoneAt)).catch((error: unknown) => {
+          logger.warn("lane_env_init.setup_files_unrecorded", { laneId: lane.id, error: error instanceof Error ? error.message : String(error) });
+        });
+      }
       if (background.length > 0) {
         progress.backgroundStatus = "running";
         publishProgress(progress);
@@ -1521,7 +1571,9 @@ export function createLaneEnvironmentService({
           blockingMs: Date.now() - Date.parse(progress.startedAt),
         });
         // A detached caller goes on now (the agent starts); the rest runs here, in the queue.
-        onBlockingDone?.(snapshotLaneEnvInitProgress(progress));
+        const blockingSnapshot = snapshotLaneEnvInitProgress(progress);
+        options?.onBlockingDone?.(blockingSnapshot);
+        onBlockingDone?.(blockingSnapshot);
         backgroundLanes.set(lane.id, lane.worktreePath);
         try {
           const backgroundOutcome = await runPhase(background, "background");

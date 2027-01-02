@@ -45,9 +45,14 @@ html[data-scene="image"] .ade-project-panel:is(.ade-project-flow, .ade-dialog-pa
   background: color-mix(in srgb, var(--project-surface) var(--project-glass), transparent);
   backdrop-filter: blur(40px) saturate(1.5);
 }
+/* The web client keeps the solid panel: these dialogs hold text fields. */
+html[data-scene-flat] .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel) {
+  background: color-mix(in srgb, var(--project-surface) 96%, transparent);
+  backdrop-filter: none;
+}
 @media (prefers-reduced-transparency: reduce) {
   html .ade-project-panel,
-  html[data-scene="image"] .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel) {
+  html:is([data-scene="image"], [data-scene-flat]) .ade-project-panel:is(.ade-project-flow, .ade-dialog-panel) {
     background: var(--project-surface);
     backdrop-filter: none;
   }

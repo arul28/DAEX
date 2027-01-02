@@ -40,11 +40,11 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `ChatTerminalDrawer.tsx`, `ChatCodeBlockRun.tsx`, `ChatGitToolbar.tsx`, `ChatPrPane.tsx`, `ChatPrInlineCreator.tsx` | Terminal drawer, run-code-block, git strip, PR tool. |
 | `ChatComputerUsePanel.tsx`, `ChatAppControlPanel.tsx`, `ChatIosSimulatorPanel.tsx`, `ChatBuiltInBrowserPanel.tsx` | Proof drawer and Work tool panels; every call uses the chat's `runtimePin`. |
 | `chatSessionRetention.ts`, `chatCompanionUiState.ts`, `chatPromptHistory.ts`, `ChatUserMinimap.tsx` | Retained subscriptions, per-chat pane state, prompt history, minimap. |
-| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
+| `chatMarkdownBlock.tsx`, `chatMarkdown.tsx`, `chatImageDimensions.ts`, `ChatInlineMedia.tsx`, `MarkdownTable.tsx`, `tableClipboard.ts`, `tablePng.ts`, `threadEntities.tsx`, `AssistantTextBody.tsx`, `textReveal.ts`, `useRevealedText.ts`, `chatWorkspacePaths.tsx`, `ChatRenderBoundary.tsx` | Markdown rendering (including settled `markdown`/`md` fence Code/Preview toggle, depth-1 cap), inline media and remembered image aspect-ratio reservation, hover/focus table copy (GFM Markdown, aligned text, PNG), thread entities, paced reveal, workspace paths, render-error containment. |
 | `CodexVoice.tsx`, `voiceCallConnection.ts`, `VoiceCallBar.tsx`, `geminiVoiceTransport.ts`, `VoiceSessionCard.tsx`, `main/services/voice/daexVoiceMainService.ts`, `main/services/chat/codexVoice*.ts`, `main/services/chat/geminiVoice*.ts`, `main/services/chat/voiceLiveTrace.ts`, `shared/codexVoice.ts`, `shared/daexVoiceProtocol.ts` | Live voice conversations (DAEX Voice via Gemini Live 1 and Codex Voice). |
 | `VoiceDictationButton.tsx`, `renderer/services/globalVoiceRecorder.ts`, `main/services/transcription/*` | Dictation (local Parakeet model). |
 | `chatSurfaceTheme.ts` | `chatAccentForRenderedChat`. |
-| `renderer/components/app/cloudAgents/`, `main/services/chat/cloudAgentsService.ts` | Devin Cloud / Cursor Cloud panels and service. |
+| `renderer/components/app/cloudAgents/`, `main/services/chat/cloudAgentsService.ts` | Devin Cloud panels and service. |
 | `apps/ios/ADE/Views/Work/Work*.swift` | iOS composer, pending-input strip, drafts, chips. |
 | `apps/ios/ADE/Views/Work/WorkDraftAttachmentRestore.swift`, `apps/ios/ADE/Views/Work/WorkImageAnnotatorSheet.swift` | iOS ordered draft attachment restore by stable ID; PencilKit markup sheet for draft images. |
 
@@ -156,9 +156,14 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
 - **Loading hold:** a machine with no lane read yet shows `Loading lanes for
   <machine>…` and blocks send until the read lands, fails, or 12 s pass
   (`LANE_CATALOG_HOLD_MS`).
-- A machine switch inside one draft copies local images and keeps image URLs;
-  other files and machine-bound context are removed with a notice. A pending or
-  failed transfer blocks send.
+- On a machine switch, the draft keeps URLs, project-relative references and
+  device-held files. It copies images and other files it can stage again.
+  Returning to a project in the same draft reuses a staged copy when its
+  machine, project and immutable source still match. Editing an attachment
+  or restoring a draft starts a fresh copy history.
+- Only attachments still moving after 500 ms show a spinner in the tray.
+  A pending or failed transfer blocks Send. A notice identifies files and
+  machine-specific selections left behind.
 - **Configure a new lane** opens the New lane dialog in `configure-for-chat`
   mode (`CreateLaneDialogHost`): nothing is created; its recipe rides the
   launch as `ChatLaunchLaneConfig`, including `branchVars` (values for the
@@ -187,11 +192,22 @@ Wordmark, composer, a **launch shelf** (`DraftMachinePicker`, a compact
 ### Retained chat subscriptions
 
 `chatSessionRetention.ts` keeps a hidden chat's `agentChat.onEvent`
-subscription for 5 min (`CHAT_SESSION_RETENTION_TTL_MS`, at most 2), so a
+subscription for 5 min (`CHAT_SESSION_RETENTION_TTL_MS`, at most 4), so a
 returning tab is current. It lives in the renderer on purpose: preload's remote
 event pump polls only while a renderer callback exists. The visible pane owns
 the only subscription and hands it over on hide (`retainChatSession`) and back
-on return (`adoptRetainedSession`). Events batch every 16 ms.
+on return (`adoptRetainedSession`). Events batch every 250 ms.
+
+A remote chat opened again within 5 s on the same connection reuses the summary
+and thread comments of its last `chat.openBundle` (`remoteChatOpenBundle.ts`).
+A reconnect, a write, a change to the chat or a newer bundle drops them, and so
+does a hidden chat's subscription that ends (the cap or the 5 minutes), fails to
+start or starts late: a chat nothing followed is read again. A pane that shows a
+chat reuses them only if such a subscription followed that copy without a break,
+so what a hidden preload read is asked for again. A change to the comments alone keeps the
+summary. It carries the computer's whole list, so that list, even an empty one,
+replaces the kept one and any read already out. A missing summary is never
+reused, so its retry asks the computer.
 
 ### New-lane launches
 
@@ -236,7 +252,7 @@ until it says something else, or until what it said ended and happens again
 
 | Chip | X |
 |---|---|
-| Settled, Snoozed; Reconnects on send; New integration added / Integration changed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
+| Settled, Snoozed; Reconnects on send; New integration added / Integration changed / Integration removed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
 | Lines changed (`+12 -3`) | Hidden for this chat for good: the count moves with every edit |
 | `<server> needs sign-in` | Hidden for that server in every chat, until it is signed in and needs a sign-in again |
 | Plugin didn't load | Hidden in every chat on that computer, per plugin and reason |
@@ -336,10 +352,25 @@ The iPhone draws the waiting effort / fast-mode change with the same X
   this device under `ade-held:<id>/<name>` (`heldChatAttachments.ts`, ≤ 64 MB in
   memory). The send copies them first (`prepareDeviceHeldForSend`); a failed
   copy sends nothing and restores text and files. A send with files always goes
-  direct, never through the account queue. On desktop, held files persist in
-  IndexedDB so a reload keeps them; an account change clears them
-  (`registerAccountOwnedCache`). The hosted web client keeps them in memory
-  only.
+  direct, never through the account queue. Held files also go to IndexedDB, so
+  a reload keeps them; an account change clears them
+  (`registerAccountOwnedCache`). On DAEX Web each stored file names its
+  account, and only that account reads it back. A check that can't wait calls
+  `hydrateHeldAttachments` first.
+- **A draft's pictures outlive the page and the link (DAEX Web).** A browser
+  discards idle tabs, and a deploy reloads them. Home keeps its unsent draft in
+  the tab's session storage on `pagehide` (`homeLayout.ts`, 7 days, this
+  account only), with its project and computer: a destination that is gone is
+  picked again, never replaced. A sent prompt no chat took in 60 s goes back to
+  Home the same way (`homePromptHandoff.ts`). A picture this window attached is drawn from the window's own
+  bytes before the machine is asked (`attachmentImage.ts`), and a preview that
+  failed on the link reads again (`useImagePreviewRetry.ts`). A machine binding
+  that goes away for a moment is a dropped link, not a move: the upload stays,
+  or fails with Retry. An upload still running at a reload is lost.
+- **The toolbar stays on screen.** The prompt box grows to 200 px, or to
+  `--composer-editor-cap` when that is lower, then its text scrolls. A new chat
+  sets the cap from the room its other rows leave (`DraftComposerFit.tsx`; the
+  logo goes first), Home sets it in `ProjectWelcomePage.css`.
 - **A send stays with its chat.** One pane shows many chats, and a send that
   wakes a cloud computer can take minutes. `submit` reads the chat's machine,
   model picks and ad target at Enter and uses them to the end; never read an
@@ -376,13 +407,18 @@ The iPhone draws the waiting effort / fast-mode change with the same X
 
 ### Attachment handling
 
-- If an upload loses its connection, the desktop and web composer wait one
-  second and retry that file once. The draft stays unsent. Removing the image,
-  changing chats or switching the destination cancels the pending retry.
-  A second failure leaves the usual manual retry. The composer never repeats a
-  clipboard read, a conversion or a send. If a chunk is interrupted, a browser
-  upload starts over. If only the final reply is missing, the browser asks for
-  the same result without uploading the file again.
+- If an upload loses its connection, the composer retries that file once. The
+  desktop waits one second. DAEX Web waits at least one second, then up to 15
+  seconds for its own link to be back. The draft stays unsent. Removing the
+  image, changing chats, switching the destination or, on the web,
+  disconnecting cancels the pending retry. A second failure leaves the usual
+  manual retry, which is a new upload. The composer never repeats a clipboard
+  read, a conversion or a send.
+- The web project uploader retries a small image with the same command ID so
+  the host can return its existing copy. An interrupted chunk restarts the
+  upload. A lost final reply only requires another finish request. A host
+  restart clears these records. Cancelling leaves any stored file in place.
+  See [Chunked staging](../sync-and-multi-device/README.md#chunked-staging-for-file-shaped-attachments).
 - Tray (`ChatAttachmentTray`) for composer and sent messages; preview modal uses
   the Files viewers on the chat's machine.
 - Prompt grammar (`shared/attachmentLabels.ts`): the k-th image is `[Image #k]`,
@@ -396,8 +432,11 @@ The iPhone draws the waiting effort / fast-mode change with the same X
 - **Remote hosts** with `features.attachmentUploadV1` take a streamed upload
   (single-use ticket from `chat.createAttachmentUpload`, POST to
   `/ade-attachments/upload`); others use `chat.saveTempAttachment` (10 MB).
-  iOS documents and videos use the chunked `chat.beginTempFileAttachment`
-  contract (50 MB).
+  iOS documents and videos and DAEX Web project uploads use the chunked
+  `chat.beginTempFileAttachment` contract (50 MiB) on compatible hosts.
+  The web project uploader can send images up to 512 KiB in one
+  `chat.savePrivateTempAttachment` request when the host lists the action
+  and the image bytes match the filename extension.
 - Writes to `<projectRoot>/.ade/attachments` follow
   `shared/chatAttachmentStagingFs.ts` (UUID name, checked extension,
   containment).
@@ -445,9 +484,8 @@ form). See [drafts-and-scheduled-send.md](drafts-and-scheduled-send.md).
 
 - **Catalogs** load per machine bucket (`runtimeCatalogCache.ts`, ≤ 8 buckets,
   no fallback to another machine's bucket): 30 min after a live probe for
-  Cursor/Droid/OpenCode, 30 s for LM Studio/Ollama. A provider change on a
-  machine invalidates its buckets (`invalidateRuntimeCatalogScope`). Chat hides
-  CLI-only Cursor rows.
+  Droid/OpenCode, 30 s for LM Studio/Ollama. A provider change on a
+  machine invalidates its buckets (`invalidateRuntimeCatalogScope`).
 - **Allowlist mode** (`availableModelIdsOverride`) limits selection to exactly
   those ids.
 - **Reasoning effort:** `ReasoningEffortPicker` (one bar per tier); last effort
@@ -477,8 +515,7 @@ form). See [drafts-and-scheduled-send.md](drafts-and-scheduled-send.md).
   - The trigger names the action that is on ("High · Swarm"). A model with no
     levels (Antigravity) gets an "Actions" button with the same box. Copilot
     Auto's Fusion box shows the chips too.
-  - A Cursor `/goal` goes through DAEX's goal path (`controlGoal`), with the
-    message's attachments. A refused send drops the goal it would have set.
+
   - iPhone: the model picker's footer has an Actions menu beside effort and
     Fast (`WorkComposerMessageActions.swift`), for an open chat and a new
     chat's first message. It reads `WorkMessageActionsCatalog.swift`, which
@@ -520,7 +557,7 @@ by itself.
   `successorId` (`shared/modelRegistry.ts`). `findModelUpgrade`
   (`shared/modelSuccessors.ts`) follows the chain to its newest member in the
   composer's own list (`composerAvailableModelIds`, the chat machine's). A
-  model reached through another harness (Cursor, OpenCode, Pi, Droid,
+  model reached through another harness (OpenCode, Pi, Droid,
   Copilot, Antigravity) is a twin: the same wire id, dashed or dotted, in the
   id's last segment, so its newer version is the same id with the wire id
   swapped. Pairs today: Claude Fable, Opus and Sonnet; Codex Sol, Astra,
@@ -571,7 +608,7 @@ by itself.
   pick travels as `instanceId`.
 - Send is a split control; its caret offers background launch.
 - Permission controls use `PermissionModePicker` (Claude, Codex presets,
-  OpenCode modes, Cursor modes); popovers portal to `document.body`.
+  OpenCode modes); popovers portal to `document.body`.
 
 ### Parallel and auto-create launches
 
@@ -582,7 +619,7 @@ by itself.
   optimistic snapshot and fires `chatLaunch.start` (args from
   `buildChatCreateArgs`).
 - **Renderer-owned chain** (`launch/rendererOwnedLaunch.ts`): existing lane,
-  parallel, Cursor Cloud, or a runtime without `chat.startLaunch`. A
+  parallel, or a runtime without `chat.startLaunch`. A
   `DraftLaunchJob` goes `creating-lane` → `starting-session` →
   `sending-prompt` → `ready` / `failed`.
 - A foreground result opens only if no new draft was requested since Send
@@ -602,7 +639,6 @@ Per provider (`ACTIVE_TURN_DISPATCH_MODES`, `queuedSteersCanReorder`,
 | Claude | inline, queue, interrupt | yes | yes | yes |
 | Codex | inline, queue | no (app-server queue) | yes | yes |
 | Muse | inline, queue, interrupt | no | yes | yes |
-| Cursor (local and Cloud) | inline, queue, interrupt | yes | no | yes |
 | OpenCode | inline, queue | no | yes | yes |
 | Pi | inline, queue | yes | no | no |
 | Copilot | inline, queue | yes | no | no |
@@ -612,8 +648,7 @@ Per provider (`ACTIVE_TURN_DISPATCH_MODES`, `queuedSteersCanReorder`,
 | Qwen, Antigravity | queue | yes | no | no |
 
 - A refused inline dispatch returns `{ dispatchedAt: null }` without throwing;
-  the row stays staged with one notice. A refused inline send (Cursor Cloud on
-  an account without cloud steering, Grok's interject failing, a Devin build
+  the row stays staged with one notice. A refused inline send (Grok Build's interject failing, a Devin build
   without mid-turn prompts or a Devin Cloud chat) is staged with the same notice.
 - Grok and Devin inline is partial (not yet live-checked) and desktop-only; the
   iOS composer still offers them queue only.
@@ -622,7 +657,7 @@ Per provider (`ACTIVE_TURN_DISPATCH_MODES`, `queuedSteersCanReorder`,
 - Reordering (drag or keys) calls `ade.agentChat.moveSteer`; only DAEX-held
   queues move.
 - **Mid-turn split Send** (`ActiveTurnSendButton`): **Send during turn**,
-  **Send after turn**, **Interrupt & send** (Cursor: **Interrupt & continue**).
+  **Send after turn**, **Interrupt & send**.
   A mode with no wired handler falls back to queue, never interrupt.
 - **The CTO composer never offers Send after turn** (its steer queue cap is
   zero; `liveRedirectOnly`).
@@ -657,7 +692,7 @@ another provider's command shows no action (`providerSupportsCommandBackgroundin
 
 - `ContextUsageDial` shows a percent only for `state: "measured"`; the tick
   marks `compactAtTokens`. The popover offers **Compact now** for Claude,
-  Codex, Pi, OpenCode (when it lists `compact`) and local Cursor
+  Codex, Pi, OpenCode (when it lists `compact`)
   (`manualCompactAvailable`).
 - **Compact first:** when the estimated cache lifetime has elapsed and
   measured context is at least 200k tokens
@@ -685,7 +720,7 @@ another provider's command shows no action (`providerSupportsCommandBackgroundin
 - **Sending while an approval waits declines it and redirects**
   (`isRedirectablePendingRequest`): `submit` declines every waiting card via
   `respondToInput` first; a failed decline sends nothing.
-- **Still hard-locked:** ACP runtimes, Codex and Cursor plan approvals, and
+- **Still hard-locked:** ACP runtimes, Codex plan approvals, and
   user-only cards (`isUserOnlyConsentCard`: secrets, consent, MCP App calls).
 
 ### Launch memory
@@ -700,14 +735,13 @@ The brain-side record is [Machine launch defaults](agent-routing.md#machine-laun
 
 | Module | Role |
 |---|---|
-| `ModelPicker.tsx` | Trigger and popover; Fast chips and `<Model> Fast` label. |
-| `ModelPickerContent.tsx` | Search, rail, virtualized list (fixed 50 px rows). |
+| `ModelPicker.tsx` | Trigger and popover; Fast chips, `<Model> Fast` label, and hover `@` / `Browse all models…` tag mode. |
+| `ModelPickerContent.tsx` | Search (with inline refresh icon), rail, flush underline source tabs (hover-only scrollbar), virtualized list (fixed 50 px rows), and immediate-commit `ConnectionSelector`. |
 | `ModelPickerRail.tsx` | Provider tabs in a fixed order shared with web and iOS; Free models tab. |
-| `ModelListRow.tsx` | Row: logo, name, Sign in, capabilities, Fast slot, star. |
+| `ModelListRow.tsx` | Row: logo, name, Sign in, capabilities, Fast slot, star, hover `@` tag button. |
 | `modelCatalog.ts` | Merge catalog and registry per machine scope (no cross-machine fallback). |
 | `runtimeCatalogCache.ts`, `sharedCatalogFetch.ts` | Per-machine cache; one deduplicated fetch that reserves its bucket before awaiting. |
 | `useProviderAuthStatus.ts` | Auth per family from `aiDiscoveryCache`, probing the composer's machine (keyed on `pin.key`). |
-| `useAuthOnlyFilter.ts` | "Only models I can use" (off by default). |
 | `useModelFavorites.ts` | Favorites per account on the account server (`/account/model-favorites`); `localStorage` holds a copy and unconfirmed `{add, remove}` changes; a change queued under another account is refused (`account_changed`). |
 | `useModelRecents.ts`, `useReasoningByFamily.ts` | Recents per client; last effort per family. |
 | `ReasoningEffortPicker.tsx`, `MessageActionChips.tsx` | Effort levels, Copilot Fusion profiles, and the message action chips in the same box. |
@@ -743,21 +777,28 @@ it.
   the OpenCode page, which keeps OpenCode's own free models.
   The Work chat composer and a chat without a project (Chats page, once the
   answer is `granted`) offer them; never in CLI mode, a subagent's
-  composer, a parallel set, Cursor Cloud, the CTO or an Upstream chat. They
+  composer, a parallel set, the CTO or an Upstream chat. They
   run in OpenCode on the chat's machine. Outside the US, Canada, the UK and
   Australia they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
     (an ad after each reply, powered partly by Gravity, best for work that
-    isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
+    isn't private): **Agree** or **Disable ads**. The answer is per account
+    (`PUT /cloud/free-models/consent`). In the US outside California nobody is
+    asked. After a no, a send stops with **Turn ads on** or another model
+    ([DAEX Cloud](../ade-cloud/README.md#daex-free-models-starting-on)).
   - **Ads.** `SponsoredReplySlot` with `freeModelChat` shows an ad per
     finished reply once the answer is `granted`, with no DAEX Cloud computer
     (`instanceId: null`). Never in a subagent view.
   - **Watched only.** `useFreeModelViewer` reports the open chat
     (`POST /cloud/free-models/seen`) at once and every 4 minutes while
     visible; a send reports first when the last report is over 8 minutes old.
-  - **Locked (GitHub rule).** While `freeModels.locked` is set (no GitHub,
-    too new, already used, or checking; a card saved with no charge or a
-    paid plan unlocks them), the rows stay listed with a lock. A pick opens
+  - **Locked (GitHub rule).** While `free_github_gate` is `open`, Free accounts
+    with no GitHub or a GitHub account under 30 days old are not locked (they
+    run with the smaller daily limit on DAEX's own key, lifted by connecting an
+    older GitHub account or adding a card with no charge). When
+    `freeModels.locked` is set (a real hold: `used`, `checking`, or `no_github`
+    / `too_new` while the safety switch is closed; a card saved with no charge
+    or a paid plan unlocks them), the rows stay listed with a lock. A pick opens
     `AdeFreeModelsUnlockDialog.tsx` (the shared `CloudFreeGithubHold`):
     **Add a card (no charge)**, **Connect GitHub** when none is connected,
     **Not now**; `checking` offers only **Check again**. It waits for the
@@ -768,9 +809,9 @@ it.
     (`free_models_locked`, `free_models_no_cards`, `adeFreeModelsRefusal.ts`)
     reads plainly in the transcript, and a reply refused for no ads still
     asks for its ad so the chat can run again (`lastFinishedTurn`).
-    `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
+    `free_models_no_ads` (own-key Free Models on a connection that gets no ads) has
     a **Switch model** button on its row, and `free_models_connect_github`
-    (the smaller day without GitHub) **Connect GitHub** and **Switch model**
+    (the smaller daily limit on an unverified Free account) **Connect GitHub** and **Switch model**
     (`failureActions` in `AgentChatMessageList.tsx`). The
     brain keeps the server's refusal (`adeFreeModelsRefusalOfError` in
     `classifyOpenCodeError`): its sentence is the error event's message and
@@ -780,17 +821,15 @@ it.
   - **Turning them off.** Settings > DAEX Cloud has a **DAEX Free Models**
     switch beside the add-ons (`CloudPlans.tsx`; iOS `CloudFreeModelsCard` on
     the cloud dashboard). Off saves the consent's no on the account, which
-    stops them on every device and deletes the viewer records; on (desktop and
-    web) opens the consent sheet. The phone turns them on from the picker only.
-    With the answer `declined`, the desktop and web picker lists no DAEX
-    Free Models rows; a chat already on one gets the server's sentence.
+    stops them on every device and deletes the viewer records; on opens the
+    consent sheet. With the answer `declined`, no picker lists the DAEX Free
+    Models rows; a send in a chat already on one stops with **Turn ads on** or
+    another model.
   - **Account level.** Consent, the viewer report and ad requests take no
     pin; only the chat's launch and turns go to its machine.
 - **DAEX Cloud drafts.** A new chat on DAEX Cloud lists
   `GET /cloud/models?freeModels=1` (desktop and web fall back to the build's
-  curated Antigravity rows if an older account-directory deploy omits them, and
-  keep `cursor/auto` available for both chat and CLI regardless of this
-  computer's local Cursor catalog): the marker says this app knows free
+  curated Antigravity rows if an older account-directory deploy omits them). The marker says this app knows free
   models, so free rows come (`free: { source, badge }`); an app without it gets
   none, and DAEX Free Models rows come only while their switch reaches the
   account. The picker gets
@@ -798,7 +837,7 @@ it.
   check never asks for a key for a free model. With nothing on the account
   to run a chat there, a fresh draft starts on a free model chosen from the
   account, not a machine; a DAEX Free Model with no yes yet, while they run
-  for the person, asks for it with the consent sheet at Send, and a no sends the same message on Zen
+  for the person, asks for it with the consent sheet at Send, and a no keeps the message in the box with **Turn ads on** or another model
   ([DAEX Cloud › A new chat with nothing signed in](../ade-cloud/README.md#a-new-chat-with-nothing-signed-in)).
 - **A held free plan on DAEX Cloud.** When `freePlan.github` holds a free
   account (why its hours are 0), the label above the box and a resting lane
@@ -922,12 +961,29 @@ layer, so a utility on a chip still wins. iOS mirrors it in `workChipInk`
 
 ### Model chips
 
-Token `@model:<registry-id>?effort=<level>&perm=<mode>`
-(`shared/modelMentions.ts`). Inserted from the `@` menu's Models section; Tab
-edits thinking then permission (`composerModelChip.ts`). At send,
-`chatMentionService` expands it into an `<ade-mention kind="model">` block with
-exact `daex chat create` / `daex chat handoff` flags (unknown model →
-`resolved="false"`). The transcript chip offers **New chat with this model**.
+Token `@model:<registry-id|pick.v1.*|pick.ref.v1.*>?effort=<level>&perm=<mode>`
+(`shared/modelMentions.ts`, `shared/mentionConnection.ts`). Inserted from bare
+`@` (leading with models, chats/lanes, machines, and scouts; files/terminals/MCP
+live behind `@file` / `@term` / `@mcp`), the models-only `@@` shortcut, or
+**Browse all models…** in the Model Picker. One row per `(model, harness)` with
+inline source/account pickers and cross-machine / sign-in availability hints
+(`useCrossMachineModelAvailability.ts`, never waking offline machines). Tab or
+click opens `ModelChipPayerMenu.tsx` to edit account/key, thinking, and
+permission (`composerModelChip.ts`). At send, `chatMentionService` expands it
+into an `<ade-mention kind="model">` block with exact launch flags or
+cross-machine / sign-in guidance (unknown model → `resolved="false"`). The
+transcript chip offers **New chat with this model**.
+
+### Active account & source in Chat Actions pane
+
+`ChatAccountNote.tsx` pins the active account, starred API key (`••••••••<last4>`,
+masked to `••••••••` in Streamer Mode), or provider source at the bottom of the
+Chat Actions drawer for every chat. Compatible providers (Claude/Codex accounts
+and keys, Antigravity Google ↔ Gemini API on Gemini models, OpenCode
+connections) open a **Run this chat on** switcher; mid-turn switches pass
+`queueIfBusy: true` (`chat.switchAccount` / `chat.updateSession`), validate the
+target immediately, display `Next turn → …` (`pendingAccountSwitch`), and apply
+when the active turn settles.
 
 ### Local files an agent embeds
 
@@ -1058,13 +1114,13 @@ SHAs, the dialog shows per-file diffs, then `rewindFiles`. Codex also moves the
 thread ([Codex rewind](agent-routing.md#codex-rewind-and-0145-readiness)). Diffs
 and restores use the chat's `runtimePin`.
 
-Where the agent cannot go back in its own conversation (Cursor's SDK, Kimi's
+Where the agent cannot go back in its own conversation (Kimi's
 and Antigravity's ACP servers), the rewind is files only (`rewindFilesOnly`):
 DAEX restores the files from each turn's starting commit, the result carries
 `filesOnly` and `conversationRollback: false`, and the dialog and the chat
 notice both say the agent still remembers the later messages. Pi goes back in
 its own session tree (`navigateTree`, the worker's `rewind`) and DAEX restores
-the files. A Cursor Cloud chat has no Undo: it works on Cursor's computer.
+the files.
 
 ## Chat Info and subagents panel
 
@@ -1077,14 +1133,24 @@ Schedule in one scroller.
   `filedSubagentsOf` (`chatSubagentRoster.ts`) adds chats filed under this one;
   a waiting child reads **needs you**.
 - Schedule rows from `deriveScheduledWorkSnapshots()`; pause/play calls
-  `agentChat.setScheduledWorkPaused`. A parent turn ending never marks a
-  background row stopped.
+  `agentChat.setScheduledWorkPaused`. The chat's event waits
+  (`useChatEventWaits`, `ChatEventWaitRow.tsx`) are rows of the same section,
+  which shows for waits alone too; a pause holds their
+  wakes too, so Resume shows while paused. A failed wait
+  stays for a day (on an older host, a day past its deadline). A parent turn
+  ending never marks a background row stopped.
 - Caps: Subagents 12 active, Background 8, Schedule 10, with **Show all** and a
   `Completed (N)` fold.
 - Claude Workflow runs show a **Workflow activity** card; Codex parallel agents
   map their statuses into completed/failed/stopped.
 - The actions badge shows proof count, else running subagents, else task
-  progress; the drawer opens once per chat when content first appears.
+  progress. The drawer opens by itself once per chat, and only for a first
+  action that started while the chat was on screen in a visible window
+  (`chatActionsAutoOpen.ts`): past work read from history never opens it. It
+  waits until the chat's history is read, then takes the first event held of an
+  action as its start (a schedule: its start in the chat's own list). For a chat on another
+  computer the times are compared on that computer's clock (`hostClock.ts`).
+  Closing the drawer by hand also spends the one auto-open.
 
 ## Chat Actions and Sources
 
@@ -1128,7 +1194,7 @@ keeps `OpenQuestionReceipt` / `AnsweredQuestionReceipt`. The pane draws
    `QUESTION_SKIPPED_FOR_REPLY_ANSWER`.
 
 - Decline sends `QUESTION_DECLINED_MODEL_MESSAGE` (stop and ask in plain text)
-  for Claude, DAEX `ask_user`, Codex and Cursor. Copilot's `ask_user` answer
+  for Claude, DAEX `ask_user`, Codex. Copilot's `ask_user` answer
   has no refusal field, so DAEX sends that text as the answer
   (`copilotUserInputReply`), never an empty one; Pi sends
   `QUESTION_UNANSWERED_MODEL_MESSAGE`; a live Codex question gets
@@ -1188,8 +1254,7 @@ opens it.
 
 **MCP elicitations:** one card for every provider (`mcpElicitation.ts`
 `buildMcpElicitationCard`): Claude `onElicitation`, Codex
-`mcpServer/elicitation/request`, Copilot `onElicitationRequest`, Cursor
-`onMcpElicitation` (links only) and ACP `elicitation/create`, plus Grok's own
+`mcpServer/elicitation/request`, Copilot `onElicitationRequest` and ACP `elicitation/create`, plus Grok Build's own
 `_x.ai/ask_user_question` (`grokAskUserQuestion.ts`: each question a form field
 `qN` with a folded `qN_other`, answered back as `{ outcome: "accepted", answers:
 { [question]: label | labels } }` or `skip_interview`). Form schemas become paged questions; URL mode shows
@@ -1245,7 +1310,9 @@ computer then reads the account again for up to 10 s before it answers. Local
 asc login only when the chat runs on the computer in front of the person. Keys are verified
 with the provider first (`integrationConnectAdapters.ts`) and saved in
 `beforeAccept` (`requestIntegrationConnect`). User-only. `daex integrations
-status` lists connections, never credentials.
+status` lists connections, never credentials. The iPhone shows the reason and the
+key form for every provider, and for Linear also **Sign in with Linear**
+(`WorkLinearConnectCard`) when the chat's computer can take a phone sign-in.
 
 ### Approval vs question
 
@@ -1261,13 +1328,20 @@ A subagent inside the chat's provider session (Claude background agent, Codex
 `spawn_agent` child, OpenCode child, Muse subagent) asks through the **parent**
 chat, with the parent's pin. DAEX child chats keep their own cards.
 
-- `subagent: { key, name }` names the card ("`<name>` asks"). Copilot, Cursor,
+- `subagent: { key, name }` names the card ("`<name>` asks"). Copilot,
   Droid and ACP carry no matchable id, so their cards stay unnamed.
 - `PendingInputStack` lists several open cards; Chat Info marks the subagent
   **needs you**.
-- **Accept all covers the chat.** For Codex and OpenCode DAEX remembers exact
+- In iPhone Work, **Accept all** approves each eligible pending request once.
+  It appears on the first request when that request and at least one other
+  offer a plain one-time Allow. Links, person-only requests, mirrored child
+  cards and requests with only special or lasting choices stay separate.
+  New arrivals stay out of the batch. DAEX skips changed, answered or expired
+  requests and stops on an answer error.
+- **Lasting permission is a separate choice on an individual card.**
+  For Codex and OpenCode DAEX remembers exact
   grants per chat (`sessionApprovalGrants.ts`) and answers matches itself.
-  Claude, Cursor and Pi remember a shell call by its exact command and any
+  Claude, Pi remember a shell call by its exact command and any
   other tool by name (`toolSessionApprovalKey`); their button says so ("Allow
   this command for this chat", "Allow `<tool>` for this chat"). For an ACP agent
   that offers only a one-time allow (Antigravity), DAEX remembers the exact call
@@ -1288,7 +1362,6 @@ drafts and question picks (never `isSecret` answers) in App Group defaults.
 |---|---|
 | Claude | Full (`AskUserQuestion`: header, description, preview, recommended, multiSelect). DAEX asks for HTML previews (`toolConfig.askUserQuestion.previewFormat`). |
 | Codex | `requestUserInput`: header, description, freeform, secret. Its live question (`isBlocking: false`, non-blocking) has a title and plain string choices only, never a picture. |
-| Cursor | Full via `normalizeCursorControlQuestions`. |
 | OpenCode | header, multiSelect, freeform, description, placeholder. |
 | Copilot | Questions and elicitation via the question card. |
 | Pi | DAEX `ask_user` (question, header, choices with description, preview, recommended). |
@@ -1319,26 +1392,24 @@ switch. `providerFromChatToolType` is the inverse of `chatToolTypeForProvider`
 - `chatTranscriptRows.ts`, `shared/chatTaskList.ts`, `chatExecutionSummary.ts`,
   `chatToolAppearance.tsx`.
 
-## Cloud agents (Devin Cloud and Cursor Cloud)
+## Cloud agents (Devin Cloud)
 
 A **cloud lane** keeps a local worktree as a mirror while its chats run on the
 cloud's VM. These are third-party clouds, separate from DAEX Cloud.
 
-- Tag `ade:cloud:devin` / `ade:cloud:cursor` (`shared/cloudLanes.ts`) marks the
+- Tag `ade:cloud:devin` (`shared/cloudLanes.ts`) marks the
   lane. One running cloud chat per lane.
 - Devin has no branch field, so `buildDevinCloudBranchPin` puts a checkout
   instruction in the first turn. After each turn `syncCloudLaneMirror`
   fast-forwards a clean mirror.
 - **Transport:** Devin Cloud uses `devin acp --cloud`
   (`acpDialects/devinCloud.ts`, CLI login); the directory
-  (`devinCloudDirectory.ts`) lists, cancels and archives. Cursor Cloud reuses
-  `cursorCloudFleetService`.
+  (`devinCloudDirectory.ts`) lists, cancels and archives.
 - `cloudAgentsService.ts` backs the `ai` actions `listCloudAgents`,
   `openCloudAgent`, `stopCloudAgent`, `archiveCloudAgent`, `launchCloudAgent`
   (IPC, `window.ade.cloudAgents.*`, sync commands).
 - Panels in `renderer/components/app/cloudAgents/`.
-- **Honest gating:** a Devin Cloud shell is `devin ssh <id>`; Cursor Cloud has
-  no shell; machine-bound tools are off in cloud lanes (`CLOUD_MACHINE_TOOLS`);
+- A Devin Cloud shell is `devin ssh <id>`. Machine-bound tools are off in cloud lanes (`CLOUD_MACHINE_TOOLS`).
   a Devin Cloud chat's model is fixed.
 
 ## Browser dock context

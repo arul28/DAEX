@@ -7,7 +7,7 @@ import SwiftUI
 /// fields carry the pick. Resolved once per switch, so a provider that joins
 /// a family is added here alone.
 enum WorkPermissionFamily {
-  case claude, codex, opencode, cursor, droid, copilot, muse, pi, devin
+  case claude, codex, opencode, droid, copilot, muse, pi, devin
   /// Qwen, Kimi, Grok and Antigravity: driven over ACP, on OpenCode's ladder.
   case acp
   case other
@@ -17,7 +17,6 @@ enum WorkPermissionFamily {
     case "claude": self = .claude
     case "codex": self = .codex
     case "opencode": self = .opencode
-    case "cursor": self = .cursor
     case "droid", "factory": self = .droid
     case "copilot": self = .copilot
     case "muse": self = .muse
@@ -86,13 +85,6 @@ func workRuntimeModeOptions(provider: String, surface: WorkRuntimeModeSurface = 
       WorkRuntimeModeOption(id: "edit", title: "Edit"),
       WorkRuntimeModeOption(id: "full-auto", title: "Allow"),
       WorkRuntimeModeOption(id: "config-toml", title: "Config"),
-    ]
-  case .cursor:
-    return [
-      WorkRuntimeModeOption(id: "default", title: "Agent"),
-      WorkRuntimeModeOption(id: "plan", title: "Plan"),
-      WorkRuntimeModeOption(id: "edit", title: "Ask"),
-      WorkRuntimeModeOption(id: "full-auto", title: "Full auto"),
     ]
   case .droid:
     return [
@@ -215,13 +207,6 @@ func workRuntimeModeLabel(provider: String, mode: String, surface: WorkRuntimeMo
     case "config-toml": return "Config"
     default: return "Edit"
     }
-  case .cursor:
-    switch mode {
-    case "plan": return "Plan"
-    case "edit", "ask": return "Ask"
-    case "full-auto": return "Full auto"
-    default: return "Agent"
-    }
   case .droid:
     switch mode {
     case "plan", "read-only": return "Plan"
@@ -299,12 +284,6 @@ func workRuntimeModeTint(provider: String, mode: String) -> Color {
     case "config-toml": return ADEColor.textSecondary
     default: return ADEColor.warning
     }
-  case .cursor:
-    switch mode {
-    case "plan": return ADEColor.purpleAccent
-    case "full-auto": return ADEColor.danger
-    default: return ADEColor.success
-    }
   case .droid:
     switch mode {
     case "auto-high", "full-auto": return ADEColor.danger
@@ -334,7 +313,7 @@ func workRuntimeModeTint(provider: String, mode: String) -> Color {
     default: return ADEColor.success
     }
   case .acp:
-    switch workNormalizedOpenCodeRuntimeMode(mode) {
+    switch workNormalizedAcpRuntimeMode(mode) {
     case "plan": return ADEColor.purpleAccent
     case "full-auto": return ADEColor.danger
     case "config-toml": return ADEColor.textSecondary
@@ -365,13 +344,13 @@ func workRuntimeModeTint(_ mode: String) -> Color {
 
 /// Default runtime mode for a fresh chat given the provider. Mirrors the
 /// desktop defaults: Default for Claude/Codex, Edit for OpenCode, Agent
-/// for Cursor, and Auto low for Droid.
+/// for and Auto low for Droid.
 /// What a new chat starts on: each provider's most permissive mode, the same
 /// default the desktop composer uses (`defaultNativeControls`). The picker
 /// still offers every narrower mode, and a saved choice wins over this.
 func workDefaultRuntimeMode(provider: String) -> String {
   switch WorkPermissionFamily(provider) {
-  case .claude, .codex, .pi, .opencode, .cursor, .copilot, .acp: return "full-auto"
+  case .claude, .codex, .pi, .opencode, .copilot, .acp: return "full-auto"
   case .droid: return "auto-high"
   case .muse: return "allowAll"
   case .devin: return "bypass"
@@ -397,7 +376,6 @@ struct WorkRuntimeWireFields {
   /// A Devin terminal's own mode for the pick. A terminal has Normal, which a
   /// chat reads as Ask, so a CLI start sends this, never `devinPermissionMode`.
   var devinCliPermissionMode: String?
-  var cursorModeId: String?
 
   /// The generic word a create sends. Copilot's travels as its level, and
   /// its word keeps a host older than `copilotPermissionMode` at the pick or
@@ -520,22 +498,6 @@ func workRuntimeWireFields(provider: String, mode: String) -> WorkRuntimeWireFie
     let normalizedMode = workNormalizedOpenCodeRuntimeMode(mode)
     fields.opencodePermissionMode = normalizedMode
     fields.permissionMode = normalizedMode
-  case .cursor:
-    let normalizedMode = mode.isEmpty ? "default" : mode
-    switch normalizedMode {
-    case "plan":
-      fields.cursorModeId = "plan"
-      fields.permissionMode = "plan"
-    case "edit":
-      fields.cursorModeId = "ask"
-      fields.permissionMode = "edit"
-    case "full-auto":
-      fields.cursorModeId = "full-auto"
-      fields.permissionMode = "full-auto"
-    default:
-      fields.cursorModeId = "agent"
-      fields.permissionMode = "default"
-    }
   case .droid:
     let normalizedMode = mode.isEmpty ? "auto-low" : mode
     switch normalizedMode {
@@ -651,9 +613,6 @@ func workInitialRuntimeMode(_ summary: AgentChatSessionSummary) -> String {
     codexApprovalPolicy: summary.codexApprovalPolicy,
     codexSandbox: summary.codexSandbox,
     opencodePermissionMode: summary.opencodePermissionMode,
-    cursorModeId: summary.cursorModeIdWasCleared == true
-      ? nil
-      : (summary.cursorModeId ?? workCursorCurrentModeId(summary.cursorModeSnapshot)),
     droidPermissionMode: summary.droidPermissionMode,
     musePermissionMode: summary.musePermissionMode,
     copilotPermissionMode: summary.copilotPermissionMode,
@@ -672,7 +631,6 @@ func workRuntimeMode(
   codexApprovalPolicy: String?,
   codexSandbox: String?,
   opencodePermissionMode: String?,
-  cursorModeId: String?,
   droidPermissionMode: String?,
   musePermissionMode: String? = nil,
   copilotPermissionMode: String? = nil,
@@ -712,13 +670,6 @@ func workRuntimeMode(
     return "default"
   case .opencode:
     return workNormalizedOpenCodeRuntimeMode(opencodePermissionMode ?? permissionMode)
-  case .cursor:
-    switch cursorModeId {
-    case "plan": return "plan"
-    case "ask": return "edit"
-    case "full-auto": return "full-auto"
-    default: return "default"
-    }
   case .droid:
     return workDroidRuntimeMode(
       droidPermissionMode: droidPermissionMode,

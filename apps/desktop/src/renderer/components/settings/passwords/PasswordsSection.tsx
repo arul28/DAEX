@@ -30,7 +30,6 @@ import {
   ShieldCheck,
   ShieldWarning,
   Trash,
-  UploadSimple,
 } from "@phosphor-icons/react";
 import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import type { PasswordEnvFile, PasswordItemSummary, PasswordLaneEnvPreview, PasswordsProject, PasswordsStatus, PasswordUseRecord } from "../../../../shared/types/passwords";
@@ -46,6 +45,7 @@ import "../../chat/promptCard.css";
 import { SkyWindow } from "../art/SettingsSky";
 import { ModernPage, SettingsLead } from "../primitives";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { SETTINGS_LINK_PARAM } from "../../../../shared/settingsManifest";
 import { WEB_PASSWORDS_SENTENCE } from "../../../../shared/adeCloud/accountCalls";
 import {
   ChangeValueDialog,
@@ -164,7 +164,7 @@ function MenuItem({ icon, children, onClick, danger, checked, hint }: { icon?: R
 export function PasswordsSection() {
   if (isWebClientMode()) {
     return (
-      <div className="ade-pw-page">
+      <div id="passwords-web" className="ade-pw-page">
         <ModernPage>
           <Banner
             layout="inline"
@@ -474,28 +474,14 @@ function PasswordsSectionBody() {
           action={signedIn ? (
             <>
               {enabled ? (
-                <>
-                  <MenuButton label={busy === "import" ? "Importing…" : "Import"} icon={<UploadSimple size={13} />} ariaLabel="Import">
-                    {(close) => (
-                      <>
-                        <MenuItem icon={<FileCsv size={14} />} hint="Chrome, Safari, 1Password, Bitwarden…" onClick={() => { close(); csvInputRef.current?.click(); }}>
-                          Logins from a CSV…
-                        </MenuItem>
-                        <MenuItem icon={<FileText size={14} />} hint="NAME=value lines" onClick={() => { close(); void chooseEnvFile(); }}>
-                          Secrets from a .env…
-                        </MenuItem>
-                      </>
-                    )}
-                  </MenuButton>
-                  <MenuButton label="New" icon={<Plus size={12} weight="bold" />} ariaLabel="New" variant="primary">
-                    {(close) => (
-                      <>
-                        <MenuItem icon={<Password size={14} />} onClick={() => { close(); setDialog({ kind: "new-login" }); }}>Login</MenuItem>
-                        <MenuItem icon={<Key size={14} />} onClick={() => { close(); setDialog({ kind: "new-secret" }); }}>Secret</MenuItem>
-                      </>
-                    )}
-                  </MenuButton>
-                </>
+                <MenuButton label="New" icon={<Plus size={12} weight="bold" />} ariaLabel="New" variant="primary">
+                  {(close) => (
+                    <>
+                      <MenuItem icon={<Password size={14} />} onClick={() => { close(); setDialog({ kind: "new-login" }); }}>Login</MenuItem>
+                      <MenuItem icon={<Key size={14} />} onClick={() => { close(); setDialog({ kind: "new-secret" }); }}>Secret</MenuItem>
+                    </>
+                  )}
+                </MenuButton>
               ) : !isCloud ? (
                 <button type="button" className="ade-modern-btn" data-tone="primary" disabled={busy === "switch"} onClick={() => void setEnabledHere(true)}>
                   Turn on
@@ -504,6 +490,17 @@ function PasswordsSectionBody() {
               <MenuButton icon={<DotsThree size={16} weight="bold" />} ariaLabel="More options" variant="icon">
                 {(close) => (
                   <>
+                    {enabled ? (
+                      <>
+                        <MenuItem icon={<FileCsv size={14} />} hint="Chrome, Safari, 1Password, Bitwarden…" onClick={() => { close(); csvInputRef.current?.click(); }}>
+                          {busy === "import" ? "Importing…" : "Import logins from a CSV…"}
+                        </MenuItem>
+                        <MenuItem icon={<FileText size={14} />} hint="NAME=value lines" onClick={() => { close(); void chooseEnvFile(); }}>
+                          Import secrets from a .env…
+                        </MenuItem>
+                        <div className="ade-pw-menu-rule" role="separator" />
+                      </>
+                    ) : null}
                     <MenuItem
                       checked={status?.cloudEnabled !== false}
                       hint="Lets your cloud lanes unlock the vault while they work."
@@ -534,7 +531,7 @@ function PasswordsSectionBody() {
 
         {signedIn && enabled ? (
           <section className="ade-pw-body" id={`passwords-${tab}`} data-settings-anchor={`passwords-${tab}`} data-settings-group="Passwords & Secrets">
-            <div className="kit-seg ade-pw-tabs" role="tablist" aria-label="Passwords & Secrets">
+            <div className="kit-seg ade-pw-tabs" data-case="sentence" role="tablist" aria-label="Passwords & Secrets">
               {([
                 ["logins", "Logins", logins.length],
                 ["secrets", "Secrets", rows.length],
@@ -549,6 +546,8 @@ function PasswordsSectionBody() {
 
             {tab === "logins" ? (
               <LoginsView
+                // A link opens the list only: picking a login fetches its code.
+                autoSelect={!new URLSearchParams(location.search).has(SETTINGS_LINK_PARAM) && !(location.state as { fromLink?: boolean } | null)?.fromLink}
                 logins={logins}
                 onNew={() => setDialog({ kind: "new-login" })}
                 onImport={() => csvInputRef.current?.click()}
@@ -652,12 +651,14 @@ function PasswordsSectionBody() {
 }
 
 function LoginsView({
+  autoSelect,
   logins,
   onNew,
   onImport,
   onChange,
   onDelete,
 }: {
+  autoSelect: boolean;
   logins: PasswordItemSummary[];
   onNew: () => void;
   onImport: () => void;
@@ -671,7 +672,7 @@ function LoginsView({
     () => (query ? logins.filter((item) => `${item.title} ${item.username ?? ""} ${item.sites.join(" ")}`.toLowerCase().includes(query)) : logins),
     [logins, query],
   );
-  const selected = shown.find((item) => item.id === selectedId) ?? shown[0] ?? null;
+  const selected = shown.find((item) => item.id === selectedId) ?? (autoSelect ? shown[0] : null) ?? null;
 
   if (logins.length === 0) {
     return (

@@ -3,12 +3,20 @@ import SwiftUI
 #if DEBUG
 /// Fixture hosts for inspecting the new mobile MCP UI/UX in the iOS Simulator:
 /// - `-adePreviewScreen settings-integrations-mcp`: Settings › Integrations with MCP servers
+/// - `-adePreviewScreen settings-integrations-offline`: the same with no computer; the account answers for Linear and Jira
+/// - `-adePreviewScreen settings-jira-connect` / `settings-jira-connected` / `settings-jira-broken`: the Jira page
+/// - `-adePreviewScreen settings-linear-unchecked`: the Linear page when nobody answered
 /// - `-adePreviewScreen settings-mcp-detail`: Unified MCP detail page (`sentry`, scoped to Mac Studio + DAEX Cloud)
-/// - `-adePreviewScreen settings-mcp-add`: Add MCP server sheet with `"Use it on"` computer tiles (DAEX Cloud unchecked)
+/// - `-adePreviewScreen settings-mcp-project`: Choose accounts and preview project access on a computer or Cloud
+/// - `-adePreviewScreen settings-mcp-add`: Add MCP server sheet (defaults to all current and future computers including DAEX Cloud)
 struct SettingsMcpPreviewHost: View {
   enum Kind {
     case integrations
+    case integrationsOffline
+    case jira(SettingsJiraStatus)
+    case linear(LinearConnectionStatus)
     case detail
+    case projectDetail
     case addSheet
   }
 
@@ -27,6 +35,31 @@ struct SettingsMcpPreviewHost: View {
           mcpStore: mcpStore
         )
       }
+    case .integrationsOffline:
+      NavigationStack {
+        SettingsIntegrationsPage(
+          syncService: syncService,
+          composioStore: composioStore,
+          mcpStore: mcpStore,
+          initialAnchor: "linear",
+          previewConnections: (
+            linear: LinearConnectionStatus(connected: true, organizationName: "Acme"),
+            jira: SettingsJiraStatus(connected: false)
+          )
+        )
+      }
+    case .jira(let status):
+      NavigationStack {
+        SettingsJiraConnectionPage(status: status, isPreview: true)
+      }
+    case .linear(let status):
+      NavigationStack {
+        LinearConnectionScreen(store: LinearPaneStore(sync: syncService), previewStatus: status)
+      }
+    case .projectDetail:
+      NavigationStack {
+        SettingsProjectDetailPage(projectId: "proj_ade", syncService: syncService, mcpStore: mcpStore)
+      }
     case .detail:
       NavigationStack {
         SettingsMcpDetailPage(
@@ -40,8 +73,7 @@ struct SettingsMcpPreviewHost: View {
         mode: .create,
         machines: mcpStore.previewMachines ?? [],
         knownProjects: mcpStore.previewProjects ?? [],
-        store: mcpStore,
-        initialWhere: IntegrationWhereScope(mode: "only", machines: ["mac_studio", "macbook_pro"])
+        store: mcpStore
       )
     }
   }

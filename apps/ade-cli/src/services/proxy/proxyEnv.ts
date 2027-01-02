@@ -1,6 +1,6 @@
-/** A subscription the proxy holds: a Claude or Codex login, or one borrowed from a provider's CLI. */
 import { BRAND } from "../../../../desktop/src/shared/brand";
-export type ProxySubscriptionProvider = "claude" | "codex" | "grok" | "kimi" | "devin" | "muse";
+import { isHarnessPresetSubscriptionProvider, type HarnessPresetSubscriptionProvider } from "../../../../desktop/src/shared/harnessPresets";
+export type ProxySubscriptionProvider = HarnessPresetSubscriptionProvider;
 export type ProxySubscriptionHarness = "claude" | "codex" | "opencode";
 
 /**
@@ -83,8 +83,8 @@ export function proxyEnvForSubscription(
   const baseURL = `http://127.0.0.1:${resolved.port}/v1`;
   const model = `${resolved.prefix}/${resolved.model}`;
 
-  if (!["claude", "codex", "grok", "kimi", "devin", "muse"].includes(providerName)) {
-    throw new Error("A subscription proxy provider must be claude, codex, grok, kimi, devin or muse.");
+  if (!isHarnessPresetSubscriptionProvider(providerName)) {
+    throw new Error("A subscription proxy provider must be grok, kimi, devin or muse.");
   }
   if (harnessName === "claude") {
     return {
@@ -92,6 +92,7 @@ export function proxyEnvForSubscription(
       env: {
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${resolved.port}`,
         ANTHROPIC_AUTH_TOKEN: resolved.apiKey,
+        CLAUDE_CODE_OAUTH_TOKEN: "",
         CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
         ANTHROPIC_MODEL: model,
       },

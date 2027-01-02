@@ -4,7 +4,9 @@ import type {
   LaneSummary,
   ListLanesArgs,
   OpenProjectBinding,
+  SavedListOptions,
 } from "../../shared/types";
+import { isWebClientMode } from "./webClientMode";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
 
 /**
@@ -13,7 +15,7 @@ import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
  * with no pin keeps the old route (the tab's copy) and notes the tripwire.
  */
 /** `pin`: the copy whose lanes are read. Null: no copy is online, so the list is empty and nothing is asked. */
-export type LaneReadOptions = { projectRoot?: string | null; pin: OpenProjectBinding | null };
+export type LaneReadOptions = { projectRoot?: string | null; pin: OpenProjectBinding | null } & SavedListOptions;
 
 type InFlightEntry<T> = {
   promise: Promise<T>;
@@ -37,11 +39,18 @@ function normalizeLaneArgs(args: ListLanesArgs): Required<Pick<ListLanesArgs, "i
   };
 }
 
+/** Only the web client saves rows. */
+function mayReadSaved(options: LaneReadOptions | undefined): boolean {
+  return options?.allowSaved === true && isWebClientMode();
+}
+
 function keyFor(options: LaneReadOptions | undefined, args: ListLanesArgs): string {
   return JSON.stringify({
     projectRoot: projectKey(options?.projectRoot),
     pin: options?.pin?.key ?? null,
     args: normalizeLaneArgs(args),
+    // A read that needs the host's rows never joins one that the saved rows may answer.
+    allowSaved: mayReadSaved(options),
   });
 }
 
@@ -73,7 +82,9 @@ export function listLanesCoalesced(
   return coalesceInFlight(
     laneListInFlight,
     keyFor(options, args),
-    () => window.ade.lanes.list(args, pin),
+    () => (mayReadSaved(options)
+      ? window.ade.lanes.list(args, pin, { allowSaved: true })
+      : window.ade.lanes.list(args, pin)),
     laneReadGeneration,
   );
 }

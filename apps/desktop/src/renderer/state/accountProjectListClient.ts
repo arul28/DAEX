@@ -24,11 +24,12 @@
  *   copy names an unknown machine, and at most once in 10 minutes.
  */
 import { useEffect } from "react";
-import { coerceAccountProjectView, type AccountProjectView } from "../../shared/accountProject";
+import { coerceAccountProjectListResult, type AccountProjectView } from "../../shared/accountProject";
 import { isRuntimeUpdateInProgressError } from "../../shared/runtimeErrors";
 import { captureError } from "../../shared/sentry/capture";
 import { readThisMachineKey } from "./accountProjectListStore";
 import { publishProjectIcon } from "../lib/projectIconCache";
+import { isExpectedWebChunkNoise } from "../lib/staleChunkReload";
 import { isWebClientMode } from "../lib/webClientMode";
 import { publishAccountProjectList, type AccountProjectListState } from "./useRepositoryCopies";
 
@@ -51,6 +52,7 @@ type CachedList = {
   v: 2;
   userId: string | null;
   projects: AccountProjectView[];
+  retired?: AccountProjectListState["retired"];
   machineNames: Record<string, string>;
 };
 
@@ -62,14 +64,15 @@ function readCache(): CachedList | null {
     if (!parsed || typeof parsed !== "object") return null;
     const row = parsed as Record<string, unknown>;
     if (row.v !== 2 || !Array.isArray(row.projects)) return null;
-    const projects = row.projects.map(coerceAccountProjectView).filter((project): project is AccountProjectView => project !== null);
+    const list = coerceAccountProjectListResult({ state: "ready", projects: row.projects, retired: row.retired });
+    if (list.state !== "ready") return null;
     const names: Record<string, string> = {};
     if (row.machineNames && typeof row.machineNames === "object") {
       for (const [key, value] of Object.entries(row.machineNames as Record<string, unknown>)) {
         if (typeof value === "string" && value.trim()) names[key] = value;
       }
     }
-    return { v: 2, userId: typeof row.userId === "string" ? row.userId : null, projects, machineNames: names };
+    return { v: 2, userId: typeof row.userId === "string" ? row.userId : null, projects: list.projects, retired: list.retired, machineNames: names };
   } catch {
     return null;
   }
@@ -168,13 +171,14 @@ export function noteAccountProjectChange(change: { added: AccountProjectView } |
     ? current.projects.some((row) => row.id === id) ? current.projects.map((row) => row.id === id ? added : row) : [...current.projects, added]
     : current.projects.filter((row) => row.id !== id);
   publish({ ...current, projects });
-  writeCache({ v: 2, userId: currentUserId, projects, machineNames: { ...(current.machineNames ?? {}) } });
+  writeCache({ v: 2, userId: currentUserId, retired: current.retired, projects, machineNames: { ...(current.machineNames ?? {}) } });
 }
 
 function publish(next: AccountProjectListState): void {
   const unchanged = next.state === current.state
     && next.loadFailed === current.loadFailed
     && sameProjects(next.projects, current.projects)
+    && (next.retired === current.retired || JSON.stringify(next.retired) === JSON.stringify(current.retired))
     && sameNames(next.machineNames ?? {}, current.machineNames ?? {});
   if (unchanged) return;
   current = next;
@@ -213,7 +217,7 @@ async function readMachineNames(projects: readonly AccountProjectView[], known: 
   if (sameNames(names, current.machineNames ?? {})) return;
   if (current.state !== "ready") return;
   publish({ ...current, machineNames: names });
-  writeCache({ v: 2, userId: currentUserId, projects: [...current.projects], machineNames: names });
+  writeCache({ v: 2, userId: currentUserId, retired: current.retired, projects: [...current.projects], machineNames: names });
 }
 
 const accountChangeListeners = new Set<() => void>();
@@ -306,7 +310,9 @@ async function readList(): Promise<void> {
     readRefusedByUpdate = isRuntimeUpdateInProgressError(error);
     if (readRefusedByUpdate) return null;
     // The cached list stays on screen; the next focus reads again.
-    captureError(error, { fingerprint: ["account-projects", "list-read"], level: "warning", handled: true });
+    if (!isExpectedWebChunkNoise(error)) {
+      captureError(error, { fingerprint: ["account-projects", "list-read"], level: "warning", handled: true });
+    }
     return null;
   });
   if (!answer) return;
@@ -328,8 +334,8 @@ async function readList(): Promise<void> {
   currentUserId = userId;
   const machineNames = current.machineNames ?? {};
   const projects = withPendingChanges(answer.projects);
-  publish({ state: "ready", projects, machineNames });
-  writeCache({ v: 2, userId, projects, machineNames: { ...machineNames } });
+  publish({ state: "ready", projects, machineNames, retired: answer.retired });
+  writeCache({ v: 2, userId, projects, retired: answer.retired, machineNames: { ...machineNames } });
   await readMachineNames(projects, machineNames);
 }
 
@@ -370,7 +376,7 @@ function start(): () => void {
     const cached = readCache();
     if (cached && current.state === "unknown") {
       currentUserId = cached.userId;
-      publish({ state: "ready", projects: cached.projects, machineNames: cached.machineNames });
+      publish({ state: "ready", projects: cached.projects, retired: cached.retired, machineNames: cached.machineNames });
     }
   }
   void refreshAccountProjectList({ force: starts === 1 });

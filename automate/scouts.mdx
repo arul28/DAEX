@@ -35,11 +35,23 @@ Your project's first scout may be named after your project plus "CTO", such as "
 
 ## Where a scout lives
 
-A scout on your computer runs on that computer. A scout on DAEX Cloud gets its own cloud computer when you send its first message, so it does not depend on your computers. How many cloud computers you can have depends on your plan. See [Plans and credits](/cloud/plans-and-credits).
+A scout on your computer runs on that computer, and it signs in the same way as a chat there. A scout on DAEX Cloud gets its own cloud computer when you send its first message, so it does not depend on your computers. How many cloud computers you can have depends on your plan. See [Plans and credits](/cloud/plans-and-credits).
+
+A scout on DAEX Cloud is a chat only, never a CLI session, so it can't use a Claude or ChatGPT/Codex subscription. Give it an API key or another model instead. Saving a key does not pick it for a scout.
+
+To change its model later, open the scout's settings and choose **General**, then **Model**.
+
+When you choose DAEX Cloud, pick a computer size for the scout. You can move a scout between Standard and Full as its work changes.
 
 To move a scout, click **Move** beside the name of its computer. On iPhone, the button is in the scout's **Computer** tab.
 
+If the scout uses a Claude or ChatGPT subscription, iPhone lets you choose a saved API key for DAEX Cloud when you move it. On desktop or web, first choose another provider’s model under **General** → **Model**. Move the scout to DAEX Cloud, then pick Claude or Codex again and confirm **Use API key**. API usage is billed separately.
+
+From your terminal, use `daex scouts model <scout> --model <other-model>`, then `daex scouts home <scout> cloud`. Once the scout lives on DAEX Cloud, `daex scouts model <scout> --model <native-model> --use-api-key` selects the saved key. Switching models within the same provider keeps that choice.
+
 ## Talk to it and teach it
+
+On [iPhone](/devices/iphone-app), you can also call your scout by voice for up to ten minutes.
 
 Chat with a scout like any chat. Tell it things worth keeping: `Remember that we never merge on Fridays.` It saves them to its memory.
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deleteLaneAndFollow } from "./laneDeleteFollow";
+import { decodeDeleteLaneRequest, deleteLaneAndFollow, readDeleteLaneTarget } from "./laneDeleteFollow";
 import type { DeleteLaneResult, LaneDeleteProgress } from "./types/lanes";
 
 const LOST = "Remote ADE service connection was interrupted before ADE could confirm the action result. ADE reconnected to the machine; retry the action if it is still needed.";
@@ -20,8 +20,10 @@ function scriptedMachine(starts: Answer<DeleteLaneResult>[], reads: Answer<LaneD
   let clock = 0;
   return {
     sent,
-    run: () => deleteLaneAndFollow({
+    run: (beforeRetry?: () => Promise<void>, isLaneGone?: () => Promise<boolean>) => deleteLaneAndFollow({
       laneId: "lane-1",
+      beforeRetry,
+      isLaneGone,
       start: () => next(starts, sent.starts++),
       readProgress: () => next(reads, sent.reads++),
       wait: async (ms) => {
@@ -35,6 +37,45 @@ function scriptedMachine(starts: Answer<DeleteLaneResult>[], reads: Answer<LaneD
 const accepted: DeleteLaneResult = { leftoverWorktree: null, savedWork: null, accepted: true };
 
 describe("deleteLaneAndFollow", () => {
+  it.each([
+    { name: "lost reply", first: new Error(LOST), reads: [[progress("completed_with_warnings", { warnings: [] })]] },
+    { name: "lost progress", first: accepted, reads: [[], []] },
+  ])("confirms a finished remote delete after $name without needing the vanished roster", async ({ first, reads }) => {
+    const machine = scriptedMachine([first], reads);
+    const result = await machine.run(async () => { throw new Error("Roster gone"); }, async () => true);
+    expect(result.leftoverWorktree).toBeNull();
+    expect(machine.sent.starts).toBe(1);
+    expect(machine.sent.reads).toBe(reads.length);
+  });
+
+  it("retries a disconnected roster read but only sends again after a fresh successful check", async () => {
+    const machine = scriptedMachine([new Error(LOST), accepted], [[progress("completed")]]);
+    let checks = 0;
+    await machine.run(async () => {
+      expect(machine.sent.starts).toBe(1);
+      if (++checks === 1) throw new Error("Remote target is not connected");
+    }, async () => false);
+    expect(checks).toBe(2);
+    expect(machine.sent.starts).toBe(2);
+  });
+
+  it("bounds disconnected checks without resending a delete", async () => {
+    const machine = scriptedMachine([new Error(LOST)], []);
+    await expect(machine.run(async () => { throw new Error(LOST); }, async () => false))
+      .rejects.toThrow(/before DAEX could confirm the action result/);
+    expect(machine.sent.starts).toBe(1);
+  });
+
+  it.each([
+    { name: "a lost reply", first: new Error(LOST) },
+    { name: "missing progress", first: accepted },
+  ])("stops before resending after $name when membership cannot be verified", async ({ first }) => {
+    const machine = scriptedMachine([first, { leftoverWorktree: null, savedWork: null }], [[]]);
+    const refusal = new Error("Lane not found: moved");
+    await expect(machine.run(async () => { throw refusal; })).rejects.toBe(refusal);
+    expect(machine.sent.starts).toBe(1);
+  });
+
   it.each([
     {
       name: "a start whose answer was lost is sent again, then followed to the end",
@@ -81,6 +122,13 @@ describe("deleteLaneAndFollow", () => {
       sentStarts: 1,
     },
     {
+      name: "an older host refusal of checkedLeadLaneId, without retrying",
+      starts: [new Error("lanes.delete requires one laneId."), accepted],
+      reads: [],
+      error: /requires one laneId/,
+      sentStarts: 1,
+    },
+    {
       name: "a refusal from the checks, without sending it again",
       starts: [new Error("1 changed file. Enable force delete after confirming warnings."), accepted],
       reads: [],
@@ -107,5 +155,55 @@ describe("deleteLaneAndFollow", () => {
     const machine = scriptedMachine(starts, reads);
     await expect(machine.run()).rejects.toThrow(error);
     expect(machine.sent.starts).toBe(sentStarts);
+  });
+});
+
+describe("readDeleteLaneTarget and decodeDeleteLaneRequest", () => {
+  it("decodes checkedLeadLaneId with confirmed branch and session roster (including empty []) and strips wire keys", () => {
+    expect(decodeDeleteLaneRequest({
+      checkedLeadLaneId: " lane-1 ",
+      expectedBranchRef: "feat/a",
+      expectedSessionIds: [" s1 ", "s2", "s1"],
+      keepChats: true,
+    })).toEqual({
+      laneId: "lane-1",
+      expectedBranchRef: "feat/a",
+      expectedSessionIds: ["s1", "s2"],
+      keepChats: true,
+    });
+    expect(decodeDeleteLaneRequest({
+      checkedLeadLaneId: "lane-empty",
+      expectedBranchRef: null,
+      expectedSessionIds: [],
+    })).toEqual({
+      laneId: "lane-empty",
+      expectedBranchRef: null,
+      expectedSessionIds: [],
+    });
+    expect(decodeDeleteLaneRequest({
+      checkedLaneId: "lane-branch",
+      expectedBranchRef: "feat/b",
+      deleteRemoteBranch: true,
+    })).toEqual({
+      laneId: "lane-branch",
+      expectedBranchRef: "feat/b",
+      deleteRemoteBranch: true,
+    });
+  });
+
+  it.each([
+    ["conflicting laneId + checkedLeadLaneId", { laneId: "l1", checkedLeadLaneId: "l1", expectedBranchRef: null, expectedSessionIds: [] }, /one laneId/],
+    ["conflicting checkedLaneId + checkedLeadLaneId", { checkedLaneId: "l1", checkedLeadLaneId: "l1", expectedBranchRef: null, expectedSessionIds: [] }, /one laneId/],
+    ["conflicting laneId + checkedLaneId", { laneId: "l1", checkedLaneId: "l1", expectedBranchRef: null }, /one laneId/],
+    ["expectedSessionIds on laneId", { laneId: "l1", expectedBranchRef: null, expectedSessionIds: ["s1"] }, /checkedLeadLaneId/],
+    ["expectedSessionIds on checkedLaneId", { checkedLaneId: "l1", expectedBranchRef: null, expectedSessionIds: [] }, /checkedLeadLaneId/],
+    ["missing expectedSessionIds on checkedLeadLaneId", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a" }, /confirmed session list/],
+    ["non-array expectedSessionIds", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a", expectedSessionIds: "s1" }, /confirmed session list/],
+    ["empty string in expectedSessionIds", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a", expectedSessionIds: ["s1", "  "] }, /valid session IDs/],
+    ["non-string in expectedSessionIds", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a", expectedSessionIds: [42] }, /valid session IDs/],
+    ["missing expectedBranchRef on checkedLeadLaneId", { checkedLeadLaneId: "l1", expectedSessionIds: [] }, /confirmed branch/],
+    ["blank checkedLeadLaneId", { checkedLeadLaneId: "  ", expectedBranchRef: null, expectedSessionIds: [] }, /one laneId/],
+  ])("rejects %s", (_label, payload, pattern) => {
+    expect(() => readDeleteLaneTarget(payload as Record<string, unknown>)).toThrow(pattern);
   });
 });

@@ -20,12 +20,32 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdeAccountLocalMachineIdentity } from "../../../shared/types";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { createSyncCloudRelayStore } from "../../../../../ade-cli/src/services/sync/syncCloudRelayStore";
+import { createSyncCloudRelayStore, readRelayMachineScope } from "../../../../../ade-cli/src/services/sync/syncCloudRelayStore";
 import {
   readMachineIdFile,
   rememberMachineIdFile,
 } from "../../../../../ade-cli/src/services/sync/machineIdFile";
 import { BRAND } from "../../../shared/brand";
+import { DEFAULT_WHERE_SCOPE, whereAllowsMachine, type WhereScope } from "../../../shared/whereScope";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+
+export function readLocalMachineKey(): string | null {
+  return readRelayMachineScope(resolveMachineAdeLayout().secretsDir)?.machineKey ?? null;
+}
+
+export function readLocalAdeDir(): string {
+  return resolveMachineAdeLayout().adeDir;
+}
+
+export function isLocalMachineKeptSeparate(): boolean {
+  return readRelayMachineScope(resolveMachineAdeLayout().secretsDir)?.keptSeparate === true;
+}
+
+/** Check the local scope without minting a relay identity or reading a key from the vault. */
+export function whereAllowsLocalMachine(where?: WhereScope | null): boolean {
+  const local = readRelayMachineScope(resolveMachineAdeLayout().secretsDir);
+  return whereAllowsMachine(where ?? DEFAULT_WHERE_SCOPE, local?.machineKey ?? null, isAdeCloudComputer(), local?.keptSeparate);
+}
 
 /** Secrets directories whose device id this process has already made owner-only. */
 const preparedSecretsDirs = new Set<string>();

@@ -12,6 +12,12 @@ const FADE_MS = 420;
 // running, instead of fading it in again from nothing.
 const shownAt = new Map<string, number>();
 
+/** The OS setting or the app's own. A script-driven fade does not follow the CSS rules for either. */
+function motionReduced(): boolean {
+  return document.documentElement.dataset.motion === "reduced"
+    || (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false);
+}
+
 /*
  * A window's first picture waits for its first prompt box.
  *
@@ -157,7 +163,7 @@ export function SceneImageLayer({ scene, variant = "page" }: { scene: ImageScene
             const box = host.getBoundingClientRect();
             return { left: toLayoutPx(box.left), top: toLayoutPx(box.top) };
           })();
-      const next = { left: rect.left, top: rect.top, width: window.innerWidth, height: window.innerHeight };
+      const next = { left: rect.left, top: rect.top, width: toLayoutPx(window.innerWidth), height: toLayoutPx(window.innerHeight) };
       if (frost) {
         // Called from the resize observer, after layout and before paint:
         // place the frame now so the move and the slice land in one frame.
@@ -190,7 +196,7 @@ export function SceneImageLayer({ scene, variant = "page" }: { scene: ImageScene
       // of the picture shifted by this box's offset.
       measureNow();
       const elapsed = performance.now() - (shownAt.get(shownOnMount) ?? 0);
-      if (elapsed < FADE_MS) {
+      if (elapsed < FADE_MS && !motionReduced()) {
         frameRef.current?.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: FADE_MS, delay: -elapsed, easing: "ease" });
       }
     } else {

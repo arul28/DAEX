@@ -27,8 +27,10 @@ import { AppShell } from "./AppShell";
 import {
   ACCOUNT_SETTINGS_ROUTE,
   isMachineSelectableSettingsTab,
+  resolveSettingsLink,
   resolveSettingsTab,
-  settingsEntryById,
+  settingsLinkRoute,
+  settingsLinkTab,
 } from "../settings/settingsManifest";
 import { openPlaceById } from "../../../shared/openPlaces";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -45,6 +47,7 @@ const ProjectRecoveryScreen = React.lazy(() => import("./ProjectRecoveryScreen")
 const ProjectHostRecoveryScreen = React.lazy(() => import("./ProjectHostRecoveryScreen").then((module) => ({ default: module.ProjectHostRecoveryScreen })));
 const ProjectHostStartingBanner = React.lazy(() => import("./ProjectHostRecoveryScreen").then((module) => ({ default: module.ProjectHostStartingBanner })));
 import { PageErrorBoundary } from "./PageErrorBoundary";
+import { SilentErrorBoundary } from "./SilentErrorBoundary";
 import { ProjectSidebar } from "./projectSidebar/ProjectSidebar";
 import { isCtoPathname } from "./projectSidebar/projectSidebarTabs";
 import { ProjectSidebarHold, ProjectSidebarSlotProvider } from "./projectSidebar/ProjectSidebarSlot";
@@ -57,14 +60,89 @@ const ProjectWelcomePage = React.lazy(() => import("../projects/ProjectWelcomePa
 const AppleRenderHost = React.lazy(() => import("../apple/AppleRenderHost").then((module) => ({ default: module.AppleRenderHost })));
 const InboundDeeplinkModal = React.lazy(() => import("./InboundDeeplinkModal").then((module) => ({ default: module.InboundDeeplinkModal })));
 const PendingInviteRedeemer = React.lazy(() => import("../settings/cloudDashboard/PendingInviteRedeemer").then((module) => ({ default: module.PendingInviteRedeemer })));
-const InviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
+const LazyInviteFriendsDialogHost = React.lazy(() => import("../settings/cloudDashboard/InviteFriendsDialogHost").then((module) => ({ default: module.InviteFriendsDialogHost })));
+import { ActionDialogErrorBoundary } from "./ActionDialogErrorBoundary";
+import { handleActionChunkFailure } from "../../lib/actionChunkImport";
+import { closeInviteDialog, useInviteDialogSource } from "../../lib/invitePill";
+import { closeLaneShareSheet, useLaneShareStore } from "../laneShare/laneShareStore";
 import { useHarnessArtifactPreviewRequest } from "../chat/harnessArtifactPreviewStore";
 import { HELD_CALL_TTL_MS, showCallNotStarted, targetAfterHold } from "./callLinkNotice";
 import { requestPendingVoiceCall } from "../chat/pendingVoiceCallRequests";
 import { useCopyToResourceRequest } from "../files/v2/copyToResourceStore";
-const LaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
+const LazyLaneShareSheetHost = React.lazy(() => import("../laneShare/LaneShareSheetHost").then((module) => ({ default: module.LaneShareSheetHost })));
 const HarnessArtifactPreviewModal = React.lazy(() => import("../chat/HarnessArtifactPreviewModal").then((module) => ({ default: module.HarnessArtifactPreviewModal })));
 const CopyToResourceDialog = React.lazy(() => import("../files/v2/CopyToResourceDialog").then((module) => ({ default: module.CopyToResourceDialog })));
+
+function InviteFriendsDialogHost() {
+  const source = useInviteDialogSource();
+  if (!source) return null;
+  return (
+    <ActionDialogErrorBoundary key={source} name="invite_friends_dialog" onRecover={closeInviteDialog}>
+      <React.Suspense fallback={null}>
+        <LazyInviteFriendsDialogHost />
+      </React.Suspense>
+    </ActionDialogErrorBoundary>
+  );
+}
+
+class LaneShareHostChunkBoundary extends React.Component<
+  { onHostError: (error: unknown) => void; children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+  private reported = false;
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    this.props.onHostError(error);
+    if (isExpectedWebChunkNoise(error)) {
+      return;
+    }
+    if (this.reported) return;
+    this.reported = true;
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      tags: { boundary: "silent_shell", component: "lane_share_sheet_host" },
+      extra: { componentStack: info.componentStack ?? null },
+      fingerprint: ["silent_shell", "lane_share_sheet_host"],
+    });
+  }
+
+  render(): React.ReactNode {
+    return this.state.hasError ? null : this.props.children;
+  }
+}
+
+function LaneShareSheetHost() {
+  const sheet = useLaneShareStore((s) => s.sheet);
+  const [hostError, setHostError] = React.useState<unknown>(null);
+
+  React.useEffect(() => {
+    if (!hostError || !sheet) return;
+    if (!handleActionChunkFailure(hostError)) {
+      showToast({
+        id: "ade-lane-share-unavailable",
+        tone: "warning",
+        title: "Couldn't open Share",
+        message: "Reload this window and try again.",
+        durationMs: READABLE_TOAST_DURATION_MS,
+      });
+    }
+    closeLaneShareSheet();
+  }, [hostError, sheet]);
+
+  return (
+    <LaneShareHostChunkBoundary onHostError={setHostError}>
+      <React.Suspense fallback={null}>
+        <LazyLaneShareSheetHost />
+      </React.Suspense>
+    </LaneShareHostChunkBoundary>
+  );
+}
 
 function CopyToResourceDialogHost() {
   const request = useCopyToResourceRequest();
@@ -92,7 +170,11 @@ const QuitPromptHost = React.lazy(() => import("./QuitPromptHost").then((module)
 const GitFolderTrustPromptHost = React.lazy(() => import("./GitFolderTrustPrompt").then((module) => ({ default: module.GitFolderTrustPromptHost })));
 const LeftoverWorktreeDialogHost = React.lazy(() => import("../lanes/LeftoverWorktreeDialogHost").then((module) => ({ default: module.LeftoverWorktreeDialogHost })));
 const ClipboardDeeplinkBanner = React.lazy(() => import("./ClipboardDeeplinkBanner").then((module) => ({ default: module.ClipboardDeeplinkBanner })));
-const OnboardingBootstrap = React.lazy(() => import("../onboarding/OnboardingBootstrap").then((module) => ({ default: module.OnboardingBootstrap })));
+const onboardingBootstrapRoute = createPreloadableRoute<NonNullable<React.ComponentProps<typeof import("../onboarding/OnboardingBootstrap").OnboardingBootstrap>>>(() =>
+  import("../onboarding/OnboardingBootstrap").then((module) => ({ default: module.OnboardingBootstrap })),
+);
+const OnboardingBootstrap = onboardingBootstrapRoute.Component;
+const preloadOnboardingBootstrap = onboardingBootstrapRoute.preload;
 const OnboardingTourHost = React.lazy(() => import("../onboarding/tour/OnboardingTourHost").then((module) => ({ default: module.OnboardingTourHost })));
 const OnboardingHintHost = React.lazy(() => import("../onboarding/hints/OnboardingHintHost").then((module) => ({ default: module.OnboardingHintHost })));
 import { AdeTipsDialogHost } from "../onboarding/tips/AdeTipsDialogHost";
@@ -106,9 +188,25 @@ import {
 import { useOnboardingSync } from "../../onboarding/onboardingSync";
 const SpotlightHost = React.lazy(() => import("../onboarding/spotlight/SpotlightHost").then((module) => ({ default: module.SpotlightHost })));
 const FoundFeatureToastHost = React.lazy(() => import("../onboarding/tips/FoundFeatureToasts").then((module) => ({ default: module.FoundFeatureToastHost })));
-const PendingLaunchGate = React.lazy(() =>
-  import("../onboarding/LaunchGate").then((module) => ({ default: module.LaunchGate })),
-);
+let resolvedLaunchGate: React.ComponentType<{ children: React.ReactNode }> | null = null;
+let launchGateLoadPromise: Promise<{ default: React.ComponentType<{ children: React.ReactNode }> }> | null = null;
+function loadLaunchGateModule(): Promise<{ default: React.ComponentType<{ children: React.ReactNode }> }> {
+  launchGateLoadPromise ??= import("../onboarding/LaunchGate")
+    .then((module) => {
+      resolvedLaunchGate = module.LaunchGate;
+      return { default: module.LaunchGate };
+    })
+    .catch((error: unknown) => {
+      launchGateLoadPromise = null;
+      throw error;
+    });
+  return launchGateLoadPromise;
+}
+/** Preloads `LaunchGate` before mounting `<App />` on hosted web so signed-in boot never flashes `RouteLoadingFallback`. */
+export function preloadLaunchGate(): Promise<unknown> {
+  return loadLaunchGateModule();
+}
+const PendingLaunchGate = React.lazy(loadLaunchGateModule);
 import { UpdateRequiredGate } from "./UpdateRequiredGate";
 import { subscribeWhatsNewRequests, whatsNewRequested } from "../announcements/whatsNewEvents";
 import { isTabSwitchRestore, serializeProjectRoute, useProjectRouteOwnership } from "./useProjectRouteOwnership";
@@ -116,8 +214,11 @@ import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueRef } from "../../lib/issueNavigation";
 import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../lib/laneNavigation";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { isExpectedWebChunkNoise, withOptionalChunkImport } from "../../lib/staleChunkReload";
+import { captureError } from "../../../shared/sentry/capture";
 import { whenBootPriorityOpen } from "../../webclient/adapter/infra/bootPriority";
-import { preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
+import { getProjectHostRecoveryState, subscribeProjectHostRecovery } from "../../webclient/sync/projectHostRecoveryStore";
+import { createRouteChunkLoader, preloadRoute, registerRoutePreload, scheduleQuietRoutePreload } from "../../lib/routePreload";
 import { hydrateFastModeEnabled } from "../../lib/fastModePolicy";
 import { cn } from "../ui/cn";
 import { isInParkedSurface, parkedSurfaceProps, useParkedSurfaceFocus } from "../../lib/parkedSurface";
@@ -136,20 +237,35 @@ import {
   subscribeProjectOriginMemory,
 } from "../lanes/laneMachines";
 
+// Vite fires preloadError before the import rejects. A speculative download
+// must not reload the page while someone is working on a different screen.
+function warmRouteChunk<T>(load: () => Promise<T>, hasLoadJoined?: () => boolean): Promise<T> {
+  if (!isWebClientMode()) return load();
+  return withOptionalChunkImport(load).catch((error) => {
+    // Stale deploy chunks during speculative route warmup must not flood Sentry;
+    // if a foreground route opens and still fails, PageErrorBoundary reloads or
+    // reports `stale_chunk_after_reload` once recovery is exhausted.
+    if (!isExpectedWebChunkNoise(error)) {
+      // A hidden surface can also request the pending module. This only describes the loader at capture time.
+      captureError(error, {
+        handled: true,
+        level: "warning",
+        tags: { area: "route_preload" },
+        ...(hasLoadJoined ? { extra: { routeLoadState: hasLoadJoined() ? "load_joined" : "preload_only" } } : {}),
+      });
+    }
+    throw error;
+  });
+}
+
 function createPreloadableRoute<TProps extends object>(
   loadModule: () => Promise<{ default: React.ComponentType<TProps> }>,
 ) {
   let resolved: React.ComponentType<TProps> | null = null;
-  let loadPromise: Promise<{ default: React.ComponentType<TProps> }> | null = null;
-  const load = () => {
-    if (!loadPromise) {
-      loadPromise = loadModule().then((module) => {
-        resolved = module.default;
-        return module;
-      });
-    }
-    return loadPromise;
-  };
+  const { load, preload } = createRouteChunkLoader(() => loadModule().then((module) => {
+    resolved = module.default;
+    return module;
+  }), warmRouteChunk);
   const LazyComponent = React.lazy(load);
   const Component = (props: TProps) => {
     const Resolved = resolved;
@@ -158,12 +274,12 @@ function createPreloadableRoute<TProps extends object>(
       ? React.createElement(Resolved as React.ComponentType<object>, routeProps)
       : React.createElement(LazyComponent as unknown as React.ComponentType<object>, routeProps);
   };
-  return { Component, preload: load };
+  return { Component, preload };
 }
 
 // "What's new" (its pages and the bundled release notes) loads after the first
 // paint settles, or at once when something asks for it (`whatsNewEvents`).
-const AnnouncementsHost = React.lazy(() =>
+const { Component: AnnouncementsHost, preload: preloadAnnouncementsHost } = createPreloadableRoute<Record<string, never>>(() =>
   import("../announcements/AnnouncementsHost").then((m) => ({ default: m.AnnouncementsHost }))
 );
 
@@ -181,15 +297,26 @@ function AnnouncementsHostLoader() {
       requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
       cancelIdleCallback?: (handle: number) => void;
     };
+    let cancelled = false;
+    const mount = () => {
+      if (!cancelled) setLoad(true);
+    };
+    const onIdle = () => {
+      // A failed idle download stays unmounted. An explicit request can
+      // still mount the host and invoke the normal chunk recovery path.
+      if (isWebClientMode()) void preloadAnnouncementsHost().then(mount, () => undefined);
+      else mount();
+    };
     let cancelScheduled: () => void;
     if (typeof idleWindow.requestIdleCallback === "function") {
-      const handle = idleWindow.requestIdleCallback(() => setLoad(true), { timeout: 3_000 });
+      const handle = idleWindow.requestIdleCallback(onIdle, { timeout: 3_000 });
       cancelScheduled = () => idleWindow.cancelIdleCallback?.(handle);
     } else {
-      const handle = window.setTimeout(() => setLoad(true), 1_500);
+      const handle = window.setTimeout(onIdle, 1_500);
       cancelScheduled = () => window.clearTimeout(handle);
     }
     return () => {
+      cancelled = true;
       unsubscribe();
       cancelScheduled();
     };
@@ -699,18 +826,29 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
   }, [onNewChatPage]);
   React.useEffect(() => {
     if (!onNewChatPage) return undefined;
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      if (!ctoWarm) React.startTransition(() => setCtoWarm(true));
-      else {
+      if (!ctoWarm) {
+        const mount = () => {
+          if (!cancelled) React.startTransition(() => setCtoWarm(true));
+        };
+        // The hidden Scout mounts before the idle route preloads. Let the
+        // optional loader own its import, leaving recovery to an explicit open.
+        if (isWebClientMode()) void preloadCtoPage().then(mount, () => undefined);
+        else mount();
+      } else {
         const root = workSurfaceRef.current?.querySelector("[data-work-draft-surface]") ?? null;
-        void import("../work/startModeCarry").then((m) => {
+        void warmRouteChunk(() => import("../work/startModeCarry").then((m) => {
           if (root?.isConnected && !isInParkedSurface(root)) m.rehearseStartModeSwitch(root);
-        }).catch(() => {
-          // Optional GPU warmup; ignore chunk-load or runtime failures.
+        })).catch(() => {
+          // The optional rehearsal failed. Web already reported it in warmRouteChunk.
         });
       }
     }, ctoWarm ? 1_000 : 1_500);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [ctoWarm, onNewChatPage]);
   // A control in a held list that opens something on its page (a new chat, the
   // new-lane dialog) brings that page back first, the way a chat row does.
@@ -1175,6 +1313,15 @@ function LinkOpenModeFollowsCopy(): null {
   return null;
 }
 
+function ProjectHostRecoveryOverlay() {
+  const { phase, snapshot } = React.useSyncExternalStore(subscribeProjectHostRecovery, getProjectHostRecoveryState);
+  const onAdeCloud = useAppStore((state) => isAdeCloudBinding(state.projectBinding));
+  // Only a real takeover needs foreground chunk recovery. Otherwise this
+  // import would bypass the silent boundary around the banner in the same file.
+  if (phase === "ready" || phase === "retrying" || !snapshot || onAdeCloud) return null;
+  return <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense>;
+}
+
 function ProjectTabHost() {
   const location = useLocation();
   const navigate = useNavigate();
@@ -1569,13 +1716,17 @@ function ProjectTabHost() {
     // routes are already excluded above: they need no project host.
     return (
       <div className="relative h-full min-h-0 w-full">
-        {webMode ? <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense> : null}
+        {webMode ? (
+          <SilentErrorBoundary name="project_host_starting_banner">
+            <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense>
+          </SilentErrorBoundary>
+        ) : null}
         <PageErrorBoundary>
           <React.Suspense fallback={GuardLoadingFallback}>
             <ProjectWelcomePage />
           </React.Suspense>
         </PageErrorBoundary>
-        {webMode ? <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense> : null}
+        {webMode ? <ProjectHostRecoveryOverlay /> : null}
       </div>
     );
   }
@@ -1600,7 +1751,11 @@ function ProjectTabHost() {
 
   return (
     <div className="relative h-full min-h-0 w-full">
-      {webMode ? <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense> : null}
+      {webMode ? (
+        <SilentErrorBoundary name="project_host_starting_banner">
+          <React.Suspense fallback={null}><ProjectHostStartingBanner /></React.Suspense>
+        </SilentErrorBoundary>
+      ) : null}
       {mountedProjects.map((entry) => {
         const { binding: projectBinding, project, surfaceKey } = entry;
         if (webMode && surfaceKey !== activeSurfaceKey) {
@@ -1690,7 +1845,7 @@ function ProjectTabHost() {
       {transitionLabel ? (
         <ProjectTransitionVeil label={transitionLabel} onCancel={remoteOpenStillConnecting ? cancelRemoteOpen : undefined} />
       ) : null}
-      {webMode && !isAccountRoute && !isMachineRoute ? <React.Suspense fallback={null}><ProjectHostRecoveryScreen /></React.Suspense> : null}
+      {webMode && !isAccountRoute && !isMachineRoute ? <ProjectHostRecoveryOverlay /> : null}
     </div>
   );
 }
@@ -2579,19 +2734,23 @@ function AppNavigationBridge() {
       // owns its tab and anchor. A Computer page also names its machine, so a
       // chip in a chat on another machine opens that machine's page; a machine
       // this window does not know lands on no machine's page (SettingsPage).
-      const entry = target.entryId ? settingsEntryById(target.entryId) : null;
-      const tab = entry?.tab ?? resolveSettingsTab(target.tab ?? null);
-      const anchor = entry?.anchor ?? target.anchor?.trim();
-      const params = new URLSearchParams();
+      const link = target.entryId ? resolveSettingsLink(target.entryId) : null;
+      const linked = target.entryId
+        ? new URL(settingsLinkRoute({ entryId: target.entryId, projectId: target.settingsProjectId }), "http://ade.local")
+        : null;
+      const tab = link ? settingsLinkTab(link) : resolveSettingsTab(target.tab ?? null);
+      const anchor = linked?.hash.slice(1) || target.anchor?.trim();
+      const params = new URLSearchParams(linked?.search);
       if (tab) params.set("tab", tab);
       const machineId = target.machineId?.trim();
       // Providers with no machine shows every computer, so a link to one
       // provider on This computer names it.
-      const namesMachine = machineId !== THIS_MACHINE_ID || entry?.id.startsWith("agents.provider.") === true;
+      const namesMachine = machineId !== THIS_MACHINE_ID || (link?.kind === "card" && link.entry.id.startsWith("agents.provider."));
       if (tab && machineId && namesMachine && isMachineSelectableSettingsTab(tab)) params.set("machine", machineId);
       // `ade://invite/<CODE>`: Settings › Account reads `invite` and fills its code box.
       const inviteCode = target.inviteCode?.trim();
       if (inviteCode) params.set("invite", inviteCode);
+      if (target.entryId === "agents.api-connections" && target.connect === "opencode") params.set("connect", target.connect);
       // A kept ADE Cloud lane: Settings › ADE Cloud opens its row.
       const cloudLaneId = target.cloudLaneId?.trim();
       if (cloudLaneId) params.set("lane", cloudLaneId);
@@ -3071,7 +3230,7 @@ function BrowserHashRouteBridge() {
   return null;
 }
 
-function OnboardingGuidedHelpHosts() {
+function OnboardingGuidedHelpHosts({ replayRequested }: { replayRequested: boolean }) {
   // Keep account-wide onboarding/tips/budget sync mounted even while the lazy
   // tour and hint overlays are unloaded or after the tour finishes.
   useOnboardingSync();
@@ -3088,13 +3247,28 @@ function OnboardingGuidedHelpHosts() {
   React.useEffect(() => {
     if (hintOpen) setHintMounted(true);
   }, [hintOpen]);
-  return (
+  const tour = tourMounted || tourOpen ? (
     <React.Suspense fallback={null}>
-      {tourMounted || tourOpen ? <OnboardingTourHost /> : null}
-      {hintMounted || hintOpen ? <OnboardingHintHost /> : null}
+      <OnboardingTourHost />
     </React.Suspense>
+  ) : null;
+  return (
+    <>
+      {replayRequested || !isWebClientMode() ? tour : (
+        <SilentErrorBoundary name="onboarding_tour_host">{tour}</SilentErrorBoundary>
+      )}
+      {hintMounted || hintOpen ? (
+        <SilentErrorBoundary name="onboarding_hint_host">
+          <React.Suspense fallback={null}>
+            <OnboardingHintHost />
+          </React.Suspense>
+        </SilentErrorBoundary>
+      ) : null}
+    </>
   );
 }
+
+type OnboardingReplay = "before-mount" | "after-mount" | null;
 
 /**
  * Defers non-urgent boot overlay hosts (onboarding, clipboard deeplink,
@@ -3106,36 +3280,55 @@ function OnboardingGuidedHelpHosts() {
 function PostBootIdleOverlays({
   children,
 }: {
-  children: (autoReplayOnboarding: boolean, onOnboardingMounted: () => void) => React.ReactNode;
+  children: (replay: OnboardingReplay, idleOnboardingReady: boolean, onOnboardingMounted: () => void) => React.ReactNode;
 }) {
   const idleReady = useAfterIdleAndTyping(POST_BOOT_IDLE_OPTIONS);
-  const [replayRequested, setReplayRequested] = React.useState(false);
-  const [onboardingMounted, setOnboardingMounted] = React.useState(false);
+  const [replay, setReplay] = React.useState<OnboardingReplay>(null);
+  const [idleOnboardingReady, setIdleOnboardingReady] = React.useState(false);
   const onboardingMountedRef = React.useRef(false);
   const handleOnboardingMounted = React.useCallback(() => {
     onboardingMountedRef.current = true;
-    setOnboardingMounted(true);
   }, []);
-  const ready = idleReady || replayRequested;
+  const ready = idleReady || replay !== null;
   React.useEffect(() => {
-    // Stay subscribed through the lazy chunk's Suspense load until
-    // OnboardingBootstrap installs its own replay listener.
-    if (onboardingMounted) return undefined;
-    const onReplay = () => {
-      if (onboardingMountedRef.current) return;
-      setReplayRequested(true);
+    if (!idleReady || replay || idleOnboardingReady) return undefined;
+    let cancelled = false;
+    // Mirror AnnouncementsHostLoader: a failed idle download on hosted web
+    // stays unmounted with zero reset, while an explicit "Show me around again"
+    // request still mounts the host and uses normal chunk recovery.
+    if (isWebClientMode()) {
+      void preloadOnboardingBootstrap().then(() => {
+        if (!cancelled) setIdleOnboardingReady(true);
+      }, () => undefined);
+    } else {
+      setIdleOnboardingReady(true);
+    }
+    return () => {
+      cancelled = true;
     };
-    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
+  }, [idleOnboardingReady, idleReady, replay]);
+  React.useEffect(() => {
+    // A manual replay makes the tour a foreground request, even if its idle
+    // load failed. A mounted bootstrap already handles the event itself.
+    const onReplay = () => {
+      setReplay(onboardingMountedRef.current ? "after-mount" : "before-mount");
+    };
+    window.addEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay, { once: true });
     return () => window.removeEventListener(ADE_WELCOME_VIDEO_REPLAY_EVENT, onReplay);
-  }, [onboardingMounted]);
+  }, []);
   if (!ready) return null;
-  return <>{children(replayRequested, handleOnboardingMounted)}</>;
+  return <>{children(replay, idleOnboardingReady, handleOnboardingMounted)}</>;
 }
 
 // A returning desktop window already has the gate decision from main.
 // The hosted client always checks its session, even with a resolved preload.
 function LaunchGate({ children }: { children: React.ReactNode }) {
   if (!isWebClientMode() && window.ade.app.initialLaunchGateResolved) return children;
+  // Only hosted web preloads LaunchGate before mounting App; desktop keeps a
+  // single Suspense/PendingLaunchGate tree so opening the first project never
+  // swaps element types and remounts the app.
+  const Resolved = isWebClientMode() ? resolvedLaunchGate : null;
+  if (Resolved) return React.createElement(Resolved, null, children);
   return (
     <React.Suspense fallback={RouteLoadingFallback}>
       <PendingLaunchGate>{children}</PendingLaunchGate>
@@ -3220,13 +3413,23 @@ export function App() {
           {/* Immediately available modal & event-listener hosts (Spotlight, Quit, Tips, Shares, Delete events). */}
           <React.Suspense fallback={null}>
             {import.meta.env.MODE !== "demo" ? <AdeTipsDialogHost /> : null}
-            <SpotlightHost />
+            <SilentErrorBoundary name="spotlight_host">
+              <React.Suspense fallback={null}>
+                <SpotlightHost />
+              </React.Suspense>
+            </SilentErrorBoundary>
             <LaneShareSheetHost />
             <HarnessArtifactPreviewHost />
             <CopyToResourceDialogHost />
             {import.meta.env.MODE !== "demo" ? <InviteFriendsDialogHost /> : null}
             {/* The invite held at sign-in, entered once the account is signed in. */}
-            {import.meta.env.MODE !== "demo" ? <PendingInviteRedeemer /> : null}
+            {import.meta.env.MODE !== "demo" ? (
+              <SilentErrorBoundary name="pending_invite_redeemer">
+                <React.Suspense fallback={null}>
+                  <PendingInviteRedeemer />
+                </React.Suspense>
+              </SilentErrorBoundary>
+            ) : null}
             {!isWebClientMode() ? (
               <>
                 <BrowserAgentAccessPromptHost />
@@ -3238,17 +3441,48 @@ export function App() {
           </React.Suspense>
           {/* Secondary background overlays & onboarding hosts: mount after first paint settles. */}
           <PostBootIdleOverlays>
-            {(autoReplayOnboarding, onOnboardingMounted) => (
-              <React.Suspense fallback={null}>
-                <OnboardingBootstrap
-                  autoReplay={autoReplayOnboarding}
-                  onReplayListenerReady={onOnboardingMounted}
-                />
-                {!isWebClientMode() && import.meta.env.MODE !== "demo" ? <ClipboardDeeplinkBanner /> : null}
-                {import.meta.env.MODE !== "demo" ? <FoundFeatureToastHost /> : null}
-                {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts /> : null}
-                {!isWebClientMode() ? <GitFolderTrustPromptHost /> : null}
-              </React.Suspense>
+            {(replay, idleOnboardingReady, onOnboardingMounted) => (
+              <>
+                {replay === "before-mount" || idleOnboardingReady ? (
+                  replay === "before-mount" ? (
+                    <React.Suspense fallback={null}>
+                      <OnboardingBootstrap
+                        autoReplay
+                        onReplayListenerReady={onOnboardingMounted}
+                      />
+                    </React.Suspense>
+                  ) : (
+                    <SilentErrorBoundary name="onboarding_bootstrap">
+                      <React.Suspense fallback={null}>
+                        <OnboardingBootstrap
+                          autoReplay={false}
+                          onReplayListenerReady={onOnboardingMounted}
+                        />
+                      </React.Suspense>
+                    </SilentErrorBoundary>
+                  )
+                ) : null}
+                {!isWebClientMode() && import.meta.env.MODE !== "demo" ? (
+                  <SilentErrorBoundary name="clipboard_deeplink_banner">
+                    <React.Suspense fallback={null}>
+                      <ClipboardDeeplinkBanner />
+                    </React.Suspense>
+                  </SilentErrorBoundary>
+                ) : null}
+                {import.meta.env.MODE !== "demo" ? (
+                  <SilentErrorBoundary name="found_feature_toasts">
+                    <React.Suspense fallback={null}>
+                      <FoundFeatureToastHost />
+                    </React.Suspense>
+                  </SilentErrorBoundary>
+                ) : null}
+                {import.meta.env.MODE !== "demo" ? <OnboardingGuidedHelpHosts replayRequested={replay !== null} /> : null}
+                {!isWebClientMode() ? (
+                  <React.Suspense fallback={null}>
+                    <GitFolderTrustPromptHost />
+                  </React.Suspense>
+                ) : null}
+              </>
             )}
           </PostBootIdleOverlays>
         </div>

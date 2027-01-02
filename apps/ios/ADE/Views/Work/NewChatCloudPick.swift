@@ -10,9 +10,9 @@ struct NewChatCloudPick {
   let choice: CloudComputerChoice?
   /// What the start runs on, as far as the phone knows.
   let startSize: CloudStartSize
-  /// Why Send is off: a CLI session needs a terminal on the computer, and a
-  /// sign-in only the desktop can make that has not reached the account
-  /// would leave the computer waiting on it (the web's `useAdeCloudDraft`).
+  /// A fresh computer may need a desktop-only sign-in. Existing lanes
+  /// check the login on their own computer. Antigravity can sign in during
+  /// launch even when an older catalog says `desktop`.
   let sendRefusal: String?
   /// Why the picked model can't run on a Mac, while the Mac is picked.
   let macRefusal: String?
@@ -36,7 +36,9 @@ struct NewChatCloudPick {
     sizeId pickedSizeId: Binding<String>,
     sizePicked: Binding<Bool>,
     cloudStore: AccountCloudStore,
-    cloudLaunches: AccountCloudLaunchStore
+    cloudLaunches: AccountCloudLaunchStore,
+    // A saved API connection needs no sign-in of its agent.
+    onApiConnection: Bool = false
   ) {
     let account = cloudStore.account
     let entry = cloudLaunches.catalog?.providers.first { $0.provider == provider }
@@ -55,11 +57,9 @@ struct NewChatCloudPick {
       // The default may still start bigger on the server (`startSizeOf`).
       startSize = .unknown
     }
-    if !isCloud {
+    if !isCloud || !isNewLane || cli || onApiConnection {
       sendRefusal = nil
-    } else if cli {
-      sendRefusal = "On \(Brand.cloudName), start a CLI from the desktop app."
-    } else if let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
+    } else if provider != "claude", provider != "antigravity", let entry, entry.remoteSignIn == "desktop", cloudLaunches.carriedSignIns[entry.provider] != true {
       sendRefusal = cloudDesktopSignInSentence(label: entry.label)
     } else {
       sendRefusal = nil
@@ -79,14 +79,14 @@ struct NewChatCloudPick {
           words: CloudBalanceWords(account),
           leftMilli: account?.displayHoursLeftMilli,
           refusal: macRefusal,
-          ad: CloudAdPriceWords(account),
+          ad: cli ? nil : CloudAdPriceWords(account),
           loading: account == nil
         )
       : nil
   }
 }
 
-// MARK: - DAEX Cloud's free default and its first message
+// MARK: - DAEX Cloud's free default, and a send on a DAEX Free Model
 
 extension NewChatCloudPick {
   /// The OpenCode models DAEX Cloud lists for this account (its free models
@@ -125,43 +125,81 @@ extension NewChatCloudPick {
       && !(onFreeDefault && modelId == pick)
   }
 
-  /// What a DAEX Cloud send does after `askFreeModelsIfNeeded`.
+  /// What a send does after `askFreeModelsIfNeeded`.
   enum FreeModelsAnswer: Equatable {
     /// Send as picked.
     case send
-    /// The person said no to the ads: the same message goes on this OpenCode Zen model.
+    /// The person left tracking off and picked OpenCode Zen: the same message goes on this model.
     case sendOn(modelId: String)
+    /// Ads are off: send nothing and switch nothing. The draft stays, under `WorkFreeModelsAdsOffCard`.
+    case adsOff
     /// Send nothing; the draft stays. A sentence to show, or nil (the sheet closed).
     case stop(String?)
   }
 
-  /// The first message on a DAEX Free Model with no yes to its ads yet (the
-  /// free default can pick one before the person answered): the one-time
-  /// sheet asks now, through the screen's `workCloudFreeModelsAsk`. A yes is
-  /// saved before the send; a no is saved and the message goes on OpenCode
-  /// Zen's free model; closing it sends nothing. Only while they run for this
-  /// person here (listed, not locked); otherwise the send goes on as it is.
-  /// The server keeps the answer and refuses a send without one.
+  /// Before a send on a DAEX Free Model (a new chat's, on DAEX Cloud or a
+  /// computer, and an open chat's): `workFreeModelsSendStep`, with the sheet
+  /// through the screen's `workCloudFreeModelsAsk`. A yes is saved before the
+  /// send. A no is saved and sends nothing, and the next Send only says so;
+  /// `turningOn` asks again. Keep the draft if the sheet closes or the account
+  /// cannot confirm access to the selected model. `zenModelId`: OpenCode Zen's
+  /// free model where this chat runs.
+  @MainActor
   static func askFreeModelsIfNeeded(
     modelId: String,
     modelName: String,
+    turningOn: Bool = false,
     cloudStore: AccountCloudStore,
-    cloudLaunches: AccountCloudLaunchStore,
+    zenModelId: () -> String?,
     into ask: Binding<WorkCloudFreeModelsAsk?>
   ) async -> FreeModelsAnswer {
-    let trackingOff = CloudSponsoredStore.shared.tracking != CloudSponsoredTracking.authorized
-    guard workAdeFreeModel(modelId: modelId) != nil, let free = cloudStore.account?.freeModels,
-          free.available, free.locked == nil, (!free.granted || trackingOff) else { return .send }
-    switch await workAskCloudFreeModels(modelId: modelId, modelName: modelName, into: ask) {
-    case CloudSponsoredState.granted?:
+    guard workIsAdeFreeModel(modelId) else { return .send }
+    let generation = cloudStore.generation
+    // The picker can predate a change to consent on another device.
+    guard let client = await SyncMenuSafePublisher.shared.service.cloudServerClient(),
+          generation == cloudStore.generation,
+          let account = await cloudStore.readAccountForPage(client),
+          generation == cloudStore.generation else {
+      return .stop("Couldn't check Free Models access. Check your account and try again.")
+    }
+    guard let free = account.freeModels, free.lists(modelId) else {
+      return .stop("This model is unavailable. Pick another model to send your message.")
+    }
+    let sponsored = CloudSponsoredStore.shared
+    sponsored.refreshTracking()
+    var step = workFreeModelsSendStep(free, tracking: sponsored.tracking, turningOn: turningOn)
+    if step == .askTracking {
+      // Only Apple's question is left: no sheet of ours before it. A no to it opens the recovery sheet.
+      await sponsored.askTrackingOnce()
+      guard generation == cloudStore.generation else { return .stop(Self.otherAccountRefusal) }
+      step = workFreeModelsSendStep(free, tracking: sponsored.tracking, turningOn: turningOn)
+    }
+    switch step {
+    case .send: return .send
+    case .adsOff: return .adsOff
+    case .askTracking, .sheet: break
+    }
+    let answer = await workAskCloudFreeModels(modelId: modelId, modelName: modelName, turningOn: turningOn, into: ask)
+    guard generation == cloudStore.generation else { return .stop(Self.otherAccountRefusal) }
+    switch answer {
+    case .granted:
+      guard let current = cloudStore.account?.freeModels, current.lists(modelId), current.locked == nil,
+            current.granted else { return .stop("Couldn't confirm Free Models access. Try again.") }
       return .send
-    case CloudSponsoredState.declined?:
-      guard let zen = workZenFreeDefaultModelId(listedModelIds: openCodeModelIds(cloudLaunches) ?? []) else {
-        return .stop("Pick a model \(Brand.cloudName) runs.")
-      }
+    case .declined:
+      return .adsOff
+    case .openCodeZen:
+      guard let zen = zenModelId() else { return .stop("Pick a model \(Brand.cloudName) runs.") }
       return .sendOn(modelId: zen)
-    default:
+    case nil:
       return .stop(nil)
     }
+  }
+
+  private static let otherAccountRefusal = "You signed in to another account. Try again."
+
+  /// OpenCode Zen's free model for a new chat: one DAEX Cloud lists, or a computer's.
+  static func zenModelId(onCloud: Bool, cloudLaunches: AccountCloudLaunchStore) -> String? {
+    onCloud ? workZenFreeDefaultModelId(listedModelIds: openCodeModelIds(cloudLaunches) ?? []) : workFreeModelFallbackDefaultId
   }
 }

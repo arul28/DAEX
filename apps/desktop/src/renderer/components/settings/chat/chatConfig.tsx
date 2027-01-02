@@ -117,13 +117,12 @@ export function chatFlag(config: AiChatConfig, key: BooleanChatKey, defaultOn: b
 }
 
 /** One on/off `ai.chat` setting as a row. */
-export function ChatToggleRow({ anchor, title, hint, configKey, defaultOn = false, localOnly = false, disabledWhy }: {
+export function ChatToggleRow({ anchor, title, hint, configKey, defaultOn = false, disabledWhy }: {
   anchor: string;
   title: string;
   hint: string;
   configKey: BooleanChatKey;
   defaultOn?: boolean;
-  localOnly?: boolean;
   /** Why it can't be changed while another setting is off. */
   disabledWhy?: string | null;
 }) {
@@ -137,7 +136,7 @@ export function ChatToggleRow({ anchor, title, hint, configKey, defaultOn = fals
       control={(
         <SettingsToggle
           label={title}
-          checked={chatFlag(localOnly ? config.local : config.effective, configKey, defaultOn)}
+          checked={chatFlag(config.effective, configKey, defaultOn)}
           disabled={config.status !== "ready" || why != null}
           onChange={(value) => void config.save({ [configKey]: value })}
         />

@@ -41,8 +41,8 @@
  * Refresh, and then only when the last reading is older than
  * {@link CACHE_MS} (a Refresh: {@link USER_MIN_AGE_MS}). A failed read waits
  * out the same cache. Every other poll keeps the snapshot's reading, and its
- * age, with no I/O. One read at a time; each `agy -p` run is killed with its
- * tree after {@link READ_TIMEOUT_MS}.
+ * age, with no I/O. The two commands share {@link READ_TIMEOUT_MS}. A
+ * timeout kills the command and its children.
  *
  * Machine scope: the reader lives in the brain of the machine whose agy
  * sign-in it reads, like the Claude and Codex readers. A surface notes demand
@@ -57,38 +57,31 @@ import { captureError } from "../../../shared/sentry/capture";
 import { resolveAcpExecutable } from "../ai/acpExecutables";
 import {
   antigravityCredentialEnv,
-  antigravityKeyringItemExists,
-  clearAntigravityTokenFileEmailCache,
+  antigravityKeyringReadsQuietly,
   inspectAntigravityCredentials,
-  peekAntigravityKeyringCreatedAtMs,
-  readAntigravitySettings,
+  invalidateAntigravityAuthCache,
   readAntigravityTokenFileEmail,
 } from "../ai/antigravityAuth";
-import { providerLoginSync } from "../providerLogins/providerLoginSync";
+import { antigravityStatusEmail, canProbeAntigravityLogin } from "../ai/antigravityStatusEmail";
+import { withTimeout } from "../shared/withTimeout";
 import { runReapedCommand } from "../shared/runReapedCommand";
 import { isRecord } from "../shared/utils";
 import { usageAccountId } from "./usageAccountId";
 import type { AntigravityAuthMethod } from "../../../shared/types/config";
-import type { UsageProviderPollContext, UsageProviderPollResult } from "./usageProviderStrategies";
+import type { OnDemandQuotaReader, UsageProviderPollContext, UsageProviderPollResult } from "./usageProviderStrategies";
 
 const WEEK_MS = 7 * 24 * 60 * 60_000;
 const FIVE_HOURS_MS = 5 * 60 * 60_000;
 /** Keep refreshing Antigravity quota on the cache cadence while turns are actively running, so background weekly-quota brakes stay live even when no usage popup is open. */
 const ACTIVE_TURN_WINDOW_MS = 15 * 60_000;
-/** Each `agy -p` run is killed (its whole tree on Windows) after this. */
-const READ_TIMEOUT_MS = 20_000;
+/** One wall-clock budget for sign-in, identity, /usage and optional /credits together. */
+const READ_TIMEOUT_MS = 12_000;
 /** A reading (or a failed read) is kept this long before a surface on screen reads again. */
 const CACHE_MS = 5 * 60_000;
 /** A person's Refresh reads again unless the reading is this new. */
 const USER_MIN_AGE_MS = 60_000;
 /** A peer's on-demand read (`requestRead`) is honoured by a poll within this long, then forgotten. */
 const REMOTE_REQUEST_TTL_MS = 60_000;
-/**
- * Slack between the keyring item's `mdat` and the Allow that copied it: the
- * Allow reads the item agy wrote a moment before, and the two clocks are the
- * same machine's, so only a later write (a new sign-in) clears this.
- */
-const KEYCHAIN_MDAT_SKEW_MS = 5_000;
 
 export type AntigravityUsageBucket = {
   window: string;
@@ -245,36 +238,24 @@ type Reading = {
   signInKey: string;
 };
 
-/**
- * Which of agy's sign-ins a reading belongs to: its recorded method, or null
- * when there is no account quota to read (a key method: `/usage` exits 2, or
- * no sign-in at all). agy keeps one Google login per machine; a sign-out
- * drops its reading. Which Google account it is comes from
- * `resolveAntigravityAccountEmail`, when that is known without a prompt.
- */
-async function accountSignInKey(): Promise<string | null> {
-  const state = await inspectAntigravityCredentials();
-  if (!state.authenticated || state.method === "gemini-api-key" || state.method === "agent-platform") return null;
-  return state.method ?? "google";
+function isKeyMethod(method: AntigravityAuthMethod | null): boolean {
+  return method === "gemini-api-key" || method === "agent-platform";
 }
 
-/** Where the resolver looks; injectable so a test needs no real home, keyring or vault. */
+/** Where the resolver looks; injectable so a test needs no real home, keyring or CLI. */
 export type AntigravityEmailSources = {
-  method: () => AntigravityAuthMethod | null;
+  method: () => AntigravityAuthMethod | null | Promise<AntigravityAuthMethod | null>;
   tokenFile: () => { exists: boolean; email: string | null };
   keyringItemExists: () => Promise<boolean>;
-  /** When the keyring item was created, from the attribute-only check (macOS `cdat`), else null. */
-  keyringCreatedAtMs: () => number | null;
-  /** The address on the copy the person last allowed from the keyring, and when. */
-  allowedAccount: () => { email: string; allowedAt: number } | null;
+  /** Asks pinned `agy login --status` silently without reading a keyring secret. */
+  statusEmail: () => Promise<string | null>;
 };
 
 const defaultEmailSources: AntigravityEmailSources = {
-  method: () => readAntigravitySettings(process.env).method,
+  method: async () => (await inspectAntigravityCredentials()).effectiveMethod,
   tokenFile: readAntigravityTokenFileEmail,
-  keyringItemExists: () => antigravityKeyringItemExists(),
-  keyringCreatedAtMs: peekAntigravityKeyringCreatedAtMs,
-  allowedAccount: () => providerLoginSync()?.antigravityAllowedAccount() ?? null,
+  keyringItemExists: () => antigravityKeyringReadsQuietly({ fresh: true }),
+  statusEmail: () => antigravityStatusEmail({ fresh: true }),
 };
 
 /**
@@ -282,26 +263,15 @@ const defaultEmailSources: AntigravityEmailSources = {
  * for certain. Never reads a keyring secret, so it never prompts:
  *
  * 1. A key method (Gemini API key, Agent Platform) has no Google account.
- * 2. agy's file store: the address in its token file (only the address is kept).
- * 3. agy's keyring item: the address on the copy the person allowed into the
- *    DAEX account. On macOS the item's `cdat` (attribute-only probe) must not
- *    be newer than that Allow: signing out and signing into a new account
- *    recreates the item, whereas agy's hourly token refresh updates `mdat` in
- *    place via `-U` while preserving `cdat`. (An in-place overwrite without
- *    sign-out keeps the previous email until the next Allow.)
+ * 2. With a keyring item, ask agy which account is active. A stale file may remain.
+ * 3. With only a token file, read its label directly.
  * 4. Otherwise null; the reading stays `antigravity:local`.
  */
 export async function resolveAntigravityAccountEmail(sources: AntigravityEmailSources = defaultEmailSources): Promise<string | null> {
-  const method = sources.method();
-  if (method === "gemini-api-key" || method === "agent-platform") return null;
+  if (isKeyMethod(await sources.method())) return null;
   const file = sources.tokenFile();
-  if (file.exists) return file.email;
-  if (!(await sources.keyringItemExists())) return null;
-  const allowed = sources.allowedAccount();
-  if (!allowed) return null;
-  const createdAtMs = sources.keyringCreatedAtMs();
-  if (createdAtMs !== null && createdAtMs > allowed.allowedAt + KEYCHAIN_MDAT_SKEW_MS) return null;
-  return allowed.email;
+  if (await sources.keyringItemExists()) return sources.statusEmail();
+  return file.exists ? file.email : null;
 }
 
 function pinnedBinary(): { path: string; args: string[] } | null {
@@ -311,66 +281,47 @@ function pinnedBinary(): { path: string; args: string[] } | null {
   return { path: resolved.path, args: resolved.args ?? [] };
 }
 
+type QuotaReadPhase = "sign_in" | "account_lookup" | "usage_prepare" | "usage_command" | "credits_prepare" | "credits_command";
+type QuotaReadProgress = { phase: QuotaReadPhase };
+
 /** One headless slash command (`/usage`, `/credits`); its stdout, or null when agy failed. */
-async function runSlashCommand(binary: { path: string; args: string[] }, command: string): Promise<string | null> {
+async function runSlashCommand(
+  binary: { path: string; args: string[] },
+  command: "/usage" | "/credits",
+  deadline: number,
+  progress: QuotaReadProgress,
+): Promise<string | null> {
+  progress.phase = command === "/usage" ? "usage_prepare" : "credits_prepare";
+  const budget = deadline - Date.now();
+  if (budget <= 0 || !await withTimeout(canProbeAntigravityLogin(), budget)) return null;
+  const state = await withTimeout(inspectAntigravityCredentials(), Math.max(0, deadline - Date.now()));
+  const remaining = deadline - Date.now();
+  if (remaining <= 0 || !state?.authenticated || isKeyMethod(state.effectiveMethod)) return null;
+  const method = state.effectiveMethod;
   const env: NodeJS.ProcessEnv = {
-    // Only the recorded method's Google variables, as for a chat.
-    ...antigravityCredentialEnv(process.env, readAntigravitySettings(process.env).method),
+    // Only the effective method's Google variables, as for a chat.
+    ...antigravityCredentialEnv(process.env, method),
     ...providerSelfUpdateEnv("antigravity"),
   };
   // Killed with its whole tree on a timeout (taskkill on Windows, the process
   // group elsewhere), so a stuck agy never outlives the read.
+  // Includes spawn and cleanup. Reaching this phase does not prove agy started.
+  progress.phase = command === "/usage" ? "usage_command" : "credits_command";
   const result = await runReapedCommand(binary.path, [...binary.args, "-p", command, "--output-format", "json"], {
     cwd: os.tmpdir(),
     env,
-    timeoutMs: READ_TIMEOUT_MS,
+    timeoutMs: remaining,
     maxBuffer: 256 * 1024,
   });
   return result.exitCode === 0 ? result.stdout : null;
 }
 
-export type AntigravityQuotaReader = {
-  /** The usage tracker's `antigravity` strategy. */
-  poll(context: UsageProviderPollContext): Promise<UsageProviderPollResult>;
-  /**
-   * Whether a surface that just came on screen should start a poll for this
-   * reader: no read running, the last one is older than the cache, and the
-   * last check did not find agy signed out. No I/O.
-   */
-  wantsRead(nowMs?: number): boolean;
-  /**
-   * Records that an Antigravity turn just ran, so background polls refresh
-   * `agy /usage` on the cache cadence while Antigravity is actively burning
-   * quota (and go back to zero I/O once idle).
-   */
-  noteActivity(nowMs?: number): void;
-  /**
-   * True while an `agy` read is already running, so a second peer (or an 8 s
-   * follow-up pull during a slow read) still sees `pending: ["antigravity"]`
-   * until the fresh reading is published.
-   */
-  isReading(): boolean;
-  /**
-   * A peer's quota pull (`usage.getLiveQuota`) asks for a read. True when one
-   * will start on the next poll (agy signed in or unknown, no read running,
-   * the last one older than the cache); the caller polls and answers
-   * `pending` so the peer pulls again. False when the cached reading stands.
-   */
-  requestRead(nowMs?: number): boolean;
-  /**
-   * Drops the cached reading after a sign-in / account switch / sign-out so
-   * the next poll reads the new account immediately instead of waiting out the
-   * 5-minute cache.
-   */
-  invalidate(): void;
-};
-
-export function createAntigravityQuotaReader(): AntigravityQuotaReader {
+export function createAntigravityQuotaReader(): OnDemandQuotaReader {
   let latest: Reading | null = null;
   /** The last read that failed (or found no agy), so a surface on screen waits out the cache before trying again. */
   let failedAtMs = 0;
-  /** null until the first check; false when agy was last found signed out. */
-  let signedIn: boolean | null = null;
+  let login: "google" | "key" | "signed-out" | null = null;
+  const noQuota = () => login === "key" || login === "signed-out";
   let inFlight: Promise<void> | null = null;
   /** The reading the tracker last received; later polls keep the snapshot's copy and its age. */
   let publishedReadAtMs = 0;
@@ -385,16 +336,17 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
 
   const lastAttemptAtMs = (): number => Math.max(latest?.readAtMs ?? 0, failedAtMs);
 
-  const due = (reason: UsageProviderPollContext["reason"], now: number): boolean => {
+  const due = (byPerson: boolean, now: number): boolean => {
     const age = now - lastAttemptAtMs();
-    return reason === "user" ? age >= USER_MIN_AGE_MS : age >= CACHE_MS;
+    return byPerson ? age >= USER_MIN_AGE_MS : age >= CACHE_MS;
   };
 
   /** A failure the reading shows as "no reading"; reported so it is not silent. */
-  const reportFailure = (step: string, error: unknown): null => {
+  const reportFailure = (step: string, error: unknown, phase?: QuotaReadPhase): null => {
     captureError(error, {
       fingerprint: ["usage", "antigravity_live_quota", step],
       tags: { area: "antigravity_live_quota", step },
+      ...(phase ? { extra: { antigravityQuotaPhase: phase } } : {}),
       handled: true,
       level: "warning",
     });
@@ -402,23 +354,48 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
   };
 
   const read = async (readGen: number): Promise<void> => {
-    const key = await accountSignInKey().catch((error: unknown) => reportFailure("sign_in", error));
+    const progress: QuotaReadProgress = { phase: "sign_in" };
+    const warning = setTimeout(() => {
+      if (generation === readGen) reportFailure("timeout", new Error("Antigravity quota exceeded its 12s budget."), progress.phase);
+    }, READ_TIMEOUT_MS);
+    try {
+      await readQuota(readGen, progress);
+    } finally {
+      clearTimeout(warning);
+    }
+  };
+
+  const readQuota = async (readGen: number, progress: QuotaReadProgress): Promise<void> => {
+    const deadline = Date.now() + READ_TIMEOUT_MS;
+    const state = await withTimeout(
+      inspectAntigravityCredentials().catch((error: unknown) => reportFailure("sign_in", error)),
+      READ_TIMEOUT_MS,
+    );
     if (readGen !== generation) return;
-    signedIn = key !== null;
-    if (!key) {
+    const key = state?.effectiveMethod ?? null;
+    login = isKeyMethod(key) ? "key" : state?.authenticated ? "google" : state && !state.authUnknown ? "signed-out" : null;
+    if (login !== "google" || !key) {
       latest = null;
+      // Record the check time so API-key / Agent Platform turns do not re-trigger
+      // full provider polls on every turn (invalidate() clears failedAtMs on sign-in).
+      failedAtMs = Date.now();
       return;
     }
     if (latest && latest.signInKey !== key) latest = null;
     // Before agy runs, so the address and the numbers describe the same sign-in.
-    const email = await resolveAntigravityAccountEmail().catch((error: unknown) => reportFailure("email", error));
+    progress.phase = "account_lookup";
+    const email = await withTimeout(
+      resolveAntigravityAccountEmail({ ...defaultEmailSources, method: () => key })
+        .catch((error: unknown) => reportFailure("email", error)),
+      Math.max(0, deadline - Date.now()),
+    );
     if (readGen !== generation) return;
     const binary = pinnedBinary();
     if (!binary) {
       failedAtMs = Date.now();
       return;
     }
-    const usage = await runSlashCommand(binary, "/usage").catch((error: unknown) => reportFailure("usage_spawn", error));
+    const usage = await runSlashCommand(binary, "/usage", deadline, progress).catch((error: unknown) => reportFailure("usage_spawn", error));
     if (readGen !== generation) return;
     const groups = usage == null ? null : parseAntigravityUsage(usage);
     if (usage != null && !groups) {
@@ -430,7 +407,7 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
       return;
     }
     // Same cadence as the quota: read only alongside it, never on its own.
-    const creditsOut = await runSlashCommand(binary, "/credits").catch((error: unknown) => reportFailure("credits_spawn", error));
+    const creditsOut = await runSlashCommand(binary, "/credits", deadline, progress).catch((error: unknown) => reportFailure("credits_spawn", error));
     if (readGen !== generation) return;
     const credits = creditsOut == null ? null : parseAntigravityCredits(creditsOut);
     if (creditsOut != null && credits == null) {
@@ -443,7 +420,7 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
   };
 
   const wantsRead = (nowMs: number): boolean =>
-    !inFlight && (forceNextRead || (signedIn !== false && due("automatic", nowMs)));
+    !inFlight && (forceNextRead || (!noQuota() && due(false, nowMs)));
 
   return {
     wantsRead(nowMs = Date.now()) {
@@ -451,23 +428,27 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
     },
     noteActivity(nowMs = Date.now()) {
       lastActivityAtMs = Math.max(lastActivityAtMs, nowMs);
-      // A completed Antigravity turn proves agy is signed in now even if an earlier check saw it signed out.
-      if (signedIn === false) signedIn = null;
+      // A completed Antigravity turn can reflect an external OAuth sign-in, or
+      // an API-key / Agent Platform turn. Re-check signed-out state only after
+      // CACHE_MS so API-key turns never trigger a full poll on every turn.
+      if (noQuota() && nowMs - lastAttemptAtMs() >= CACHE_MS) login = null;
     },
     isReading() {
       return inFlight !== null;
     },
     requestRead(nowMs = Date.now()) {
-      if (signedIn === false || !wantsRead(nowMs)) return false;
+      if (noQuota() || !wantsRead(nowMs)) return false;
       remoteRequestedAtMs = nowMs;
       return true;
     },
     invalidate() {
-      clearAntigravityTokenFileEmailCache();
+      // Clear both the token-file cache and keyring/generation cache synchronously
+      // so antigravityStatusEmail() never reuses the previous account's email.
+      invalidateAntigravityAuthCache();
       generation += 1;
       latest = null;
       failedAtMs = 0;
-      signedIn = null;
+      login = null;
       publishedReadAtMs = 0;
       forceNextRead = true;
     },
@@ -476,8 +457,10 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
       const recentlyActive = lastActivityAtMs > 0 && now - lastActivityAtMs < ACTIVE_TURN_WINDOW_MS;
       const forced = forceNextRead;
       const remoteAsked = remoteRequestedAtMs > 0 && now - remoteRequestedAtMs < REMOTE_REQUEST_TTL_MS;
-      const asked = forced || remoteAsked || context.reason === "user" || context.onScreen === true || recentlyActive;
-      if (asked && !inFlight && (forced || due(context.reason, now))) {
+      // `remote` with `explicitRefresh` is a person's Refresh on the phone or Web.
+      const byPerson = context.reason === "user" || context.explicitRefresh === true;
+      const asked = forced || remoteAsked || byPerson || context.onScreen === true || recentlyActive;
+      if (asked && !inFlight && (forced || due(byPerson, now))) {
         forceNextRead = false;
         remoteRequestedAtMs = 0;
         const readGen = generation;
@@ -498,12 +481,16 @@ export function createAntigravityQuotaReader(): AntigravityQuotaReader {
         });
         await inFlight;
       }
-      if (signedIn === false) return { disposition: "not_signed_in", windows: [], errors: [] };
+      if (login === "key") return { windows: [], errors: [] };
+      if (login === "signed-out") return { disposition: "not_signed_in", windows: [], errors: [] };
       const reading = latest as Reading | null;
       // Nothing new since the last poll published it, no reading yet, or the
       // read failed: keep what the snapshot shows (its age included), never an
       // error row. With no reading the band links to Google's page instead.
-      if (!reading || reading.readAtMs <= publishedReadAtMs) {
+      // A snapshot that lost the reading (the provider switched off and on) gets it again.
+      const lost = context.previousSnapshot != null && reading != null && now - reading.readAtMs < CACHE_MS
+        && !context.previousSnapshot.windows.some((window) => window.provider === "antigravity");
+      if (!reading || (reading.readAtMs <= publishedReadAtMs && !lost)) {
         return { disposition: "preserve_previous", windows: [], errors: [] };
       }
       publishedReadAtMs = reading.readAtMs;

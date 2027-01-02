@@ -20,7 +20,6 @@ import { scrubSupportText } from "../../../../shared/supportText";
 import { listModelDescriptorsForProvider, providerTierIsPreview } from "../../../../shared/modelRegistry";
 import { ACP_PROVIDER_METADATA } from "../../../../shared/acpProviderMetadata";
 import { SubsectionTitle } from "./providerUi";
-import { AntigravitySignIn } from "./bodies/AntigravitySignIn";
 import { QwenBody } from "./bodies/QwenBody";
 import { SettingsAgentCliSignIn } from "./CliSignInSheet";
 import { isAgentCliLoginProvider } from "../../../../shared/types/agentCliLogin";
@@ -93,10 +92,10 @@ export const ACP_PROVIDER_SPECS: readonly AcpProviderSpec[] = [
   {
     ...ACP_PROVIDER_METADATA.grok,
     id: "grok",
-    tagline: "Uses your grok login, or XAI_API_KEY.",
-    logoFamily: "xai",
-    credentialSource: `Signed in through \`grok login\` (GROK_HOME/auth.json, default ~/.grok/auth.json), or XAI_API_KEY. ${BRAND.NAME} does not change your Grok settings, with one exception: on Windows, a Grok terminal adds \`program_status = "on"\` under \`[ui.notifications]\` in config.toml when you have not set it, so ${BRAND.NAME} can see when Grok is working or waiting.`,
-    setup: `${BRAND.NAME} downloads the Grok CLI for this machine; sign in with \`grok login\` (Sign in runs it with ${BRAND.NAME}'s copy), or set XAI_API_KEY. ${BRAND.NAME} passes GROK_HOME through to the ACP process and defaults to ~/.grok. Permission cards in ${BRAND.NAME} chats are the ones ${BRAND.NAME} can honour; Grok's own defaultMode is not the source of truth.`,
+    tagline: "Sign in or use an xAI API key for Grok Build chats and terminals.",
+    logoFamily: "grok",
+    credentialSource: `Signed in through \`grok login\` (GROK_HOME/auth.json, default ~/.grok/auth.json). A signed-out CLI can also use XAI_API_KEY. ${BRAND.NAME} does not change your Grok settings, with one exception: on Windows, a Grok terminal adds \`program_status = "on"\` under \`[ui.notifications]\` in config.toml when you have not set it, so ${BRAND.NAME} can see when Grok is working or waiting.`,
+    setup: `${BRAND.NAME} downloads the Grok Build CLI for this machine; sign in with \`grok login\` (Sign in runs it with ${BRAND.NAME}'s copy), or use an xAI API key. ${BRAND.NAME} passes GROK_HOME through to the ACP process and defaults to ~/.grok. Permission cards in ${BRAND.NAME} chats are the ones ${BRAND.NAME} can honour; Grok's own defaultMode is not the source of truth.`,
   },
   {
     ...ACP_PROVIDER_METADATA.devin,
@@ -112,8 +111,8 @@ export const ACP_PROVIDER_SPECS: readonly AcpProviderSpec[] = [
     id: "antigravity",
     tagline: `${BRAND.NAME}'s pinned Antigravity CLI (agy), with your Google sign-in.`,
     logoFamily: "antigravity",
-    credentialSource: "The agy CLI's own sign-in (Google account or Gemini Enterprise), kept in the OS keyring (Credential Manager, Keychain, Secret Service) or, where none works, ~/.gemini/antigravity-cli; or a Gemini API key / Agent Platform credentials. The same login as agy in your terminal.",
-    setup: `${BRAND.NAME} downloads the Antigravity CLI for this machine and signs it in here: pick a method and choose Sign in. For a Google account, approve in a browser on any computer and paste the code Google shows. ${BRAND.NAME} does not write ~/.gemini; the CLI saves its own login.`,
+    credentialSource: "The agy CLI's own Google sign-in, kept in the OS keyring (Credential Manager, Keychain, Secret Service) or, where none works, ~/.gemini/antigravity-cli; or a Gemini API key / Agent Platform credentials. The same login as agy in your terminal.",
+    setup: `${BRAND.NAME} downloads the Antigravity CLI for this machine and signs it in here: choose Add account or Add API key. For a Google account, sign in in your browser on this computer, or use a pasted sign-in code on remote computers and the web. Switching methods updates auth.type in ~/.gemini/antigravity-cli/settings.json; the CLI saves its own login.`,
     degradation: "No rewind or edit of earlier turns.",
   },
 ];
@@ -258,26 +257,11 @@ function acpCredentialLine(ctx: ProvidersViewContext, id: AcpSettingsProviderId)
   return ctx.status?.providerConnections?.[id]?.authAvailable ? "Signed in" : null;
 }
 
-function SwitchAccountButton({ onClick, open }: { onClick: () => void; open?: boolean }) {
+function SwitchAccountButton({ onClick }: { onClick: () => void }) {
   return (
-    <button type="button" style={outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })} aria-expanded={open} onClick={onClick}>
+    <button type="button" style={outlineButton({ height: 28, padding: "0 12px", fontSize: 12 })} onClick={onClick}>
       <ArrowsLeftRight size={13} /> Switch account
     </button>
-  );
-}
-
-/** Antigravity asks which kind of account first, so its sign-in opens cleanly below the strip. */
-function AntigravitySwitch({ ctx }: { ctx: ProvidersViewContext }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <SwitchAccountButton open={open} onClick={() => setOpen((value) => !value)} />
-      {open ? (
-        <div className="ade-pv-signin-drawer">
-          <AntigravitySignIn ctx={ctx} />
-        </div>
-      ) : null}
-    </>
   );
 }
 
@@ -289,9 +273,6 @@ function AcpAuthActions({ ctx, id }: { ctx: ProvidersViewContext; id: AcpSetting
   if (status.state === "checking") return null;
   const signedIn = status.state === "connected";
   const connected = signedIn && !fresh;
-  // No terminal login: ADE runs the agent's own `authenticate` on that
-  // machine. Shown when connected too, to switch method or account.
-  if (!spec.loginCommand) return connected ? <AntigravitySwitch ctx={ctx} /> : <AntigravitySignIn ctx={ctx} />;
   if (connected) {
     return isAgentCliLoginProvider(id)
       ? <SettingsAgentCliSignIn ctx={ctx} provider={id} providerLabel={spec.label} fallback={null} again="switch" />
@@ -439,7 +420,8 @@ function buildAcpDescriptor(spec: AcpProviderSpec): ProviderDescriptor {
     version: (ctx) => acpVersion(ctx, spec.id),
     facts: (ctx) => acpFacts(ctx, spec.id),
     credentialLine: (ctx) => acpCredentialLine(ctx, spec.id),
-    AuthActions: ({ ctx }) => <AcpAuthActions ctx={ctx} id={spec.id} />,
+    // Antigravity has no terminal login: its page's Accounts box signs it in.
+    ...(spec.loginCommand ? { AuthActions: ({ ctx }: { ctx: ProvidersViewContext }) => <AcpAuthActions ctx={ctx} id={spec.id} /> } : {}),
     ...(spec.id === "grok" || spec.id === "kimi"
       ? { Diagnostics: ({ ctx }: { ctx: ProvidersViewContext }) => <AcpDiagnostics ctx={ctx} id={spec.id} /> }
       : {}),

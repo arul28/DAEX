@@ -1,20 +1,20 @@
 import Foundation
 
-/// The Lanes tab's rows from the other paired machines: the focused
+/// The Lanes tab's rows from the other paired machines: the open
 /// repository's lanes on every machine that has a checkout of it, the way the
 /// desktop's Lanes tab lists every machine (`crossMachineLanes.ts`).
 ///
 /// Every machine's lanes are listed at once, from its last answer or, before
 /// one, from its roster (`showKnown`). A machine with several checkouts of the
-/// repository is one entry with the lanes of all of them; the focused machine is
+/// repository is one entry with the lanes of all of them; the workspace owner is
 /// one too when it has other checkouts than the open project. A live machine then answers
-/// `lanes.refreshSnapshots` over its roster link (the same rows the focused
+/// `lanes.refreshSnapshots` over its roster link (the same rows the open
 /// machine's list shows, with namespaced lane ids), and its rows take that in
 /// place, without waiting for the other machines. A machine with no live link
 /// (reconnecting, or an ADE Cloud computer that is asleep) has no actions; one
 /// that dropped keeps its rows, dimmed, while it is dialed (`MachineRowState`).
 /// Reads run only while the tab is visible, at most one per machine at a time,
-/// each bounded, and never hold up the focused list.
+/// each bounded, and never hold up the workspace list.
 @MainActor
 final class LaneRemoteMachinesModel: ObservableObject {
   struct MachineLanes: Equatable, Identifiable {
@@ -28,7 +28,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
     let isLive: Bool
     /// The open computer: its entry holds the lanes of its other checkouts, and
     /// the open project's own rows are not here.
-    let isFocused: Bool
+    let usesProjectLink: Bool
     let isCloud: Bool
     /// A DAEX Cloud computer that is not up: its lanes come last in the list.
     let isAtRest: Bool
@@ -54,7 +54,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
   @Published private(set) var machines: [MachineLanes] = []
   /// `machines` without the open computer, which every list of computers names
   /// already.
-  var otherMachines: [MachineLanes] { machines.filter { !$0.isFocused } }
+  var otherMachines: [MachineLanes] { machines.filter { !$0.usesProjectLink } }
   /// Whether every machine has been asked since the last reset: an empty
   /// `machines` before it means "not read yet", not "no lanes".
   @Published private(set) var hasRead = false
@@ -147,7 +147,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
     // The lane can be in any of its checkouts, so each of them has to answer.
     // One the id names is the only one that has to; a copy that is gone has none.
     let named = remote.checkoutProjectId
-    let checkouts = (sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject())
+    let checkouts = (sync.workspaceMachineOtherCheckouts() + sync.remoteReposForActiveProject())
       .filter { $0.machineKey == machineKey && (named == nil || $0.projectId == named) }
     guard checkouts.allSatisfy({ answers[$0.id] != nil }) else { return false }
     let known = checkouts.flatMap { (answers[$0.id] ?? []) + laneRemoteRosterSnapshots($0) }
@@ -169,14 +169,14 @@ final class LaneRemoteMachinesModel: ObservableObject {
   private func shownRepos(sync: SyncService, fleet: MachineFleet) -> [WorkRemoteMachineRepo] {
     let now = Date()
     return sync.shownRemoteReposForActiveProject().filter { repo in
-      guard repo.machineKey != sync.focusedMachineKey, let machine = fleet.machine(for: repo.machineKey), machine.rowState == .updating, !machine.isCloud,
+      guard repo.machineKey != sync.workspaceMachineKey, let machine = fleet.machine(for: repo.machineKey), machine.rowState == .updating, !machine.isCloud,
             let lastUpdateAt = machine.lastUpdateAt else { return true }
       return now.timeIntervalSince(lastUpdateAt) < MachineRowState.redialingWindow
     }
   }
 
   private static func isLive(_ machineKey: String, sync: SyncService, fleet: MachineFleet) -> Bool {
-    machineKey == sync.focusedMachineKey ? sync.isFocusedAndLive(machineKey) : fleet.isLive(machineKey)
+    machineKey == sync.workspaceMachineKey ? sync.isWorkspaceOwnerLive(machineKey) : fleet.isLive(machineKey)
   }
 
   /// A lane's row and its computer: also of a computer that left the list.
@@ -229,12 +229,12 @@ final class LaneRemoteMachinesModel: ObservableObject {
     let ids = sync.copyLaneIds(of: repos) { [lastRead] repo in
       (lastRead[repo.id] ?? []).compactMap { workParseRemoteLaneId($0.lane.id)?.laneId }
     }
-    let folders = ProjectCopyMachine.secondCopyFolders(of: repos, focusedMachineKey: sync.focusedMachineKey)
+    let folders = ProjectCopyMachine.secondCopyFolders(of: repos, workspaceMachineKey: sync.workspaceMachineKey)
     for repo in repos {
-      let isFocused = repo.machineKey == sync.focusedMachineKey
-      let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
-      let isLive = isFocused ? sync.isFocusedAndLive(repo.machineKey) : machine?.state == .live
-      let rowState = isFocused ? sync.focusedRowState : machine?.rowState ?? .connected
+      let usesProjectLink = repo.machineKey == sync.workspaceMachineKey
+      let machine = usesProjectLink ? nil : fleet.machine(for: repo.machineKey)
+      let isLive = usesProjectLink ? sync.isWorkspaceOwnerLive(repo.machineKey) : machine?.state == .live
+      let rowState = usesProjectLink ? sync.workspaceRowState : machine?.rowState ?? .connected
       let isCloud = sync.isCloudFleetKey(repo.machineKey)
       let chats = Dictionary(grouping: repo.chats, by: \.laneId)
       let read = laneRemoteKnownSnapshots(repo, lastRead: lastRead[repo.id], isLive: isLive)
@@ -265,7 +265,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
         projectId: repo.projectId,
         rootPath: repo.rootPath,
         isLive: isLive,
-        isFocused: isFocused,
+        usesProjectLink: usesProjectLink,
         isCloud: isCloud,
         isAtRest: isCloud && !isLive && sync.cloudServerInstance(fleetKey: repo.machineKey)?.isAwake != true,
         rowState: rowState,
@@ -277,7 +277,7 @@ final class LaneRemoteMachinesModel: ObservableObject {
     }
     // Opening the project on one of these computers makes it the main one, and
     // its own lanes show only after the dial: its rows stay until then.
-    if sync.activeProjectId == nil, sync.focusedMachineListsWork, let computer = sync.focusedMachineKey,
+    if sync.activeProjectId == nil, sync.workspaceMachineListsWork, let computer = sync.workspaceMachineKey,
        !next.contains(where: { $0.machineKey == computer }),
        let index = readMachines.firstIndex(where: { $0.machineKey == computer }) {
       next.insert(readMachines[index], at: min(index, next.count))
@@ -344,6 +344,8 @@ func laneRemoteKnownSnapshots(
     snapshot.lane.color = row.lane.color
     snapshot.lane.icon = row.lane.icon
     snapshot.lane.emoji = row.lane.emoji
+    // The roster names only active lanes: one restored since the answer is active.
+    snapshot.lane.archivedAt = nil
     return snapshot
   } + lastRead.filter { $0.lane.archivedAt != nil && !named.contains($0.lane.id) }
 }
@@ -397,7 +399,7 @@ func laneSnapshotsWithoutCloudMainCheckout(_ snapshots: [LaneListSnapshot], mach
   return snapshots.filter { $0.lane.laneType != "primary" }
 }
 
-/// The focused machine's lane rows with badge counts by the Hub's rule, from
+/// The workspace owner's lane rows with badge counts by the Hub's rule, from
 /// its live roster of the open project.
 func laneSnapshotsByHubRule(_ snapshots: [LaneListSnapshot], roster: RemoteRosterProject?) -> [LaneListSnapshot] {
   guard let roster else { return snapshots }

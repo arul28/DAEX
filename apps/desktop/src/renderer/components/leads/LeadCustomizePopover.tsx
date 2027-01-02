@@ -343,6 +343,8 @@ export function LeadCustomizePopover({
       .finally(() => {
         if (mountedRef.current && generationSeqRef.current === seq) setSubmitting(false);
       });
+    // The drawing continues in the background; the avatar shows its ring.
+    onClose();
   });
 
   if (!lead) return null;
@@ -369,7 +371,7 @@ export function LeadCustomizePopover({
             {title}
           </div>
           <div className="text-[11.5px] text-muted-fg">
-            {isGenerating ? "Drawing in background — you can close this" : "Lead avatar"}
+            {isGenerating ? "Drawing in the background…" : "Lead avatar"}
           </div>
         </div>
         <button

@@ -756,7 +756,7 @@ export type AdeUsageRollupActivity = {
 // Live quota tracking types (Claude/Codex API windows plus local runtime cost scans)
 // ---------------------------------------------------------------------------
 
-export type UsageProvider = "claude" | "codex" | "cursor" | "copilot" | "grok" | "opencode" | "kimi" | "muse" | "antigravity";
+export type UsageProvider = "claude" | "codex" | "copilot" | "grok" | "opencode" | "kimi" | "muse" | "antigravity";
 
 /**
  * Providers the live-quota poller can publish. History-only providers stay off
@@ -766,7 +766,6 @@ export type UsageProvider = "claude" | "codex" | "cursor" | "copilot" | "grok" |
 export const LIVE_QUOTA_PROVIDERS = [
   "claude",
   "codex",
-  "cursor",
   "copilot",
   "grok",
   "opencode",
@@ -1013,6 +1012,8 @@ export type UsageAccount = {
    */
   id: string;
   provider: UsageProvider;
+  /** Provider workspace identity across machines. Windows still reference the snapshot-local id. */
+  accountId?: string;
   email?: string;
   plan?: string;
   /**
@@ -1216,6 +1217,8 @@ export type UsageResetCreditResult = {
 };
 
 export type UsageSnapshot = {
+  /** Owner of Claude's provider-wide spending detail at the last read. */
+  claudeDefaultAccountId?: string;
   windows: UsageWindow[];
   /** Accounts the windows belong to, pooled by email. Omitted by older hosts. */
   accounts?: UsageAccount[];
@@ -1348,9 +1351,8 @@ export type BudgetCapConfig = {
 export const USAGE_PROVIDER_ACCOUNT_URLS: Partial<Record<UsageProvider, string>> = {
   claude: "https://claude.ai/new#settings/usage",
   codex: "https://chatgpt.com/codex/cloud/settings/analytics#usage",
-  cursor: "https://cursor.com/dashboard?tab=usage",
   copilot: "https://github.com/settings/copilot",
-  grok: "https://grok.com",
+  grok: "https://grok.com?_s=usage",
   opencode: "https://opencode.ai",
   antigravity: "https://one.google.com/ai/credits",
 };

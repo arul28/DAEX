@@ -6,6 +6,7 @@ import {
   CLOUD_PATHS,
   type AccountModelFavorites,
 } from "../cloud/contract";
+import { accountBlocked, isCloudBlocked } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "../cloud/http";
 import { logCloud, takeRequest } from "../cloud/store";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
@@ -34,7 +35,8 @@ export type AccountModelFavoritesEnv = CallerTokenEnv & WebClientOriginEnv & {
 const PATH = CLOUD_PATHS.accountModelFavorites;
 /** A write that lost the race to another device's tries again this many times. */
 const WRITE_ATTEMPTS = 4;
-const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id"]);
+// Older Web builds included the Cloud pricing header on account requests too.
+const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id", "x-ade-pricing"]);
 
 export function isAccountModelFavoritesRequest(url: URL): boolean {
   return url.pathname.replace(/\/+$/, "") === PATH;
@@ -91,7 +93,7 @@ export async function handleAccountModelFavoritesRequest(request: Request, env: 
       status: 204,
       headers: {
         "access-control-allow-origin": corsOrigin,
-        "access-control-allow-headers": "authorization, content-type, x-ade-correlation-id",
+        "access-control-allow-headers": [...ALLOWED_REQUEST_HEADERS].join(", "),
         "access-control-allow-methods": "GET, PUT, OPTIONS",
         "access-control-max-age": "600",
         vary: "Origin",
@@ -119,6 +121,7 @@ export async function handleAccountModelFavoritesRequest(request: Request, env: 
 }
 
 async function handlePut(request: Request, env: AccountModelFavoritesEnv, userId: string, now: number): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   if (!await takeRequest(env, userId, "settings", now)) return tooManyRequests();
   const body = await readJson(request);
   const add = idList(body?.add);

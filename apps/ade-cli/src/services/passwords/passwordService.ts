@@ -1,3 +1,4 @@
+import { createSyncStallTracker, syncRequestFault, type SyncFault } from "../../sentry/brainServiceProblem";
 /**
  * Passwords on this machine: the brain's service.
  *
@@ -365,7 +366,11 @@ export function createPasswordService(args: {
     });
   }
 
-  /** Pull new revisions, push pending writes, and reopen. Safe to call often; one at a time. */
+  const observeSync = createSyncStallTracker("passwords_sync");
+  const syncInBackground = () => sync(true).catch((error: unknown) => {
+    logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
+  });
+  let followUpHasForegroundCaller = false;
   /** One more sync, asked for while a sync was running; shared by every caller that asked. */
   let followUp: Promise<boolean> | null = null;
   /**
@@ -374,14 +379,19 @@ export function createPasswordService(args: {
    * not at the next minute's tick (and a caller awaiting it sees it sent).
    * True when it read everything the relay holds.
    */
-  async function sync(): Promise<boolean> {
+  async function sync(background = false): Promise<boolean> {
     if (syncing) {
+      if (!background) followUpHasForegroundCaller = true;
       followUp ??= syncing.catch(() => undefined).then(() => {
         followUp = null;
-        return sync();
+        const backgroundOnly = !followUpHasForegroundCaller;
+        followUpHasForegroundCaller = false;
+        return sync(backgroundOnly);
       });
       return followUp;
     }
+    const generation = purgeCount;
+    let operation: "cache" | "pull" | "upload" = "cache";
     syncing = (async () => {
       const accountId = args.getAccountUserId();
       const relay = args.relay;
@@ -401,6 +411,7 @@ export function createPasswordService(args: {
       let pulledAll = false;
       const pulled = new Map<string, StoredItem>();
       for (let page = 0; page < 50; page += 1) {
+        operation = "pull";
         const result = await relay.getPasswordItems({ since: cursor });
         if (!result) break;
         if (typeof result.epoch === "number") relayEpoch = result.epoch;
@@ -412,6 +423,7 @@ export function createPasswordService(args: {
       // A reset on another computer: this one's key is stale. Drop it, so the
       // next use asks the relay for the current one, and re-seal unsent writes.
       // Only a key this computer already holds: asking the relay would create a vault.
+      operation = "cache";
       const known = memoryKey ?? await cachedKeyEpoch(accountId);
       const keyIsStale = relayEpoch !== null && known !== null && relayEpoch > known.epoch;
       let pulledOldKey: { key: Buffer; epoch: number } | null = null;
@@ -451,6 +463,7 @@ export function createPasswordService(args: {
         // a batch with no answer, or a newer key, stops the rest for now.
         const results: PasswordRelayWriteResult[] = [];
         for (let start = 0; start < toPush.length; start += RELAY_WRITE_BATCH) {
+          operation = "upload";
           const batch = await relay.putPasswordItems(
             toPush.slice(start, start + RELAY_WRITE_BATCH).map((write) => ({
               id: write.id,
@@ -463,6 +476,7 @@ export function createPasswordService(args: {
           results.push(...batch);
           if (batch.some((result) => result.status === "stale_key")) break;
         }
+        operation = "cache";
         if (results.length) {
           const answered = new Map(results.map((result) => [result.id, result]));
           const sent = new Map(toPush.map((write) => [write.id, write]));
@@ -529,6 +543,16 @@ export function createPasswordService(args: {
     })().finally(() => {
       syncing = null;
     });
+    // Observe once per actual pass. Foreground callers own their exceptions at the RPC boundary.
+    void syncing.then(() => observeSync(null), (error: unknown) => {
+      let fault: SyncFault<"passwords_sync"> = null;
+      if (background && generation === purgeCount) {
+        if (operation !== "cache") fault = syncRequestFault(operation, error);
+        else if (error instanceof Error && error.name === "CredentialFileLockTimeoutError") fault = "cache_stalled_lock";
+        else if (error instanceof Error && (error as NodeJS.ErrnoException).code === "EIO") fault = "cache_stalled_io";
+      }
+      observeSync(fault);
+    }).catch(() => {});
     return syncing;
   }
 
@@ -556,9 +580,7 @@ export function createPasswordService(args: {
       if (secret) opened.set(id, secret);
       else opened.delete(id);
     }
-    void sync().catch((error: unknown) => {
-      logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
-    });
+    void syncInBackground();
   }
 
   /**
@@ -600,15 +622,14 @@ export function createPasswordService(args: {
       });
       if (!withdrawn) return;
       if (openedFor === accountId) opened.delete(id);
-      void sync().catch((error: unknown) => {
-        logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
-      });
+      void syncInBackground();
     };
   }
 
   async function purgeLocal(): Promise<void> {
     await withCache(async () => {
       purgeCount += 1;
+      observeSync(null);
       await dropKey();
       opened = new Map();
       openedFor = null;
@@ -678,7 +699,7 @@ export function createPasswordService(args: {
       const accountId = await ensureOpened();
       return { accountId, opened };
     },
-    syncAccount: sync,
+    syncAccount: () => sync(),
     reopenAccount: async () => {
       const accountId = accountOrThrow();
       const startedAt = purgeCount;
@@ -833,9 +854,7 @@ export function createPasswordService(args: {
       // Before turning off, send what is still waiting (a save made offline),
       // while the switch still allows it. Offline, the purge still runs: off means off.
       if (!enabled && isEnabled() && args.getAccountUserId()) {
-        await sync().catch((error: unknown) => {
-          logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
-        });
+        await syncInBackground();
       }
       fs.mkdirSync(path.dirname(statePath), { recursive: true });
       fs.writeFileSync(statePath, JSON.stringify({ enabled }), { mode: 0o600 });
@@ -844,9 +863,7 @@ export function createPasswordService(args: {
         if (args.getCloudEnabled?.() === null) args.setCloudEnabled?.(true);
         // Bring the account's items back before answering, so the page that
         // turned it on lists them.
-        await sync().catch((error: unknown) => {
-          logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
-        });
+        await syncInBackground();
       } else {
         await purgeLocal();
       }
@@ -1092,13 +1109,9 @@ export function createPasswordService(args: {
     /** Keep this computer's copy in step with the account, once per service (unref'd). */
     startPeriodicSync(): void {
       if (periodicSync) return;
-      void sync().catch((error: unknown) => {
-        logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
-      });
+      void syncInBackground();
       periodicSync = setInterval(() => {
-        void sync().catch((error: unknown) => {
-          logger.warn("passwords.sync_failed", { error: error instanceof Error ? error.name : "unknown" });
-        });
+        void syncInBackground();
       }, SYNC_INTERVAL_MS);
       periodicSync.unref?.();
     },

@@ -51,6 +51,10 @@ export type TierChangeComputer = {
 export function tierChangeComputerOf(
   machine: Pick<CloudMachine, "type" | "resources" | "diskUsage" | "state" | "runnerChatInstanceIds"> & Partial<Pick<CloudMachine, "os" | "unsupported" | "lastActiveAtMs">>,
   now = Date.now(),
+  options?: {
+    /** A lane-owned runner whose borrowing lane runs on a DAEX Cloud computer: that lane's ads cover its own computer only. */
+    laneOnCloud?: boolean;
+  },
 ): TierChangeComputer {
   const resting = machine.state === "asleep" || machine.state === "stopped";
   return {
@@ -63,7 +67,7 @@ export function tierChangeComputerOf(
     cpu: machine.resources?.cpu ?? null,
     memoryGb: machine.resources?.memoryGb ?? null,
     resting,
-    ...(machine.runnerChatInstanceIds?.length ? { cloudChatRunner: true } : {}),
+    ...(machine.runnerChatInstanceIds?.length || options?.laneOnCloud ? { cloudChatRunner: true } : {}),
   };
 }
 

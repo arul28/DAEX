@@ -46,6 +46,8 @@ import { isNativeSubagentCopy, type CloudSavedChatRow } from "../../../shared/cl
 import {
   buildModelMentionDetail,
   parseModelMentions,
+  type ModelMention,
+  type ModelMentionExpandContext,
   type ModelMentionModelInfo,
 } from "../../../shared/modelMentions";
 import {
@@ -53,7 +55,24 @@ import {
   CLOUD_MENTION_MAX_PER_MESSAGE,
   parseCloudMentions,
 } from "../../../shared/cloudMentions";
-import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
+import {
+  decodeMentionConnection,
+  decodeMentionModelRef,
+  isMentionConnection,
+  type MentionModelRefMachine,
+} from "../../../shared/mentionConnection";
+import { isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../shared/connectionRoute";
+import { cliOnlySubscriptionSentence } from "../../../shared/cloudSignIns";
+import { getModelById } from "../../../shared/modelRegistry";
+import { accountMachinePresence } from "../../../shared/machinePresence";
+import { defaultProviderInstanceId } from "../../../shared/types/providerInstances";
+import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
+import { adeCloudComputerOs, isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { stripUnboundCloudKeys } from "../adeCloud/cloudSignInBoot";
+import { cloudCodexKeyFileRefusal } from "../ai/providerConnectionStatus";
+import { claudeUsesApiRoute, codexUsesApiRoute } from "../ai/apiBilledRoute";
+import { codexTerminalConfigHome } from "../providerAccounts/machineProviderLoginRunner";
+import { assertNewSessionConnection } from "./sessionConnectionAdmission";
 import type {
   ChatMentionDetail,
   ChatMentionKind,
@@ -167,10 +186,19 @@ export type ChatMentionServiceDeps = {
    */
   onMentionsExpanded?: ((event: { sessionId: string | null }) => void) | null;
   /**
-   * Optional: look up a model for an `@model:` chip. Absent means model chips
-   * expand as unavailable, which tells the agent to ask instead of guess.
+   * Optional catalog metadata for an `@model:` chip. An unbound chip
+   * needs a catalog match. Saved API connections can name other models.
    */
   describeModel?: ((modelId: string) => ModelMentionModelInfo | null) | null;
+  /**
+   * Optional: dynamically check whether a DAEX Cloud Claude/Codex subscription
+   * chat launch is currently refused by the host (CLI-only on Cloud). When
+   * omitted, the mention service evaluates the same API-route check as
+   * `agentChatService.cloudSubscriptionRefusal`.
+   */
+  checkCloudSubscriptionChatRefusal?:
+    | ((args: { provider: "claude" | "codex"; instanceId?: string | null }) => Promise<string | null> | string | null)
+    | null;
   /**
    * People per source, read on this brain through its own Linear and GitHub
    * connections. A source left out offers no person rows.
@@ -1406,7 +1434,7 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
   const expandChatMentionsForSend = async (text: string): Promise<string> => {
     const userText = maskBrowserTabMentions(text);
     const targets = collectChatMentionTargets(userText);
-    const modelBlocks = renderModelMentionBlocks(userText);
+    const modelBlocks = await renderModelMentionBlocks(userText);
     const cloudBlocks = renderCloudMentionBlocks(userText);
     if (!targets.length && !modelBlocks.length && !cloudBlocks.length) return text;
     const { details, reasons } = await resolveDetailsWithReasons(targets);
@@ -1434,23 +1462,335 @@ export function createChatMentionService(deps: ChatMentionServiceDeps) {
     return out;
   };
 
-  /** One block per distinct model chip. Needs no roster, only the model catalog. */
-  const renderModelMentionBlocks = (text: string): string[] => {
+  const connectionMachineKey = (): string | null => {
+    if (isAdeCloudComputer()) return DAEX_CLOUD_WHERE_KEY;
+    const key = localMachineKey();
+    return key === DAEX_CLOUD_WHERE_KEY ? null : key;
+  };
+
+  const normalizeProviderKey = (provider: string): string => {
+    const lower = provider.trim().toLowerCase();
+    if (lower === "anthropic") return "claude";
+    if (lower === "openai") return "codex";
+    if (lower === "github-copilot") return "copilot";
+    return lower;
+  };
+
+  const isInternalCloudMachine = (
+    machine: AdeAccountMachine,
+    cloudKeys: ReadonlySet<string> | null,
+  ): boolean => {
+    if (accountMachineDisplayName(machine) === BRAND.CLOUD_NAME) return true;
+    if (machine.cloud != null) return true;
+    const hostCandidate = machine.name?.trim() || "";
+    if (isCloudMacInstanceId(hostCandidate)) return true;
+    if (cloudKeys != null) return cloudKeys.has(machine.machineKey.toLowerCase());
+    return Boolean(deps.listCloudMachineKeys) && isFallbackCloudInstanceName(hostCandidate);
+  };
+
+  const machineIsOnline = (machine: AdeAccountMachine): boolean => {
+    const presence = accountMachinePresence(machine);
+    return presence === "connected" || presence === "online";
+  };
+
+  const machineInventoryHasProvider = (machine: AdeAccountMachine, harness: string): boolean => {
+    const wanted = normalizeProviderKey(harness);
+    return (machine.inventory?.providers ?? []).some(
+      (entry) => normalizeProviderKey(entry.provider) === wanted && (entry.accounts > 0 || entry.models > 0),
+    );
+  };
+
+  const sortMachineHints = (hints: MentionModelRefMachine[]): MentionModelRefMachine[] =>
+    hints.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      const aCloud = a.machineKey === DAEX_CLOUD_WHERE_KEY || a.name === BRAND.CLOUD_NAME;
+      const bCloud = b.machineKey === DAEX_CLOUD_WHERE_KEY || b.name === BRAND.CLOUD_NAME;
+      if (aCloud !== bCloud) return aCloud ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
+
+  const resolveCrossMachineModelHints = (params: {
+    harness: string;
+    currentMachineKey: string | null;
+    hintedMachines?: readonly MentionModelRefMachine[];
+    sourceMachineKey?: string | null;
+    machineRoster: MachineRoster | null;
+    cloudKeys: ReadonlySet<string> | null;
+  }): { sourceMachine: MentionModelRefMachine | null; otherMachines: MentionModelRefMachine[] } => {
+    const wanted = normalizeProviderKey(params.harness);
+    const rosterOk = params.machineRoster?.state === "ok";
+    const personalByKey = new Map<string, AdeAccountMachine>();
+    const cloudMachines: AdeAccountMachine[] = [];
+
+    if (rosterOk) {
+      for (const machine of params.machineRoster!.machines) {
+        const key = machine.machineKey?.trim();
+        if (!key) continue;
+        if (isInternalCloudMachine(machine, params.cloudKeys)) {
+          cloudMachines.push(machine);
+        } else {
+          personalByKey.set(key, machine);
+        }
+      }
+    }
+
+    const cloudHint: MentionModelRefMachine | null = cloudMachines.length > 0 ? {
+      machineKey: DAEX_CLOUD_WHERE_KEY,
+      name: BRAND.CLOUD_NAME,
+      online: cloudMachines.some((machine) => machine.online === true || machine.cloud?.state === "running"),
+    } : null;
+
+    const toPersonalHint = (machine: AdeAccountMachine): MentionModelRefMachine => ({
+      machineKey: machine.machineKey,
+      name: accountMachineDisplayName(machine) || machine.machineKey,
+      online: machineIsOnline(machine),
+    });
+
+    let sourceMachine: MentionModelRefMachine | null = null;
+    if (params.sourceMachineKey) {
+      if (params.sourceMachineKey === DAEX_CLOUD_WHERE_KEY) {
+        sourceMachine = cloudHint ?? { machineKey: DAEX_CLOUD_WHERE_KEY, name: BRAND.CLOUD_NAME, online: false };
+      } else if (rosterOk) {
+        const matched = personalByKey.get(params.sourceMachineKey);
+        if (matched) sourceMachine = toPersonalHint(matched);
+      }
+    }
+
+    const byKey = new Map<string, MentionModelRefMachine>();
+    const put = (hint: MentionModelRefMachine) => {
+      if (hint.machineKey && hint.machineKey === params.currentMachineKey) return;
+      const id = hint.machineKey ? `key:${hint.machineKey}` : `name:${hint.name.toLowerCase()}`;
+      if (!byKey.has(id)) byKey.set(id, hint);
+    };
+
+    // 1. Reconcile chip-provided hints against live directory presence (never waking offline machines).
+    for (const hint of params.hintedMachines ?? []) {
+      const key = hint.machineKey?.trim();
+      if (key && key === params.currentMachineKey) continue;
+      if (key === DAEX_CLOUD_WHERE_KEY) {
+        if (rosterOk && !cloudHint) continue;
+        put(cloudHint ?? { machineKey: DAEX_CLOUD_WHERE_KEY, name: BRAND.CLOUD_NAME, online: hint.online });
+        continue;
+      }
+      if (rosterOk) {
+        // Drop keyless hints when the authoritative directory is readable so
+        // pasted tokens cannot smuggle unverified machine names.
+        if (!key) continue;
+        const machine = personalByKey.get(key);
+        // Drop machines that are no longer in the account directory.
+        if (!machine) continue;
+        // Fail closed on `keptSeparate` (including unknown/omitted `keptSeparate`):
+        // only keep a separated/unknown machine when its own inventory confirms the provider.
+        if (machine.keptSeparate !== false && !machineInventoryHasProvider(machine, wanted)) {
+          continue;
+        }
+        put(toPersonalHint(machine));
+        continue;
+      }
+      put(hint);
+    }
+
+    // 2. Discover other connected machines from live directory inventory.
+    if (rosterOk) {
+      for (const machine of personalByKey.values()) {
+        if (machine.machineKey === params.currentMachineKey) continue;
+        if (machineInventoryHasProvider(machine, wanted)) {
+          put(toPersonalHint(machine));
+        }
+      }
+    }
+
+    return { sourceMachine, otherMachines: sortMachineHints([...byKey.values()]) };
+  };
+
+  const defaultCheckCloudSubscriptionChatRefusal = async (check: {
+    provider: "claude" | "codex";
+    instanceId?: string | null;
+  }): Promise<string | null> => {
+    if (!isAdeCloudComputer()) return null;
+    const trimmedInstance = check.instanceId?.trim() || "";
+    if (check.provider === "claude") {
+      const base = !trimmedInstance || trimmedInstance === defaultProviderInstanceId("claude");
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      stripUnboundCloudKeys("claude", env);
+      return base && (await claudeUsesApiRoute(env))
+        ? null
+        : cliOnlySubscriptionSentence("claude");
+    }
+    let configHome: string;
+    try {
+      configHome = codexTerminalConfigHome(trimmedInstance || null);
+    } catch {
+      return cliOnlySubscriptionSentence("codex");
+    }
+    const isBaseCodex = !trimmedInstance || trimmedInstance === defaultProviderInstanceId("codex");
+    const checkEnv: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: configHome };
+    if (!isBaseCodex) {
+      delete checkEnv.OPENAI_API_KEY;
+      delete checkEnv.CODEX_API_KEY;
+    }
+    stripUnboundCloudKeys("codex", checkEnv);
+    const staleLogin = await cloudCodexKeyFileRefusal(checkEnv);
+    if (staleLogin) return staleLogin;
+    if (await codexUsesApiRoute(checkEnv)) return null;
+    return cliOnlySubscriptionSentence("codex");
+  };
+
+  /** Bound the whole batch to one lookup window, preserving chip order. */
+  const renderModelMentionBlocks = async (text: string): Promise<string[]> => {
     const seen = new Set<string>();
-    const out: string[] = [];
+    const unique: ModelMention[] = [];
     for (const mention of parseModelMentions(text)) {
       if (seen.has(mention.token)) continue;
       seen.add(mention.token);
-      let info: ModelMentionModelInfo | null = null;
-      try {
-        info = deps.describeModel?.(mention.modelId) ?? null;
-      } catch (error) {
-        deps.logger?.warn?.("model mention lookup failed", { modelId: mention.modelId, error });
-      }
-      out.push(renderChatMentionBlock(buildModelMentionDetail(mention, info)));
-      if (out.length >= MODEL_MENTION_MAX_PER_MESSAGE) break;
+      unique.push(mention);
+      if (unique.length >= MODEL_MENTION_MAX_PER_MESSAGE) break;
     }
-    return out;
+    if (!unique.length) return [];
+
+    const initialTarget = connectionMachineKey();
+    const needsMachineRoster = unique.some((mention) => {
+      if (!isMentionConnection(mention.modelId)) return false;
+      const pick = decodeMentionConnection(mention.modelId);
+      if (pick) return pick.machineKey !== initialTarget;
+      return decodeMentionModelRef(mention.modelId) !== null;
+    });
+
+    const [machineRoster, cloudKeys] = needsMachineRoster
+      ? await Promise.all([
+          deps.listAccountMachines
+            ? loadMachineRoster(true).catch((error): MachineRoster => {
+                deps.logger?.warn?.("chat mention machine roster read failed", { error });
+                return {
+                  state: "unavailable",
+                  machines: [],
+                  message: null,
+                  activity: null,
+                };
+              })
+            : Promise.resolve(null),
+          deps.listCloudMachineKeys ? loadCloudMachineKeys() : Promise.resolve(null),
+        ])
+      : [null, null];
+
+    return Promise.all(unique.map(async (mention) => {
+      const bound = isMentionConnection(mention.modelId);
+      let info: ModelMentionModelInfo | null = null;
+      const pick = bound ? decodeMentionConnection(mention.modelId) : null;
+      const ref = bound && !pick ? decodeMentionModelRef(mention.modelId) : null;
+
+      try {
+        if (pick?.harness === "opencode" && isOpenCodeConnectionModel(pick.modelId)) {
+          // The provider registry can be cold or stale. Only a canonical
+          // chip for this computer can ask the scoped store about a model.
+          const saved = savedOpenCodeConnection(pick.modelId, pick.keyVersion);
+          const target = connectionMachineKey();
+          if (saved && pick.id.startsWith("api:") && pick.machineKey === target) {
+            await withTimeout(assertNewSessionConnection({
+              provider: "opencode", mode: "chat", machineKey: target, modelId: saved.modelId,
+              keyVersion: saved.connectionKeyVersion, implicit: false,
+            }), "OpenCode mention check");
+            info = deps.describeModel?.(saved.modelId)
+              ?? { provider: "opencode", displayName: saved.modelId, reasoningTiers: null };
+          } else if (pick.machineKey !== target) {
+            info = deps.describeModel?.(pick.modelId)
+              ?? { provider: "opencode", displayName: pick.modelId, reasoningTiers: null };
+          }
+        } else if (pick && pick.id.startsWith("api:") && pick.harness !== "opencode") {
+          // A direct key can name a model outside the registry, or reuse a
+          // registry id belonging to a different provider.
+          info = { provider: pick.harness, displayName: pick.modelId, reasoningTiers: [] };
+        } else if (pick) {
+          const described = deps.describeModel?.(pick.modelId) ?? null;
+          if (described) {
+            info = described;
+          } else if (pick.machineKey !== connectionMachineKey()) {
+            const descriptor = getModelById(pick.modelId);
+            info = {
+              provider: pick.harness,
+              displayName: descriptor?.displayName ?? pick.modelId.split("/").pop() ?? pick.modelId,
+              reasoningTiers: descriptor?.reasoningTiers ?? null,
+            };
+          }
+        } else if (ref) {
+          const described = deps.describeModel?.(ref.modelId) ?? null;
+          if (described) {
+            info = { ...described, provider: ref.harness };
+          } else {
+            const descriptor = getModelById(ref.modelId);
+            info = {
+              provider: ref.harness,
+              displayName: descriptor?.displayName ?? ref.modelId.split("/").pop() ?? ref.modelId,
+              reasoningTiers: descriptor?.reasoningTiers ?? null,
+            };
+          }
+        } else if (!bound) {
+          info = deps.describeModel?.(mention.modelId) ?? null;
+        }
+      } catch (error) {
+        // A rejected connection stays unavailable even if a cached row exists.
+        if (!bound) deps.logger?.warn?.("model mention lookup failed", { modelId: mention.modelId, error });
+      }
+
+      // Recheck the target after any async reads before emitting a command.
+      const currentTarget = bound ? connectionMachineKey() : null;
+      if (ref) {
+        const { otherMachines } = resolveCrossMachineModelHints({
+          harness: ref.harness,
+          currentMachineKey: currentTarget,
+          hintedMachines: ref.machines,
+          machineRoster,
+          cloudKeys,
+        });
+        const context: ModelMentionExpandContext = {
+          machineKey: currentTarget,
+          otherMachines,
+        };
+        return renderChatMentionBlock(buildModelMentionDetail(mention, info, context));
+      }
+      if (pick && pick.machineKey !== currentTarget) {
+        const { sourceMachine, otherMachines } = resolveCrossMachineModelHints({
+          harness: pick.harness,
+          currentMachineKey: currentTarget,
+          sourceMachineKey: pick.machineKey,
+          machineRoster,
+          cloudKeys,
+        });
+        const context: ModelMentionExpandContext = {
+          machineKey: currentTarget,
+          sourceMachine,
+          otherMachines,
+        };
+        return renderChatMentionBlock(buildModelMentionDetail(mention, info, context));
+      }
+      let cloudCliOnly = false;
+      if (
+        pick
+        && currentTarget === DAEX_CLOUD_WHERE_KEY
+        && pick.machineKey === DAEX_CLOUD_WHERE_KEY
+        && pick.id.startsWith("account:")
+        && (pick.harness === "claude" || pick.harness === "codex")
+      ) {
+        const checker = deps.checkCloudSubscriptionChatRefusal ?? defaultCheckCloudSubscriptionChatRefusal;
+        try {
+          const refusal = await checker({
+            provider: pick.harness,
+            instanceId: pick.id.slice("account:".length) || null,
+          });
+          cloudCliOnly = Boolean(refusal);
+        } catch (error) {
+          deps.logger?.warn?.("chat mention cloud subscription gate check failed", {
+            provider: pick.harness,
+            error,
+          });
+          cloudCliOnly = true;
+        }
+      }
+      return renderChatMentionBlock(buildModelMentionDetail(mention, info, {
+        machineKey: currentTarget,
+        cloudCliOnly,
+      }));
+    }));
   };
 
   /**

@@ -4,8 +4,13 @@ import type { GravityAdData } from "@gravity-ai/ui";
 import type * as GravityUi from "@gravity-ai/ui";
 import { isGravityUrl, type CloudSponsoredFeedback, type CloudSponsoredGravityAd } from "../../../../shared/adeCloud";
 import { captureError } from "../../../../shared/sentry/capture";
+import { logRendererDebugEvent } from "../../../lib/debugLog";
 import { openExternalUrl } from "../../../lib/openExternal";
+import { registerAccountOwnedCache } from "../../../state/accountOwnedCaches";
+import { useOnScreen } from "./sponsoredOnScreen";
+import { evictOldest, firedImpressionIds, sendSponsoredLink, SPONSORED_VIEWABLE_MS, sponsoredViewabilityUrl } from "./sponsoredView";
 import { SponsoredWhyButton, type SponsoredWhyContext } from "./SponsoredWhyModal";
+import { useDocumentVisible } from "./useSponsoredViewer";
 
 /**
  * A sponsored card drawn by Gravity's own renderer (`@gravity-ai/ui`), as
@@ -34,25 +39,32 @@ export function preloadGravityRenderer(): void {
   void loadGravityRenderer().catch(() => undefined);
 }
 
-const GravityAd = lazy(() => loadGravityRenderer().then((module) => ({ default: module.GravityAd })));
+const lazyGravityAd = () => lazy(() => loadGravityRenderer().then((module) => ({ default: module.GravityAd })));
+let GravityAd = lazyGravityAd();
 
 /** Gravity's placement type for each ADE format: the renderer only reads it for its own requests. */
 export type SponsoredGravityPlace = "below_response" | "bottom_page";
 
 type Props = {
   ad: CloudSponsoredGravityAd;
+  adId?: string;
   place: SponsoredGravityPlace;
   brand: string;
   onHide: () => void;
+  /** Release the slot locally. A renderer failure is not a person's dismissal. */
+  onRenderFailure: () => void;
   whyContext?: SponsoredWhyContext;
   /** The card as a hide names it: with it, the thumbs up and down show (on hover, or always without a pointer that hovers). */
   feedback?: SponsoredFeedbackTarget;
 };
 
-export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext, feedback }: Props) {
+export function SponsoredGravityCard({ ad, adId, place, brand, onHide, onRenderFailure, whyContext, feedback }: Props) {
   const ref = useRef<HTMLElement | null>(null);
-  const theme = useGravityTheme(ref);
-  const viewedBefore = useMemo(() => Boolean(ad.impUrl && viewedImpressions.has(ad.impUrl)), [ad.impUrl]);
+  const theme = useGravityTheme(ref, place);
+  const viewedBefore = useMemo(
+    () => Boolean((ad.impUrl && viewedImpressions.has(ad.impUrl)) || (adId && (viewedAdIds.has(adId) || firedImpressionIds.has(adId)))),
+    [ad.impUrl, adId],
+  );
   // The design's links fall back to the landing page only when Gravity sent no tracked link; ADE always has one.
   // A card already seen in this window mounts without its view link, so the renderer doesn't send it again.
   const data = useMemo(() => {
@@ -70,6 +82,21 @@ export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext, fee
     const link = isGravityUrl(href) ? href : ad.clickUrl;
     if (isGravityUrl(link)) openExternalUrl(link);
   };
+  const hide = (event: React.MouseEvent<HTMLButtonElement>, control: "close" | "thumbs_down") => {
+    // A display claim alone doesn't say whether the creative ever made it onto the screen.
+    const bounds = ref.current?.querySelector("[data-gravity-ad]")?.getBoundingClientRect();
+    logRendererDebugEvent("renderer.sponsored.hide", {
+      turnId: feedback?.turnId,
+      place,
+      control,
+      trusted: event.isTrusted,
+      clickCount: event.detail,
+      documentVisible: document.visibilityState === "visible",
+      hasLayout: Boolean(bounds?.width && bounds.height),
+      observedHalfVisible: ad.impUrl ? viewedImpressions.has(ad.impUrl) : null,
+    });
+    onHide();
+  };
   return (
     <section
       ref={ref}
@@ -79,19 +106,19 @@ export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext, fee
       onClickCapture={onClickCapture}
       onAuxClickCapture={onClickCapture}
     >
-      <GravityAdBoundary>
+      <GravityAdBoundary onRenderFailure={onRenderFailure}>
         <Suspense fallback={null}>
-          <GravityAdOnce ad={data} place={place} impUrl={viewedBefore ? undefined : ad.impUrl} />
+          <GravityAdOnce ad={data} adId={adId} place={place} impUrl={ad.impUrl} viewedBefore={viewedBefore} />
+          {/* Mount controls with the creative so a pending renderer leaves no floating hide button. */}
+          <div className="ade-sponsored-gravity-corner">
+            {feedback ? <SponsoredFeedbackButtons key={`${feedback.chatId}\0${feedback.turnId}`} target={feedback} onThumbsDown={(event) => hide(event, "thumbs_down")} /> : null}
+            {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
+            <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={(event) => hide(event, "close")}>
+              <X size={10} weight="bold" />
+            </button>
+          </div>
         </Suspense>
       </GravityAdBoundary>
-      <div className="ade-sponsored-gravity-corner">
-        {/* Keyed by its card: a docked card replaced in place starts with no reaction of the last one. */}
-        {feedback ? <SponsoredFeedbackButtons key={`${feedback.chatId}\0${feedback.turnId}`} target={feedback} onHide={onHide} /> : null}
-        {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
-        <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={onHide}>
-          <X size={10} weight="bold" />
-        </button>
-      </div>
     </section>
   );
 }
@@ -109,16 +136,19 @@ const REACTIONS_LIMIT = 500;
  * filled thumb. The account server reads the card from what it kept and
  * forwards the reaction to Gravity; a failure is never the person's.
  */
-function SponsoredFeedbackButtons({ target, onHide }: { target: SponsoredFeedbackTarget; onHide: () => void }) {
+function SponsoredFeedbackButtons({ target, onThumbsDown }: {
+  target: SponsoredFeedbackTarget;
+  onThumbsDown: React.MouseEventHandler<HTMLButtonElement>;
+}) {
   const key = `${target.chatId}\0${target.turnId}`;
   const [given, setGiven] = useState(() => reactions.get(key) ?? null);
-  const react = (sentiment: CloudSponsoredFeedback) => {
+  const react = (event: React.MouseEvent<HTMLButtonElement>, sentiment: CloudSponsoredFeedback) => {
     if (reactions.has(key)) return;
     reactions.set(key, sentiment);
     if (reactions.size > REACTIONS_LIMIT) reactions.delete(reactions.keys().next().value as string);
     setGiven(sentiment);
     void window.ade?.cloud?.sponsoredFeedback?.({ ...target, sentiment }).catch(() => undefined);
-    if (sentiment === "thumbs_down") onHide();
+    if (sentiment === "thumbs_down") onThumbsDown(event);
   };
   if (given === "thumbs_up") {
     return (
@@ -130,21 +160,18 @@ function SponsoredFeedbackButtons({ target, onHide }: { target: SponsoredFeedbac
   if (given) return null;
   return (
     <>
-      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Good ad" title="Good ad" onClick={() => react("thumbs_up")}>
+      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Good ad" title="Good ad" onClick={(event) => react(event, "thumbs_up")}>
         <ThumbsUp size={10} weight="bold" />
       </button>
-      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Not for me: hide this ad" title="Not for me" onClick={() => react("thumbs_down")}>
+      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Not for me: hide this ad" title="Not for me" onClick={(event) => react(event, "thumbs_down")}>
         <ThumbsDown size={10} weight="bold" />
       </button>
     </>
   );
 }
 
-/**
- * A renderer that fails to load (a stale chunk on the web) or to draw leaves
- * only an empty card's place, never a broken chat page.
- */
-class GravityAdBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+/** A failed renderer gives the placement back without taking down the chat. */
+class GravityAdBoundary extends Component<{ children: ReactNode; onRenderFailure: () => void }, { failed: boolean }> {
   state = { failed: false };
 
   static getDerivedStateFromError(): { failed: boolean } {
@@ -152,6 +179,10 @@ class GravityAdBoundary extends Component<{ children: ReactNode }, { failed: boo
   }
 
   componentDidCatch(error: unknown): void {
+    // React.lazy remembers a rejected import even after the loader drops it.
+    // The next card should be able to try the module again.
+    if (!gravityRenderer) GravityAd = lazyGravityAd();
+    this.props.onRenderFailure();
     captureError(error, { fingerprint: ["cloud", "sponsored_gravity_renderer"], handled: true });
   }
 
@@ -160,31 +191,75 @@ class GravityAdBoundary extends Component<{ children: ReactNode }, { failed: boo
   }
 }
 
-/** View links Gravity's renderer already sent in this window (one per card). */
+/** View links and ad ids Gravity's renderer already sent in this window (one per card). */
 const viewedImpressions = new Set<string>();
+const viewedAdIds = new Set<string>();
+/** Cards that completed a full 1 s of continuous >=50% visibility in a visible document. */
+const gravityViewableIds = new Set<string>();
 const VIEWED_LIMIT = 500;
+
+registerAccountOwnedCache("sponsored: gravity viewed impressions", () => {
+  viewedImpressions.clear();
+  viewedAdIds.clear();
+  gravityViewableIds.clear();
+});
 
 /**
  * Gravity's renderer, noting when it sends the card's view link (once half
- * the drawn card is on screen). The renderer sends it again on every new
- * mount, and a card unmounts whenever its place scrolls away or another card
- * takes the window's one spot, so the next mount leaves the link out. Inside
- * the Suspense boundary: it watches only a card that is drawn.
+ * the drawn card is on screen in a visible window). The renderer sends it again
+ * on every new mount, and a card unmounts whenever its place scrolls away or
+ * another card takes the window's one spot, so the next mount leaves the link
+ * out. Viewability (1 s continuous visibility) is tracked independently so
+ * scrolling away before 1 s and returning later still completes `ev=viewable`
+ * without double-firing the impression beacon.
  */
-function GravityAdOnce({ ad, place, impUrl }: { ad: GravityAdData; place: SponsoredGravityPlace; impUrl: string | undefined }) {
+function GravityAdOnce({
+  ad,
+  adId,
+  place,
+  impUrl,
+  viewedBefore,
+}: {
+  ad: GravityAdData;
+  adId?: string;
+  place: SponsoredGravityPlace;
+  impUrl: string | undefined;
+  viewedBefore: boolean;
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const docVisible = useDocumentVisible();
+  const halfOnScreen = useOnScreen(ref, 0.5, docVisible && Boolean(impUrl));
+  const viewableKey = adId ?? impUrl ?? null;
+
   useEffect(() => {
-    const host = ref.current;
-    if (!host || !impUrl || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver((entries) => {
-      if (!entries.some((entry) => entry.isIntersecting && entry.intersectionRatio >= 0.5)) return;
-      viewedImpressions.add(impUrl);
-      if (viewedImpressions.size > VIEWED_LIMIT) viewedImpressions.delete(viewedImpressions.values().next().value as string);
-      observer.disconnect();
-    }, { threshold: 0.5 });
-    observer.observe(host);
-    return () => observer.disconnect();
-  }, [impUrl]);
+    if (viewedBefore || !docVisible || !halfOnScreen || !impUrl) return;
+    viewedImpressions.add(impUrl);
+    evictOldest(viewedImpressions, VIEWED_LIMIT);
+    if (adId) {
+      viewedAdIds.add(adId);
+      evictOldest(viewedAdIds, VIEWED_LIMIT);
+    }
+  }, [viewedBefore, docVisible, halfOnScreen, adId, impUrl]);
+
+  useEffect(() => {
+    if (!docVisible || !halfOnScreen || !impUrl || !viewableKey) return;
+    if (gravityViewableIds.has(viewableKey)) return;
+    const timer = window.setTimeout(() => {
+      if (viewedBefore) {
+        // Gravity mounted without `impUrl` to avoid double-firing the impression; complete `ev=viewable` directly.
+        sendSponsoredLink(`${viewableKey} viewable`, sponsoredViewabilityUrl(impUrl, "viewable"), () => {
+          gravityViewableIds.add(viewableKey);
+          evictOldest(gravityViewableIds, VIEWED_LIMIT);
+        });
+      } else {
+        // Gravity mounted with `impUrl` and stayed >=50% visible for 1 s, so it fired `ev=viewable` itself.
+        gravityViewableIds.add(viewableKey);
+        evictOldest(gravityViewableIds, VIEWED_LIMIT);
+      }
+    }, SPONSORED_VIEWABLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [docVisible, halfOnScreen, impUrl, viewableKey, viewedBefore]);
+
   return (
     <div ref={ref}>
       <GravityAd placement={place} ad={ad} theme="auto" enableFrames={false} />
@@ -214,30 +289,38 @@ const TOKENS: ReadonlyArray<[string, string]> = [
   ["--ring", "var(--adec-400)"],
 ];
 
-function useGravityTheme(ref: React.RefObject<HTMLElement | null>): React.CSSProperties | undefined {
+/** Docked cards (`bottom_page`) float over scrolled transcript text, so `--background` and `--card` must be 100% opaque. */
+const DOCKED_TOKEN_OVERRIDES = new Map<string, string>([
+  ["--background", "var(--chat-canvas-bg, var(--color-bg, #0f0f11))"],
+  ["--card", "color-mix(in srgb, var(--color-fg) 3%, var(--chat-canvas-bg, var(--color-bg, #0f0f11)))"],
+]);
+
+function useGravityTheme(ref: React.RefObject<HTMLElement | null>, place: SponsoredGravityPlace): React.CSSProperties | undefined {
   const [theme, setTheme] = useState<React.CSSProperties>();
   useLayoutEffect(() => {
     const host = ref.current;
     if (!host) return;
-    const read = () => setTheme(readTheme(host));
+    const read = () => setTheme(readTheme(host, place));
     read();
     const observer = new MutationObserver(read);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "class", "style"] });
     if (document.body) observer.observe(document.body, { attributes: true, attributeFilter: ["data-theme", "class"] });
     return () => observer.disconnect();
-  }, [ref]);
+  }, [ref, place]);
   return theme;
 }
 
 let canvas: CanvasRenderingContext2D | null | undefined;
 
-function readTheme(host: HTMLElement): React.CSSProperties {
+function readTheme(host: HTMLElement, place: SponsoredGravityPlace): React.CSSProperties {
   const probe = document.createElement("span");
   probe.style.display = "none";
   host.appendChild(probe);
   const vars: Record<string, string> = { "--radius": "var(--radius-lg, 12px)" };
+  const overrides = place === "bottom_page" ? DOCKED_TOKEN_OVERRIDES : null;
   try {
-    for (const [name, value] of TOKENS) {
+    for (const [name, fallback] of TOKENS) {
+      const value = overrides?.get(name) ?? fallback;
       probe.style.color = "";
       probe.style.color = value;
       const triplet = hslTriplet(getComputedStyle(probe).color);

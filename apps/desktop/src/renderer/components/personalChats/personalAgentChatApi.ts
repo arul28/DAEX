@@ -178,7 +178,12 @@ export function createPersonalAgentChatApi(bridge: PersonalChatsBridge): Machine
     // profiles existed becomes an assistant chat here. See
     // `PersonalChatAssistantClaim`.
     getSummary: (args: { sessionId: string }) =>
-      call<AgentChatSessionSummary | null>("getSummary", { sessionId: args.sessionId, ...ASSISTANT_CLAIM }),
+      call<AgentChatSessionSummary | null>("getSummary", { sessionId: args.sessionId, ...ASSISTANT_CLAIM })
+        // A deleted chat is null here, as a project chat is: an error reads as "ask again".
+        .catch((error: unknown) => {
+          if (/Personal chat session .* was not found/i.test(error instanceof Error ? error.message : String(error))) return null;
+          throw error;
+        }),
     create: async (args: Record<string, unknown>) => {
       // The lane is the pane's business, not a personal chat's: the scope
       // places the chat on its own internal lane.
@@ -193,6 +198,7 @@ export function createPersonalAgentChatApi(bridge: PersonalChatsBridge): Machine
     editSteer: (args: unknown) => call<void>("editSteer", args),
     moveSteer: (args: unknown) => call<void>("moveSteer", args),
     dispatchSteer: (args: unknown) => call("dispatchSteer", args),
+    refreshIntegrations: (args: unknown) => call("refreshIntegrations", args),
     cancelDispatchedSteer: (args: unknown) => call("cancelDispatchedSteer", args),
     interrupt: (args: unknown) => call("interrupt", args),
     stopTask: (args: unknown) => call("stopTask", args),

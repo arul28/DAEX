@@ -73,10 +73,42 @@ private func chatLaunchUnknownStageLabel(_ id: ChatLaunchStageId) -> String {
   return first.uppercased() + words.dropFirst()
 }
 
-func chatLaunchActiveStage(_ stages: [ChatLaunchStage]) -> ChatLaunchStage? {
-  stages.first { $0.status == .running }
+/// True when blocking environment steps finished and only background steps remain
+/// (desktop `isEnvironmentInBackground`). Lane-only launches never detach setup.
+func chatLaunchIsEnvironmentInBackground(_ stage: ChatLaunchStage, kind: ChatLaunchKind = .chat) -> Bool {
+  guard kind != .lane, stage.id == .environment, stage.status == .running else { return false }
+  let steps = stage.steps ?? []
+  if steps.contains(where: { $0.phase == "background" }) {
+    return steps.allSatisfy { $0.phase == "background" || $0.status == "completed" || $0.status == "skipped" }
+  }
+  return (stage.detail ?? "").range(of: #"\bcontinues? in the background\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+/// Calm copy for detached background environment setup (desktop `environmentBackgroundText`).
+func chatLaunchEnvironmentBackgroundText(_ stage: ChatLaunchStage) -> String {
+  let background = (stage.steps ?? []).filter { $0.phase == "background" }
+  let pattern = #"\b(install|packages?|dependenc|deps)"#
+  let installs = background.isEmpty
+    ? (stage.detail ?? "").range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    : background.contains { $0.kind == "dependencies" || $0.label.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil }
+  return installs ? "Installing packages in background" : "Running in background"
+}
+
+/// Stages worth showing (desktop `chatLaunchVisibleStages`): hides silent skipped cloud stages.
+func chatLaunchVisibleStages(_ launch: ChatLaunchSnapshot) -> [ChatLaunchStage] {
+  guard launch.cloud != nil, launch.phase != .cancelled, launch.cloud?.computerGone != true else { return launch.stages }
+  return launch.stages.filter {
+    $0.status != .skipped
+      || !($0.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+      || !($0.error?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+  }
+}
+
+func chatLaunchActiveStage(_ stages: [ChatLaunchStage], kind: ChatLaunchKind = .chat) -> ChatLaunchStage? {
+  stages.first { $0.status == .running && !chatLaunchIsEnvironmentInBackground($0, kind: kind) }
     ?? stages.first { $0.status == .failed }
     ?? stages.first { $0.status == .pending }
+    ?? stages.first { $0.status == .running }
 }
 
 /// The launch in one short line, for the Work row and the Hub row:
@@ -94,7 +126,8 @@ func chatLaunchStatusLine(_ launch: ChatLaunchSnapshot) -> String {
   if launch.phase == .completed {
     return kind == .cli ? "CLI session started" : "Agent started"
   }
-  guard let active = chatLaunchActiveStage(launch.stages) else { return "Setting up lane" }
+  if launch.cloud?.waitsForSignIn == true { return "Waiting for sign-in" }
+  guard let active = chatLaunchActiveStage(launch.stages, kind: kind) else { return "Setting up lane" }
   let label = chatLaunchStageActiveLabel(active.id, kind: kind, templateName: templateName)
   // A stale base names what it is waiting on. The generic label does not.
   if active.id == .fetch, let detail = active.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
@@ -103,9 +136,13 @@ func chatLaunchStatusLine(_ launch: ChatLaunchSnapshot) -> String {
   if active.id == .checkout, let percent = active.percent {
     return "\(label) · \(chatLaunchFormatNumber(percent))%"
   }
-  if active.id == .environment,
-     let step = active.steps?.first(where: { $0.status == "running" }) {
-    return "\(label) · \(step.label)"
+  if active.id == .environment {
+    if chatLaunchIsEnvironmentInBackground(active, kind: kind) {
+      return chatLaunchEnvironmentBackgroundText(active)
+    }
+    if let step = active.steps?.first(where: { $0.status == "running" }) {
+      return "\(label) · \(step.label)"
+    }
   }
   return label
 }
@@ -186,8 +223,16 @@ func chatLaunchParseTimestampMs(_ value: String) -> Double? {
 /// an environment that failed after Start now) or failed: it must not read as
 /// a clean setup (desktop `laneSetupTitle` / `LaneSetupTranscriptCard`).
 func chatLaunchCompletedWithWarnings(_ launch: ChatLaunchSnapshot) -> Bool {
-  launch.phase == .completed
+  launch.phase == .completed && !chatLaunchLaneDeleted(launch)
     && launch.stages.contains { $0.status == .warning || $0.status == .failed }
+}
+
+/// Desktop `CHAT_LAUNCH_LANE_DELETED_TITLE`, word for word.
+let chatLaunchLaneDeletedTitle = "This lane was deleted"
+
+/// The launch ended with its lane, and nothing failed (desktop `isChatLaunchLaneDeleted`).
+func chatLaunchLaneDeleted(_ launch: ChatLaunchSnapshot) -> Bool {
+  launch.cloud?.computerGone == true && (launch.phase == .completed || launch.phase == .cancelled)
 }
 
 /// "Lane set up in 4.2s" / "Lane set up with warnings in 4.2s", without the
@@ -214,6 +259,7 @@ func chatLaunchCardTitle(
     case .running, .awaitingClient: return launch.kind == .cli ? "Starting CLI…" : "Starting chat…"
     }
   }
+  if chatLaunchLaneDeleted(launch) { return chatLaunchLaneDeletedTitle }
   switch launch.phase {
   case .failed: return "Lane setup failed"
   case .cancelled: return "Lane setup cancelled"
@@ -225,7 +271,7 @@ func chatLaunchCardTitle(
   case .awaitingClient:
     return "Starting CLI session…"
   case .running:
-    return "Setting up lane…"
+    return launch.cloud?.checking == true ? "Checking the lane…" : "Setting up lane…"
   }
 }
 
@@ -298,14 +344,20 @@ func chatLaunchRailFill(status: ChatLaunchStageStatus, percent: Double?) -> Doub
   }
 }
 
-func chatLaunchRailSegments(_ stages: [ChatLaunchStage]) -> [ChatLaunchRailSegment] {
+func chatLaunchRailSegments(_ stages: [ChatLaunchStage], kind: ChatLaunchKind = .chat) -> [ChatLaunchRailSegment] {
   stages.map { stage in
-    ChatLaunchRailSegment(
+    let status: ChatLaunchStageStatus = chatLaunchIsEnvironmentInBackground(stage, kind: kind) ? .done : stage.status
+    return ChatLaunchRailSegment(
       id: stage.id.rawValue,
-      status: stage.status,
-      fill: chatLaunchRailFill(status: stage.status, percent: stage.id == .checkout ? stage.percent : nil)
+      status: status,
+      fill: chatLaunchRailFill(status: status, percent: stage.id == .checkout ? stage.percent : nil)
     )
   }
+}
+
+/// Progress rail for a launch: filters silent skipped cloud stages and settles detached background setup.
+func chatLaunchRailSegments(_ launch: ChatLaunchSnapshot) -> [ChatLaunchRailSegment] {
+  chatLaunchRailSegments(chatLaunchVisibleStages(launch), kind: launch.kind)
 }
 
 // MARK: - Stage symbols
@@ -370,12 +422,15 @@ let chatLaunchDeliveryFailureTitle = "Couldn't send — retrying"
 /// "Start anyway" only makes sense once the lane exists and the thing that
 /// failed was the environment (template, env files, setup script…).
 func chatLaunchCanStartAnyway(_ launch: ChatLaunchSnapshot) -> Bool {
-  guard launch.phase == .failed, launch.laneCreated, !launch.agentStarted else { return false }
+  guard launch.phase == .failed, launch.laneCreated, !launch.agentStarted, launch.cloud?.computerGone != true else { return false }
   return launch.stages.first { $0.status == .failed }?.id == .environment
 }
 
-/// "Start now": skip the rest of the template while the environment runs.
+/// "Start now": skip the rest of the template while blocking environment steps run
+/// (never during sign-in or once setup already detached to background).
 func chatLaunchCanStartNow(_ launch: ChatLaunchSnapshot) -> Bool {
-  guard launch.phase == .running, launch.laneCreated, !launch.agentStarted else { return false }
-  return launch.stages.contains { $0.id == .environment && $0.status == .running }
+  guard launch.phase == .running, launch.laneCreated, !launch.agentStarted, launch.cloud?.waitsForSignIn != true else { return false }
+  return launch.stages.contains {
+    $0.id == .environment && $0.status == .running && !chatLaunchIsEnvironmentInBackground($0, kind: launch.kind)
+  }
 }

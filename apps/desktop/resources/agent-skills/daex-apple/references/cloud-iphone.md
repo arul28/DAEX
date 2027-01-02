@@ -52,7 +52,7 @@ The rest depends on which kind of phone it is:
 | `tunnel` | `daex apple tunnel <port>`, `daex expo preview` | yes | yes |
 | Key chords and arrows | `daex apple key k --cmd`, `key left` | its own answer | yes |
 | `snapshot --full` | the whole tree | a file link | elements off the screen too, marked `offscreen` |
-| Builds | `launch` | on the phone itself (minutes count) | before the phone starts (a failed build costs no minutes) |
+| Builds | `launch` | on the phone itself (part of its credits) | before the phone starts, at the phone's credits a minute |
 
 `daex apple status --text` names these in words; it never names who runs the
 phone.
@@ -102,7 +102,7 @@ both pass through, and both leave the phone's idle stop timer in effect (see
 `daex apple status --text`).
 
 `daex expo preview --machine cloud` sets up this tunnel for Metro and opens
-Expo Go. See **daex-expo** for setup and cleanup.
+Expo Go or the app's own Debug build. See **daex-expo** for setup and cleanup.
 
 ## Routing: which phone you get
 
@@ -115,19 +115,17 @@ Expo Go. See **daex-expo** for setup and cleanup.
 - For a phone with an ability (the table above): Kind A when it can, else
   Kind B. `daex apple launch --needs a,b` (or `start`) picks one ahead. A need no one phone does (`tests` with `perf`) is
   refused: do them on separate phones.
-- **Free plan** includes ordinary SwiftUI builds, XCTest with a test target,
-  and Expo Go with Fast Refresh on Kind A. Native Expo compilation and
-  signed release require a paid plan. A command that needs Kind B is refused
-  (402) with what a paid plan does and what to try instead (below). Don't retry
-  it.
-- **Paid plans:** Kind B is there within a monthly allowance; past it a Kind
-  B start answers "busy for this account right now".
+- **Every plan** has both kinds and every ability: SwiftUI, Metal, XCTest, Expo
+  Go, Expo apps with custom native code, and the Kind B tools. Only credits
+  limit them. When Kind A is busy, only a paid plan gets Kind B in its place.
+- **No-Mac install links and TestFlight releases** use no credits and share a
+  monthly build limit of their own. "DAEX Cloud is seeing heavy usage right
+  now" on one means wait or build on a Mac. The cloud iPhone still works.
 - **A running phone never changes.** A command it can't do is refused with
   "This cloud iPhone can't …": `daex apple stop`, then `daex apple launch
   --needs <name>` to get one that can. The stop ends its apps and their data: reinstall after.
-- `status` with no phone running lists "A new cloud iPhone can also", "Started
-  with --needs <name>, a new cloud iPhone can" and "Only a paid plan's cloud
-  iPhone can". With a phone running it lists what that phone does.
+- `status` with no phone running lists "A new cloud iPhone can also" and
+  "Started with --needs <name>, a new cloud iPhone can". With a phone running it lists what that phone does.
 
 ## When something isn't there
 
@@ -201,8 +199,11 @@ and `daex apple status --text`).
    report minutes used at the end (`daex apple stop` prints them).
 2. **Build before starting a phone.** Where `daex apple status` reports builds
    run before the phone starts, use `daex apple build` to fix compile errors
-   at zero phone minutes; `launch` installs the unchanged build without
-   rebuilding. Start a build once: the same `launch` or `test` again waits for
+   with no phone. It uses the phone's credits a minute while it builds (also when it
+   fails), and asks first. `launch` installs the unchanged build
+   without rebuilding, at no build credits, also one that another computer of the
+   account made (`--clean` always builds). An Expo app's Release build with only
+   JavaScript changes usually skips the native compile (a full one runs if it can't). Start a build once: the same `launch` or `test` again waits for
    the one that runs. With changed source, a new one on the same phone cancels it. A failed build prints first errors; `daex apple build-log <id>
    --out <file>` (or `--grep <pattern>`) reads the full log with no phone.
 3. **One visit for every look.** Drive every state in one session via launch
@@ -216,14 +217,16 @@ and `daex apple status --text`).
 5. **Read with `snapshot`, batch with `act`.** Prefer `snapshot` (text) over
    screenshots except for visual checks/proof, and chain steps in one `act`
    call (`act 'tap "Sign In"' 'fill #email a@b.c' 'tap "Continue"'`).
-6. **Metal shaders & prebuilt `.app`s.** Projects with `.metal` shaders may
-   automatically route to a build host with the Metal Toolchain; `test` does not
-   move — build on a Mac and send `daex apple install --app <path>`.
-7. **Cloud TestFlight release (paid plan, no Mac):**
-   `daex apple release --upload --machine cloud` archives an Xcode or Expo app, signs
-   with the default team’s account-vault App Store Connect key (`daex integrations connect appstore`,
-   Admin role), and uploads to TestFlight without starting a phone. Flags:
-   `--build-number <n>`, `--team-id <Developer-team-ID>`, `--bundle-id <id>`, `--path`,
-   `--scheme`, `--configuration`, `--xcode`, `--clean`. For another ASC team,
-   run `daex apple release --upload --machine "<Mac>" --team <issuer>`. Never change
-   `daex cloud phone-provider` (testers only).
+6. **Metal shaders & prebuilt `.app`s.** Projects with `.metal` shaders build
+   and test like any other. An app built elsewhere goes on with
+   `daex apple install --app <path>`. That normally uses no build credits. If
+   the direct upload fails, a short cloud build registers the app: it uses
+   credits and asks first.
+7. **Cloud TestFlight release (Free & paid, no Mac, no credits):**
+   `daex apple release --upload --machine cloud` builds an Xcode or Expo app
+   (usually under 30 min; monthly build limit shared with install links — wait,
+   use a Mac, or Pro/Max at the limit), signs with the default vault ASC key
+   (enabled for DAEX Cloud, else `appstore_off_in_cloud`), and uploads with no
+   phone started. Flags: `--build-number`, `--team-id`, `--bundle-id`, `--path`,
+   `--scheme`, `--configuration`, `--xcode`, `--clean`. Other team: `--machine
+   "<Mac>" --team <issuer>`. Never change `daex cloud phone-provider`.

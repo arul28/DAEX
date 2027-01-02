@@ -1,9 +1,11 @@
-# DAEX on a DAEX Cloud Mac: the update at each start. Sourced by supervise.sh
-# after env.sh, and run once before the first brain of a session starts.
+# DAEX on a DAEX Cloud Mac: its updates. Sourced by supervise.sh after env.sh;
+# `daex_prepare_start` runs once before the first brain of a session starts.
 #
-# A cloud Mac exists only while it runs (a stop deletes it, the drive stays),
-# so each start is the moment to bring the drive's DAEX to its channel's
-# newest build: no chat runs yet, and nothing is updated under one.
+# A person waits for each start, so only a drive below the server's floor
+# (ADE_MIN_VERSION), or with no DAEX that runs, updates before its brain
+# starts. Any other drive starts its brain at once: its channel's newer build is
+# looked up beside it and installed at the brain's first idle moment, between
+# two brain runs, so nothing is updated under a chat.
 #
 # - The channel is `ADE_CLOUD_CHANNEL` (passed by the server at boot after
 #   following the account's track), falling back to the running build's channel
@@ -25,9 +27,9 @@
 #   never stopped: a stop first freezes the update and reads its state, so it
 #   can't land in the swap.
 #
-# Every outcome starts a brain. The function returns 0 when the drive now runs
-# the target (or already did) and the feed answered, 1 otherwise; supervise.sh
-# notes a retry target for idle only when it returns non-zero.
+# Every outcome starts a brain. `daex_update_at_start` returns 0 when the drive
+# now runs the target (or already did) and the feed answered, 1 otherwise; then
+# a target is noted for idle.
 
 DAEX_BETA_FEED_URL="${DAEX_BETA_FEED_URL:-https://github.com/arul28/DAEX/releases/download/beta-feed/beta.json}"
 DAEX_STABLE_FEED_URL="${DAEX_STABLE_FEED_URL:-https://github.com/arul28/DAEX/releases/latest/download/release-manifest.json}"
@@ -129,6 +131,7 @@ daex_update_at_start() {
   echo "$(date -u +%FT%TZ) updating DAEX ${daex_running_version:-none} to ${target}" >> "$log"
   daex_install_bounded "$target" "$log"
   result=$?
+  daex_forget_versions
   daex_pick
   if [ "$result" = 0 ] && [ "$daex_running_version" = "$target" ]; then
     echo "$(date -u +%FT%TZ) DAEX ${target} installed" >> "$log"
@@ -141,12 +144,24 @@ daex_update_at_start() {
     echo "$(date -u +%FT%TZ) installing DAEX $ADE_MIN_VERSION (this drive has ${daex_running_version:-none})" >> "$log"
     daex_install_bounded "$ADE_MIN_VERSION" "$log" \
       || echo "$(date -u +%FT%TZ) installing DAEX $ADE_MIN_VERSION failed; starting ${daex_running_version:-the DAEX on this drive}" >> "$log"
+    daex_forget_versions
     daex_pick
   fi
   return 1
 }
 
-# Run in the background when `daex_update_at_start` fails: the newer of the
+# Before a session's first brain: only a drive with no DAEX that runs, or one
+# below the server's floor, waits for its update. Every other start is noted
+# in the background, so the feed's answer never holds the brain.
+daex_prepare_start() {
+  local log="$1"
+  if [ -z "${daex_running_version:-}" ] || daex_is_newer "$daex_running_version" "${ADE_MIN_VERSION:-}"; then
+    daex_update_at_start "$log" && return 0
+  fi
+  ( daex_note_update_target "$log" ) >/dev/null 2>&1 &
+}
+
+# Run in the background by `daex_prepare_start`: the newer of the
 # channel's newest build and the server's floor, when it is newer than the
 # drive's, goes to $ADE_HOME/runtime/mac-update-due. The brain reads it at an
 # idle moment (no chat turn, launch or terminal work) and then stops itself for
@@ -187,9 +202,11 @@ daex_update_when_asked() {
   echo "$(date -u +%FT%TZ) updating DAEX ${daex_running_version:-none} to ${target} (the brain was idle)" >> "$log"
   if daex_install_bounded "$target" "$log"; then
     rm -f "$due" "$tries_file"
+    daex_forget_versions
     daex_pick
     return 0
   fi
+  daex_forget_versions
   daex_pick
   tries=$(( $(cat "$tries_file" 2>/dev/null | grep -E '^[0-9]+$' || echo 0) + 1 ))
   echo "$tries" > "$tries_file"

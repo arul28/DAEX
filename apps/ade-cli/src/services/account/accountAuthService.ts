@@ -1,3 +1,4 @@
+import { reportDesktopFailure } from "../../../../desktop/src/shared/desktopOperationFailure";
 import { createHash, randomBytes as nodeRandomBytes, randomUUID as nodeRandomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { hostname as osHostname } from "node:os";
@@ -1007,6 +1008,7 @@ async function postTokenForm(args: {
   tokenUrl: string;
   body: Record<string, string>;
   signal?: AbortSignal;
+  onInvalidResponse?: () => void;
 }): Promise<TokenResponse> {
   const response = await args.fetchImpl(args.tokenUrl, {
     method: "POST",
@@ -1028,6 +1030,7 @@ async function postTokenForm(args: {
   const accessToken = readNonEmptyString(payload.access_token);
   const expiresInSec = readPositiveNumber(payload.expires_in);
   if (!accessToken || expiresInSec == null) {
+    if (!payload.error && !args.signal?.aborted) args.onInvalidResponse?.();
     throw new Error(`${BRAND.NAME} account token response was missing required fields.`);
   }
   return {
@@ -1675,6 +1678,8 @@ export function createAccountAuthService(args: {
         }
       } catch (error) {
         warnSessionWriteFailed(reason, error);
+        if (reason === "loopback_login_completed") reportDesktopFailure(["browser_login", "persist_failed"]);
+        if (reason === "device_login_completed") reportDesktopFailure(["device_login", "persist_failed"]);
         throw sessionNotSavedError(error);
       }
       try {
@@ -2271,6 +2276,11 @@ export function createAccountAuthService(args: {
         redirect_uri: session.redirectUri,
       },
       signal: AbortSignal.timeout(LOOPBACK_EXCHANGE_TIMEOUT_MS),
+      onInvalidResponse: () => {
+        if (session.phase === "exchanging" && pendingSessions.get(session.sessionId) === session) {
+          reportDesktopFailure(["browser_login", "invalid_response"]);
+        }
+      },
     });
     return await buildSessionRecord(token, null, "loopback", config);
   };
@@ -2690,6 +2700,7 @@ export function createAccountAuthService(args: {
     const accessToken = readNonEmptyString(payload.access_token);
     const expiresInSec = readPositiveNumber(payload.expires_in);
     if (!accessToken || expiresInSec == null) {
+      if (!payload.error) reportDesktopFailure(["device_login", "invalid_response"]);
       pendingDeviceSessions.delete(normalizedSessionId);
       return {
         status: "error",
@@ -2707,6 +2718,7 @@ export function createAccountAuthService(args: {
         clientId: payload.oauth_client_id,
       });
     } catch {
+      reportDesktopFailure(["device_login", "invalid_response"]);
       pendingDeviceSessions.delete(normalizedSessionId);
       return {
         status: "error",

@@ -61,18 +61,18 @@ func hubAccountStatusInputs(
     listHasSavedCopy: list.hasList,
     // A project switch can re-dial, and so does a return to the app; neither
     // is a lost computer.
-    focusedState: sync.isProjectSwitching ? .connected : sync.presentedConnectionState,
-    focusedDisconnectedByUser: sync.primaryDisconnectedByUser,
-    focusedUpdatingLine: sync.focusedUpdatingLine,
+    workspaceLinkState: sync.isProjectSwitching ? .connected : sync.presentedConnectionState,
+    workspaceOwnerDisconnected: sync.workspaceDisconnectedByUser,
+    workspaceUpdatingLine: sync.workspaceUpdatingLine,
     // The machine attached, or the one a connect in flight or just failed
     // targeted (the header pill names the same one).
-    focusedMachineName: sync.focusedMachineAccountName
+    workspaceMachineName: sync.workspaceMachineAccountName
       ?? sync.connectAttemptTarget.flatMap {
         accountMachinePresentationName(hostIdentity: $0.machineIdentity, fallback: $0.machineName, machines: account.machines)
       },
-    focusedLastSeen: hubAccountRelativeTime(epochMs: account.machine(forFleetKey: sync.focusedMachineKey)?.lastSeenAt),
+    workspaceLastSeen: hubAccountRelativeTime(epochMs: account.machine(forFleetKey: sync.workspaceMachineKey)?.lastSeenAt),
     // A fleet key (`machine:<id>`), so the fleet-key check, not the account-key one.
-    focusedIsCloud: sync.isCloudFleetKey(sync.focusedMachineKey),
+    workspaceLinkIsCloud: sync.isCloudFleetKey(sync.workspaceMachineKey),
     anyFleetMachineLive: fleetMachines.contains { $0.state == .live },
     anyFleetMachineConnecting: fleetMachines.contains { $0.isWanted && $0.state == .connecting },
     hasPairedComputer: sync.canReconnectToSavedHost || !fleetMachines.isEmpty,
@@ -89,9 +89,9 @@ func hubAccountStatusInputs(
 /// every machine folder behind it, by account machine key and registry id.
 /// `accountMachineKey` maps a phone (fleet) key to its account machine key.
 func hubAccountJoinCards(
-  focused: [(project: MobileProjectSummary, roster: RemoteRosterProject?)],
+  projectLink: [(project: MobileProjectSummary, roster: RemoteRosterProject?)],
   merge: HubFleetMerge,
-  focusedAccountKey: String?,
+  workspaceAccountKey: String?,
   accountMachineKey: (String) -> String?
 ) -> [HubAccountJoinCard] {
   func locationRefs(_ cardId: String) -> [HubAccountCopyRef] {
@@ -99,12 +99,12 @@ func hubAccountJoinCards(
       accountMachineKey(location.machineKey).map { HubAccountCopyRef(accountMachineKey: $0, checkoutId: location.project.id) }
     }
   }
-  var cards = focused.map { entry in
+  var cards = projectLink.map { entry in
     HubAccountJoinCard(
       cardId: entry.project.id,
-      gitHubIdentity: workRepoIdentity(owner: entry.project.repoOwner, name: entry.project.repoName)
-        ?? hubGitHubRepoIdentity(originUrl: entry.roster?.repoOriginUrl),
-      copies: (focusedAccountKey.map { [HubAccountCopyRef(accountMachineKey: $0, checkoutId: entry.project.id)] } ?? [])
+      repoIdentity: workRepoIdentity(owner: entry.project.repoOwner, name: entry.project.repoName)
+        ?? hubRepoIdentity(originUrl: entry.roster?.repoOriginUrl),
+      copies: (workspaceAccountKey.map { [HubAccountCopyRef(accountMachineKey: $0, checkoutId: entry.project.id)] } ?? [])
         + locationRefs(entry.project.id),
       accountProjectId: merge.accountIdByCardId[entry.project.id]
     )
@@ -112,7 +112,7 @@ func hubAccountJoinCards(
   cards += merge.extraProjects.map { extra in
     HubAccountJoinCard(
       cardId: extra.summary.id,
-      gitHubIdentity: hubGitHubRepoIdentity(originUrl: extra.roster.repoOriginUrl),
+      repoIdentity: hubRepoIdentity(originUrl: extra.roster.repoOriginUrl),
       copies: locationRefs(extra.summary.id),
       accountProjectId: merge.accountIdByCardId[extra.summary.id]
     )
@@ -227,7 +227,7 @@ struct HubFolderHolder: Equatable {
   let key: String
   let name: String
   /// The computer the phone is on.
-  let isFocused: Bool
+  let usesProjectLink: Bool
   /// The phone has a live link to it now.
   let reachable: Bool
   /// Reachable, or online on the account.
@@ -240,16 +240,15 @@ struct HubFolderHolder: Equatable {
   let isListed: Bool
   let isCloud: Bool
 
-  /// A folder known only from the list of a computer that is off goes with
-  /// that computer's rows. The focused computer's folders are the phone's own.
-  var keepsCard: Bool { reachable || isFocused || isListed }
+  /// Use the same visibility policy for each owner.
+  var keepsCard: Bool { reachable || isListed }
 }
 
 /// The computer the folder of a card needs, when no other computer that
 /// answers has it.
 enum HubFolderWait: Equatable {
   /// The computer the phone is on.
-  case focused
+  case projectLink
   /// Another one, which is being dialed.
   case other
 }
@@ -258,7 +257,7 @@ enum HubFolderWait: Equatable {
 /// repository on the account: "Local folder" on the computer the phone is on,
 /// "Only on Studio Mac" on another one, or when it does not answer.
 func hubLocalPlaceLine(_ holders: [HubFolderHolder]) -> String {
-  if holders.isEmpty || holders.contains(where: { $0.isFocused && $0.reachable }) { return "Local folder" }
+  if holders.isEmpty || holders.contains(where: { $0.usesProjectLink && $0.reachable }) { return "Local folder" }
   let online = holders.filter(\.online)
   var seen = Set<String>()
   let names = (online.isEmpty ? holders : online).map(\.name).filter { seen.insert($0).inserted }
@@ -269,8 +268,8 @@ func hubLocalPlaceLine(_ holders: [HubFolderHolder]) -> String {
 /// DAEX Cloud always opens, asleep too.
 func hubFolderWait(_ holders: [HubFolderHolder]) -> HubFolderWait? {
   guard !holders.isEmpty,
-        !holders.contains(where: { $0.isCloud || ($0.reachable && !$0.isFocused) }) else { return nil }
-  return holders.contains(where: \.isFocused) ? .focused : .other
+        !holders.contains(where: { $0.isCloud || ($0.reachable && !$0.usesProjectLink) }) else { return nil }
+  return holders.contains(where: \.usesProjectLink) ? .projectLink : .other
 }
 
 /// Pure: the same line for a local project of the account that no computer
@@ -294,22 +293,33 @@ func hubRedirectedOrder(_ order: [String], through map: [String: String]) -> [St
 /// Pure: every card in one list, the most recently used first, then by name.
 /// The saved order goes over this (`hubOrderedPresentations`).
 func hubRecentFirst(_ presentations: [HubProjectPresentation], addedAt: [String: Double]) -> [HubProjectPresentation] {
-  presentations.map { presentation -> (used: String, card: HubProjectPresentation) in
+  guard presentations.count > 1 else { return presentations }
+  var keys: [(index: Int, used: String)] = []
+  keys.reserveCapacity(presentations.count)
+  for index in presentations.indices {
+    let presentation = presentations[index]
     // ISO times sort as text; parsing every chat's would cost far more.
     var used = presentation.project.lastOpenedAt ?? ""
     for lane in presentation.lanes {
-      for row in lane.rows { used = max(used, row.chat.lastActivityAt ?? "") }
+      for row in lane.rows {
+        if let at = row.chat.lastActivityAt, at > used { used = at }
+      }
     }
     if used.isEmpty, let added = addedAt[presentation.project.id] {
       used = Date(timeIntervalSince1970: added / 1000).formatted(.iso8601)
     }
-    return (used, presentation)
+    keys.append((index: index, used: used))
   }
-  .sorted { lhs, rhs in
+  keys.sort { lhs, rhs in
     if lhs.used != rhs.used { return lhs.used > rhs.used }
-    return lhs.card.project.displayName.localizedCaseInsensitiveCompare(rhs.card.project.displayName) == .orderedAscending
+    return presentations[lhs.index].project.displayName.localizedCaseInsensitiveCompare(
+      presentations[rhs.index].project.displayName
+    ) == .orderedAscending
   }
-  .map(\.card)
+  var ordered: [HubProjectPresentation] = []
+  ordered.reserveCapacity(presentations.count)
+  for key in keys { ordered.append(presentations[key.index]) }
+  return ordered
 }
 
 /// Pure: one order for every card. The saved order comes first; the rest
@@ -436,10 +446,10 @@ struct HubCardResult {
 }
 
 struct HubCardBuild {
-  let focusedRosters: [(project: MobileProjectSummary, roster: RemoteRosterProject?)]
+  let workspaceRosters: [(project: MobileProjectSummary, roster: RemoteRosterProject?)]
   let states: [(active: Bool, switching: Bool)]
   let machines: [MachineFleet.Machine]
-  let focusedKey: String?
+  let workspaceLinkKey: String?
   let computers: [String: HubBuildComputer]
   let governsHub: Bool
   let live: [AccountProject]
@@ -465,16 +475,16 @@ struct HubCardBuild {
         )
       : nil
     let merge = hubMergeFleetRosters(
-      focused: focusedRosters,
+      projectLink: workspaceRosters,
       // An asleep ADE Cloud computer lists its saved work too, also when this
       // phone never connected to it, when no other computer is connected, and
       // when it was paired for a project that is no longer open.
       machines: machines.map(hubMachineWithListedWork),
       resolver: resolver,
-      focusedMachineKey: focusedKey
+      workspaceMachineKey: workspaceLinkKey
     )
     guard !Task.isCancelled else { return nil }
-    var nextPresentations = zip(focusedRosters, states).map { entry, state in
+    var nextPresentations = zip(workspaceRosters, states).map { entry, state in
       buildHubProjectPresentation(
         project: entry.project,
         roster: merge.mergedRosters[entry.project.id] ?? entry.roster,
@@ -502,14 +512,14 @@ struct HubCardBuild {
     /// folded copies.
     func holders(_ cardId: String) -> [HubFolderHolder] {
       var found: [HubFolderHolder] = []
-      merge.visitFolders(cardId, focusedKey: focusedKey) { phone, _ in
+      merge.visitFolders(cardId, workspaceLinkKey: workspaceLinkKey) { phone, _ in
         guard let phone, let computer = computers[phone] else { return }
         let key = computer.accountKey ?? phone
         guard !found.contains(where: { $0.key == key }) else { return }
         found.append(HubFolderHolder(
           key: key,
           name: computer.name,
-          isFocused: phone == focusedKey,
+          usesProjectLink: phone == workspaceLinkKey,
           reachable: computer.reachable,
           online: computer.reachable || computer.online,
           // The computer list did not load yet: keep what the phone shows.
@@ -525,7 +535,7 @@ struct HubCardBuild {
     func folderHiddenKeys(_ cardId: String) -> Set<String> {
       guard !hidden.isEmpty else { return [] }
       var matches = Set<String>()
-      merge.visitFolders(cardId, focusedKey: focusedKey) { phone, checkout in
+      merge.visitFolders(cardId, workspaceLinkKey: workspaceLinkKey) { phone, checkout in
         let key = phone.flatMap { computers[$0]?.accountKey } ?? phone ?? "focused"
         let stable = hubHiddenFolderKey(computerKey: phone ?? key, projectId: checkout)
         if hidden.contains(stable) { matches.insert(stable) }
@@ -537,15 +547,18 @@ struct HubCardBuild {
       return matches
     }
     let cards = hubAccountJoinCards(
-      focused: focusedRosters,
+      projectLink: workspaceRosters,
       merge: merge,
-      focusedAccountKey: focusedKey.flatMap { computers[$0]?.accountKey },
+      workspaceAccountKey: workspaceLinkKey.flatMap { computers[$0]?.accountKey },
       accountMachineKey: { computers[$0]?.accountKey }
     )
     // Each card's GitHub `owner/name`: the folder's own, else its roster's
-    // origin (a card from another computer's roster has only that).
+    // origin (a card from another computer's roster has only that). The page
+    // shows it, so never the address of a project we host.
     var identities: [String: String] = [:]
-    for card in cards { if let identity = card.gitHubIdentity { identities[card.cardId] = identity } }
+    for card in cards {
+      if let identity = card.repoIdentity, hostedRepoIdentity(originUrl: identity) == nil { identities[card.cardId] = identity }
+    }
     for presentation in nextPresentations {
       if let slug = presentation.project.hubRepositorySlug { identities[presentation.project.id] = slug }
     }

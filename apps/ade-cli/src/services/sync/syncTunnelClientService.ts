@@ -32,7 +32,7 @@ import type { MachinePowerSource } from "../power/machinePowerMonitor";
 import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureProblem } from "../../../../desktop/src/shared/sentry/capture";
-import { createRelayOutageReporter } from "./relayOutageReport";
+import { createRelayOutageReporter, relayFailureKind, type RelayFailurePhase } from "./relayOutageReport";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { prewarmClerkAccountAttestationJwks } from "../account/accountAttestationVerifier";
 import { getSharedAccountAttestationConfig } from "../account/sharedAccountAuthService";
@@ -322,6 +322,20 @@ class RelayClaimError extends Error {
     super(`claim failed (${status})`);
     this.name = "RelayClaimError";
   }
+}
+
+// Node fetch hides the network error one level below "fetch failed".
+function claimFailureReason(error: unknown, reason: string): string {
+  try {
+    if (error instanceof Error && error.name === "TimeoutError") return "timeout";
+    if (error instanceof Error && reason === "fetch failed") {
+      const cause = error.cause as { code?: unknown } | undefined;
+      if (typeof cause?.code === "string") return relayFailureKind(null, cause.code);
+    }
+  } catch {
+    // Unknown third-party error shapes keep the existing verdict.
+  }
+  return reason;
 }
 
 type ControlSocketState = {
@@ -669,21 +683,30 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
     },
     isCloudComputer: () => isAdeCloudComputer(),
     report: (report) => {
-      log.info?.("sync_tunnel.outage_reported", { ...report });
-      captureProblem(`${BRAND.NAME} Relay stayed unreachable for 5 minutes`, {
-        level: "warning",
-        fingerprint: ["sync_tunnel.relay_outage"],
-        tags: {
-          "relay.close_code": report.closeCode ?? "none",
-          "relay.failure": report.failureKind,
-          "relay.host": report.relayHost,
-        },
-        extra: {
-          ...report,
-          appVersion: typeof __ADE_VERSION__ === "string" ? __ADE_VERSION__ : null,
-          platform: process.platform,
-        },
-      });
+      try {
+        const state = retryState();
+        log.info?.("sync_tunnel.outage_reported", { ...report, ...state });
+        captureProblem(`${BRAND.NAME} Relay stayed unreachable for 5 minutes`, {
+          level: "warning",
+          fingerprint: ["sync_tunnel.relay_outage"],
+          tags: {
+            "relay.close_code": report.closeCode ?? "none",
+            "relay.failure": report.failureKind,
+            "relay.host": report.relayHost,
+            "relay.phase": report.phase,
+            "relay.retry": state.retryBucket,
+            "relay.recovery": state.recovery,
+            "relay.transport": state.transportMode,
+          },
+          extra: {
+            ...report,
+            appVersion: typeof __ADE_VERSION__ === "string" ? __ADE_VERSION__ : null,
+            platform: process.platform,
+          },
+        });
+      } catch {
+        // A broken reporter must not interrupt the account heartbeat.
+      }
     },
   });
   let started = false;
@@ -874,16 +897,29 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
     resetSelfProbeForControlGeneration();
   };
 
-  /** `closeCode`: the control socket's close code when a close is the failure; null for a dial that failed. */
-  const recordControlFailure = (reason: string, closeCode: number | null = null): void => {
+  const retryState = () => ({
+    retryBucket: attempt === 0 ? "initial" : attempt <= 2 ? "1_2" : attempt <= 5 ? "3_5" : "6_plus",
+    recovery: identityRotationCapped ? "capped" : identityRotationPendingPublish ? "rotation"
+      : transportMode === "legacy" ? "fallback" : attempt ? "reconnect" : "initial",
+    transportMode,
+  });
+
+  // Observe only. A failed claim and an error followed by close must not
+  // change lastControlError, the retry schedule or the desktop banner.
+  const noteOutage = (phase: RelayFailurePhase, failure: string, closeCode: number | null = null): void => {
+    if (connected) return;
+    try {
+      if (wantsRelay()) relayOutage.noteDown({ phase, closeCode, failure, relayUrl: relayHttpUrl() });
+      else relayOutage.pause();
+    } catch {
+      // Reading diagnostic state must never prevent a reconnect.
+    }
+  };
+
+  const recordControlFailure = (reason: string, phase: RelayFailurePhase = "dial", closeCode: number | null = null): void => {
     lastControlError = reason;
     recordFailure(reason);
-    if (connected) return;
-    if (wantsRelay()) {
-      relayOutage.noteDown({ closeCode, failure: reason, relayUrl: relayHttpUrl() });
-    } else {
-      relayOutage.pause();
-    }
+    noteOutage(phase, phase === "liveness" ? "relay control socket missed pong" : reason, closeCode);
   };
 
   /** Whether a closed control socket is an outage, not a choice (asleep, off, signed out, evicted, stopping). */
@@ -1170,6 +1206,10 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         machineKey: error.machineKey,
         status: error.status,
         identityRotation: "starting",
+        ...retryState(),
+        phase: "claim",
+        failureClass: "http_409",
+        recovery: "rotation",
       });
       // The budget lives in the identity file, so a restart cannot forgive a
       // rotation. Exhausting it is a product state, not a retry: every extra
@@ -1179,6 +1219,9 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         if (rotation.budgetExhausted && !identityRotationCapped) {
           identityRotationCapped = true;
           log.warn?.("sync_tunnel.identity_rotation_capped", {
+            ...retryState(),
+            phase: "claim",
+            failureClass: "http_409",
             machineKey: initialIdentity.machineKey,
             rotationsInWindow: rotation.rotationsInWindow,
             reason: RELAY_IDENTITY_ROTATION_CAPPED_MESSAGE,
@@ -1231,11 +1274,19 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
           ? RELAY_IDENTITY_ROTATION_CAPPED_MESSAGE
           : rawReason;
         recordFailure(reason);
+        const status = error instanceof RelayClaimError ? error.status : null;
+        const failure = claimFailureReason(error, rawReason);
+        // Account and identity conflicts require user action. The rotation
+        // attempt above can also succeed without an outage.
+        if (status !== 401 && status !== 403 && status !== 409) noteOutage("claim", failure);
         if (!(error instanceof RelayClaimError) || !error.logged) {
           log.warn?.("sync_tunnel.claim_failed", {
             error: rawReason,
             machineKey: error instanceof RelayClaimError ? error.machineKey : id.machineKey,
-            status: error instanceof RelayClaimError ? error.status : null,
+            status,
+            ...retryState(),
+            phase: "claim",
+            failureClass: relayFailureKind(null, failure),
           });
         }
         reconnectAfterAttempt = true;
@@ -1268,11 +1319,15 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
       } catch (error) {
         if (socketTransportMode === "legacy" && epochFallbackUsed) transportMode = "epoch";
         const reason = error instanceof Error ? error.message : String(error);
-        recordControlFailure(reason);
-        log.warn?.("sync_tunnel.control_error", { error: reason });
+        recordControlFailure(reason, "create");
+        log.warn?.("sync_tunnel.control_error", {
+          error: reason, ...retryState(), phase: "create", failureClass: relayFailureKind(null, reason),
+        });
         reconnectAfterAttempt = true;
         return;
       }
+      // Only for telemetry. Keep the existing close reason in public status.
+      let missedPong = false;
       const socketState: ControlSocketState = { opened: false, failureReason: null };
       controlSocketStates.set(socket, socketState);
       advanceControlGeneration();
@@ -1333,6 +1388,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
           socket,
           () => {
             if (control !== socket) return;
+            missedPong = true;
             recordControlFailure("relay control socket missed pong");
             log.warn?.("sync_tunnel.control_pong_timeout");
             try {
@@ -1428,6 +1484,7 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
               || !accountSignedIn()
               || validatedBridgeKey !== bridgeValidationIdentity().key
             ) return;
+            const previousRetry = retryState().retryBucket;
             attempt = 0;
             // Decorrelated jitter samples from the PREVIOUS delay, so leaving
             // this at a 60s cap would make the first drop after a healthy
@@ -1441,6 +1498,8 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
             // healthy relay as owned by another process, forever.
             resetControlEvictionState();
             log.info?.("sync_tunnel.control_ready", {
+              retryBucket: previousRetry,
+              outcome: previousRetry === "initial" ? "connected" : "recovered",
               machineKey: id.machineKey,
               controlEpoch: socketTransportMode === "epoch" ? controlEpoch : null,
               transportMode: socketTransportMode,
@@ -1518,8 +1577,11 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
             activateLegacyFallback(`control registration rejected with HTTP ${status}`);
           }
           socketState.failureReason = reason;
-          recordControlFailure(reason);
+          recordControlFailure(reason, "upgrade");
           log.warn?.("sync_tunnel.control_error", {
+            ...retryState(),
+            phase: "upgrade",
+            failureClass: relayFailureKind(null, reason),
             error: reason,
             status,
             body,
@@ -1540,11 +1602,15 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
       socket.on("error", (error: Error) => {
         if (control !== socket) return;
         const reason = socketState.failureReason ?? error.message;
+        const phase = socketState.opened ? "socket" : "dial";
         if (!socketState.failureReason) {
           socketState.failureReason = reason;
-          recordControlFailure(reason);
+          recordControlFailure(reason, phase);
         }
         log.warn?.("sync_tunnel.control_error", {
+          ...retryState(),
+          phase,
+          failureClass: relayFailureKind(null, reason),
           error: reason,
           wsError: error.message,
           opened: socketState.opened,
@@ -1600,7 +1666,12 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
             : `Relay control closed (${code}).`;
           if (!socketState.failureReason) {
             socketState.failureReason = closeReason;
-            recordControlFailure(closeReason, code);
+            recordControlFailure(closeReason, missedPong ? "liveness" : "close", code);
+          } else if (socketState.opened && code !== RELAY_CLOSE_CONTROL_REPLACED) {
+            // The preceding error was recorded while connected. Start the
+            // outage only now, once the current control has actually closed.
+            const failure = socketState.failureReason;
+            noteOutage(relayFailureKind(code, failure) === "liveness" ? "liveness" : "socket", failure, code);
           }
           if (code === RELAY_CLOSE_CONTROL_REPLACED) {
             noteControlReplaced();

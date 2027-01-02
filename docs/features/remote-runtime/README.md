@@ -101,7 +101,8 @@ See also [internal architecture](internal-architecture.md) and
   `apps/desktop/src/shared/sessionInputOrigin.ts` — which desktop last messaged
   a chat.
 - `apps/desktop/src/main/services/builtInBrowser/` — remote browser requests and
-  calls (`remoteRequestClaims.ts`, `builtInBrowserRemoteCalls.ts`).
+  calls (`remoteRequestClaims.ts`, `builtInBrowserRemoteCalls.ts`,
+  `builtInBrowserCdpPage.ts`).
 
 ### Local brain and its service
 
@@ -138,6 +139,9 @@ See also [internal architecture](internal-architecture.md) and
 - `apps/ade-cli/src/backgroundActionJobs.ts`, `connectionLinkSummary.ts`,
   `lib/brainConnectionLoss.ts` — long actions by id, link summaries,
   `brain_connection_lost`.
+- `apps/ade-cli/src/services/builtInBrowser/` — `remoteBrowserForwarder.ts`
+  (desktop request/call forwarding and fallback), `linuxBrowserTabs.ts`,
+  `linuxChromium.ts` (supervised headless Linux Chromium tabs).
 - `apps/ade-cli/src/services/account/machineBridge.ts`,
   `agentMachineBridge.ts`, `pairedRemoteConnector.ts` — brain-to-brain pools and
   `daex machines connect`; see
@@ -578,9 +582,10 @@ this desktop's DAEX browser through the tunnel; nothing opens by itself.
 Many browser sign-ins send the browser back to `http://localhost:<port>`, and
 the program that waits there runs on the project's machine. The desktop app
 listens on that port here and passes the one callback through a port forward.
-Linear (the person's own and the agent install) and every OpenCode sign-in use
-it. The pages call the same runtime actions for every machine; main sees the
-start in `remoteRuntimeCallAction`.
+Linear (the person's own and the agent install) and OpenCode integrations
+with a localhost callback use it. Other OpenCode methods, such as device
+codes, need no port forward. The pages call the same runtime actions for
+every machine. Main sees the start in `remoteRuntimeCallAction`.
 
 - **The address comes from the sign-in link in the machine's own answer** (one
   `redirect_uri` on `localhost`, `127.0.0.1` or `[::1]` with a port, and one
@@ -606,14 +611,26 @@ start in `remoteRuntimeCallAction`.
 
 ## The DAEX browser for a remote chat
 
-The built-in browser belongs to a desktop; a brain only proxies to it. A pin
+The brain normally proxies browser commands to Desktop. A pin
 changes where `localhost` points and which desktop answers.
 
 - **Loopback tunnels.** For a remote pin, `localizeRemoteLoopbackUrl` rewrites
   `localhost`, `127.0.0.0/8`, `[::1]` and `0.0.0.0` onto a per-(machine, port)
   forward. The first use of a new pair needs a person's yes ("Always for this
   lane" is remembered).
-- **A brain with no browser.** `daex browser open` on a headless brain returns
+- **Headless Linux.** When Desktop is unavailable on DAEX Cloud Linux or a
+  Linux brain without a display, `remoteBrowserForwarder.ts` can open an
+  HTTP(S) page in sandboxed Chromium as a non-root user (`DAEX_CHROMIUM_PATH`
+  selects a custom binary). `--here` keeps the page on that machine.
+  Each new tab gets a temporary profile. `--isolated` always creates a fresh
+  one. The runtime uses the existing CDP attachment and observation engine
+  over an ephemeral loopback port on Cloud or private pipes on a shared host.
+  The Python 3 supervisor reaps Chromium and removes the profile on close
+  or runtime exit. Explicit desktop refusals still apply. Named profiles,
+  visible panels, local file previews, downloads and Desktop-only commands
+  (`emulate`, `find`, `drag`, `select-option`, `upload`, `har`, `settle`,
+  `signin`, `handoff`) require Desktop.
+- **Other fallbacks.** `daex browser open` on a headless brain returns
   `forwarded_to_desktop` when a desktop holding a pin for that lane runs it and
   acknowledges. `remoteRequestClaims.ts` lets only the first panel answer. When
   no desktop takes a chat's open, the brain opens the URL on that chat's

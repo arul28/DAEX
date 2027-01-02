@@ -92,8 +92,7 @@ describe("createAgentChatService", () => {
         codexApprovalPolicy: "never",
         runtimeActor: { kind: "agent", chatSessionId: "cli-tracked-1" },
       });
-      expect(child.codexSandbox).toBe(expectedSandbox);
-      expect(child.codexApprovalPolicy).toBe(expectedApproval);
+      expect(child).toMatchObject({ codexSandbox: expectedSandbox, codexApprovalPolicy: expectedApproval });
       expect(sessionService.get).toHaveBeenCalledWith("cli-tracked-1");
       // The level this brain hands another machine for a child the CLI starts
       // there (`machines.call` caller) is the same one, not unknown (`ask`).

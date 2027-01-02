@@ -32,7 +32,7 @@ export function CloudChipSegmentMenu({
   if (!options.length) return null;
   const index = Math.min(Math.max(0, activeIndex), options.length - 1);
   const active = options[index]!;
-  const isOs = segment === "os";
+  const heading = segment === "os" ? "OS" : segment === "kind" ? "Computer type" : "Size";
 
   return (
     <AnchoredMenu
@@ -44,7 +44,7 @@ export function CloudChipSegmentMenu({
       zIndex={Z_LAYERS.popover}
       remeasureKey={`${segment}:${options.length}`}
       role="listbox"
-      aria-label={isOs ? `${BRAND.CLOUD_NAME} OS` : `${BRAND.CLOUD_NAME} size`}
+      aria-label={`${BRAND.CLOUD_NAME} ${heading}`}
       className={cn(
         "overflow-hidden rounded-xl p-1.5",
         POPOVER_SURFACE_CLASS,
@@ -53,13 +53,13 @@ export function CloudChipSegmentMenu({
       onMouseDown={(event) => event.preventDefault()}
     >
       <div className="flex items-center gap-1.5 px-1 pb-1.5 pt-0.5 font-sans text-[10px] leading-none text-muted-fg/65">
-        <span>{isOs ? "OS" : "Size"}</span>
+        <span>{heading}</span>
         <span className="truncate font-semibold" style={{ color: toneText(`rgb(${CLOUD_ACCENT_RGB})`) }}>
           {active.label}
         </span>
         <span className="ml-auto shrink-0 text-muted-fg/45">Tab · Esc</span>
       </div>
-      <div className="rounded-lg bg-fg/[0.04] p-[2px] ring-1 ring-inset ring-border/60">
+      <div className="max-h-[min(50vh,380px)] overflow-y-auto rounded-lg bg-fg/[0.04] p-[2px] ring-1 ring-inset ring-border/60">
         {options.map((option, optionIndex) => {
           const lit = optionIndex === index;
           const disabled = option.disabled === true;

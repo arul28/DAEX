@@ -4,6 +4,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import type { DatabaseSync as DatabaseSyncType, StatementSync } from "node:sqlite";
 import type { MaintenanceStepResult } from "../../../shared/types/storage";
+import { isSqliteBusyOrLockedError } from "../state/sqliteErrors";
 import { openReadOnlyDatabase } from "../projects/readOnlySqlite";
 
 // Anchor createRequire to a synthetic CJS file so builtin resolution follows
@@ -27,6 +28,7 @@ const { DatabaseSync } = require("node:sqlite") as {
  * doc; indexes built before that still hold them as per-row docs.
  */
 export const SEARCH_INDEX_SCHEMA_VERSION = 6;
+export const SEARCH_INDEX_BUSY_MS = 5_000;
 
 export const SEARCH_INDEX_DB_FILENAME = "search-index.db";
 
@@ -121,15 +123,6 @@ function removeDbFiles(dbPath: string): void {
   }
 }
 
-function openAt(dbPath: string): DatabaseSyncType {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA busy_timeout = 5000");
-  db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA synchronous = NORMAL");
-  return db;
-}
-
 function readSchemaVersion(db: DatabaseSyncType): number | null {
   try {
     const row = db.prepare("SELECT value FROM meta WHERE key = 'schemaVersion'").get() as
@@ -138,7 +131,8 @@ function readSchemaVersion(db: DatabaseSyncType): number | null {
     if (!row?.value) return null;
     const parsed = Number(row.value);
     return Number.isFinite(parsed) ? parsed : null;
-  } catch {
+  } catch (error) {
+    if (isSqliteBusyOrLockedError(error)) throw error;
     return null;
   }
 }
@@ -150,6 +144,7 @@ function readSchemaDdlHash(db: DatabaseSyncType): string | null {
       | undefined;
     return typeof row?.value === "string" && row.value.length > 0 ? row.value : null;
   } catch (error) {
+    if (isSqliteBusyOrLockedError(error)) throw error;
     const msg = error instanceof Error ? error.message : String(error);
     if (!/no such table:\s*meta/i.test(msg)) {
       console.warn("[search-index] failed reading schema ddlHash; forcing rebuild:", msg);
@@ -196,6 +191,7 @@ export function assertFts5Available(db: Pick<DatabaseSyncType, "exec">): void {
     db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS temp.ade_fts5_probe USING fts5(probe)");
     db.exec("DROP TABLE IF EXISTS temp.ade_fts5_probe");
   } catch (cause) {
+    if (isSqliteBusyOrLockedError(cause)) throw cause;
     throw new SearchIndexFts5UnavailableError(cause);
   }
 }
@@ -208,35 +204,35 @@ export function assertFts5Available(db: Pick<DatabaseSyncType, "exec">): void {
  * Throws {@link SearchIndexFts5UnavailableError} when the runtime has no FTS5.
  * That is not recoverable by deleting anything, so it is never retried here.
  */
-export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
+export function openSearchIndexDb(cacheDir: string, busyTimeoutMs = SEARCH_INDEX_BUSY_MS): SearchIndexDb {
   const dbPath = path.join(cacheDir, SEARCH_INDEX_DB_FILENAME);
 
   // A failed probe closes the handle it opened. On Windows an open handle
   // would also keep the index file from being deleted until exit.
-  const openWithFts5 = (): DatabaseSyncType => {
-    const db = openAt(dbPath);
+  const openWithFts5 = (initialize = false): DatabaseSyncType => {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
     try {
+      db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec("PRAGMA synchronous = NORMAL");
       assertFts5Available(db);
+      if (initialize) {
+        // Set before the first table so compaction can reclaim pages incrementally.
+        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+        db.exec(DDL);
+        const setMeta = db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+        setMeta.run("schemaVersion", String(SEARCH_INDEX_SCHEMA_VERSION));
+        setMeta.run("ddlHash", SEARCH_INDEX_DDL_HASH);
+      }
+      return db;
     } catch (error) {
       db.close();
       throw error;
     }
-    return db;
   };
 
-  const create = (): DatabaseSyncType => {
-    const db = openWithFts5();
-    // Before the first table: deletes then hand pages back in small steps
-    // (`compactSearchIndex`) instead of leaving the file at its peak size.
-    db.exec("PRAGMA auto_vacuum = INCREMENTAL");
-    db.exec(DDL);
-    const setMeta = db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
-    setMeta.run("schemaVersion", String(SEARCH_INDEX_SCHEMA_VERSION));
-    setMeta.run("ddlHash", SEARCH_INDEX_DDL_HASH);
-    return db;
-  };
-
-  let db: DatabaseSyncType;
+  let db: DatabaseSyncType | undefined;
   try {
     // Before anything that needs the module, so the caller gets the named
     // error instead of a file deletion it cannot benefit from.
@@ -244,15 +240,18 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     if (!matchesCurrentSearchSchema(db)) {
       db.close();
       removeDbFiles(dbPath);
-      db = create();
+      db = openWithFts5(true);
     } else {
       // Ensure tables exist even if the meta row survived a partial write.
       db.exec(DDL);
     }
   } catch (error) {
-    if (error instanceof SearchIndexFts5UnavailableError) throw error;
+    if (db?.isOpen) db.close();
+    // A locked schema is neither corrupt nor outdated. Leave the other
+    // writer's files intact so the queue can retry this open.
+    if (error instanceof SearchIndexFts5UnavailableError || isSqliteBusyOrLockedError(error)) throw error;
     removeDbFiles(dbPath);
-    db = create();
+    db = openWithFts5(true);
   }
 
   return wrapSearchIndexDb(db, dbPath);

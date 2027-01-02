@@ -253,6 +253,24 @@ describe("the guest store across accounts", () => {
 });
 
 describe("the guest chat adapter", () => {
+  it("refuses a guest's explicit payer before filtering or forwarding a chat request", async () => {
+    const { connection, socket } = await connectedGuest();
+    const rights = laneSharePresetRights("collaborate");
+    const api = createLaneShareGuestAgentChatApi(connection, () => ({ rights } as never));
+    const before = socket.sentOfType("command").length;
+    try {
+      await expect(api.create({
+        provider: "codex", modelId: "openai/gpt-5.2", credentialId: "default", connectionKeyVersion: "v1",
+      } as never, null as never)).rejects.toThrow();
+      await expect(api.updateSession({
+        sessionId: "chat-mine", modelId: "openai/gpt-5.2", connection: { id: "account:work" },
+      } as never, null as never)).rejects.toThrow();
+      expect(socket.sentOfType("command")).toHaveLength(before);
+    } finally {
+      api.dispose();
+    }
+  });
+
   // A guest's pane reads the owner's chat through the connection. After a
   // reconnect the owner replays the tail with a run of streamed text folded
   // into one row; the pane must get only what it did not show yet.

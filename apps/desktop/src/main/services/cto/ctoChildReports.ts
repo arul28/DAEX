@@ -11,9 +11,7 @@ import { readSpawnCompletedNotice, type AgentChatEventEnvelope, type SpawnComple
  * when the same ring holds both the `cto_child_report` wake for that child
  * turn and its notice, and the notice says a `subagent` turn that completed.
  *
- * One quiet notice counts with no wake: a chat relinked to the CTO because
- * the chat that started it is gone, whose turn neither failed nor carried a
- * PR event (`ctoQuiet: "orphan"`, `ctoOrphanReports.ts`). That line is all
+ * A legacy quiet notice (`ctoQuiet: "orphan"`) counts with no wake. That line is all
  * the CTO is meant to get for such a turn, so its idle chat is not nudged for
  * it either. Its PR, card and hung-turn stalls are still nudged.
  */

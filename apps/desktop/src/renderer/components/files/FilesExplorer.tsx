@@ -303,7 +303,11 @@ export function FilesExplorer({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col" style={flat ? undefined : { background: COLORS.cardBg, borderRadius: 8 }}>
+    <div
+      className="flex h-full min-h-0 flex-col"
+      data-files-explorer="1"
+      style={flat ? undefined : { background: COLORS.cardBg, borderRadius: 8 }}
+    >
       {/*
         Hidden in the Work tools pane: the pane's own 40px chrome row already
         carries the breadcrumb and a search that opens the same panel, so this

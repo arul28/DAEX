@@ -41,12 +41,15 @@ keys off `projectBinding = machinePin ?? boundProjectBinding`.
 - `v2/filesTreeCache.ts` keeps the roster and tree warm across remounts, keyed `"<bindingKey>::<projectRoot>"` (`local` or `remote:<targetId>`), so local and remote sessions of one path never mix.
 - Editor state is per `filesSessionKey(projectRoot, laneId)` (`useEditorGroupsStore`), keyed by root, not binding, so tabs and dirty buffers survive a local↔remote rebind.
 - **Restored-tab remap.** After every `listWorkspaces`, `store.remapTabWorkspaces` keeps tabs whose workspace still exists (and `external-local:*` tabs), remaps the rest by `laneId` (else the primary workspace), recomputes `workspaceId::path` tab ids, dedupes, and moves Monaco models with `registry.rekey` plus the dirty set and reload tokens.
+- **External folders on desktop.** On restore, `listOpenExternalWorkspaces` returns only the requested `external-local:*` folders still registered with the current local file service. Switching away from Files keeps verified folders available. Changing the machine binding requires a fresh check. If a folder is missing, the workbench removes it from the cached picker but keeps its tabs and shows any unsaved text still in memory for copying. Reopen the folder on this computer to resume editing.
+- **Folder links and search.** Requests that name an external folder wait for that exact folder. If verification fails, Refresh retries the check without repeating a write. A missing folder requires an explicit reopen.
+- **Unsaved edits.** Each mounted workbench counts all dirty tabs for quit and update warnings. Local agents can read drafts only when the original text and edits are local and the workspace ID, kind and root match the current local copy. Unpinning a remote draft or moving it to a new tab ID keeps it private.
 
 ### Workspaces and editability
 
 The standalone route shows `WorkspacePicker`; embedded Files preselects the
-active lane. On a computer every workspace is editable. The one read-only case
-is an account-answered lane (`FilesExplorer` `readOnlyReason`; see
+active lane. A tab awaiting access to its external folder is read-only.
+An account-answered lane is also read-only (`FilesExplorer` `readOnlyReason`; see
 [README.md](./README.md#with-no-computer-awake)). Otherwise
 `viewerRegistry.tabIsTextEditable` decides: code, markdown Source and CSV Source
 edit when the full payload loaded; a partial streamed payload stays read-only

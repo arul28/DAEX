@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 
+import { OPENCODE_LOGIN_CARRY_RETIRED } from "../../../shared/cloudSignIns";
 import { isProviderLoginProvider, type ProviderLoginClass, type ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import { isRecord } from "../shared/utils";
 import type { CarriedFile, ParsedLogin } from "./providerLoginCarry";
@@ -112,6 +113,7 @@ export function buildProviderLoginPayload(args: {
    */
   renewal?: { cloud: boolean } | null;
 }): ProviderLoginPayload {
+  if (args.provider === "opencode") throw new Error(OPENCODE_LOGIN_CARRY_RETIRED);
   const familyHash = shortHash(args.login.familySecret);
   const previous = args.previous;
   const sameFamily = previous?.familyHash === familyHash;
@@ -178,7 +180,7 @@ export function readProviderLoginMeta(value: string | null): (ProviderLoginPaylo
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.v !== 1 || !isProviderLoginProvider(parsed.provider)) return null;
+  if (!isRecord(parsed) || parsed.v !== 1 || !isProviderLoginProvider(parsed.provider) || parsed.provider === "opencode") return null;
   const origin = isRecord(parsed.origin) ? parsed.origin : {};
   const account = isRecord(parsed.account) ? parsed.account : null;
   const renewedBy = isRecord(parsed.renewedBy) ? parsed.renewedBy : null;

@@ -1,7 +1,9 @@
 import { ADE_FREE_MODELS, adeFreeModelById, callerKnowsAdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import { freeModelEntry, getFreeModelDefaultIds, pickFreeDefaultModelId } from "../../../desktop/src/shared/freeModels";
 import { modelOnlyRunsInOpenCode } from "../../../desktop/src/shared/harnessRoutes";
+import { needsCloudConsoleKey } from "../../../desktop/src/shared/cloudConnectionRoute";
 import {
+  CLOUD_PREVIEW_MODELS,
   FREE_MODEL_FALLBACK_DEFAULT_ID,
   MODEL_PROVIDER_GROUPS,
   createDynamicOpenCodeModelDescriptor,
@@ -13,8 +15,10 @@ import {
   type ModelDescriptor,
 } from "../../../desktop/src/shared/modelRegistry";
 import { readNewestSnapshot } from "../modelRegistry";
-import { CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
+import { cloudConnectionModels } from "./apiConnections";
+import { CLOUD_MODEL_ID, CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
 import { offeredFreeModels } from "./freeModels";
+import { readFreeConsent, yesNamesOtherProviders } from "./freeModelsConsent";
 import type { GravityEnv } from "./gravity";
 import { readCloudSettings } from "./settings";
 import { inferenceReaches, inferenceSwitch } from "./sponsoredSwitch";
@@ -27,8 +31,9 @@ import { reportCloudFailure, type CloudDb } from "./store";
  * exists. The list is ADE's own (the desktop's `MODEL_REGISTRY` and its
  * bundled manifest, the offline list every picker starts from), bundled
  * into this Worker, so it moves with each deploy and never reads a
- * computer. Providers that list their models only once their CLI runs
- * (Pi, and more models for some others) show what ADE knows.
+ * computer. Copilot and OpenCode Zen/Go also use daily listings below.
+ * The list is for choosing a starting model. Only the target runtime can
+ * report which restricted models and settings a provider account can use.
  *
  * OpenCode's group also lists the free models (`free` names their Free page
  * group and tag): the ADE Free Models, and OpenCode Zen's free tier as the
@@ -62,7 +67,10 @@ function modelOf(descriptor: ModelDescriptor, marksFree: boolean): CloudCatalogM
 
 /** A short stable tag of the list, so a client can tell it changed. */
 function versionOf(providers: CloudCatalogProvider[]): string {
-  const text = JSON.stringify(providers);
+  return versionTag(JSON.stringify(providers));
+}
+
+function versionTag(text: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < text.length; index += 1) {
     hash ^= text.charCodeAt(index);
@@ -71,12 +79,11 @@ function versionOf(providers: CloudCatalogProvider[]): string {
   return hash.toString(16).padStart(8, "0");
 }
 
-/** An OpenCode model of the snapshot. `name` and `efforts` are missing when the snapshot is from before `listings`. */
-type OpenCodeModel = { id: string; name?: string; efforts?: string[] };
-type OpenCodeModels = { go: OpenCodeModel[]; zen: OpenCodeModel[] };
+/** A live listing from the models.dev registry snapshot. */
+type SnapshotModel = { id: string; name?: string; efforts?: string[] };
+type SnapshotListings = { go: SnapshotModel[]; zen: SnapshotModel[]; copilot: SnapshotModel[] };
 
-/** One source's models as rows. A snapshot from before `listings` gives only ids: their names are then made from the ids. */
-function openCodeDescriptors(source: "opencode-go" | "opencode", models: readonly OpenCodeModel[]): ModelDescriptor[] {
+function openCodeDescriptors(source: "opencode-go" | "opencode", models: readonly SnapshotModel[]): ModelDescriptor[] {
   return models.flatMap((model) => {
     const known = getModelById(encodeOpenCodeRegistryId(source, model.id));
     if (!known || known.deprecated) return [];
@@ -91,16 +98,18 @@ function openCodeDescriptors(source: "opencode-go" | "opencode", models: readonl
   });
 }
 
-const isFreeZenModel = (model: OpenCodeModel): boolean => modelOnlyRunsInOpenCode("opencode", model.id);
+const isFreeZenModel = (model: SnapshotModel): boolean => modelOnlyRunsInOpenCode("opencode", model.id);
 
 /**
  * Paid / subscription OpenCode models from the newest models.dev snapshot:
  * OpenCode Go (`opencode-go/*`) and paid OpenCode Zen (`opencode/*`, non-free).
- * Carried `opencode.ai` logins run both on DAEX Cloud computers, so web,
- * desktop and iPhone pickers can offer them before any computer exists. A
+ * Go always requires a Console key, even for model IDs ending in `-free`.
+ * Listing a model does not establish the person's access to either plan.
+ * The catalog describes both plans before a computer exists. Launch still
+ * requires an explicit, eligible Console key and model for that plan. A
  * `-fast` model stays a row of its own, as a running OpenCode lists it.
  */
-function openCodePaidDescriptors({ go, zen }: OpenCodeModels): ModelDescriptor[] {
+function openCodePaidDescriptors({ go, zen }: SnapshotListings): ModelDescriptor[] {
   return [
     ...openCodeDescriptors("opencode-go", go),
     ...openCodeDescriptors("opencode", zen.filter((model) => !isFreeZenModel(model))),
@@ -112,7 +121,7 @@ function openCodePaidDescriptors({ go, zen }: OpenCodeModels): ModelDescriptor[]
  * Zen's free ones from the snapshot, or ADE's own fallback free model when the
  * snapshot has none of them.
  */
-function freeDescriptors({ zen }: OpenCodeModels, withAdeFree: boolean): ModelDescriptor[] {
+function freeDescriptors({ zen }: SnapshotListings, withAdeFree: boolean): ModelDescriptor[] {
   const byId = (id: string): ModelDescriptor[] => {
     const descriptor = getModelById(id);
     return descriptor && !descriptor.deprecated ? [descriptor] : [];
@@ -131,27 +140,57 @@ function freeDescriptors({ zen }: OpenCodeModels, withAdeFree: boolean): ModelDe
  */
 type FreeRows = "none" | "zen" | "all";
 
-function buildCatalog(openCode: OpenCodeModels, freeRows: FreeRows): CloudModelCatalog {
+function buildCatalog(listings: SnapshotListings, freeRows: FreeRows): CloudModelCatalog {
   const providers: CloudCatalogProvider[] = [];
   for (const provider of MODEL_PROVIDER_GROUPS) {
     const row = CLOUD_REMOTE_SIGN_IN.find((entry) => entry.provider === provider);
     if (!row) continue;
-    const descriptors = listModelDescriptorsForProvider(provider).filter((descriptor) => !descriptor.deprecated && !isLocal(descriptor));
+    // Only live listings below can introduce Console models, even on a warm worker.
+    const bundled = (descriptor: ModelDescriptor) => !descriptor.deprecated && !isLocal(descriptor)
+      && !needsCloudConsoleKey(provider, descriptor.id);
+    const descriptors = listModelDescriptorsForProvider(provider).filter(bundled);
     const fallback = getDefaultModelDescriptor(provider);
-    const usableFallback = fallback && !isLocal(fallback) ? fallback : null;
-    // A provider whose list is its CLI's (Cursor, Droid) still offers the model a chat there starts with.
+    const usableFallback = fallback && bundled(fallback) ? fallback : null;
+    // A provider whose list is its CLI's (such as Droid) still offers its starting model.
     if (usableFallback && !descriptors.some((descriptor) => descriptor.id === usableFallback.id)) descriptors.unshift(usableFallback);
     if (provider === "opencode") {
-      for (const descriptor of openCodePaidDescriptors(openCode)) {
+      for (const descriptor of openCodePaidDescriptors(listings)) {
         if (!descriptors.some((entry) => entry.id === descriptor.id)) descriptors.push(descriptor);
       }
       if (freeRows !== "none") {
-        for (const descriptor of freeDescriptors(openCode, freeRows === "all")) {
+        for (const descriptor of freeDescriptors(listings, freeRows === "all")) {
           if (!descriptors.some((entry) => entry.id === descriptor.id)) descriptors.push(descriptor);
         }
       }
     }
     const models = descriptors.map((descriptor) => modelOf(descriptor, freeRows !== "none"));
+    for (const preview of CLOUD_PREVIEW_MODELS) {
+      if (preview.provider !== provider || models.some((entry) => entry.id === preview.model.id)) continue;
+      models.push({
+        ...modelOf(preview.model, false),
+        displayName: `${preview.model.displayName} · Access checked after sign-in`,
+      });
+    }
+    if (provider === "copilot") {
+      const seen = new Set(models.map((entry) => entry.id.toLowerCase()));
+      for (const item of listings.copilot) {
+        const slug = item.id.trim();
+        if (!slug) continue;
+        const id = `github-copilot/${slug}`;
+        const key = id.toLowerCase();
+        if (!CLOUD_MODEL_ID.test(id) || seen.has(key)) continue;
+        seen.add(key);
+        models.push({
+          id,
+          displayName: item.name?.trim() || slug,
+          // Only the signed-in SDK can confirm which efforts this model accepts.
+          // A new host cannot validate the public listing's tiers on first send.
+          reasoningTiers: [],
+          defaultReasoningEffort: null,
+          fast: false,
+        });
+      }
+    }
     providers.push({
       provider,
       label: row.label,
@@ -178,18 +217,14 @@ export function resetCloudModelCatalogCache(): void {
   built = null;
 }
 
-/** OpenCode Go's and OpenCode Zen's live models in the newest models.dev snapshot, or null when it can't be read. */
-async function openCodeSnapshotModels(env: CloudDb): Promise<OpenCodeModels | null> {
+/** OpenCode Go, OpenCode Zen and GitHub Copilot live models in the newest models.dev snapshot, or null when it can't be read. */
+async function snapshotListings(env: CloudDb): Promise<SnapshotListings | null> {
   try {
     const snapshot = await readNewestSnapshot(env.DB);
-    const modelsOf = (channel: "opencode-go" | "opencode"): OpenCodeModel[] => {
-      const listing = snapshot?.listings?.[channel];
-      return listing
-        ? Object.entries(listing).map(([id, { name, efforts }]) => ({ id, name, efforts }))
-        // A snapshot from before `listings`: every model with a price, also the ones OpenCode stopped selling.
-        : Object.keys(snapshot?.prices[channel] ?? {}).map((id) => ({ id }));
-    };
-    return { go: modelsOf("opencode-go"), zen: modelsOf("opencode") };
+    // Prices include retired models. A missing channel has no verified listings.
+    const modelsOf = (channel: "opencode-go" | "opencode" | "github-copilot"): SnapshotModel[] =>
+      Object.entries(snapshot?.listings?.[channel] ?? {}).map(([id, { name, efforts }]) => ({ id, name, efforts }));
+    return { go: modelsOf("opencode-go"), zen: modelsOf("opencode"), copilot: modelsOf("github-copilot") };
   } catch (error) {
     reportCloudFailure("cloud.models.snapshot_unreadable", { message: error instanceof Error ? error.message : "unknown" });
     return null;
@@ -198,10 +233,10 @@ async function openCodeSnapshotModels(env: CloudDb): Promise<OpenCodeModels | nu
 
 export async function cloudModelCatalog(env: CloudDb, freeRows: FreeRows, now = Date.now()): Promise<CloudModelCatalog> {
   if (!built || now >= built.until) {
-    const snapshot = await openCodeSnapshotModels(env);
-    const openCode = snapshot ?? { go: [], zen: [] };
+    const snapshot = await snapshotListings(env);
+    const listings = snapshot ?? { go: [], zen: [], copilot: [] };
     built = {
-      catalogs: { none: buildCatalog(openCode, "none"), zen: buildCatalog(openCode, "zen"), all: buildCatalog(openCode, "all") },
+      catalogs: { none: buildCatalog(listings, "none"), zen: buildCatalog(listings, "zen"), all: buildCatalog(listings, "all") },
       until: now + (snapshot ? CATALOG_TTL_MS : CATALOG_RETRY_MS),
     };
   }
@@ -228,8 +263,18 @@ export async function handleCloudModels(request: Request, env: GravityEnv, userI
   if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such route.", 404);
   const query = new URL(request.url).searchParams;
   const knowsFree = query.get(CLOUD_MODELS_FREE_QUERY) === "1";
-  const { freeRows, offered } = knowsFree ? await freeRowsFor(env, userId) : { freeRows: "none" as const, offered: NONE_OFFERED };
-  return json(withKnownFreeModels(await cloudModelCatalog(env, freeRows), query.get(CLOUD_KNOWN_FREE_MODELS_QUERY), offered));
+  const [options, custom] = await Promise.all([
+    knowsFree ? freeRowsFor(env, userId) : { freeRows: "none" as const, offered: NONE_OFFERED },
+    cloudConnectionModels(request, env),
+  ]);
+  const catalog = withKnownFreeModels(await cloudModelCatalog(env, options.freeRows), query.get(CLOUD_KNOWN_FREE_MODELS_QUERY), options.offered);
+  if (!custom.length) return json(catalog);
+  // Never mutate the catalog cached across accounts.
+  const providers = catalog.providers.map(entry => entry.provider === "opencode"
+    ? { ...entry, models: [...custom, ...entry.models] }
+    : entry);
+  const version = versionTag(catalog.version + JSON.stringify(custom.map(m => [m.id, m.displayName])));
+  return json({ providers, version });
 }
 
 const NONE_OFFERED: ReadonlySet<string> = new Set();
@@ -241,9 +286,20 @@ const NONE_OFFERED: ReadonlySet<string> = new Set();
  */
 async function freeRowsFor(env: GravityEnv, userId: string): Promise<{ freeRows: FreeRows; offered: ReadonlySet<string> }> {
   try {
-    const settings = await readCloudSettings(env);
+    const now = Date.now();
+    const [settings, consent] = await Promise.all([
+      readCloudSettings(env),
+      readFreeConsent(env, userId),
+    ]);
     if (!(await inferenceReaches(env, userId, await inferenceSwitch(env, settings)))) return { freeRows: "zen", offered: NONE_OFFERED };
-    return { freeRows: "all", offered: new Set((await offeredFreeModels(env, userId, settings, Date.now())).map((model) => model.alias)) };
+    // Keep paid-only upgrade descriptors in `/cloud/models` so Web/iOS can render `upgradeModelIds`
+    // ("Included with Plus"); runnable lists (`/cloud/account` `modelIds` and `/cloud/free-models/v1/models`)
+    // enforce the account's plan. Legacy v1 consent still withholds other-provider models.
+    const allowOtherProviders = consent?.consent !== "granted" || yesNamesOtherProviders(consent);
+    return {
+      freeRows: "all",
+      offered: new Set((await offeredFreeModels(env, userId, settings, now, undefined, { paidAccount: true, allowOtherProviders })).map((model) => model.alias)),
+    };
   } catch (error) {
     reportCloudFailure("cloud.models.free_switch_unreadable", { message: error instanceof Error ? error.message : "unknown" });
     return { freeRows: "zen", offered: NONE_OFFERED };

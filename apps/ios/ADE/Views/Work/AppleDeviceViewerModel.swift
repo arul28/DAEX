@@ -37,7 +37,7 @@ final class AppleDeviceViewerModel: ObservableObject {
   private let agentHold = DeviceAgentHold()
   /// A sentence the view flashes once (control ended, a gesture refused).
   @Published private(set) var notice: String?
-  /// The machine the lane lives on, when it is not the focused one.
+  /// The machine the lane lives on, when it is not the workspace owner.
   @Published private(set) var machineName: String?
   /// A Duo simulator's pose, from the stream. Nil for every other device and
   /// from hosts that do not send it.
@@ -137,6 +137,7 @@ final class AppleDeviceViewerModel: ObservableObject {
     stream.health.frameDecoded(at: Date())
     stream.speedStore.update(preview.speed)
     mode = preview.mode
+    starting = preview.starting
   }
   #endif
 
@@ -626,7 +627,7 @@ final class AppleDeviceViewerModel: ObservableObject {
       stream.contentPixelSize = size
     }
     // The machine that minted the ticket is the one to dial: a lane on another
-    // Mac answers on that Mac's address, not the focused one's.
+    // Mac answers on that Mac's address, not the workspace owner's.
     stream.openSocket(
       ticket,
       endpoint: syncService.appleStreamEndpoint(laneId: laneId),

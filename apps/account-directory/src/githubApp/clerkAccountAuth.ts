@@ -1,5 +1,7 @@
 import { decodeGravityAttribution } from "../../../desktop/src/shared/gravityAttribution";
+import { isEmailListBlocked } from "../cloud/blocks";
 import { CLERK_USERS_URL } from "../cloud/email";
+import type { CloudEnv } from "../cloud/store";
 import { logGithubApp } from "../logging";
 import type { GithubAppEnv } from "./grants";
 import type { GithubAppSignupMeta } from "./contract";
@@ -11,7 +13,7 @@ const CLERK_TIMEOUT_MS = 10_000;
 
 export type ResolveClerkUserResult =
   | { ok: true; userId: string; isNewAccount: boolean }
-  | { ok: false; kind: "not_configured" | "no_verified_email" | "two_factor_required" | "account_locked" | "transient" };
+  | { ok: false; kind: "not_configured" | "no_verified_email" | "two_factor_required" | "account_locked" | "transient"; clerkCreateStatus?: number };
 
 type ClerkRawUser = {
   id?: unknown;
@@ -276,6 +278,13 @@ export async function resolveOrCreateClerkUserForGithub(
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   if (!secretKey) return { ok: false, kind: "not_configured" };
 
+  // Refuse any GitHub account explicitly placed on the DAEX block list before
+  // matching, linking, or creating a Clerk account.
+  const githubBlocked = await db.prepare(
+    "select 1 as one from cloud_blocks where github_user_id = ? limit 1",
+  ).bind(githubUser.id).first<{ one: number }>();
+  if (githubBlocked) return { ok: false, kind: "account_locked" };
+
   // 1. Existing DAEX account holding a GitHub App grant for this GitHub user id.
   // Never treat repository access alone as account sign-in permission (the Connect
   // flow lets a user link a different GitHub account for repos): require the matched
@@ -305,6 +314,11 @@ export async function resolveOrCreateClerkUserForGithub(
   // 3. Create a brand-new Clerk account using the primary verified GitHub email.
   const primaryEmail = verifiedEmails[0];
   if (!primaryEmail) return { ok: false, kind: "no_verified_email" };
+
+  // Refuse creating brand-new Clerk accounts for blocked domains or blocked email hashes.
+  if (await isEmailListBlocked({ ...(env as GithubAppEnv & CloudEnv), DB: db }, verifiedEmails)) {
+    return { ok: false, kind: "account_locked" };
+  }
 
   const { firstName, lastName } = splitName(githubUser.name);
   const unsafeMetadata = clerkUnsafeMetadata(signupMeta);
@@ -341,12 +355,12 @@ export async function resolveOrCreateClerkUserForGithub(
     const retry = await findClerkUserByGithubOrEmails(secretKey, verifiedEmails, githubUser);
     if (retry.ok && retry.user) return gateMatchedUser(retry.user);
     logGithubApp({ event: "github_app.clerk_read_failed", userId: "create", status: 422, oauthError: code });
-    return { ok: false, kind: "transient" };
+    return { ok: false, kind: "transient", clerkCreateStatus: 422 };
   }
   if (!created.ok) {
     const code = await readClerkErrorCode(created);
     logGithubApp({ event: "github_app.clerk_read_failed", userId: "create", status: created.status, oauthError: code });
-    return { ok: false, kind: "transient" };
+    return { ok: false, kind: "transient", clerkCreateStatus: created.status };
   }
   const body = await created.json().catch(() => null) as { id?: unknown } | null;
   const newUserId = typeof body?.id === "string" && body.id.trim() ? body.id.trim() : null;

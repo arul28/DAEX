@@ -153,7 +153,7 @@ export type ApplePlanPeerMac = {
   verifiedOwn?: boolean;
   /** False when the account settings cache has not hydrated yet (fail-closed: never defaults ON). */
   checksLoaded?: boolean;
-  /** Whether automatic simulator checks are enabled for this computer (default true unless user turned it off). */
+  /** Automatic simulator checks on this peer require both checksAllowed and checksAllowedExplicit to be true. */
   checksAllowed?: boolean;
   /** True when the user explicitly saved `machine.checks-allowed.<key>`. */
   checksAllowedExplicit?: boolean;
@@ -166,6 +166,7 @@ export type ApplePlanPeerMac = {
 };
 
 export type ApplePlanCloudIphoneKindA = "ok" | "busy" | "out-of-credits" | "unavailable";
+/** `plan-refused` and `allowance-used`: from an older machine only; every plan has every simulator build now. */
 export type ApplePlanCloudIphoneKindB = "ok" | "plan-refused" | "allowance-used" | "unavailable";
 
 export type ApplePlanAppCapabilities = {
@@ -300,6 +301,7 @@ export type MobilePlanFacts = {
     multiTeamUnbound: boolean;
     teams?: Array<{ id: string; name: string | null }>;
     storage?: "device" | "account" | null;
+    cloudAllowed?: boolean;
     /**
      * Ship plans only: is there an app record for this bundle ID in App Store
      * Connect (asked of Apple, read-only)? Absent when it wasn't asked.
@@ -482,7 +484,8 @@ export type MobilePlan = {
   generatedAt: string;
   validUntil: string;
   intent: MobilePlanIntent;
-  mode: "auto" | "ask" | "block";
+  /** Wait keeps a saved free peer selected, with no executable fallback. */
+  mode: "auto" | "ask" | "block" | "wait";
   why: string;
   facts: MobilePlanFacts;
   options: MobilePlanOption[];
@@ -551,8 +554,9 @@ export type MobilePlanAnswerWait = {
    * picks nothing, opens no other card and ends its turn with one short line;
    * the person's answer arrives as a message with the command to continue.
    * `closed`: the card closed without a pick (or a newer card replaced it).
+   * `cooling`: a saved computer is busy. No card is open. Follow message for resumption.
    */
-  state: "waiting" | "closed";
+  state: "waiting" | "closed" | "cooling";
   /** When the open card stops taking answers. Null once it closed. */
   answerableUntil: string | null;
   message: string;

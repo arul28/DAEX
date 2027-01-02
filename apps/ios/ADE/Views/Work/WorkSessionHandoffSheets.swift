@@ -13,13 +13,14 @@ struct WorkSessionHandoffSubject: Identifiable, Equatable {
   /// The account's Fast permission for the destination; false keeps the handoff
   /// at Standard even when the source chat was Fast.
   var fastModeAllowed: Bool = true
+  var isAgentCli = false
 }
 
 /// Providers whose chat can fork in place. Mirrors `HANDOFF_FORK_PROVIDERS`
 /// in `shared/types/chat.ts`.
 func workProviderSupportsHandoffFork(_ provider: String?) -> Bool {
   guard let provider = provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return false }
-  return ["claude", "codex", "opencode", "droid", "copilot", "cursor", "muse", "pi", "kimi", "antigravity"].contains(provider)
+  return ["claude", "codex", "opencode", "droid", "copilot", "muse", "pi", "kimi", "antigravity"].contains(provider)
 }
 
 // MARK: - Session menu: Hand off ▸
@@ -48,7 +49,6 @@ enum WorkSessionHandoffIntent: Equatable {
 struct WorkSessionHandoffMenu: View {
   let session: TerminalSessionSummary
   let record: AgentChatCrossMachineHandoffRecord?
-  let isChat: Bool
   let localHandoffAvailable: Bool
   let crossMachineHandoffAvailable: Bool
   let crossMachineCancelAvailable: Bool
@@ -73,43 +73,41 @@ struct WorkSessionHandoffMenu: View {
 
   var body: some View {
     // A T3 Code copy has no agent to hand off.
-    if isChat && session.toolType != "t3-chat" && (localHandoffAvailable || crossMachineHandoffAvailable || autoHandoffAvailable || move != nil) {
-      Section {
-        ADEMenu {
-          moveItems
-          if localHandoffAvailable {
-            Button {
-              onHandoff(session, .local)
-            } label: {
-              Label("Local handoff…", systemImage: "arrow.triangle.branch")
-            }
+    if isWorkAgentSession(session) && session.toolType != "t3-chat" && (localHandoffAvailable || crossMachineHandoffAvailable || autoHandoffAvailable || move != nil) {
+      ADEMenu {
+        moveItems
+        if localHandoffAvailable {
+          Button {
+            onHandoff(session, .local)
+          } label: {
+            Label("Local handoff…", systemImage: "arrow.triangle.branch")
           }
-          if offersNewMove {
-            Button {
-              onHandoff(session, .remote)
-            } label: {
-              Label("Another machine…", systemImage: "desktopcomputer")
-            }
-          }
-          if autoHandoffAvailable {
-            Divider()
-            Button {
-              onHandoff(session, .auto)
-            } label: {
-              Label((autoHandoffRuleCount ?? 0) > 0 ? "Edit auto handoff…" : "Auto handoff…",
-                    systemImage: "arrow.left.arrow.right")
-            }
-            if (autoHandoffRuleCount ?? 0) > 0 {
-              Button(role: .destructive) {
-                onHandoff(session, .removeAuto)
-              } label: {
-                Label("Remove auto handoff", systemImage: "nosign")
-              }
-            }
-          }
-        } label: {
-          Label("Hand off", systemImage: "arrowshape.turn.up.right")
         }
+        if offersNewMove {
+          Button {
+            onHandoff(session, .remote)
+          } label: {
+            Label("Another machine…", systemImage: "desktopcomputer")
+          }
+        }
+        if autoHandoffAvailable {
+          Divider()
+          Button {
+            onHandoff(session, .auto)
+          } label: {
+            Label((autoHandoffRuleCount ?? 0) > 0 ? "Edit auto handoff…" : "Auto handoff…",
+                  systemImage: "arrow.left.arrow.right")
+          }
+          if (autoHandoffRuleCount ?? 0) > 0 {
+            Button(role: .destructive) {
+              onHandoff(session, .removeAuto)
+            } label: {
+              Label("Remove auto handoff", systemImage: "nosign")
+            }
+          }
+        }
+      } label: {
+        Label("Hand off", systemImage: "arrowshape.turn.up.right")
       }
     }
   }
@@ -189,14 +187,15 @@ struct WorkLocalHandoffSheet: View {
 
   init(subject: WorkSessionHandoffSubject) {
     self.subject = subject
-    _modelId = State(initialValue: subject.modelId)
-    _provider = State(initialValue: subject.provider)
-    _mode = State(initialValue: workProviderSupportsHandoffFork(subject.provider) ? "fork" : "brief")
+    let retiredCursor = workIsRetiredCursorChat(provider: subject.provider, toolType: nil)
+    _modelId = State(initialValue: retiredCursor ? (workDefaultCatalogModelId(provider: "grok") ?? "") : subject.modelId)
+    _provider = State(initialValue: retiredCursor ? "grok" : subject.provider)
+    _mode = State(initialValue: subject.isAgentCli || workProviderSupportsHandoffFork(subject.provider) ? "fork" : "brief")
     _reasoningEffort = State(initialValue: subject.reasoningEffort)
     _fastMode = State(initialValue: subject.fastMode && subject.fastModeAllowed)
   }
 
-  private var forkSupported: Bool { workProviderSupportsHandoffFork(subject.provider) }
+  private var forkSupported: Bool { subject.isAgentCli || workProviderSupportsHandoffFork(subject.provider) }
 
   var body: some View {
     NavigationStack {
@@ -216,8 +215,10 @@ struct WorkLocalHandoffSheet: View {
                 .foregroundStyle(ADEColor.textSecondary)
             }
           }
-          ADEKitCard(title: "Model") {
-            workHandoffModelRow(modelId: modelId, provider: provider) { modelPickerPresented = true }
+          if !subject.isAgentCli {
+            ADEKitCard(title: "Model") {
+              workHandoffModelRow(modelId: modelId, provider: provider) { modelPickerPresented = true }
+            }
           }
           ADEKitCard(title: "Note for the next agent") {
             TextField("Where to pick up (optional)", text: $note, axis: .vertical)
@@ -243,7 +244,7 @@ struct WorkLocalHandoffSheet: View {
         }
         ToolbarItem(placement: .confirmationAction) {
           Button(busy ? "Handing off…" : "Hand off") { Task { await submit() } }
-            .disabled(busy || modelId.isEmpty)
+            .disabled(busy || (!subject.isAgentCli && modelId.isEmpty))
         }
       }
       .onChange(of: mode) { _, newMode in
@@ -254,6 +255,7 @@ struct WorkLocalHandoffSheet: View {
       }
       .sheet(isPresented: $modelPickerPresented) {
         let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
+        let cloudChatKey = syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
         WorkModelPickerSheet(
           currentModelId: modelId,
           currentProvider: provider,
@@ -269,6 +271,7 @@ struct WorkLocalHandoffSheet: View {
             : nil,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
+          existingCloudChat: syncService.isCloudFleetKey(cloudChatKey) || syncService.isADECloudMachineKey(cloudChatKey),
           onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
             modelId = option.id
             provider = workNormalizedChatProvider(runtimeProvider)
@@ -289,7 +292,8 @@ struct WorkLocalHandoffSheet: View {
       let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
       try await syncService.handoffChatSession(
         sourceSessionId: subject.sessionId,
-        targetModelId: modelId,
+        // As on desktop, the host resolves the CLI's own model or its default.
+        targetModelId: subject.isAgentCli ? "" : modelId,
         mode: mode,
         handoffNote: trimmed.isEmpty ? nil : trimmed,
         reasoningEffort: settingsPicked && !reasoningEffort.isEmpty ? reasoningEffort : nil,
@@ -519,7 +523,7 @@ struct WorkAutoHandoffSheet: View {
   @State private var busy = false
   @State private var errorMessage: String?
 
-  /// Lanes a rule may hand off into. `lanes` is the focused project's list,
+  /// Lanes a rule may hand off into. `lanes` is the open project's list,
   /// so for a chat in another checkout none of them exist where the rule runs:
   /// that chat offers no "Another lane" choice (the other targets need no id).
   private var laneOptions: [LaneSummary] {
@@ -568,6 +572,7 @@ struct WorkAutoHandoffSheet: View {
       .task { await load() }
       .sheet(isPresented: $modelPickerPresented) {
         let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
+        let cloudChatKey = syncService.remoteChatMachineKey(sessionId: subject.sessionId) ?? syncService.workspaceMachineKey
         WorkModelPickerSheet(
           currentModelId: form.targetModelId,
           currentProvider: form.targetProvider.isEmpty ? subject.provider : form.targetProvider,
@@ -576,6 +581,7 @@ struct WorkAutoHandoffSheet: View {
           isBusy: false,
           freeModelsMachine: pickerTarget.machine,
           catalogMachine: pickerTarget.machine,
+          existingCloudChat: syncService.isCloudFleetKey(cloudChatKey) || syncService.isADECloudMachineKey(cloudChatKey),
           onSelect: { option, pickedReasoning, runtimeProvider, _ in
             form.targetModelId = option.id
             form.targetProvider = workNormalizedChatProvider(runtimeProvider)

@@ -566,6 +566,12 @@ export type CrossMachineBatchChatState = {
     provider?: string | null;
     model?: string | null;
     modelId?: string | null;
+    presetId?: string | null;
+    credentialId?: string | null;
+    connectionKeyVersion?: string;
+    githubUserId?: number;
+    openCodeSelection?: CrossMachineBatchChat["openCodeSelection"];
+    instanceId?: string | null;
     crossMachineOrigin?: AgentChatCrossMachineHandoffOrigin | null;
     crossMachineArrival?: AgentChatCrossMachineArrival | null;
   } | null;
@@ -637,6 +643,12 @@ export function createCrossMachineBatchSource(deps: {
         provider: lineage?.provider ?? "",
         model: lineage?.model ?? row.model ?? "",
         modelId: lineage?.modelId ?? null,
+        presetId: lineage?.presetId,
+        credentialId: lineage?.credentialId,
+        connectionKeyVersion: lineage?.connectionKeyVersion,
+        openCodeSelection: lineage?.openCodeSelection,
+        githubUserId: lineage?.provider === "copilot" ? lineage.githubUserId : undefined,
+        instanceId: lineage?.instanceId,
         title: row.title ?? null,
         crossMachineOrigin: lineage?.crossMachineOrigin ?? null,
         crossMachineArrival: lineage?.crossMachineArrival ?? null,

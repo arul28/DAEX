@@ -18,11 +18,11 @@ import { resolveSetupScriptConfig } from "../lanes/setupScriptConfig";
 import { gitCommandError, resolveGitExecutable, runGit } from "../git/git";
 import { GIT_HEADLESS_PROMPT_ENV, GIT_NO_LAZY_FETCH_ENV } from "../git/gitReadEnv";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
-import { pathKey, pathsEqual } from "../shared/pathCompare";
 import { terminateProcessTree } from "../shared/processExecution";
 import type { Logger } from "../logging/logger";
 import { redactGitOutput } from "../../utils/redaction";
 import { resolveGitMetadataDirectory } from "./worktreeParent";
+import { snapshotDependencies } from "./snapshotDependencies";
 
 /** A cloud lane's clone: blobless; `cloneArgsFor` output holding it means the clone is partial. */
 export const PARTIAL_CLONE_FILTER = "--filter=blob:none";
@@ -899,8 +899,9 @@ export async function syncSnapshotCheckout(
   const follows = await git(["config", "--local", "--get", `branch.${defaultBranch}.merge`]);
   if (follows.stdout.trim() !== `refs/heads/${defaultBranch}`) await git(["branch", `--set-upstream-to=origin/${defaultBranch}`, defaultBranch]);
 
-  const lockfileFingerprint = computeRepoLockfileFingerprint(rootPath);
   const baseLock = snapshotLockfileHash?.trim() || null;
+  const lockfileFingerprint = await snapshotDependencies(rootPath, rootPath, baseLock, "refresh", logger)
+    ? baseLock : computeRepoLockfileFingerprint(rootPath);
   const lockfileChanged = Boolean(baseLock ? lockfileFingerprint !== baseLock : lockfileFingerprint !== null);
 
   logger.info("project_scaffold.snapshot_delta_synced", {
@@ -922,109 +923,4 @@ export async function syncSnapshotCheckout(
     lockfileChanged,
     leanPrimary: lean,
   };
-}
-
-const seededSnapshotWorktrees = new Set<string>();
-
-/** True if `seedWorktreeNodeModulesFromSnapshot` already moved a warm snapshot's `node_modules` into `worktreePath`. */
-export function wasWorktreeSeededFromSnapshot(worktreePath: string): boolean {
-  return seededSnapshotWorktrees.has(pathKey(path.resolve(worktreePath)));
-}
-
-/**
- * Moves a warm snapshot's harvested `<primaryRoot>/node_modules` into the lane
- * worktree in O(1) when the worktree doesn't have its own `node_modules` yet.
- * Returns true if `node_modules` was seeded into `worktreePath`.
- */
-export function seedWorktreeNodeModulesFromSnapshot(
-  primaryRoot: string,
-  worktreePath: string,
-  logger?: Pick<Logger, "info" | "warn">,
-): boolean {
-  const source = path.join(primaryRoot, "node_modules");
-  const dest = path.join(worktreePath, "node_modules");
-  if (pathsEqual(source, dest)) return false;
-  try {
-    if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return false;
-    if (fs.existsSync(dest)) return false;
-    fs.renameSync(source, dest);
-    seededSnapshotWorktrees.add(pathKey(path.resolve(worktreePath)));
-    logger?.info("lane_env_init.snapshot_node_modules_seeded", { primaryRoot, worktreePath });
-    return true;
-  } catch (error) {
-    logger?.warn("lane_env_init.snapshot_node_modules_seed_failed", {
-      primaryRoot,
-      worktreePath,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return false;
-  }
-}
-
-/**
- * Whether it is safe to skip a root JS package-manager install when root `node_modules`
- * was seeded from a warm snapshot with a byte-identical lockfile.
- *
- * Returns `false` for workspace monorepos (`pnpm-workspace.yaml` or `package.json#workspaces`)
- * and repos declaring root `postinstall`/`prepare` lifecycle scripts, because the snapshot
- * harvests only root `node_modules` (not nested workspace `packages/*\/node_modules` or
- * generated lifecycle artifacts). Those repos still benefit from seeded root `node_modules`
- * and warm `/home/node/.npm/_cacache`.
- */
-export function canSkipJsInstallForWarmSnapshot(worktreePath: string): boolean {
-  if (fs.existsSync(path.join(worktreePath, "pnpm-workspace.yaml"))) return false;
-  try {
-    const pkgPath = path.join(worktreePath, "package.json");
-    if (!fs.existsSync(pkgPath)) return true;
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
-      workspaces?: unknown;
-      scripts?: Record<string, unknown>;
-    };
-    if (pkg.workspaces != null) return false;
-    const scripts = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : null;
-    if (scripts) {
-      for (const key of ["preinstall", "install", "postinstall", "prepare"] as const) {
-        const val = scripts[key];
-        if (typeof val === "string" && val.trim().length > 0) return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const PURE_JS_INSTALL_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
-const PURE_JS_INSTALL_SUBCOMMANDS = new Set(["install", "i", "ci"]);
-const SAFE_JS_INSTALL_FLAGS = new Set([
-  "--prefer-offline",
-  "--offline",
-  "--frozen-lockfile",
-  "--no-audit",
-  "--no-fund",
-  "--ignore-scripts",
-  "--silent",
-  "--quiet",
-  "-s",
-  "-q",
-]);
-
-/**
- * True when `command` is a plain JS package-manager install (`npm ci`, `npm install`,
- * `pnpm install`, `yarn`, `yarn install`, `bun install`, with optional safe flags)
- * that can be skipped when `node_modules` was just seeded from a warm snapshot whose
- * lockfile fingerprint still matches byte-for-byte.
- */
-export function isPureJsInstallCommand(command: readonly string[]): boolean {
-  if (command.length === 0) return false;
-  const bin = path.basename(command[0]!.trim()).toLowerCase().replace(/\.(?:cmd|exe|bat)$/, "");
-  if (!PURE_JS_INSTALL_MANAGERS.has(bin)) return false;
-  const rest = command.slice(1).map((arg) => arg.trim()).filter(Boolean);
-  if (rest.length === 0) return bin === "yarn";
-  const first = rest[0]!;
-  if (first.startsWith("-")) {
-    return bin === "yarn" && rest.every((arg) => SAFE_JS_INSTALL_FLAGS.has(arg));
-  }
-  if (!PURE_JS_INSTALL_SUBCOMMANDS.has(first)) return false;
-  return rest.slice(1).every((arg) => SAFE_JS_INSTALL_FLAGS.has(arg));
 }

@@ -59,6 +59,13 @@ export type AccountSettingWrite = {
   changedAt?: string;
   /** When this machine made the write, on its clock; see `AccountWriteResult`. */
   writtenAt?: string;
+  /**
+   * The server revision (`updatedAt`, or `"absent"` when no live row existed)
+   * this write replaces atomically. A relay that supports conditional settings
+   * writes answers `stale` with the current row on mismatch; an older relay
+   * ignores it and writes as before.
+   */
+  ifRevision?: string;
 };
 
 /**
@@ -70,7 +77,7 @@ export type AccountSettingWrite = {
  * An older relay answers the whole batch instead, so `results` is absent.
  */
 export type AccountWriteResult<TRow> =
-  | { status: "written" }
+  | { status: "written"; updatedAt?: string }
   | { status: "rejected"; reason: string }
   | { status: "stale"; current: TRow | null };
 
@@ -87,8 +94,10 @@ export function decodeAccountWriteResults<TRow>(
   const results: AccountWriteResult<TRow>[] = [];
   for (const entry of value) {
     if (!isRecord(entry)) return undefined;
-    if (entry.status === "written") results.push({ status: "written" });
-    else if (entry.status === "rejected") {
+    if (entry.status === "written") {
+      const updatedAt = readTimestamp(entry.updatedAt);
+      results.push(updatedAt ? { status: "written", updatedAt } : { status: "written" });
+    } else if (entry.status === "rejected") {
       const reason = typeof entry.reason === "string" && entry.reason.trim() ? entry.reason.slice(0, 120) : "refused";
       results.push({ status: "rejected", reason });
     } else if (entry.status === "stale") {
@@ -153,6 +162,7 @@ export type AccountVaultItem = {
   account?: VaultItemAccount;
   /** The computers the item is for, and when that last changed. Absent: every computer. */
   where?: WhereScope;
+  keyRevision?: string;
   whereAt?: string;
 };
 
@@ -175,8 +185,9 @@ const ACCOUNT_VAULT_ITEM_KINDS: ReadonlySet<string> = new Set<AccountVaultItemKi
  * (`AccountCacheStoreConfig.pullSchema`). Without it, a computer that pulled
  * ADE MCP's key on an older ADE never got it after updating. `where`: an
  * older ADE heard an item that is not for this computer as a removal.
+ * Re-read old Copilot mirrors after the relay starts enforcing Cloud-only scope.
  */
-export const ACCOUNT_VAULT_PULL_SCHEMA = `kinds:${[...ACCOUNT_VAULT_ITEM_KINDS].sort().join(",")};where`;
+export const ACCOUNT_VAULT_PULL_SCHEMA = `kinds:${[...ACCOUNT_VAULT_ITEM_KINDS].sort().join(",")};where;keyRevision;copilotCloudScope`;
 
 export function isAccountVaultItemKind(value: unknown): value is AccountVaultItemKind {
   return typeof value === "string" && ACCOUNT_VAULT_ITEM_KINDS.has(value);
@@ -224,6 +235,7 @@ export function decodeAccountVaultItem(value: unknown): AccountVaultItem | null 
     refreshOwner,
     ...(value.deleted === true ? { deleted: true } : {}),
     ...(value.withheld === true ? { withheld: true as const, ...readVaultItemAccount(value.account) } : {}),
+    ...(typeof value.keyRevision === "string" ? { keyRevision: value.keyRevision } : {}),
     ...(where && whereAt ? { where, whereAt } : {}),
   };
 }

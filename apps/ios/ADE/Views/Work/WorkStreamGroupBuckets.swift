@@ -282,6 +282,7 @@ func buildWorkStreamGroupBucketsWithFocus(
   busySubagentParentIds: Set<String>? = nil,
   seenAtBySessionId: [String: Date] = [:],
   pinnedLaneIds: LanePins = [],
+  parentage: WorkSessionParents? = nil,
   unfilteredNesting: WorkSpawnNestingIndex? = nil,
   unfilteredShells: WorkAttachedShellFiling? = nil,
   /// Leads on the top Leads shelf: still edited and dissolved with their group,
@@ -337,10 +338,17 @@ func buildWorkStreamGroupBucketsWithFocus(
     return !archivedAt.isEmpty
   }
 
+  let parentage = parentage ?? WorkSessionParents(
+    sessions: unfiltered,
+    chatSummaries: chatSummaries,
+    archivedSessionIds: archivedSessionIds,
+    workspaceMachineKey: nil
+  )
   let resolvedNesting = unfilteredNesting ?? workIndexNestedSubagents(
     sessions: unfiltered,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
+    parentage: parentage,
     now: now,
     visibleParentIds: Set(unfiltered.map(\.id))
   )
@@ -355,6 +363,7 @@ func buildWorkStreamGroupBucketsWithFocus(
     sessions: unfiltered,
     chatSummaries: chatSummaries,
     archivedSessionIds: archivedSessionIds,
+    parentage: parentage,
     now: now
   )
 
@@ -455,10 +464,7 @@ func buildWorkStreamGroupBucketsWithFocus(
   // chained coordinators without cycles, matching desktop).
   var busyLauncherIds: Set<String> = []
   for session in unfiltered where busySessionIds.contains(session.id) {
-    if let launcher = workUnwrappedLauncherSessionId(session, summary: chatSummaries[session.id]),
-       launcher != session.id {
-      busyLauncherIds.insert(launcher)
-    }
+    if let launcher = parentage.launcher(of: session) { busyLauncherIds.insert(launcher.id) }
   }
   if !busyLauncherIds.isEmpty {
     var liftedAny = true
@@ -474,10 +480,7 @@ func buildWorkStreamGroupBucketsWithFocus(
         eval.isWaiting = true
         evalBySessionId[session.id] = eval
         busySessionIds.insert(session.id)
-        if let launcher = workUnwrappedLauncherSessionId(session, summary: chatSummaries[session.id]),
-           launcher != session.id {
-          busyLauncherIds.insert(launcher)
-        }
+        if let launcher = parentage.launcher(of: session) { busyLauncherIds.insert(launcher.id) }
         liftedAny = true
       }
     }
@@ -600,8 +603,7 @@ func buildWorkStreamGroupBucketsWithFocus(
           } else if isWorkAgentToolType(session.toolType),
                     let eval = evalBySessionId[session.id],
                     !eval.isWaiting,
-                    !(workUnwrappedLauncherSessionId(session, summary: summary)
-                      .map { $0 != session.id && busySessionIds.contains($0) } ?? false),
+                    !(parentage.launcher(of: session).map { busySessionIds.contains($0.id) } ?? false),
                     let focus = eval.focus,
                     focus.status == .done,
                     !focus.failed,

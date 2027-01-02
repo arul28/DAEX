@@ -310,7 +310,13 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
 - Windows needs Git for Windows (Git Bash is its shell): preflight and a clear
   error.
 
-## Grok (`grok agent stdio`; there is no `grok acp`)
+## Grok Build (`grok agent stdio`)
+
+- The unified CLI serves both terminal and ACP. A fresh Cloud computer starts
+  with curated models. Account previews and per-model effort levels come from
+  the target session. An offer of Max stays Max and never changes the context
+  window. On a sign-in change, discard the previous account's saved list and
+  ignore late catalog reports from sessions opened before the change.
 
 - Spawn: `grok --no-auto-update --no-plan --permission-mode <mode> agent
   --no-leader stdio` with `_GROK_CLAUDE_MARKER_OVERRIDE=1` in the env, plus
@@ -370,12 +376,17 @@ quirks, cancel/close/usage behavior and the slash-command allowlist.
   DAEX restores the files from Git the way it does after a Codex rewind
   (`planGitFileRewind`: each turn's starting commit and dirty-at-start
   snapshot, shell edits included; dirty or peer-touched files are skipped).
-  Background commands
-  (partial, not yet checked on a live task): the binary's `SessionUpdate`
-  enum has `task_backgrounded { tool_call_id, task_id, command, cwd,
-  output_file, monitor_description, background_reason }` and `task_completed
-  { task_snapshot, will_wake }` (field names from the 1.0.92 strings, not a
-  capture), and Grok also sends `x.ai/task_backgrounded` on its own; DAEX
+- Signed-in checks on 2.0.31 confirmed mid-turn steering with
+  `_x.ai/interject`, cancellation with `session/cancel`, and stopping a
+  running subagent with `_x.ai/subagent/cancel`. The latter returns
+  `{ result: { cancelled: true, outcome: { kind: "cancelled" } } }`.
+- Grok pushes `_x.ai/agent_host/goal` with the session ID and the current
+  objective and status. A tentative goal may be followed by
+  `{ goal: null, notCreated: true }`. DAEX removes that goal. Pause and
+  resume report their new state. Grok refuses to clear an active goal.
+- Signed-in 2.0.31 emitted `task_backgrounded` and
+  `task_completed { task_snapshot, will_wake }` for a live command.
+  Its stop request returned `{ result: { outcome: "killed" } }`. DAEX
   opens one background row per `task_id` and closes it on `task_completed`.
   Stop on that row is `_x.ai/task/kill { sessionId, taskId }`
   (`grokBackgroundTaskStop`): on a fresh signed-in session (no prompt) an
@@ -479,8 +490,11 @@ Checks:
   (`_meta["cognition.ai/force"]`; 3000.11.3 answered `-32601`): one process
   holds several sessions, closing one leaves the others working, and
   `session/load` reopens it. So the dialect closes with `session/close`
-  (`closeStyle: "close_request"`) and chats in one lane share a process
-  (`oneProcessPerSession: false`). 3000.15.14 also advertises many
+  (`closeStyle: "close_request"`). Devin supports pooling (`oneProcessPerSession: false`).
+  ACP shells inherit the process environment, so DAEX scopes a process carrying
+  `ADE_CHAT_SESSION_ID` or `DAEX_CHAT_SESSION_ID` to one chat, even within a lane.
+  Only that chat can reconnect to its warm process. Private launches use a
+  separate key and end on last release. 3000.15.14 also advertises many
   `cognition.ai/*` `_meta` capabilities. DAEX uses `midTurnPrompts`: an
   inline steer is a concurrent `session/prompt` that Devin folds into the
   running turn and answers with it (`midTurnMessage`, as Devin's SDK
@@ -686,7 +700,7 @@ the user's install.
   command). `AcpExecutableResolution` carries `args` and `files`; callers pass
   `binaryArgs` to the dialect (Qwen uses them).
 - **Download before use.** Chat start, auth probe and diagnostics await the
-  download and report its state ("DAEX is downloading <Tool>…", "Couldn't
+  download and report its state ("DAEX is initializing <Tool>…", "Couldn't
   download…", "not available on this machine"). Settings and the chat card use
   `ai.pinnedToolStatus` / `ai.pinnedToolDownload` against the row's or chat's
   machine. Sign-in is read from disk even before the download.

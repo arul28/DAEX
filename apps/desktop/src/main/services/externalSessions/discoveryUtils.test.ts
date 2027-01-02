@@ -15,7 +15,6 @@ import {
   normalizeProviderCwd,
   pathContains,
   recentExternalSessionMessagesFromRecords,
-  resolveCursorCwdFromSlug,
 } from "./discoveryUtils";
 import { providerAdeHome } from "./adeConfigHomes";
 import { claudeConfigHomeDirs } from "./discoverClaude";
@@ -109,24 +108,6 @@ describe("firstUserTextFromRecords", () => {
     expect(isAdeContinuityPrompt("what is the system context of this app?")).toBe(false);
   });
 
-  it("drops Cursor command, image and environment blocks and ADE's computer-use preamble", () => {
-    expect(cleanExternalSessionUserText(
-      "<cursor_commands>\n--- Cursor Command: finalize ---\n# Finalize\n</cursor_commands>\nship the lane",
-    )).toBe("ship the lane");
-    expect(cleanExternalSessionUserText(
-      "[Image] [Image] <image_files>\nThe following images were provided by the user\n</image_files>\nwhy is the logo missing?",
-    )).toBe("why is the logo missing?");
-    expect(cleanExternalSessionUserText(
-      "## Computer Use\nYou have computer-use capabilities available. The proof drawer is for evidence.\n\nUser request:\nfix the lane sidebar",
-    )).toBe("fix the lane sidebar");
-  });
-
-  it("unwraps a Cursor query that carries a timestamp beside it", () => {
-    expect(cleanExternalSessionUserText(
-      "<timestamp>Friday, Sep 4, 2026, 4:30 AM (UTC-4)</timestamp>\n<user_query>\nReply with PONG.\n</user_query>",
-    )).toBe("Reply with PONG.");
-  });
-
   it("skips Claude metadata and extracts provider prompt wrappers", () => {
     const text = firstUserTextFromRecords([
       {
@@ -146,8 +127,8 @@ describe("firstUserTextFromRecords", () => {
     ]);
 
     expect(text).toBe("Actual request");
-    expect(cleanExternalSessionUserText("<user_query>Fix Cursor import</user_query>"))
-      .toBe("Fix Cursor import");
+    expect(cleanExternalSessionUserText("<user_query>Fix session import</user_query>"))
+      .toBe("Fix session import");
     expect(cleanExternalSessionUserText("ADE session guidance.\n\nUser prompt: Fix Codex import"))
       .toBe("Fix Codex import");
     expect(cleanExternalSessionUserText("ADE session guidance.\n\n## ADE\nUse the CLI.\n\nUser prompt:\nFix Codex import"))
@@ -298,33 +279,6 @@ describe("external session user text", () => {
     ]);
     expect(messages[0]?.at).toBe(Date.parse("2026-07-06T10:00:02.000Z"));
     expect(JSON.stringify(messages)).not.toContain("/private/file");
-  });
-});
-
-describe("resolveCursorCwdFromSlug", () => {
-  it("uses the filesystem to recover hyphenated and dotted path segments", () => {
-    // `.native` matters on Windows: GitHub's runners report `os.tmpdir()` as
-    // `C:\Users\RUNNER~1\...`, an 8.3 short name. The slug is built from the
-    // path, so `~` becomes `-` and the resolver is asked to recover `RUNNER-1`
-    // by reading `C:\Users` -- which lists the long name (`runneradmin`) and
-    // never the alias, so it correctly returns null and the test failed on CI
-    // while passing on any machine with a long TEMP path. Only `.native`
-    // expands 8.3 aliases; plain `realpathSync` preserves them.
-    const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "ade-cursor-slug-"));
-    const cwd = path.join(root, "Projects", "my-cool.app", ".ade", "worktrees", "lane-with-hyphen");
-    fs.mkdirSync(cwd, { recursive: true });
-    try {
-      // Cursor's rule, verbatim from @cursor/sdk 1.0.31: every non-alphanumeric
-      // character becomes `-`, runs collapse, ends are trimmed. The previous
-      // fixture only replaced `/` and `.`, so on Windows it built a slug
-      // containing `C:\…` — a string Cursor could never write, which made this
-      // assert an inversion of the wrong input. Same rule as
-      // `cursorProjectSlug()` in apps/desktop/src/shared/cursorProjectSlug.ts.
-      const slug = cwd.replace(/[^a-zA-Z0-9]/gu, "-").replace(/-+/gu, "-").replace(/^-+|-+$/gu, "");
-      expect(resolveCursorCwdFromSlug(slug)).toBe(fs.realpathSync(cwd));
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
   });
 });
 

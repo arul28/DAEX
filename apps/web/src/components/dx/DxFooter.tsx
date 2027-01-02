@@ -73,6 +73,7 @@ export function DxFooter() {
             <Link className={linkClass} to="/cloud">{BRAND.CLOUD_NAME}</Link>
             <Link className={linkClass} to="/ios-apps">iOS apps</Link>
             <Link className={linkClass} to="/models">Models</Link>
+            <Link className={linkClass} to="/free">Free Models</Link>
             <Link className={linkClass} to="/scouts">Scouts</Link>
             <Link className={linkClass} to="/testing">Agent testing</Link>
             <Link className={linkClass} to="/prs">PRs &amp; automations</Link>
@@ -96,7 +97,17 @@ export function DxFooter() {
         </div>
       </Container>
       <Container className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.08] py-5 text-[13.5px] text-white/65">
-        <span suppressHydrationWarning>© {new Date().getFullYear()} {BRAND.NAME}</span>
+        <span suppressHydrationWarning>
+          © {new Date().getFullYear()} {BRAND.NAME} · Built by{" "}
+          <a
+            className="text-white/85 underline decoration-white/30 underline-offset-2 transition-colors hover:text-white hover:decoration-white"
+            href="https://github.com/arul28"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Arul Sharma
+          </a>
+        </span>
         <span>Every coding agent. Every machine.</span>
       </Container>
       <div ref={ref} aria-hidden className={`dx-wordmark relative flex select-none justify-center overflow-hidden px-3 pb-[0.12em] pt-[0.02em] text-[clamp(112px,30.5vw,540px)] font-semibold leading-[0.84] tracking-[-0.04em] [--wx:50%] [--wy:45%] ${inView ? "is-in" : ""}`}>

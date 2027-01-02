@@ -3,6 +3,7 @@ import path from "node:path";
 import type { UsageWindow } from "../../../shared/types";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { stripInheritedProviderHomeEnv, stripParentClaudeSessionEnv } from "../../../shared/parentAgentEnv";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { PROVIDER_INSTANCE_ENV_KEY } from "../../../shared/types/providerInstances";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
@@ -11,12 +12,28 @@ import type { Logger } from "../logging/logger";
 import { backgroundPtyReady, hostedPtySpawner, stopBackgroundPty } from "../pty/backgroundPty";
 import { loadNodePty } from "../shared/lazyPackages";
 import { ensureNodePtySpawnHelperExecutable } from "../pty/nodePtySpawnHelper";
+import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { resolveCliSpawnInvocation } from "../shared/processExecution";
 import { computeResetsInMs } from "./providerQuotaParsers";
 
 // The Claude CLI `/usage` probe: starts `claude` in a PTY, asks for `/usage`,
 // and reads the session and weekly windows off its panel. The usage poller
-// falls back to it when the OAuth usage endpoint cannot answer.
+// falls back to it only for a CLI without the get_usage control request.
+
+/** Keep the base CLI's API/cloud configuration out of scoped subscription probes. */
+export function claudeUsageEnv(configHome?: string): NodeJS.ProcessEnv {
+  const env = userProcessEnv();
+  stripParentClaudeSessionEnv(env);
+  stripInheritedProviderHomeEnv(env);
+  for (const key of Object.keys(env)) {
+    if (/^(?:CLAUDECODE|CLAUDE_CODE_(?:OAUTH_TOKEN.*|SESSION_ACCESS_TOKEN))$/i.test(key)
+      || (configHome && /^(?:CLAUDE_CODE_USE_.*|ANTHROPIC_(?:API_KEY|AUTH_TOKEN|BASE_URL))$/i.test(key))) {
+      delete env[key];
+    }
+  }
+  if (configHome) env[PROVIDER_INSTANCE_ENV_KEY.claude] = configHome;
+  return { ...env, ...providerSelfUpdateEnv("claude") };
+}
 
 const CLAUDE_CLI_USAGE_TIMEOUT_MS = 16_000;
 /** Output silence that means the CLI finished drawing a screen. */
@@ -129,29 +146,35 @@ const claudeCliProbesInFlight = new Map<string, Promise<string>>();
 /** Accounts whose last probe timed out: no new probe until `untilMs`. */
 const claudeCliProbeBackoff = new Map<string, { untilMs: number; failures: number }>();
 
+/** A previous login's process and timeout cannot answer for the new login. */
+export function resetClaudeCliProbeBackoff(configHome?: string): void {
+  claudeCliProbeBackoff.delete(configHome ?? "");
+  claudeCliProbesInFlight.delete(configHome ?? "");
+}
+
 /**
  * Reads `claude /usage` for one account. One probe runs per account at a time,
  * and after a probe times out (a hung or very slow CLI) the account's next
  * probes are skipped for a growing while, so a stuck CLI is not respawned on
  * every poll.
  */
-export async function captureClaudeCliUsage(logger: Logger, configHome?: string): Promise<string> {
+export async function captureClaudeCliUsage(logger: Logger, configHome?: string, bypassBackoff = false): Promise<string> {
   const key = configHome ?? "";
   const inFlight = claudeCliProbesInFlight.get(key);
   if (inFlight) return await inFlight;
   const backoff = claudeCliProbeBackoff.get(key);
-  if (backoff && Date.now() < backoff.untilMs) {
+  if (!bypassBackoff && backoff && Date.now() < backoff.untilMs) {
     throw new Error(
       `Claude CLI /usage skipped: the last probe timed out; next try in ${Math.ceil((backoff.untilMs - Date.now()) / 1000)}s`,
     );
   }
-  const probe = runClaudeCliUsageProbe(logger, configHome).then(
+  const probe: Promise<string> = runClaudeCliUsageProbe(logger, configHome).then(
     (output) => {
-      claudeCliProbeBackoff.delete(key);
+      if (claudeCliProbesInFlight.get(key) === probe) claudeCliProbeBackoff.delete(key);
       return output;
     },
     (error: unknown) => {
-      if (error instanceof ClaudeCliProbeTimeoutError) {
+      if (error instanceof ClaudeCliProbeTimeoutError && claudeCliProbesInFlight.get(key) === probe) {
         const failures = (claudeCliProbeBackoff.get(key)?.failures ?? 0) + 1;
         const waitMs = Math.min(
           CLAUDE_CLI_PROBE_BACKOFF_MAX_MS,
@@ -163,7 +186,7 @@ export async function captureClaudeCliUsage(logger: Logger, configHome?: string)
       throw error;
     },
   ).finally(() => {
-    claudeCliProbesInFlight.delete(key);
+    if (claudeCliProbesInFlight.get(key) === probe) claudeCliProbesInFlight.delete(key);
   });
   claudeCliProbesInFlight.set(key, probe);
   return await probe;
@@ -183,12 +206,7 @@ async function runClaudeCliUsageProbe(logger: Logger, configHome?: string): Prom
   }
   const nodePty = hostedPtySpawner(logger) ?? await loadNodePty();
   const resolved = requireInstalledPinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
-  const env = {
-    ...process.env,
-    ...providerSelfUpdateEnv("claude"),
-    TERM: "xterm-256color",
-    ...(configHome ? { [PROVIDER_INSTANCE_ENV_KEY.claude]: configHome } : {}),
-  };
+  const env = { ...claudeUsageEnv(configHome), TERM: "xterm-256color" };
   const invocation = resolveCliSpawnInvocation(resolved.path, [], env);
   const ptyArgs = invocation.windowsVerbatimArguments ? invocation.args.join(" ") : invocation.args;
   const cwd = path.join(resolveDefaultAdeHome(null), "cache", "claude-usage-probe");

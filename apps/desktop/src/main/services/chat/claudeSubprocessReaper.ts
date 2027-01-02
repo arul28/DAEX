@@ -11,7 +11,6 @@ import { killOrphansOfDeadWindowsProcesses, readWindowsProcessStartMs } from "..
 import { PROCESS_START_TIME_TOLERANCE_MS } from "../processes/processStartTime";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { createPrivateKeyStreamFilter, scrubOutputTail } from "../../../shared/sentry/scrub";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import {
   moveClaudeMcpConfigOffArgv,
   pruneStaleClaudeMcpConfigFilesAsync,
@@ -555,6 +554,7 @@ export function createClaudeSubprocessReaper(args: {
     const ownerAliveUntilMs = ownerAliveUntil(record);
     if (Date.now() - goneSinceMs >= WINDOWS_GONE_RECORD_KEEP_MS) return null;
     if (ownerAliveUntilMs == null && record.pid === process.pid) return null;
+    if (record.goneSinceMs === goneSinceMs && record.ownerAliveUntilMs === ownerAliveUntilMs) return record;
     return { ...record, goneSinceMs, ...(ownerAliveUntilMs != null ? { ownerAliveUntilMs } : {}) };
   };
 
@@ -736,7 +736,13 @@ export function createClaudeSubprocessReaper(args: {
       if (isWindows) survivors.push(record);
       terminatePid(record, reason);
     }
-    writeRegistry(survivors.filter((record) => !live.has(record.pid)));
+    // Every project opens a reaper on the same registry. Avoid replacing
+    // another process's file on a clean startup. A new Windows gone marker
+    // replaces its record even when the number of records stays the same.
+    const next = survivors.filter((record) => !live.has(record.pid));
+    if (next.length !== records.length || next.some((record, i) => record !== records[i])) {
+      writeRegistry(next);
+    }
   };
 
   reapStaleRegistry("startup");
@@ -817,8 +823,7 @@ export function createClaudeSubprocessReaper(args: {
     // The SDK's inline MCP JSON carries secrets; the command line and the
     // registry below get a private file's path instead.
     const mcpConfig = moveClaudeMcpConfigOffArgv(options.args, claudeMcpConfigDir());
-    // A Claude pass account gets its token here, at the spawn, and nowhere earlier.
-    const env = withClaudePassEnv(options.env, platform);
+    const { env } = options;
     const invocation = resolveCliSpawnInvocation(options.command, mcpConfig.args, env, platform);
     let child: ClaudeChildProcess;
     try {

@@ -43,7 +43,7 @@ const start = async (choice: Record<string, unknown>, launchId = LAUNCH): Promis
     sizeChoice: "default",
     project: { origin: "https://github.com/Acme/Widgets.git" },
     lane: { id: launchId.replace(/^./, "5"), name: "Fix the login page" },
-    chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix the login page." },
+    chat: { provider: "grok", modelId: "grok/grok-4", permissions: "full-auto", prompt: "Fix the login page." },
     ...choice,
   });
   expect(response.status).toBe(201);

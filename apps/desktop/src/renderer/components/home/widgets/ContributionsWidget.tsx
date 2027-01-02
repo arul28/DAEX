@@ -157,9 +157,10 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
         ) : stats === "unavailable" && !calendar && hasOwnComputer ? (
           <div className="ade-home-empty"><span>Activity history is unavailable here.</span></div>
         ) : !any ? (
-          <div className="ade-home-empty">
-            <SquaresFour size={18} aria-hidden />
-            <span>Your chats start the map.</span>
+          <div className="ade-home-empty ade-home-empty-start">
+            <span className="ade-contrib-ghost" aria-hidden />
+            <strong>Your activity will show up here</strong>
+            <span>Each day you work with an agent fills in a square.</span>
             {showGithubConnect ? (
               <button
                 type="button"

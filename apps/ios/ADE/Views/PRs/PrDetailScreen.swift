@@ -13,7 +13,7 @@ struct PrDetailView: View {
   let prId: String
   let transitionNamespace: Namespace.ID?
   let availableLanes: [LaneSummary]
-  /// The lane another machine holds for this PR, when the focused machine has
+  /// The lane another machine holds for this PR, when the workspace owner has
   /// no PR row for it. Its namespaced lane id sends every lane call there.
   let remoteLaneLink: PrRemoteLaneLink?
   let machineContext: PrMachineContext
@@ -137,6 +137,8 @@ private struct PrDetailPage: View, Equatable {
   @State private var githubRateLimitNotice: String?
   @State private var cleanupChoice: PrCleanupChoice = .archive
   @State private var cleanupConfirmationPresented = false
+  /// Where the lane was as that question opened.
+  @State private var cleanupPlace: Result<SyncPlace, Error> = .failure(syncPlaceChangedError)
   @State private var laneLinkItem: GitHubPrListItem?
   @State private var autoMapRequest: PrAutoMapRequest?
   /// Closing a PR from the actions sheet asks first, matching desktop. The
@@ -188,8 +190,17 @@ private struct PrDetailPage: View, Equatable {
     showsLive && !isDetailBusy && hasActionablePrId
   }
 
-  /// The computer of the PR's lane while it is off. As on desktop, merging and
-  /// what runs on the lane then wait for it; the rest of GitHub does not.
+  private var availableMergeMethods: [PrMergeMethodOption] {
+    if let raw = snapshot?.status?.allowedMergeMethods, !raw.isEmpty {
+      let allowed = PrMergeMethodOption.allCases.filter { raw.contains($0.rawValue) }
+      if !allowed.isEmpty { return allowed }
+    }
+    return PrMergeMethodOption.allCases
+  }
+
+  /// The computer of the PR's lane while it is off. Only genuinely lane-local
+  /// actions (rebase/archive) wait for it; GitHub API actions including merge
+  /// and update-branch run directly through the connected host.
   private var offlineMachineName: String? {
     currentPr.laneId.isEmpty ? nil : inputs.offlineMachineName
   }
@@ -676,7 +687,7 @@ private struct PrDetailPage: View, Equatable {
       stackMergeCount > 1 ? "Merge \(stackMergeCount) stacked PRs?" : "Merge this stacked PR?",
       isPresented: $stackMergeConfirmationPresented
     ) {
-      ForEach(PrMergeMethodOption.allCases) { method in
+      ForEach(availableMergeMethods) { method in
         Button(method.title) {
           mergeMethod = method
           mergeCurrentPr()
@@ -688,8 +699,13 @@ private struct PrDetailPage: View, Equatable {
         ? "GitHub merges the \(stackMergeCount) open PRs up to #\(currentPr.githubPrNumber) together, or none of them. It checks the branch rules during the merge."
         : "This is the bottom open PR of the stack. GitHub checks the branch rules during the merge.")
     }
+    .onChange(of: availableMergeMethods, initial: true) { _, allowed in
+      if !allowed.contains(mergeMethod), let first = allowed.first {
+        mergeMethod = first
+      }
+    }
     .alert("Merge anyway?", isPresented: $mergeAnywayConfirmationPresented) {
-      ForEach(PrMergeMethodOption.allCases) { method in
+      ForEach(availableMergeMethods) { method in
         Button(nextStep.mergeAnyway.bypass ? "\(method.title), bypassing rules" : method.title, role: .destructive) {
           mergeMethod = method
           mergeCurrentPr(bypassRules: nextStep.mergeAnyway.bypass)
@@ -818,7 +834,7 @@ private struct PrDetailPage: View, Equatable {
             } label: {
               Label(step.mergeAnyway.bypass ? "Bypass rules and merge…" : "Merge anyway…", systemImage: "arrow.triangle.merge")
             }
-            .disabled(!canRunLaneActions)
+            .disabled(!canRunPrActions)
           }
           if canRerunChecks {
             Button { rerunChecks() } label: { Label("Re-run checks", systemImage: "arrow.clockwise") }
@@ -840,13 +856,12 @@ private struct PrDetailPage: View, Equatable {
           }
         } else {
           Button(action: openCurrentLane) { Label("Open lane", systemImage: "arrow.triangle.branch") }
-          // Archive runs on the lane's computer: none while its ADE Cloud computer is asleep.
-          if !isOpen, !laneRestsOnCloud(currentPr.laneId, sync: syncService) {
+          if !isOpen {
             Button {
-              cleanupChoice = .archive
-              cleanupConfirmationPresented = true
+              askCleanup(.archive)
             } label: { Label("Archive lane…", systemImage: "archivebox") }
-            .disabled(!canRunLaneActions)
+            // The account archives a cloud lane that nothing runs for now.
+            .disabled(!canRunLaneActions && !syncService.accountArchives(currentPr.laneId))
           }
         }
       }
@@ -934,7 +949,7 @@ private struct PrDetailPage: View, Equatable {
       requiredApprovals: status?.requiredApprovals,
       changesRequestedBy: prChangesRequestedBy(snapshot?.reviews ?? []),
       unresolvedThreads: unresolvedThreadCount,
-      canBypass: status?.canBypass ?? false,
+      canBypass: status?.canBypass,
       autoMergeAllowed: status?.autoMergeAllowed,
       autoMergeEnabled: status?.autoMergeEnabled ?? false,
       autoMergeMethod: status?.autoMergeMethod,
@@ -971,8 +986,10 @@ private struct PrDetailPage: View, Equatable {
     switch action {
     case .readyForReview: return canRunPrActions && syncService.supportsRemoteAction("prs.setDraft")
     case .enableAutoMerge, .disableAutoMerge: return canRunPrActions && syncService.supportsRemoteAction("prs.setAutoMerge")
-    case .updateBranch: return canRunLaneActions && !currentPr.laneId.isEmpty
-    case .resolveConflicts: return offlineMachineName == nil
+    case .updateBranch:
+      return (canRunLaneActions && !currentPr.laneId.isEmpty)
+        || (canRunPrActions && syncService.supportsRemoteAction("prs.updateBranch"))
+    case .resolveConflicts: return offlineMachineName == nil || currentPr.laneId.isEmpty
     case .rerunChecks: return canRerunChecks
     case .merge: return canRunPrActions && (capabilities?.canMerge ?? actionAvailability.mergeEnabled)
     case .reopen: return canRunPrActions && shouldShowReopenAction
@@ -994,8 +1011,7 @@ private struct PrDetailPage: View, Equatable {
         CloudLaneActions.shared.delete(target)
         return
       }
-      cleanupChoice = .deleteBranch
-      cleanupConfirmationPresented = true
+      askCleanup(.deleteBranch)
     case .reopen: reopenCurrentPr()
     case .readyForReview:
       runPrAction("Marking ready for review", success: "Ready for review") { try await syncService.setPullRequestDraft(prId: effectivePrId, draft: false) }
@@ -1003,7 +1019,15 @@ private struct PrDetailPage: View, Equatable {
       runPrAction("Enabling auto-merge", success: "Auto-merge on") { try await syncService.setPullRequestAutoMerge(prId: effectivePrId, enabled: true, method: mergeMethod.rawValue) }
     case .disableAutoMerge:
       runPrAction("Turning off auto-merge", success: "Auto-merge off") { try await syncService.setPullRequestAutoMerge(prId: effectivePrId, enabled: false) }
-    case .updateBranch: triggerRebase()
+    case .updateBranch:
+      if canRunLaneActions && !currentPr.laneId.isEmpty {
+        triggerRebase()
+      } else {
+        let expectedSha = snapshot?.status?.headSha
+        runPrAction("Updating branch", success: "Branch updated with base") {
+          try await syncService.updatePullRequestBranch(prId: effectivePrId, strategy: "merge", expectedHeadSha: expectedSha)
+        }
+      }
     case .resolveConflicts:
       if currentPr.laneId.isEmpty { openGitHub(urlString: "\(currentPr.githubUrl)/conflicts") } else { triggerRebase() }
     case .fixChecks: place.tab = .checks
@@ -1693,11 +1717,8 @@ private struct PrDetailPage: View, Equatable {
     commitTitle: String? = nil,
     commitBody: String? = nil
   ) {
-    // The computer can go off while a confirmation is open.
-    if let offlineMachineName {
-      toast = ADEToastMessage(text: "\(offlineMachineName) is offline", kind: .failure)
-      return
-    }
+    // Clamp to repository-allowed merge methods when known.
+    let effectiveMethod = availableMergeMethods.contains(mergeMethod) ? mergeMethod : (availableMergeMethods.first ?? mergeMethod)
     // Stale-head guard: pass the SHA the status was computed against so GitHub
     // rejects (409) if the head advanced while the sheet was open.
     let expectedHeadSha = snapshot?.status?.headSha
@@ -1709,7 +1730,7 @@ private struct PrDetailPage: View, Equatable {
       do {
         let result = try await syncService.mergePullRequest(
           prId: effectivePrId,
-          method: mergeMethod.rawValue,
+          method: effectiveMethod.rawValue,
           bypassRules: bypassRules,
           commitTitle: commitTitle,
           commitBody: commitBody,
@@ -1738,8 +1759,8 @@ private struct PrDetailPage: View, Equatable {
   /// Auto-map the current (unmapped) PR: create a lane from its head branch via
   /// the durable action wrapper so the spinner survives a tab switch. On a
   /// blocking conflict the message surfaces through the standard failure path.
-  /// `machine` is where the lane is made; nil (or the focused machine) keeps
-  /// the command on the focused machine.
+  /// `machine` is where the lane is made; nil (or the workspace owner) keeps
+  /// the command on the workspace owner.
   private func autoMapCurrentPr(on machine: PrLaneMachine?) {
     autoMapRequest = nil
     let owner = currentPr.repoOwner
@@ -1835,12 +1856,19 @@ private struct PrDetailPage: View, Equatable {
     }
   }
 
+  private func askCleanup(_ choice: PrCleanupChoice) {
+    cleanupChoice = choice
+    cleanupPlace = Result { try syncService.place(ofLane: currentPr.laneId) }
+    cleanupConfirmationPresented = true
+  }
+
   private func performCleanup() async {
     // A lane of another machine is archived or deleted there, by its
     // namespaced id.
     let laneId = currentPr.laneId
     guard !laneId.isEmpty else { return }
     let choice = cleanupChoice
+    let place = cleanupPlace
     let token = syncService.beginPrAction(
       key: detailActionKey,
       label: choice == .archive ? "Archiving lane" : "Deleting lane and branch"
@@ -1849,9 +1877,9 @@ private struct PrDetailPage: View, Equatable {
     do {
       switch choice {
       case .archive:
-        try await syncService.archiveLane(laneId)
+        try await syncService.setLaneArchived(laneId, archived: true, at: place)
       case .deleteBranch:
-        try await syncService.deleteLane(laneId, deleteBranch: true, deleteRemoteBranch: true)
+        try await syncService.deleteLane(laneId, at: place.get(), deleteBranch: true, deleteRemoteBranch: true)
       }
       toast = ADEToastMessage(text: choice == .archive ? "Lane archived" : "Lane and branch deleted")
     } catch {
@@ -1988,7 +2016,7 @@ private struct PrDetailPage: View, Equatable {
       files: snapshot?.files ?? [],
       filesLoading: filesLoading,
       filesUnavailableMessage: filesUnavailableMessage,
-      // Files reads the focused machine only, so a lane of another machine
+      // Files reads the workspace owner only, so a lane of another machine
       // cannot open there yet.
       canOpenFiles: !currentPr.laneId.isEmpty && !isWorkRemoteLaneId(currentPr.laneId),
       checks: snapshot?.checks ?? [],
@@ -2018,7 +2046,8 @@ private struct PrDetailPage: View, Equatable {
       canOpenGitHub: canOpenCurrentPrInGitHub,
       conversation: conversationControls,
       phase: detailPhase,
-      mergeBlockedReason: offlineMachineName.map { "\($0) is offline" }
+      mergeBlockedReason: nil,
+      allowedMergeMethods: availableMergeMethods
     )
   }
 
@@ -2053,8 +2082,7 @@ private struct PrDetailPage: View, Equatable {
       mergeAnyway: { mergeAnywayConfirmationPresented = true },
       stackMerge: { stackMergeConfirmationPresented = true },
       archiveLane: {
-        cleanupChoice = .archive
-        cleanupConfirmationPresented = true
+        askCleanup(.archive)
       },
       comment: { body in
         submitComment(body) { _ in giveBack(body, to: \.commentDraft) }
@@ -2332,6 +2360,8 @@ struct PrDuoDetailModel {
   var phase: PrDuoPhase = .ready
   /// Why no merge can start, whatever GitHub says of the PR.
   var mergeBlockedReason: String? = nil
+  /// Repository-allowed merge methods so the merge card never offers a disallowed option.
+  var allowedMergeMethods: [PrMergeMethodOption] = PrMergeMethodOption.allCases
 
   /// "#1367 · arul28": beside the state pill under the title.
   var metaLine: String {
@@ -3429,7 +3459,8 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
           }
         },
         cleanupLabel: actions.cleanupLabel,
-        mergeBlockedReason: model.mergeBlockedReason
+        mergeBlockedReason: model.mergeBlockedReason,
+        allowedMethods: model.allowedMergeMethods
       )
     case .comment:
       PrDuoCommentCard(

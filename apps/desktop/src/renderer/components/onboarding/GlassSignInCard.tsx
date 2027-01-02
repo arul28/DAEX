@@ -146,7 +146,7 @@ export function GlassSignInCard({
         {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
       </h1>
       <p className="ade-glass-sub">
-        {notice ?? subtitle ?? `One ${BRAND.NAME} account for all your devices. Free models and cloud hours included.`}
+        {notice ?? subtitle ?? `One ${BRAND.NAME} account for all your devices. Free models and cloud credits included.`}
       </p>
 
       {!configured ? (

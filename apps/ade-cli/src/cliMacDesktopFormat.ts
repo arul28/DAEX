@@ -769,7 +769,7 @@ function macDesktopAnswerLines(result: JsonObject, resolved: JsonObject | null):
     action: isWait ? "wait" : asString(result.action),
     resolved,
     noElement: isWait
-      ? "no element matched"
+      ? result.ok === true ? "condition met" : "no element matched"
       : pointAction
         ? "no element; acted on a point"
         : "no element; sent to the focused window",
@@ -803,6 +803,7 @@ export function formatMacDesktopAction(value: unknown): string {
       // posting the key: name the button, so the agent knows what it chose.
       ["pressed", typeof result.pressedButton === "string" ? `${result.pressedButton} (the dialog's button for this key)` : null],
       ["waited", typeof result.waitedMs === "number" ? `${result.waitedMs}ms` : null],
+      ["reason", result.reason],
     ]),
   ].join("\n");
   if (!observation) return header;

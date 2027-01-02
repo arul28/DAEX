@@ -96,8 +96,12 @@ struct CloudMachineFacts: View {
     let run = machine.isAwake ? cloudRunLine(live, now: now) : (text: nil, lit: false)
     let subtitle: String?
     if machine.isBorrowed {
-      let chatTitle = machine.runnerChatId.flatMap { store.syncService.cloudChatTitle(chatId: $0) }
-      subtitle = chatTitle.map { "Borrowed by \($0)" } ?? "Borrowed by a chat"
+      if machine.runnerLaneId != nil {
+        subtitle = "Borrowed by \(store.syncService.cloudLaneName(laneId: machine.runnerLaneId) ?? "a lane")"
+      } else {
+        let chatTitle = machine.runnerChatId.flatMap { store.syncService.cloudChatTitle(chatId: $0) }
+        subtitle = chatTitle.map { "Borrowed by \($0)" } ?? "Borrowed by a chat"
+      }
     } else {
       subtitle = machine.lane?.laneName
     }
@@ -168,7 +172,8 @@ struct CloudMachineFacts: View {
       ADESettingsNotice(message: memory, tone: .warn)
     }
     if machine.isBorrowed {
-      note("A chat borrowed this \(machine.isMac ? "Mac" : "computer") for its tools. It counts toward your plan's cloud computers.")
+      let owner = machine.runnerLaneId != nil ? "A lane" : "A chat"
+      note("\(owner) borrowed this \(machine.isMac ? "Mac" : "computer") for its tools. It counts toward your plan's cloud computers.")
     } else if machine.noLane {
       note("Made before each lane had its own computer. It still counts toward your cloud computers.")
     }

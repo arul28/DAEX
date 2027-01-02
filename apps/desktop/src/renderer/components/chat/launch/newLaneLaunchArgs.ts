@@ -18,6 +18,8 @@ export function buildNewLaneLaunchArgs(input: {
   provider: string | null;
   /** CLI launches carry the session title they will open with. */
   cliTitle: string | null;
+  cli?: import("../../../../shared/types").PtyCreateArgs["runtimeCliLaunch"];
+  cliContext?: string | null;
   /** Chat launches only. */
   chat?: ChatLaunchChatArgs;
   /** Explicit base ref for a configured root lane; omitted = project default. */
@@ -27,13 +29,16 @@ export function buildNewLaneLaunchArgs(input: {
   originClientId: string;
 }): ChatLaunchArgs {
   const { prepared } = input;
+  // Rebuild the manifest from paths on the target, never this window's local files.
+  const { initialPrompt: _prompt, sessionId: _session, provider: _provider, ...controls } = input.cli ?? {};
   return {
     kind: input.kind,
     mode: input.mode,
     launchId: input.launchId,
     laneId: input.laneId,
     laneName: input.laneName,
-    prompt: prepared.finalText,
+    prompt: input.cliContext ? [input.cliContext, prepared.finalText].join("\n\n") : prepared.finalText,
+    ...(input.cli ? { cli: { ...controls, permissionMode: input.cli.permissionMode } } : {}),
     displayPrompt: prepared.finalDisplayText,
     attachments: prepared.selectedAttachments,
     ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),

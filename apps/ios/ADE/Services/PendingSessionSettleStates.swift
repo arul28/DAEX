@@ -337,7 +337,7 @@ struct PendingSessionSettleStates: Equatable {
 /// Changes the account took for a session while its own computer slept, from
 /// this phone or another device: a name, a pin, a snooze, a settle, a
 /// Workstream Group (`groupValue`) or a Lead role (`leadValue`). Shown
-/// over the focused computer's rows, which are this phone's own copy, until
+/// over the workspace owner's rows, which are this phone's own copy, until
 /// that computer makes the change.
 ///
 /// Never written to that copy: it replicates, so an old tap here would undo a

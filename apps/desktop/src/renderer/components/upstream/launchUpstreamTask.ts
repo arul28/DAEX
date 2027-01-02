@@ -43,11 +43,7 @@ export async function launchUpstreamTask(input: {
     // The task, its lane, its launch and its first chat have one id. The issue is
     // taken for it before anything starts, so two people don't start the same one.
     const launchId = newCloudLaunchId();
-    const taken = await runAccountCall({ call: "upstreamStart", repo, number, launchId });
-    if (!taken) return "This version of the app can't start a task. Update it, then launch again.";
-    if (!taken.ok) return taken.message;
-    if (!input.here()) return "You left the page before the task started. Launch it again.";
-
+    // Validate the complete route before reserving the issue.
     const args = issueAdeCloudLaunchArgs({
       issue: launchIssue,
       config: {
@@ -59,6 +55,11 @@ export async function launchUpstreamTask(input: {
         presetLaunch: preset ? { presetId: preset.presetId, harness: preset.harness, model: preset.launchModelId } : null,
       },
     }, { launchId, laneId: launchId });
+    if (!input.here()) return "You left the page before the task started. Launch it again.";
+    const taken = await runAccountCall({ call: "upstreamStart", repo, number, launchId });
+    if (!taken) return "This version of the app can't start a task. Update it, then launch again.";
+    if (!taken.ok) return taken.message;
+    if (!input.here()) return "You left the page before the task started. Launch it again.";
     // The card in the chat follows it from here, with its own Retry and Cancel.
     void startAdeCloudLaunch({
       args: { ...args, mode: "foreground" },

@@ -34,10 +34,10 @@ struct WorkChatHeaderMenuModel: Equatable {
   /// state from `BotsStore`; nil, it is the per-machine "Pin to front".
   var accountPinId: String?
   var showsSessionLink: Bool = true
-  /// False for Cursor Cloud chats — Cursor owns the agent name.
   var showsRename: Bool = true
   /// The host has `chat.restartSession`.
   var showsRestartAgent: Bool = false
+  var terminalDeleteLabel: String? = nil
   /// The lane tools running now (the same set the pills show), for Tools ▸.
   var tools: [WorkChatToolMenuItem] = []
   /// The chat's machine advertises the ADE Cloud iPhone.
@@ -54,6 +54,8 @@ struct WorkChatHeaderMenuModel: Equatable {
   var sideChatStatus: String? = nil
   /// The chat is a Lead: its items say so.
   var isLead: Bool = false
+  /// Where the chat is: what Delete is about, so the menu follows a change of it.
+  var place: SyncPlace? = nil
   /// The chat's computer takes voice calls, and calls are on for this account.
   var offersCall: Bool = false
 }
@@ -163,7 +165,10 @@ struct WorkChatActionsMenuItems: View {
       }
     }
     if let provider, let session {
-      WorkSessionActionsMenuContent(row: row(provider, session), includesSelect: false)
+      WorkSessionActionsMenuContent(
+        row: row(provider, session), includesSelect: false,
+        onRestartCli: !isChatSession(session) && model.showsRestartAgent ? onRestartAgent : nil
+      )
     } else {
       let goesToLane = model.showsLaneActions && model.laneAvailable
       if goesToLane || shareTarget != nil {
@@ -201,6 +206,7 @@ struct WorkChatActionsMenuItems: View {
     let delete = onDelete
     row.onRename = { _ in rename() }
     row.onDelete = { _ in delete() }
+    row.onDeleteSession = { _ in delete() }
     // The Lead's chat is gone once it is a scout: this chat asks, so it can leave.
     if row.leadMenu?.onSaveAsScout != nil, let makeScout {
       row.leadMenu?.onSaveAsScout = { _ in makeScout() }
@@ -542,7 +548,7 @@ struct WorkChatSessionMenuItems: View {
 
   private var deleteButton: some View {
     Button(role: .destructive, action: onDelete) {
-      Label(model.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
+      Label(model.terminalDeleteLabel ?? (model.isLead ? "Delete Lead" : "Delete chat"), systemImage: "trash")
     }
   }
 }
@@ -642,6 +648,7 @@ struct WorkChatMessageBubble: View, Equatable {
   static func == (lhs: WorkChatMessageBubble, rhs: WorkChatMessageBubble) -> Bool {
     lhs.message == rhs.message
       && lhs.isStreaming == rhs.isStreaming
+      && lhs.refreshDisabled == rhs.refreshDisabled
       && lhs.maxUserBubbleWidth == rhs.maxUserBubbleWidth
       && lhs.userSegment == rhs.userSegment
   }
@@ -651,6 +658,7 @@ struct WorkChatMessageBubble: View, Equatable {
   /// Switches its markdown block parsing to the bounded streaming parser so
   /// each delta re-parses only the visible preview instead of the full message.
   var isStreaming: Bool = false
+  var refreshDisabled: Bool = true
   /// A fixed cap for a surface that draws one bubble on its own. The thread
   /// leaves it nil: its bubbles take their share of the row
   /// (`WorkUserMessageRowLayout`).
@@ -770,7 +778,7 @@ struct WorkChatMessageBubble: View, Equatable {
         ? workMixColors(accent, workViolet, 0.44)
         : workMixColors(accent, workViolet, 0.36)
     } else if ADEColor.isDeepChatAccent(accent) {
-      // Near-black accents (Cursor, Pi) lift toward white instead — mixing them
+      // Near-black accents (Pi) lift toward white instead — mixing them
       // toward violet turned two different runtimes into the same purple, and
       // deepening them would sink the bubble into the transcript background.
       base = workMixColors(accent, Color.white, 0.14)
@@ -854,7 +862,7 @@ struct WorkChatMessageBubble: View, Equatable {
             .workAssistantMessageContextMenu(
               messageId: message.id,
               block: block,
-              onCopy: { UIPasteboard.general.string = message.markdown },
+              onCopy: { UIPasteboard.general.string = preview.text },
               onOpenFullOutput: onOpenFullOutput,
               linkTexts: block.kind.inlineTexts,
               reaction: assistantReactionInfo,
@@ -876,7 +884,7 @@ struct WorkChatMessageBubble: View, Equatable {
       .frame(maxWidth: .infinity, alignment: .leading)
       .workAssistantMessageContextMenu(
         messageId: message.id,
-        onCopy: { UIPasteboard.general.string = message.markdown },
+        onCopy: { UIPasteboard.general.string = preview.text },
         onOpenFullOutput: onOpenFullOutput,
         linkTexts: [preview.text],
         reaction: assistantReactionInfo,
@@ -886,6 +894,9 @@ struct WorkChatMessageBubble: View, Equatable {
         rendersPerBlockReactions ? WorkAssistantReactionInfo() : assistantReactionInfo,
         onReact: rendersPerBlockReactions ? nil : reactPicker
       )
+      if preview.offersRefresh && !isStreaming {
+        WorkRefreshChatButton().disabled(refreshDisabled).id(message.id)
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .accessibilityElement(children: .contain)
@@ -1041,7 +1052,7 @@ struct WorkChatMessageBubble: View, Equatable {
   /// here would be a second, disagreeing source of truth — and O(message) on the
   /// main thread for every body pass.
   private var assistantPreview: WorkAssistantMessagePreview {
-    message.assistantPreview ?? workAssistantMessagePreview(message.markdown)
+    message.assistantPreview ?? workAssistantMessagePreview(message.markdown, streaming: isStreaming)
   }
 
   private var userMessageAccessibilityLabel: String {
@@ -1109,9 +1120,9 @@ struct WorkChatMessageBubble: View, Equatable {
 func workChipNavigationURL(_ chip: WorkChip) -> URL? {
   switch chip.origin {
   case .link(let link):
-    // A setting or a desktop page is changed in ADE on a computer; the pill
-    // names where, and a tap here would have nowhere to land.
-    if link.kind == .setting || link.kind == .place { return nil }
+    // A desktop page the phone has no page for: the pill names where. A
+    // setting opens Settings, which says so when the phone does not have it.
+    if link.kind == .place { return nil }
     return URL(string: link.url)
   case .model, .permission:
     // A model or permission chip names a setting, not a place.
@@ -1146,6 +1157,9 @@ func workChipNavigationURL(_ chip: WorkChip) -> URL? {
     case .machine:
       guard let encoded = mention.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
       return URL(string: "ade://machine/\(encoded)")
+    case .cloud:
+      // An offload choice describes an OS and size, with no machine to open.
+      return nil
     case .terminal:
       // No surface navigates to a terminal session from a chat bubble.
       return nil
@@ -1707,13 +1721,53 @@ func workBlendColors(_ a: UIColor, _ b: UIColor, _ fraction: Double) -> UIColor 
 /// Ceiling on the text an accessibility label carries for one message.
 let workChatAccessibilityPreviewLimit = 800
 
-/// The whole assistant message plus the facts the rows render from.
-///
-/// There is no "visible vs total" axis and no anchor: assistant answers render
-/// whole, so `text` IS the message. (Tool output still truncates — that lives in
-/// `WorkOutputViewerScreen`/`WorkChatRichCardViews` and is a separate path.)
+private struct WorkRefreshChatButton: View {
+  @Environment(\.workSyncService) private var syncReference
+  @Environment(\.workChatSessionId) private var sessionId
+  @State private var busy = false
+  @State private var outcome: String?
+  @State private var failure: String?
+
+  var body: some View {
+    if let outcome {
+      Label(outcome, systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
+    } else if let sessionId, let service = syncReference.service,
+              service.supportsChatRemoteAction("chat.refreshIntegrations", sessionId: sessionId) {
+      Button {
+        guard !busy else { return }
+        busy = true
+        failure = nil
+        Task { @MainActor in
+          defer { busy = false }
+          do {
+            let refreshed = try await service.refreshChatIntegrations(sessionId: sessionId)
+            outcome = refreshed ? "Chat refreshed. Tools load on your next message." : "No pending integration changes."
+          } catch is CancellationError {
+            return
+          } catch {
+            let message = error.localizedDescription
+            if !message.contains("Wait for this chat to finish its work") {
+              CrashReporting.capture(error, context: ["area": "chat.refresh_integrations"], withText: false)
+            }
+            failure = message
+          }
+          UIAccessibility.post(notification: .announcement, argument: outcome ?? failure)
+        }
+      } label: {
+        Label(busy ? "Refreshing…" : "Refresh chat", systemImage: "arrow.clockwise")
+      }
+      .buttonStyle(.bordered)
+      .controlSize(.large)
+      .disabled(busy)
+      if let failure { Text(failure).font(.callout).foregroundStyle(.secondary) }
+    }
+  }
+}
+
+/// The full assistant prose and its optional native action, cached together.
 struct WorkAssistantMessagePreview: Equatable {
   let text: String
+  var offersRefresh = false
   /// Classification of the complete authoritative message. Cached with the
   /// preview so streaming rows do not rescan a growing answer several times
   /// per render.
@@ -1762,9 +1816,10 @@ final class WorkAssistantPreviewCache {
 
   func preview(
     for message: WorkChatMessage,
-    classification: Bool? = nil
+    classification: Bool? = nil,
+    streaming: Bool = false
   ) -> WorkAssistantMessagePreview {
-    let identity = identity(for: message)
+    let identity = identity(for: message) + (streaming ? ":streaming" : "")
     let entry: Entry
     if let existing = entries[message.id], existing.identity == identity {
       entry = existing
@@ -1779,7 +1834,8 @@ final class WorkAssistantPreviewCache {
       classification: classification ?? message.markdownMonospacedClassifier?.usesMonospacedRendering,
       knownLineCount: message.markdownLineCount,
       knownCharacterCount: message.markdownCharacterCount,
-      knownMarkdownHasCarriageReturn: message.markdownHasCarriageReturn
+      knownMarkdownHasCarriageReturn: message.markdownHasCarriageReturn,
+      streaming: streaming
     )
     entry.preview = preview
     return preview
@@ -1801,7 +1857,8 @@ func workAssistantMessagePreview(
   classification: Bool? = nil,
   knownLineCount: Int? = nil,
   knownCharacterCount: Int? = nil,
-  knownMarkdownHasCarriageReturn: Bool? = nil
+  knownMarkdownHasCarriageReturn: Bool? = nil,
+  streaming: Bool = false
 ) -> WorkAssistantMessagePreview {
   // A side chat's `<send_to_main>` blocks draw as a "Sent to the main chat"
   // note, never as raw tags (desktop `sideChatSendBlocksToMarkdown`). The
@@ -1811,6 +1868,25 @@ func workAssistantMessagePreview(
   var knownLineCount = knownLineCount
   var knownCharacterCount = knownCharacterCount
   var knownMarkdownHasCarriageReturn = knownMarkdownHasCarriageReturn
+  // Only the fixed final line of an assistant reply can offer the action.
+  // Its target always comes from the transcript, never from message text.
+  let marker = "[[refresh-chat]]"
+  var offersRefresh = false
+  // Walk back over whitespace without copying the growing reply on every token.
+  if let end = markdown.lastIndex(where: { !$0.isWhitespace }),
+     markdown[...end].suffix(marker.count).contains("[[") {
+    let trimmed = markdown[...end]
+    let lineStart = trimmed.lastIndex(where: { $0.isNewline }).map { trimmed.index(after: $0) } ?? trimmed.startIndex
+    let line = trimmed[lineStart...].trimmingCharacters(in: .whitespaces)
+    if line == marker || (streaming && line.hasPrefix("[[ref") && marker.hasPrefix(line)) {
+      offersRefresh = line == marker
+      markdown = String(trimmed[..<lineStart]).trimmingCharacters(in: .newlines)
+      classification = nil
+      knownLineCount = nil
+      knownCharacterCount = nil
+      knownMarkdownHasCarriageReturn = nil
+    }
+  }
   if workSideChatTextHasSendBlock(markdown) {
     markdown = workSideChatSendBlocksToMarkdown(markdown)
     classification = nil
@@ -1828,6 +1904,7 @@ func workAssistantMessagePreview(
   guard !normalized.isEmpty else {
     return WorkAssistantMessagePreview(
       text: markdown,
+      offersRefresh: offersRefresh,
       usesMonospacedRendering: false,
       totalLineCount: 0,
       totalCharacterCount: 0
@@ -1839,6 +1916,7 @@ func workAssistantMessagePreview(
   let totalCharacterCount = knownCharacterCount ?? normalized.count
   return WorkAssistantMessagePreview(
     text: markdown,
+    offersRefresh: offersRefresh,
     usesMonospacedRendering: usesMonospacedPreview,
     totalLineCount: totalLineCount,
     totalCharacterCount: totalCharacterCount
@@ -1863,6 +1941,7 @@ func workAssistantMessageAccessibilityLabel(_ preview: WorkAssistantMessagePrevi
 }
 
 func workChatAccessibilityPreview(_ markdown: String) -> String {
+  let markdown = WorkMentionConnection.preview(markdown)
   guard markdown.count > workChatAccessibilityPreviewLimit else { return markdown }
   return "\(markdown.prefix(workChatAccessibilityPreviewLimit))..."
 }
@@ -2385,8 +2464,6 @@ struct WorkChatGoalControls: Equatable {
       return WorkChatGoalControls(edit: true, pauseResume: false, clear: true, betweenTurns: true)
     case "codex", "muse", "opencode":
       return WorkChatGoalControls(edit: true, pauseResume: true, clear: true, betweenTurns: false)
-    case "cursor":
-      return WorkChatGoalControls(edit: true, pauseResume: true, clear: true, betweenTurns: true)
     case "qwen":
       return WorkChatGoalControls(edit: true, pauseResume: true, clear: true, betweenTurns: true, controlsDuringTurn: true)
     case "grok":
@@ -2526,11 +2603,10 @@ private func workChatGoalProviderLabel(_ provider: String) -> String {
   switch providerFamilyKey(provider) {
   case "claude": return "Claude"
   case "codex": return "Codex"
-  case "cursor": return "Cursor"
   case "opencode": return "OpenCode"
   case "muse": return "Muse"
   case "qwen": return "Qwen"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"
@@ -3413,7 +3489,7 @@ func workAdeMessageReasonLabel(_ reason: String) -> String {
   switch reason {
   case "interrupted_turn_recovery": return "Resuming your last request after a restart"
   case "stall_nudge": return "Asked for a status check"
-  case "continuity_recovery": return "Rebuilt this chat's thread from \(Brand.name) history"
+  case "continuity_recovery": return "Rebuilt this chat from \(Brand.name) history"
   case "plan_followup": return "Sent your plan decision"
   case "background_work_ended": return "A background job it was waiting on finished"
   case "background_work_lost": return "Background work it was waiting on was lost"
@@ -3647,21 +3723,23 @@ func workLeadStatusLine(
   guard isLeadRunning || !crew.isEmpty else { return nil }
   let step = isLeadRunning ? step : nil
   if let step, !workLeadVagueSteps.contains(step) { return step }
-  if let note = workLeadUsableNote(statusNote) { return note }
-  if crew.count > 1 { return "Working on \(crew.count) threads" }
+  // The Lead's note tells of its own turn: while only the crew works, it is from before.
+  if isLeadRunning, let note = workLeadUsableNote(statusNote) { return note }
+  if crew.count > 1 { return "\(crew.count) agents working" }
   if let only = crew.first {
-    if let note = workLeadUsableNote(only.childStatusNote) { return note }
     let title = workSubagentMeaningfulName(only)
       .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
-    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
-    if name.isEmpty { return "Working on 1 thread" }
-    // A subagent's name says what it does; a thread's title only names it.
-    return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
+    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 36)
+    if let note = workLeadUsableNote(only.childStatusNote) {
+      return name.isEmpty ? note : "\(name) · \(note)"
+    }
+    return name.isEmpty ? "1 agent working" : "\(name) · working"
   }
-  return step ?? "Thinking…"
+  return step ?? "Thinking"
 }
 
-/// A Lead's live status, directly above the composer: its face and one line.
+/// A Lead's live status, directly above the composer: its small face and one
+/// line, inline like any chat's working line, with no surface of its own.
 /// Tapping it opens the steps, or Chat Info between turns; for a thread that
 /// waits for the person, that thread.
 struct WorkLeadWorkingFooter: View {
@@ -3671,6 +3749,14 @@ struct WorkLeadWorkingFooter: View {
   let status: String
   /// How many threads need the person; `status` names the first.
   let waitingCount: Int
+  /// What that first thread asks, in its agent's words.
+  var asks: String? = nil
+  /// Neither the Lead nor its crew works: `status` says what it waits for.
+  var atRest = false
+  /// Genuine unresolved failure shown at rest (outranks pure passive waiting).
+  var failed = false
+  /// Compact unresolved failure indicator kept visible alongside active work.
+  var failureTag: String? = nil
   let hint: String
   var onOpen: (() -> Void)? = nil
 
@@ -3682,10 +3768,27 @@ struct WorkLeadWorkingFooter: View {
 
   private static let holdSeconds: TimeInterval = 1.5
 
-  private var line: String { needsYou ? status : held?.line ?? status }
+  private var line: String { (needsYou || failed) ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
-  private var ask: String { waitingCount > 1 ? "and \(waitingCount - 1) more need you" : "needs you" }
-  private var spoken: String { needsYou ? "\(status) \(ask)" : line }
+  private static func ask(_ waitingCount: Int) -> String {
+    waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you"
+  }
+  /// `ask` with "needs you" underlined, as on desktop.
+  private static func underlinedAsk(_ waitingCount: Int) -> AttributedString {
+    var text = AttributedString(ask(waitingCount))
+    if let range = text.range(of: "needs you") { text[range].underlineStyle = .single }
+    return text
+  }
+  /// The whole request in one line, as VoiceOver says it. The chat announces it
+  /// (`WorkChatSessionView`), since this view moves between two rows.
+  static func spokenRequest(status: String, waitingCount: Int, asks: String?) -> String {
+    "\(status) \(ask(waitingCount))\(asks.map { ": \($0)" } ?? "")"
+  }
+  private var spoken: String {
+    if needsYou { return Self.spokenRequest(status: status, waitingCount: waitingCount, asks: asks) }
+    if let failureTag, !failed { return "\(line), \(failureTag)" }
+    return line
+  }
   /// Large text puts what asks the person on its own line, so it always fits.
   private var textLayout: AnyLayout {
     dynamicTypeSize.isAccessibilitySize
@@ -3698,41 +3801,64 @@ struct WorkLeadWorkingFooter: View {
       onOpen?()
     } label: {
       HStack(spacing: 8) {
-        LeadAvatarView(
-          lead: lead,
-          seed: seed,
-          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
-          size: 30
-        )
-        textLayout {
-          Text(line)
-            .truncationMode(.tail)
-            .contentTransition(.opacity)
-            // The phone has no tooltip, so large text gets a second line.
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-            .multilineTextAlignment(.leading)
-          if needsYou {
-            // Never clipped: it is what asks the person to act.
-            Text(ask)
-              .foregroundStyle(ADEColor.activityText(for: .amber))
-              .fixedSize()
+        if atRest && !needsYou && !failed {
+          Image(systemName: status.hasPrefix("Watching") || status.hasPrefix("Shipping") ? "arrow.triangle.pull" : "alarm")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ADEColor.textMuted)
+            .frame(width: 24, height: 24)
+        } else {
+          LeadAvatarView(
+            lead: lead,
+            seed: seed,
+            appearance: (needsYou || failed) ? LeadAvatarAppearance(state: .blocked) : .working,
+            size: 24
+          )
+        }
+        if failed && !needsYou {
+          Image(systemName: "xmark.circle.fill")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ADEColor.danger)
+        }
+        VStack(alignment: .leading, spacing: 1) {
+          textLayout {
+            Text(line)
+              .foregroundStyle(failed && !needsYou ? ADEColor.danger : ADEColor.textSecondary)
+              .truncationMode(.tail)
+              .contentTransition(.opacity)
+              // The phone has no tooltip, so large text gets a second line.
+              .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+              .multilineTextAlignment(.leading)
+            if needsYou {
+              // Never clipped: it is what asks the person to act.
+              Text(Self.underlinedAsk(waitingCount))
+                .foregroundStyle(ADEColor.activityText(for: .amber))
+                .fixedSize()
+            } else if let failureTag, !failed {
+              Text("· \(failureTag)")
+                .foregroundStyle(ADEColor.danger)
+                .fixedSize()
+            }
+          }
+          if needsYou, let asks {
+            Text(asks)
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(2)
+              .multilineTextAlignment(.leading)
           }
         }
         .font(.footnote.weight(.medium))
         .foregroundStyle(ADEColor.textSecondary)
       }
       .padding(.leading, 4)
-      .padding(.trailing, 14)
-      .padding(.vertical, 3)
-      .workChatGlass(in: Capsule(style: .continuous))
       .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
       .frame(minHeight: 44)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .allowsHitTesting(onOpen != nil)
-    // The 44 pt tap area reaches into the gaps above and below, not the layout.
-    .padding(.vertical, -4)
+    // The 44 pt tap area reaches into the gaps above and below, not the layout:
+    // one line is as tall as the pill row it can share.
+    .padding(.vertical, -(44 - workChatComposerChipRowHeight) / 2)
     .dynamicTypeSize(...workComposerMaxDynamicType)
     .frame(maxWidth: .infinity, alignment: .leading)
     .task(id: needsYou ? nil : status) {
@@ -3745,9 +3871,6 @@ struct WorkLeadWorkingFooter: View {
     }
     .accessibilityLabel(spoken)
     .accessibilityHint(onOpen == nil ? "" : hint)
-    .onChange(of: needsYou ? spoken : nil, initial: true) { _, request in
-      if let request { AccessibilityNotification.Announcement(request).post() }
-    }
     .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

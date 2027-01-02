@@ -71,7 +71,12 @@ export type PrNextStepInput = {
   /** Logins that requested changes and have not re-reviewed. */
   changesRequestedBy: string[];
   unresolvedThreads: number;
-  canBypass: boolean;
+  /**
+   * Tri-state: `true` = viewer can bypass rules, `false` = GitHub confirmed
+   * viewer cannot bypass, `undefined`/`null` = unknown (e.g. GraphQL cooldown
+   * or older host — do not lock out the merge control client-side).
+   */
+  canBypass: boolean | null | undefined;
   /** Undefined when the runtime did not report the repo setting. */
   autoMergeAllowed: boolean | undefined;
   autoMergeEnabled: boolean;
@@ -231,12 +236,17 @@ export function resolvePrNextStep(input: PrNextStepInput): PrNextStep {
 
   // GitHub refuses these outright, so "Merge anyway" shows but is disabled.
   // `behind` is GitHub saying the base requires an up-to-date branch.
+  // When `canBypass` is unknown (`null`/`undefined` — e.g. GraphQL cooldown or
+  // older host), do not lock out the merge control client-side: let GitHub
+  // validate the merge/bypass attempt instead of silently blocking admins or
+  // ruleset bypass actors.
   const protectionBlocks = input.mergeStateStatus === "blocked" || input.mergeStateStatus === "behind";
+  const bypassKnownFalse = input.canBypass === false;
   const mergeAnyway: PrMergeAnyway = {
     visible: true,
     blocked: false,
     blockedReason: null,
-    bypass: protectionBlocks && input.canBypass,
+    bypass: protectionBlocks && !bypassKnownFalse,
     skips,
   };
   if (input.state === "draft" || input.mergeStateStatus === "draft") {
@@ -257,11 +267,11 @@ export function resolvePrNextStep(input: PrNextStepInput): PrNextStep {
       chips,
     };
   }
-  if (protectionBlocks && !input.canBypass) {
+  if (protectionBlocks && bypassKnownFalse) {
     mergeAnyway.blocked = true;
     mergeAnyway.blockedReason = input.mergeStateStatus === "behind"
       ? `The base branch requires this PR to be up to date with ${input.baseBranch}. Update the branch first.`
-      : "Branch rules block this merge. A repository admin can bypass them.";
+      : "Branch rules block this merge. Someone with bypass permission can override them.";
   }
   if (input.mergeabilityComputing && !hasLiveMergeBox(input)) {
     return { kind: "computing", tone: "info", headline: "GitHub is checking mergeability", detail: null, primary: null, secondary: null, mergeAnyway, chips };
@@ -409,7 +419,7 @@ export function resolvePrNextStepFromStatus(args: {
     requiredApprovals: status?.requiredApprovals ?? null,
     changesRequestedBy: prChangesRequestedBy(args.reviews),
     unresolvedThreads: args.unresolvedThreads,
-    canBypass: Boolean(status?.canBypass),
+    canBypass: status?.canBypass,
     autoMergeAllowed: status?.autoMergeAllowed,
     autoMergeEnabled: Boolean(status?.autoMergeEnabled),
     autoMergeMethod: status?.autoMergeMethod ?? null,

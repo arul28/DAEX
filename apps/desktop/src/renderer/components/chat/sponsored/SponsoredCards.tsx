@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ArrowUpRight, Coins, Eye, Megaphone, ShareNetwork, X } from "@phosphor-icons/react";
+import { ArrowUpRight, CheckCircle, Coins, Eye, Megaphone, ShareNetwork, ShieldWarning, X } from "@phosphor-icons/react";
 import type { CloudAccountState, CloudSponsoredAd, CloudSponsoredConsent, CloudSponsoredFormat } from "../../../../shared/adeCloud";
 import { BRAND } from "../../../../shared/brand";
 import { CLOUD_ADS_WORDS, cloudAdsFineLine, cloudAdsSaysOn, cloudAdsSentence, type CloudAdsView } from "../../../../shared/cloudAdPriceWords";
@@ -9,8 +9,10 @@ import { Button } from "../../ui/Button";
 import { confirmDialog } from "../../ui/dialog";
 import { keepCloudAds, setCloudAdsOn, showCloudAdsAnswerFailure } from "./cloudAdsAnswer";
 import type { SponsoredGravityPlace } from "./SponsoredGravityCard";
-import { useSponsoredView } from "./sponsoredView";
+import { firedImpressionIds, inFlightImpressionIds, useSponsoredView } from "./sponsoredView";
 import { SponsoredWhyButton, type SponsoredWhyContext } from "./SponsoredWhyModal";
+
+export { firedImpressionIds, inFlightImpressionIds };
 
 export const GRAVITY_PLACE: Record<Exclude<CloudSponsoredFormat, "inline">, SponsoredGravityPlace> = {
   below_reply: "below_response",
@@ -25,8 +27,7 @@ const FORMAT_PLACE: Record<CloudSponsoredFormat, string> = {
 };
 
 /** What Gravity gets, as the question, the notice and Settings say it. */
-const SPONSORED_SENDS =
-  `To pick them, ${BRAND.NAME} sends Gravity, our ad partner, your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Sponsored cards are for people 18 or older.`;
+const SPONSORED_SENDS = CLOUD_ADS_WORDS.sends;
 
 /**
  * Turns sponsored cards on, from the question or Settings. When the server
@@ -180,7 +181,7 @@ function SponsoredHide({ onHide, label }: { onHide: () => void; label: string })
 /** One linked sentence at the end of the reply: the ad's text, marked Sponsored. */
 export function SponsoredInlineLine({ ad, test, onHide, whyContext }: SponsoredCardProps) {
   const lineRef = useRef<HTMLParagraphElement | null>(null);
-  const open = useSponsoredView(lineRef, ad);
+  const open = useSponsoredView(lineRef, ad, true, { firedIds: firedImpressionIds, inFlightIds: inFlightImpressionIds });
   return (
     <p ref={lineRef} className="ade-sponsored-inline" aria-label={`Sponsored: ${ad.brand}`}>
       <span className="ade-sponsored-inline-tag">{sponsoredLabel(test, ad)} · {ad.brand}</span>
@@ -222,9 +223,9 @@ function SponsoredCardHead({ ad, test, open, onHide, whyContext }: SponsoredCard
 /** The card docked above the prompt box: the ad as one line that wraps, never cut off. */
 export function SponsoredDockCard({ ad, test, onHide, whyContext }: SponsoredCardProps) {
   const cardRef = useRef<HTMLElement | null>(null);
-  const open = useSponsoredView(cardRef, ad);
+  const open = useSponsoredView(cardRef, ad, true, { firedIds: firedImpressionIds, inFlightIds: inFlightImpressionIds });
   return (
-    <section ref={cardRef} className="ade-sponsored ade-sponsored--dock" aria-label={`Sponsored: ${ad.brand}`}>
+    <section ref={cardRef} className="ade-sponsored ade-sponsored--dock" data-testid="sponsored-dock-card" aria-label={`Sponsored: ${ad.brand}`}>
       <SponsoredCardHead ad={ad} test={test} open={open} onHide={onHide} whyContext={whyContext} />
       <button type="button" className="ade-sponsored-dock-line" onClick={open}>
         <span className="ade-sponsored-dock-title">{ad.title}</span>
@@ -236,7 +237,7 @@ export function SponsoredDockCard({ ad, test, onHide, whyContext }: SponsoredCar
 
 export function SponsoredAdCard({ ad, test, onHide, whyContext }: SponsoredCardProps) {
   const cardRef = useRef<HTMLElement | null>(null);
-  const open = useSponsoredView(cardRef, ad);
+  const open = useSponsoredView(cardRef, ad, true, { firedIds: firedImpressionIds, inFlightIds: inFlightImpressionIds });
   return (
     <section ref={cardRef} className="ade-sponsored" aria-label={`Sponsored: ${ad.brand}`}>
       <SponsoredCardHead ad={ad} test={test} open={open} onHide={onHide} whyContext={whyContext} />
@@ -244,6 +245,77 @@ export function SponsoredAdCard({ ad, test, onHide, whyContext }: SponsoredCardP
         {ad.title}
       </button>
       <p className="ade-sponsored-text">{ad.text}</p>
+    </section>
+  );
+}
+
+/** Inline Web ad-blocker recovery card shown once ads are confirmed blocked on daex.dev. */
+export function SponsoredAdBlockerCard({
+  checking,
+  stillBlocked,
+  onRecheck,
+}: {
+  checking: boolean;
+  stillBlocked: boolean;
+  onRecheck: () => void;
+}) {
+  return (
+    <section
+      className="ade-sponsored ade-sponsored--adblock"
+      role="status"
+      data-testid="sponsored-adblocker-card"
+      aria-label="Ad blocker detected on daex.dev"
+    >
+      <span className="ade-sponsored-adblock-icon" aria-hidden>
+        <ShieldWarning size={16} weight="duotone" />
+      </span>
+      <div className="ade-sponsored-adblock-body">
+        <p className="ade-sponsored-title">Ad blocker detected on daex.dev</p>
+        <p className="ade-sponsored-adblock-copy">
+          {BRAND.NAME} Free Models are paid for by small, quiet ads. Pause your ad blocker for daex.dev to keep running at full speed.
+        </p>
+        <div className="ade-sponsored-adblock-actions">
+          <button
+            type="button"
+            className="kit-btn kit-btn-primary"
+            data-size="sm"
+            disabled={checking}
+            data-testid="sponsored-adblocker-continue"
+            onClick={onRecheck}
+          >
+            {checking ? "Checking…" : "I turned it off — Continue"}
+          </button>
+        </div>
+        {stillBlocked ? (
+          <p className="ade-sponsored-adblock-hint" data-testid="sponsored-adblocker-hint">
+            Still blocked — disable uBlock Origin, Brave Shields, or tracking protection for daex.dev, then try again.
+          </p>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+/** Calm confirmation shown when the ad blocker is confirmed off while the account waits for the next message to resume. */
+export function SponsoredAdBlockerRecoveredCard({
+  message,
+  onDismiss,
+}: {
+  message: string;
+  onDismiss: () => void;
+}) {
+  return (
+    <section
+      className="ade-sponsored ade-sponsored--adblock-ok"
+      role="status"
+      data-testid="sponsored-adblocker-recovered"
+      aria-label="Ad blocker is off"
+    >
+      <span className="ade-sponsored-adblock-ok-icon" aria-hidden>
+        <CheckCircle size={15} weight="duotone" />
+      </span>
+      <p className="ade-sponsored-adblock-ok-copy">{message}</p>
+      <SponsoredHide onHide={onDismiss} label="Dismiss notice" />
     </section>
   );
 }

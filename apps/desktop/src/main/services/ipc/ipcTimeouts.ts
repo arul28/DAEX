@@ -1,8 +1,10 @@
 import { goneTargetMachineKey } from "../machines/goneTargets";
+import { CLOUD_SAVE_FIRST_TIMEOUT_MS } from "../../../../../account-directory/src/cloud/contract";
 import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCallRouter";
 import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
 import { IPC } from "../../../shared/ipc";
+import { ACCOUNT_DELETE_TIMEOUT_MS } from "../../../shared/accountDelete";
 import { ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS } from "../../../shared/accountProjectPublish";
 import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import {
@@ -15,7 +17,6 @@ import {
   LOCAL_RUNTIME_STARTUP_CONNECT_MAX_MS,
   LOCAL_RUNTIME_SYNC_STATUS_IPC_TIMEOUT_MS,
   PI_LOGIN_IPC_TIMEOUT_MS,
-  CURSOR_LOGIN_IPC_TIMEOUT_MS,
   LOCAL_RUNTIME_IPC_SYNC_TIMEOUT_MS,
   USAGE_REFRESH_HISTORY_TIMEOUT_MS,
   IOS_SIMULATOR_LAUNCH_TIMEOUT_MS,
@@ -73,6 +74,13 @@ const ACCOUNT_PUBLISH_IPC_TIMEOUT_MS = 2 * ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS + 
 const CLOUD_MACHINE_ACTION_IPC_TIMEOUT_MS = 16 * 60_000;
 /** The machine list: the access check, then the machines and the usage together. Two request budgets. */
 const CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS = 50_000;
+// A cold lane request checks access first. Each provider call waits up to
+// 10 s for the token and 20 s for HTTP. Leave room for the computer ID probe.
+const LANE_PROVIDER_CALL_MS = 10_000 + 20_000;
+const LANE_ACCOUNT_IPC_TIMEOUT_MS = 2 * LANE_PROVIDER_CALL_MS + 5_000;
+// A launch status or cancellation request can retry once on a stale token.
+// Get and Retry also call the remote brain (up to 25 s for a normal call).
+const LANE_LAUNCH_IPC_TIMEOUT_MS = 2 * 30_000 + 25_000 + 5_000;
 /**
  * Saved-chat account reads/writes: token wait (10 s) + request timeout (20 s)
  * + computer-id probe and retry margin, so the inner request's own timeout or
@@ -85,12 +93,12 @@ const BUILT_IN_BROWSER_SAVED_LOGINS_CALL_BUDGET_MS = 60_000;
 const RUNTIME_ACTION_CHANNEL: Record<string, Record<string, string>> = {
   ai: {
     piLoginStart: IPC.aiPiLoginStart,
-    cursorAuthLogin: IPC.aiCursorAuthLogin,
   },
   lane: {
     create: IPC.lanesCreate,
     importBranch: IPC.lanesImportBranch,
     restoreDeletedLane: IPC.lanesRestoreDeleted,
+    deleteGithubBranch: IPC.lanesDeleteGithubBranch,
     switchBranch: IPC.lanesSwitchBranch,
     unarchive: IPC.lanesUnarchive,
     archiveAndReclaim: IPC.lanesArchiveAndReclaim,
@@ -176,6 +184,8 @@ const GONE_PIN_PAIRING_BUDGET_MS = WOKEN_MACHINE_CONNECT_WAIT_MS + 30_000;
 const REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS = 12 * 60_000;
 /** A cloud lane's work check on its computer (a wake, a Mac's start, the check), then a delete's request. */
 const CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS = CLOUD_WOKEN_PUSH_WORK_MS + 60_000;
+/** The same delete, which saves the lane's work first. */
+const CLOUD_LANE_SAVE_FIRST_IPC_TIMEOUT_MS = CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS + CLOUD_SAVE_FIRST_TIMEOUT_MS;
 /**
  * A cloud lane's free: the agent read, the push on the woken computer, the
  * check again on the same computer (running by then: no second Mac start),
@@ -283,6 +293,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
   // queries the account directory (with 401 retry), which after sleep/wake can
   // exceed the 30 s default IPC timer (`ADE-DESKTOP-7F`).
   if (channel === IPC.accountListMachines) return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+  // The directory timer starts after token acquisition. Leave it time to
+  // report its own timeout, or to finish signing out after a successful delete.
+  if (channel === IPC.accountDelete) return ACCOUNT_DELETE_TIMEOUT_MS + 30_000;
   // Scout (`bots.call` / `bots.adoptChat`) routes directly to the scout's home
   // without registering a project: never pad it with the 4.5-minute project
   // setup budget. Size each IPC timer monotonically above connect + inner RPC
@@ -347,8 +360,6 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // Awaits the user finishing Pi's own sign-in in a browser.
     case IPC.aiPiLoginStart:
       return PI_LOGIN_IPC_TIMEOUT_MS;
-    case IPC.aiCursorAuthLogin:
-      return CURSOR_LOGIN_IPC_TIMEOUT_MS;
     // A forced refresh on a remote ADE older than the disk-only status read
     // still waits on its ACP auth probes; see AI_STATUS_TIMEOUT_MS. A plain
     // read keeps the default.
@@ -373,8 +384,42 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // (a sleeping one takes a minute or two, a Mac's start minutes), then the check.
     case IPC.cloudLaneLifeCall:
       if (!isRecord(args[0])) return 30_000;
-      if (args[0].method === "freeLane") return CLOUD_LANE_FREE_IPC_TIMEOUT_MS;
-      return args[0].method === "workState" || args[0].method === "deleteLane" ? CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS : 30_000;
+      switch (args[0].method) {
+        case "freeLane": return CLOUD_LANE_FREE_IPC_TIMEOUT_MS;
+        case "deleteLane": return CLOUD_LANE_SAVE_FIRST_IPC_TIMEOUT_MS;
+        case "archiveLane": return 60_000;
+        case "workState": return CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS;
+        case "cancelJob":
+          // The move's own 30 s wait returns a snapshot even without an answer.
+          return 35_000;
+        case "changeTier":
+          // Read the instance, then the account's size catalog.
+          return LANE_ACCOUNT_IPC_TIMEOUT_MS + LANE_PROVIDER_CALL_MS;
+        case "lanesWithoutComputer":
+        case "forgetLaneWithoutComputer":
+        case "deletedLanes":
+        case "restoreDeletedLane":
+        case "removeDeletedLane":
+          return LANE_ACCOUNT_IPC_TIMEOUT_MS;
+        default:
+          return 30_000;
+      }
+    case IPC.cloudLaneLaunchCall:
+      if (!isRecord(args[0])) return 30_000;
+      switch (args[0].method) {
+        case "start":
+          // Git preflight can check GitHub App status (45 s, one retry)
+          // before the 8 s visibility check.
+          return 120_000;
+        case "get":
+        case "retry":
+          return LANE_LAUNCH_IPC_TIMEOUT_MS;
+        case "cancel":
+          // A server cancel can also wait 15 s for the launch pipeline.
+          return LANE_LAUNCH_IPC_TIMEOUT_MS + 15_000;
+        default:
+          return 30_000;
+      }
     // Pairs through the account (25 s) when needed, then connects, which can wake a cloud computer.
     case IPC.machinesConnect:
     case IPC.cloudFollowLane:
@@ -432,6 +477,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return 90_000;
     case IPC.cloudListMachines:
       return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
+    // A cold status read checks account access before requesting the computer's status.
+    case IPC.cloudComputerStatus:
+      return LANE_ACCOUNT_IPC_TIMEOUT_MS;
     case IPC.cloudSavedChatsList:
     case IPC.cloudSavedChatsRead:
     case IPC.cloudSavedChatsReadProof:
@@ -453,6 +501,8 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return localRuntimeActionIpcTimeoutMs("lane", "importBranch");
     case IPC.lanesRestoreDeleted:
       return localRuntimeActionIpcTimeoutMs("lane", "restoreDeletedLane");
+    case IPC.lanesDeleteGithubBranch:
+      return localRuntimeActionIpcTimeoutMs("lane", "deleteGithubBranch");
     case IPC.lanesSwitchBranch:
       return localRuntimeActionIpcTimeoutMs("lane", "switchBranch");
     // The lane branch picker's switch: the same checkout as lane.switchBranch.
@@ -634,6 +684,12 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.passwordsCall: {
       const action = isRecord(args[0]) && typeof args[0].action === "string" ? args[0].action : "";
       return action === "reset" || action === "exportSecrets" ? 10 * 60_000 : localRuntimeActionIpcTimeoutMs("passwords", action);
+    }
+    // Account-wide login actions wait for a sync:
+    // use the brain action's own budget instead of the 30s default.
+    case IPC.providerLoginsCall: {
+      const action = isRecord(args[0]) && typeof args[0].action === "string" ? args[0].action : "";
+      return localRuntimeActionIpcTimeoutMs("provider_logins", action);
     }
     // `connect` and `verify` may download asc first: the brain action's own budget.
     case IPC.appStoreConnectCall: {

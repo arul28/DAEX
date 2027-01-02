@@ -1,4 +1,11 @@
-import { evaluateUnverifiedSpendBackstop, freeAccountLimits, spendStatements } from "./unverifiedBackstop";
+import {
+  evaluateUnverifiedSpendBackstop,
+  freeAccountLimits,
+  freeAccountLimitsStatement,
+  parseFreeAccountLimitsRow,
+  spendStatements,
+  type FreeAccountLimitsRow,
+} from "./unverifiedBackstop";
 import { ALL, type GravityEnv } from "./gravity";
 import { captureFreeModelsBar, type CloudWaitUntil } from "./analytics";
 import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudFreeModelsUsage } from "./contract";
@@ -10,14 +17,14 @@ import { tokenCount } from "./freeModelsStream";
 
 /**
  * DAEX Free Models' daily allowance: one bar per account and UTC day, on
- * every plan and for every model. 100% is `free_models_fallback_account_daily_usd`
- * of model cost. A call on DAEX's own key takes its real cost off it; a call
+ * every plan, sized by the account's plan and network limits.
+ * A call on DAEX's own key takes its real cost off it; a call
  * on Gravity takes `free_models_gravity_weight_pct` of what its tokens would
- * have cost. At 0% every model stops until midnight UTC. Clients get the
+ * have cost. A zero-weight call can run even at 0% left. Clients get the
  * percentage and the reset only, never money.
  *
  * Two more limits hold only what DAEX's own key pays, both read in the same
- * write as the bar: a Free account with neither GitHub nor a card may spend
+ * write as the bar: an unverified Free account may spend
  * `UNVERIFIED_OWN_KEY_MICROS` of it a day (Gravity's models go on past that),
  * and every account together `free_models_fallback_hard_daily_usd`.
  *
@@ -35,9 +42,9 @@ const DAY_MS = 24 * 60 * 60_000;
 /** A hold this old belongs to no running call: it counts as spent. */
 const HOLD_STALE_MS = 15 * 60_000;
 
-/** The whole bar of a Free account on a crowded network, or without GitHub right after the unverified spending cap tripped (`freeAccountLimits`'s `tight`). */
+/** The whole bar of a Free account on a crowded network, or an unverified account right after the unverified spending cap tripped (`freeAccountLimits`'s `tight`). */
 const TIGHT_BAR_MICROS = 500_000;
-/** What DAEX's own key may cost a day for a Free account with neither GitHub nor a card. */
+/** What DAEX's own key may cost a day for an unverified Free account. */
 const UNVERIFIED_OWN_KEY_MICROS = 500_000;
 
 /** The percentages of the bar used that are reported once a day per account. */
@@ -53,18 +60,22 @@ export type ParkedHold = AllowanceHold & { micros: number; alias: string; genera
 export const usdMicros = (usd: string): number => Math.round(Number(usd) * 1_000_000);
 
 /** One account's day in micros: what 100% of the bar is. The setting never goes under `TIGHT_BAR_MICROS`. */
-const barMicrosOf = (tight: boolean, settings: CloudSettings): number =>
-  tight ? TIGHT_BAR_MICROS : usdMicros(settings.free_models_fallback_account_daily_usd);
+const barMicrosOf = (tight: boolean, paid: boolean, settings: CloudSettings): number =>
+  tight ? TIGHT_BAR_MICROS : usdMicros(paid ? settings.free_models_paid_account_daily_usd : settings.free_models_fallback_account_daily_usd);
 
-/** The account's bar now. */
+/** The account's bar now, in a single D1 batch (spend + limits). */
 export async function readFreeModelsBar(env: GravityEnv, userId: string, settings: CloudSettings, now: number): Promise<FreeModelsBar> {
   const day = utcDay(now);
-  const row = await env.DB.prepare(`
-    select coalesce((select micros + gravity_micros from cloud_free_model_spend where day = ?1 and user_id = ?2), 0)
-      + coalesce((select sum(micros) from cloud_free_model_holds where day = ?1 and user_id = ?2 and created_at < ?3), 0) as used
-  `).bind(day, userId, now - HOLD_STALE_MS).first<{ used: number }>();
-  const { tight } = await freeAccountLimits(env, userId, now);
-  return { day, usedMicros: row?.used ?? 0, limitMicros: barMicrosOf(tight, settings) };
+  const [spendRes, limitsRes] = await env.DB.batch([
+    env.DB.prepare(`
+      select coalesce((select micros + gravity_micros from cloud_free_model_spend where day = ?1 and user_id = ?2), 0)
+        + coalesce((select sum(micros) from cloud_free_model_holds where day = ?1 and user_id = ?2 and created_at < ?3), 0) as used
+    `).bind(day, userId, now - HOLD_STALE_MS),
+    await freeAccountLimitsStatement(env, userId, now),
+  ]);
+  const row = spendRes?.results?.[0] as { used: number } | undefined;
+  const { tight, paid } = parseFreeAccountLimitsRow(limitsRes?.results?.[0] as FreeAccountLimitsRow | undefined);
+  return { day, usedMicros: row?.used ?? 0, limitMicros: barMicrosOf(tight, paid, settings) };
 }
 
 export const barEmpty = (bar: FreeModelsBar): boolean => bar.usedMicros >= bar.limitMicros;
@@ -77,7 +88,7 @@ export function usageOfBar(bar: FreeModelsBar): CloudFreeModelsUsage {
 
 /**
  * Why DAEX's own key may not take a call now. `bar`: the account's day.
- * `unverified`: the own-key day of an account with neither GitHub nor a card.
+ * `unverified`: the own-key day of an unverified account.
  * `fleet`: every account's day together. `spent`: gone until midnight UTC;
  * false while only calls still running hold the rest, which settle soon.
  */
@@ -103,16 +114,16 @@ const DAY_MONEY_CTE = `
  * another call of the account runs, so many at once can't each cost more than
  * they held. One statement for all three limits, so two calls at once, of one
  * account or of many, never both read the same room. The bar lets the call
- * that crosses it go; the two limits on DAEX's own money don't. The day
- * without GitHub needs room for what the call holds (its own prompt counted):
+ * that crosses it go; the two limits on DAEX's own money don't. An unverified
+ * account needs room for what the call holds (its own prompt counted):
  * one long answer can still end past it, several at once can't. The day of
  * every account together counts each hold at its `ceiling`, so no answer,
  * however long, takes it past the cap.
  */
 export async function holdAllowance(env: GravityEnv, userId: string, cost: HoldCost, settings: CloudSettings, now: number): Promise<AllowanceHold | HoldRefusal> {
   const day = utcDay(now);
-  const { unverified, tight } = await freeAccountLimits(env, userId, now);
-  const barMicros = barMicrosOf(tight, settings);
+  const { unverified, tight, paid } = await freeAccountLimits(env, userId, now);
+  const barMicros = barMicrosOf(tight, paid, settings);
   const ownKeyMicros = unverified ? UNVERIFIED_OWN_KEY_MICROS : null;
   const fleetMicros = usdMicros(settings.free_models_fallback_hard_daily_usd);
   const staleBefore = now - HOLD_STALE_MS;
@@ -143,6 +154,18 @@ export const isHold = (answer: AllowanceHold | HoldRefusal): answer is Allowance
 /** The call did no work: its hold goes back. */
 export async function releaseHold(env: GravityEnv, hold: AllowanceHold): Promise<void> {
   await env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id).run();
+}
+
+/**
+ * The call may have done its work, its answer was lost, and the upstream gave
+ * no record id to look up later: mark the hold terminally spent at its full
+ * ceiling (without setting `stopped_at`, which routes rows to generation-record
+ * settlement) so the account's bar and fleet cap immediately reflect the loss.
+ */
+export async function forfeitHold(env: GravityEnv, hold: AllowanceHold, now = Date.now()): Promise<void> {
+  await env.DB.prepare(
+    "update cloud_free_model_holds set micros = max(micros, most_micros), created_at = min(created_at, ?) where id = ?",
+  ).bind(now - HOLD_STALE_MS - 1, hold.id).run();
 }
 
 /** The call ended without its cost: its hold stays, at the best guess, until the upstream's record of the answer says what it was. */
@@ -210,25 +233,62 @@ const GRAVITY_PRICES: Record<string, { prompt: number; cached: number; completio
   "glm-5.3-flash": { prompt: 0.074, cached: 0.02, completion: 0.24 },
 };
 
-/** A call Gravity answered: the set share of what its tokens would have cost comes off the bar. */
-export async function chargeGravityCall(env: GravityEnv, userId: string, alias: string, usage: Record<string, unknown>, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+export type GravityCallChargePlan = {
+  day: string;
+  micros: number;
+  statements: D1PreparedStatement[];
+};
+
+/** Builds the D1 write statements for a Gravity call's bar charge so callers can batch them with usage writes. */
+export function chargeGravityCallPlan(
+  env: GravityEnv,
+  userId: string,
+  alias: string,
+  usage: Record<string, unknown>,
+  settings: CloudSettings,
+  now: number,
+): GravityCallChargePlan | null {
   const prices = GRAVITY_PRICES[alias];
   const share = Number(settings.free_models_gravity_weight_pct) / 100;
-  if (!prices || share <= 0) return;
+  if (!prices || share <= 0) return null;
   const details = (usage.prompt_tokens_details ?? usage.input_tokens_details) as Record<string, unknown> | undefined;
   const input = tokenCount(usage.prompt_tokens ?? usage.input_tokens);
   const cached = Math.min(input, tokenCount(details?.cached_tokens ?? usage.cached_tokens));
   const output = tokenCount(usage.completion_tokens ?? usage.output_tokens);
   const micros = Math.ceil(share * ((input - cached) * prices.prompt + cached * prices.cached + output * prices.completion));
-  if (micros <= 0) return;
+  if (micros <= 0) return null;
   const day = utcDay(now);
-  const [mine] = await env.DB.batch<SpendRow>([
-    spendStatement(env, day, userId, 0, micros, 0),
-    spendStatement(env, day, ALL, 0, micros, 0),
-    modelStatement(env, day, userId, alias, micros),
-    modelStatement(env, day, ALL, alias, micros),
-  ]);
-  noteBarSteps(env, userId, day, mine?.results?.[0], micros, settings, now, waitUntil);
+  return {
+    day,
+    micros,
+    statements: [
+      spendStatement(env, day, userId, 0, micros, 0),
+      spendStatement(env, day, ALL, 0, micros, 0),
+      modelStatement(env, day, userId, alias, micros),
+      modelStatement(env, day, ALL, alias, micros),
+    ],
+  };
+}
+
+/** Records bar-threshold analytics after a `chargeGravityCallPlan` batch completes (`after` is the first statement's returned row). */
+export function finishGravityBarCharge(
+  env: GravityEnv,
+  userId: string,
+  plan: GravityCallChargePlan,
+  after: SpendRow | undefined,
+  settings: CloudSettings,
+  now: number,
+  waitUntil: CloudWaitUntil,
+): void {
+  noteBarSteps(env, userId, plan.day, after, plan.micros, settings, now, waitUntil);
+}
+
+/** A call Gravity answered: the set share of what its tokens would have cost comes off the bar. */
+export async function chargeGravityCall(env: GravityEnv, userId: string, alias: string, usage: Record<string, unknown>, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+  const plan = chargeGravityCallPlan(env, userId, alias, usage, settings, now);
+  if (!plan) return;
+  const [mine] = await env.DB.batch<SpendRow>(plan.statements);
+  finishGravityBarCharge(env, userId, plan, mine?.results?.[0], settings, now, waitUntil);
 }
 
 /** The account's day after a charge crossed 50%, 80% or 100% of the bar: counted once a day each, with one analytics event, also when the limit changes that day. */
@@ -236,10 +296,12 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
   if (!after || after.user_id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) return;
   const used = after.micros + after.gravity_micros;
   const crossedOf = (limit: number) => BAR_STEPS.filter((step) => used * 100 >= limit * step && (used - micros) * 100 < limit * step);
-  // Nearly every charge crosses nothing on either bar, and then which one the account has isn't read.
-  if (![false, true].some((tight) => crossedOf(barMicrosOf(tight, settings)).length)) return;
+  // Skip the account read unless a threshold was crossed on at least one possible bar.
+  const limits = [TIGHT_BAR_MICROS, barMicrosOf(false, false, settings), barMicrosOf(false, true, settings)];
+  if (!limits.some((limit) => crossedOf(limit).length)) return;
   const work = (async () => {
-    const crossed = crossedOf(barMicrosOf((await freeAccountLimits(env, userId, now)).tight, settings));
+    const { tight, paid } = await freeAccountLimits(env, userId, now);
+    const crossed = crossedOf(barMicrosOf(tight, paid, settings));
     if (!crossed.length) return;
     const [account, top] = await Promise.all([
       env.DB.prepare("select plan, stripe_status, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan">>(),
@@ -275,6 +337,6 @@ export async function barReportLine(env: GravityEnv, day: string, settings: Clou
   const models = rows.filter((row) => row.kind.startsWith(MODEL_KIND)).map((row) => `${row.kind.slice(MODEL_KIND.length)} $${(row.count / 1_000_000).toFixed(2)}`);
   if (!models.length) return null;
   const passed = (step: number) => rows.find((row) => row.kind === `fm_bar:${step}`)?.count ?? 0;
-  return `DAEX Free Models daily bar ($${settings.free_models_fallback_account_daily_usd} each, Gravity at ${settings.free_models_gravity_weight_pct}%): `
+  return `DAEX Free Models daily bar (Free $${settings.free_models_fallback_account_daily_usd}, paid $${settings.free_models_paid_account_daily_usd}, restricted Free $${(TIGHT_BAR_MICROS / 1_000_000).toFixed(2)}, Gravity at ${settings.free_models_gravity_weight_pct}%): `
     + `${models.join(", ")}; ${passed(50)} accounts passed 50%, ${passed(80)} passed 80%, ${passed(100)} reached the end.`;
 }

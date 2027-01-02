@@ -23,7 +23,7 @@ export function PrivacyPolicyUpdateNotice(): null {
       tone: "info",
       icon: <ShieldCheck size={14} weight="bold" />,
       title: "We updated our Privacy Policy",
-      message: `It now lists everything ${BRAND.NAME} collects and where it goes, and adds sponsored cards on the ${BRAND.CLOUD_NAME} Free plan.`,
+      message: `${BRAND.NAME} Free Models now start on in most of the US, and Antigravity sign-ins stay on each computer. See all changes.`,
       durationMs: 0,
       actions: [
         {

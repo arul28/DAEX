@@ -436,11 +436,11 @@ struct WorkApplePhoneLinkCard: View {
 
   /// The computer running the preview when the card names it, else the chat's:
   /// a chat another computer serves has that computer's lane, never a lane of
-  /// the focused computer with the same id.
+  /// the workspace owner with the same id.
   private func routedLaneId(_ laneId: String) -> String {
     if workParseRemoteLaneId(laneId) != nil { return laneId }
     if let machineKey = link.machineKey {
-      return machineKey == SyncService.shared?.focusedMachineKey ? laneId : workRemoteLaneId(machineKey: machineKey, laneId: laneId)
+      return machineKey == SyncService.shared?.workspaceMachineKey ? laneId : workRemoteLaneId(machineKey: machineKey, laneId: laneId)
     }
     guard let sessionId, let machineKey = SyncService.shared?.remoteChatMachineKey(sessionId: sessionId) else { return laneId }
     return workRemoteLaneId(machineKey: machineKey, laneId: laneId)

@@ -9,7 +9,6 @@ import {
   type RemoteRuntimeConnectionSnapshot,
   type RemoteRuntimeConnectionState,
   type UsageProvider,
-  type UsageWindowType,
 } from "../../../shared/types";
 import { formatBytes, ipcErrorMessage } from "../../lib/format";
 import { navigateToAppTarget, openAdeDeeplink } from "../../lib/openExternal";
@@ -33,6 +32,7 @@ import {
   buildAccountRows,
   poolAccounts,
   quotaPopoverProviders,
+  summarizeAccountLimit,
 } from "../usage/usageLimitModel";
 import { useUsageSnapshot } from "../usage/useUsageSnapshot";
 import { windowLabel } from "../usage/usageWindowFormat";
@@ -217,24 +217,6 @@ export type UsageGroup = {
 };
 
 /**
- * Which window a summary line shows: the longest main quota. The side limits
- * (Claude's OAuth-apps and cowork windows) only stand in when a provider has
- * nothing else; among equals, the longer declared duration wins.
- */
-const WINDOW_RANK: Record<UsageWindowType, number> = {
-  monthly: 30,
-  weekly: 20,
-  five_hour: 10,
-  weekly_oauth_apps: 1,
-  weekly_cowork: 1,
-};
-
-function windowRank(window: { windowType: UsageWindowType; windowDurationMs?: number }): number {
-  const durationDays = (window.windowDurationMs ?? 0) / 86_400_000;
-  return (WINDOW_RANK[window.windowType] ?? 0) + Math.min(durationDays, 31) / 100;
-}
-
-/**
  * The name that tells two logins on one provider apart: the account's own
  * label when it has a real one ("Work"), else the email's local part.
  * "Default" is what most hosts send, so it never counts as a name.
@@ -296,15 +278,10 @@ export function useUsageGroups(): { groups: UsageGroup[]; bridgeMissing: boolean
       const rows = buildAccountRows(provider, windows, accounts, nowMs);
       const lines: UsageLine[] = [];
       for (const row of rows) {
-        // The main windows (5h, weekly, monthly) when there are any; the side
-        // limits only stand in when a provider reports nothing else. Of those,
-        // the one with the least headroom is what the summary shows.
-        const main = row.cells.filter((cell) => windowRank(cell.segment.window) >= 10);
-        const candidates = main.length > 0 ? main : row.cells;
-        const shown = candidates.reduce<(typeof row.cells)[number] | null>(
-          (best, cell) => (!best || cell.segment.percentLeft < best.segment.percentLeft ? cell : best),
-          null,
-        );
+        // Core windows only (excluding side allowances like OAuth apps, Cowork,
+        // Extra usage when core windows exist), preferring usable pools over an
+        // exhausted sibling pool (Antigravity's Gemini vs Claude & GPT).
+        const shown = summarizeAccountLimit(row.cells).effectiveCell;
         // A login with no reading yet (never polled, host unreachable) says
         // nothing useful in a summary.
         if (!shown) continue;

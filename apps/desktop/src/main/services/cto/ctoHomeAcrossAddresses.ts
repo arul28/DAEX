@@ -1,3 +1,5 @@
+import type { AccountSettingsWriteOptions } from "../../../shared/types/accountSettings";
+import { assertBotRegistryUnchanged, planBotRegistryBatch, type ReadScoutCloudKeys } from "../bots/botRegistryWrites";
 import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import {
   BOT_SETTING_SCOPE,
@@ -36,10 +38,36 @@ export function readCtoHomeAcross(get: (scope: string, key: string) => unknown, 
   return null;
 }
 
+/** A direct CTO command also moves its Scout. Check the canonical Scout before
+ * changing any of the older repository-scoped home rows. Background reconciliation
+ * of a choice already on the account remains independent of key availability. */
+export async function saveCtoHomeChoice(
+  store: CtoHomeSettings,
+  keys: RepositoryKeys,
+  record: CtoHomeMachineRecord,
+  options: { expectedAccountUserId?: string; readCloudKeys?: ReadScoutCloudKeys } = {},
+): Promise<boolean> {
+  const home = ctoHomeRecordToBotHome(record);
+  if (home?.kind === "cloud") {
+    const rows = store.list(BOT_SETTING_SCOPE);
+    const parsed = parseBotRows(rows);
+    const ids = new Set(keys.read.map(ctoBotIdFor).map((id) => parsed.merged?.[id] ?? id));
+    const botId = parsed.bots.find((bot) => ids.has(bot.id))?.id ?? ctoBotIdFor(keys.write);
+    const plan = planBotRegistryBatch([{ part: "home", botId, value: home }], rows, { readCloudKeys: options.readCloudKeys });
+    if (!Array.isArray(plan)) {
+      await plan;
+      assertBotRegistryUnchanged(rows, store.list(BOT_SETTING_SCOPE));
+    }
+  }
+  if (store.set(keys.write, CTO_HOME_SETTING_KEY, record, { expectedAccountUserId: options.expectedAccountUserId }) === false) return false;
+  settleCtoHome(store, keys);
+  return true;
+}
+
 /** The account settings calls `settleCtoHome` makes. */
 export type CtoHomeSettings = {
   get(scope: string, key: string): unknown;
-  set(scope: string, key: string, value: unknown): unknown;
+  set(scope: string, key: string, value: unknown, options?: AccountSettingsWriteOptions): unknown;
   list(scope?: string): readonly BotRegistryRowInput[];
 };
 

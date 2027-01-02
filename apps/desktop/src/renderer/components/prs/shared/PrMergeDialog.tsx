@@ -81,8 +81,29 @@ export const PrMergeDialog = memo(function PrMergeDialog({
   // message once per drift WITHOUT advancing the frozen capture above.
   const acknowledgedHeadRef = useRef<string | null>(null);
 
+  const allowedMethods = useMemo<MergeMethod[]>(() => {
+    const allowed = status?.allowedMergeMethods;
+    if (allowed && allowed.length > 0) {
+      const filtered = MERGE_METHODS.filter((m) => allowed.includes(m));
+      if (filtered.length > 0) return filtered;
+    }
+    return MERGE_METHODS;
+  }, [status?.allowedMergeMethods]);
+  const effectiveDefaultMethod = useMemo<MergeMethod>(
+    () => (allowedMethods.includes(defaultMethod) ? defaultMethod : allowedMethods[0] ?? defaultMethod),
+    [allowedMethods, defaultMethod],
+  );
   const showCommitEditor = method !== "rebase";
-  const canBypass = Boolean(status?.canBypass) && (status?.mergeStateStatus === "blocked" || status?.mergeStateStatus === "behind");
+  // Allow toggling bypass whenever GitHub hasn't explicitly denied bypass
+  // permission and the PR isn't clean (blocked, behind, unstable, skips, or
+  // unknown merge-box state).
+  const canBypass = status?.canBypass !== false && (
+    status?.mergeStateStatus === "blocked"
+    || status?.mergeStateStatus === "behind"
+    || status?.mergeStateStatus === "unstable"
+    || status?.mergeStateStatus == null
+    || skips.length > 0
+  );
   const mergeEnabled = canAttemptMerge({ pr, status, bypassRules });
 
   const computeDefaults = useCallback(
@@ -102,8 +123,8 @@ export const PrMergeDialog = memo(function PrMergeDialog({
   // Seed the editor + capture the head SHA each time the dialog opens.
   useEffect(() => {
     if (!open) return;
-    setMethod(defaultMethod);
-    const defaults = computeDefaults(defaultMethod);
+    setMethod(effectiveDefaultMethod);
+    const defaults = computeDefaults(effectiveDefaultMethod);
     setCommitTitle(defaults.title);
     setCommitBody(defaults.body);
     setBypassRules(preferBypass && canBypass);
@@ -112,6 +133,19 @@ export const PrMergeDialog = memo(function PrMergeDialog({
     acknowledgedHeadRef.current = status?.headSha ?? null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // If allowed methods arrive after the dialog opened and the current method
+  // isn't permitted by the repo, clamp to an allowed method automatically.
+  useEffect(() => {
+    if (!open) return;
+    if (!allowedMethods.includes(method)) {
+      const next = allowedMethods[0] ?? method;
+      setMethod(next);
+      const defaults = computeDefaults(next);
+      setCommitTitle(defaults.title);
+      setCommitBody(defaults.body);
+    }
+  }, [allowedMethods, computeDefaults, method, open]);
 
   // Re-fill defaults when the user switches method while the dialog is open.
   const handleSelectMethod = useCallback(
@@ -206,7 +240,21 @@ export const PrMergeDialog = memo(function PrMergeDialog({
             model={{
               id: "pr-merge-stale-head",
               tone: "warning",
-              title: "PR updated since you opened — defaults refreshed.",
+              title: "New commits landed on this PR since you opened the merge dialog.",
+              actions: status?.headSha
+                ? [{
+                    label: "Use latest commit",
+                    variant: "secondary",
+                    onClick: () => {
+                      openedHeadShaRef.current = status.headSha ?? null;
+                      acknowledgedHeadRef.current = status.headSha ?? null;
+                      const defaults = computeDefaults(method);
+                      setCommitTitle(defaults.title);
+                      setCommitBody(defaults.body);
+                      setStaleHead(false);
+                    },
+                  }]
+                : undefined,
             }}
             layout="inline"
             testId="pr-merge-stale-head"
@@ -247,7 +295,7 @@ export const PrMergeDialog = memo(function PrMergeDialog({
               className="rounded-md py-1 shadow-lg"
               style={{ background: COLORS.cardBgSolid, border: `1px solid ${COLORS.outlineBorder}` }}
             >
-              {MERGE_METHODS.map((m) => (
+              {allowedMethods.map((m) => (
                 <button
                   key={m}
                   type="button"
@@ -347,7 +395,7 @@ export const PrMergeDialog = memo(function PrMergeDialog({
           />
         ) : null}
 
-        {/* Bypass (admins only, only when blocked) */}
+        {/* Bypass (when GitHub hasn't denied bypass rights and rules/checks may block) */}
         {canBypass ? (
           <label
             className="flex items-start gap-2 text-[11px]"
@@ -362,7 +410,9 @@ export const PrMergeDialog = memo(function PrMergeDialog({
               style={{ accentColor: COLORS.danger }}
               data-testid="pr-merge-bypass-checkbox"
             />
-            Merge without waiting for requirements to be met (you have bypass permission).
+            {status?.canBypass === true
+              ? "Merge without waiting for requirements to be met (you have bypass permission)."
+              : "Attempt to bypass branch protection / repository rules (requires bypass permission)."}
           </label>
         ) : null}
 

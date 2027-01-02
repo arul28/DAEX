@@ -39,9 +39,9 @@ function downloadLine(status: MuseBinaryStatus): string {
   const total = formatMegabytes(status.totalBytes);
   if (received && total && status.totalBytes) {
     const percent = Math.min(100, Math.floor(((status.receivedBytes ?? 0) / status.totalBytes) * 100));
-    return `Downloading Muse ${status.pinnedVersion ?? ""} — ${received} of ${total} (${percent}%)`;
+    return `Initializing Muse… ${received} of ${total} (${percent}%)`;
   }
-  return `Downloading Muse ${status.pinnedVersion ?? ""}…`;
+  return "Initializing Muse…";
 }
 
 function MuseDownload({ ctx }: { ctx: ProvidersViewContext }) {

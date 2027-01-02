@@ -20,10 +20,6 @@
  * When the copy cannot be built (a link the filesystem refuses, a Windows
  * hard link across volumes), the job runs on the real folder, as before.
  * Servers a plugin adds are not in these files and still start.
- *
- * Cursor's one-shot worker gets a home of its own instead
- * (`providerTaskCursorHome`): it signs in with an API key, and it writes
- * ADE's tool gate into whatever home it runs on.
  */
 
 import { randomBytes } from "node:crypto";
@@ -61,7 +57,8 @@ type Folder = { source: string | null; entries: Record<string, Entry>; skipUnlin
 
 type LinkedFile = { real: string; copy: string; ino: bigint; mtimeNs: bigint; size: bigint };
 
-const CURSOR_HOME_NAME = "cursor-home";
+// The former persistent home is not a temporary task copy. Never sweep it.
+const LEGACY_TASK_HOME_NAME = "cursor-home";
 /** Longer than any job runs; a copy this old was left by a crash or a removal Windows refused. */
 const STALE_COPY_MS = 6 * 60 * 60 * 1000;
 
@@ -76,7 +73,7 @@ function taskHomesRoot(): string {
 function sweepStaleCopies(root: string): void {
   const now = Date.now();
   for (const name of fs.readdirSync(root)) {
-    if (name === CURSOR_HOME_NAME) continue;
+    if (name === LEGACY_TASK_HOME_NAME) continue;
     const dir = path.join(root, name);
     try {
       const stat = fs.lstatSync(dir);
@@ -85,13 +82,6 @@ function sweepStaleCopies(root: string): void {
       captureError(error, { fingerprint: ["mcp", "provider_task_home_sweep"] });
     }
   }
-}
-
-/** The home Cursor's one-shot workers run on, so `~/.cursor/mcp.json` is never read. */
-export function providerTaskCursorHome(): string {
-  const home = path.join(taskHomesRoot(), CURSOR_HOME_NAME);
-  ensurePrivateDirectory(home);
-  return home;
 }
 
 function jsonObject(text: string | null): Record<string, unknown> | null {
@@ -117,7 +107,9 @@ function withoutMcpServers(text: string | null, extra: Record<string, unknown> =
   return `${JSON.stringify({ ...rest, ...extra }, null, 2)}\n`;
 }
 
+// These are Grok Build's external config sources, independent of DAEX's agent list.
 const GROK_COMPAT_VENDORS = ["claude", "cursor", "codex"] as const;
+const grokCompatVendor = (table: string) => GROK_COMPAT_VENDORS.find((vendor) => table === `compat.${vendor}`);
 
 /**
  * The user's Grok `config.toml` without its `[mcp_servers.*]` tables, and with
@@ -130,7 +122,7 @@ export function grokTaskConfigToml(text: string): string {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const ownCompat = lines.some((line) => {
     const header = line.match(/^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/)?.[1]?.trim();
-    if (header) return /^["']?compat\b/.test(header) && !/^compat\.(claude|cursor|codex)$/.test(header);
+    if (header) return /^["']?compat\b/.test(header) && !grokCompatVendor(header);
     return /^\s*["']?compat["']?\s*[.=]/.test(line);
   });
   const out: string[] = [];
@@ -142,7 +134,7 @@ export function grokTaskConfigToml(text: string): string {
       table = header[1]!.trim();
       if (/^mcp_servers(\.|$)/.test(table)) continue;
       out.push(line);
-      const vendor = ownCompat ? undefined : table.match(/^compat\.(claude|cursor|codex)$/)?.[1];
+      const vendor = ownCompat ? undefined : grokCompatVendor(table);
       if (vendor) {
         seen.add(vendor);
         out.push("mcps = false");

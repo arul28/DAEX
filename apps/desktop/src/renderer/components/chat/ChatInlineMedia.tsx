@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   ArrowClockwise,
   CircleNotch,
@@ -29,12 +29,185 @@ import {
   INLINE_VIDEO_MAX_BYTES,
   type InlineMediaKind,
 } from "./chatInlineMediaUtils";
+import {
+  isAccountOwnedCopyKey,
+  isReadStillOwned,
+  registerAccountOwnedCache,
+  useAccountOwnedReadEpoch,
+  useOnAccountOwnedDrop,
+} from "../../state/accountOwnedCaches";
+import { accountReadStamp } from "../../state/accountScopedStorage";
+import { registerChatCacheCompactor } from "../../lib/chatCacheCompaction";
+import { LRUCache } from "./lruCache";
+import {
+  peekChatImageDimensions,
+  rememberChatImageDimensions,
+  reservedChatImageStyle,
+} from "./chatImageDimensions";
 
 type MediaTarget = {
   workspaceId: string;
   relativePath: string;
 };
 type Resolution = MediaTarget | null;
+
+/**
+ * Bounded, account-scoped caches for inline workspace media so virtualized
+ * remounts, scrollback, and chat switches paint cached images synchronously
+ * (0 ms, 0 RPCs, 0 layout jump) instead of re-probing and re-streaming files
+ * over DAEX Cloud on every mount.
+ */
+const MAX_RESOLVED_MEDIA_TARGETS = 256;
+type CachedMediaTargetEntry = { target: MediaTarget; pinKey: string | null };
+const resolvedMediaTargetCache = new LRUCache<string, CachedMediaTargetEntry>(MAX_RESOLVED_MEDIA_TARGETS);
+
+const INLINE_IMAGE_BLOB_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const IDLE_INLINE_IMAGE_BLOB_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+type CachedInlineImageBlob = {
+  url: string;
+  bytes: number;
+  pinKey: string | null;
+  refCount: number;
+  evicted: boolean;
+  revoked: boolean;
+};
+type InFlightInlineImage = {
+  pinKey: string | null;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<CachedInlineImageBlob | null>;
+};
+const inlineImageBlobCache = new Map<string, CachedInlineImageBlob>();
+const inlineImageInFlight = new Map<string, InFlightInlineImage>();
+let inlineImageBlobCacheBytes = 0;
+
+function mediaTargetCacheKey(pinKey: string | null | undefined, laneId: string | null, src: string): string {
+  return `${pinKey ?? "bound"}\0${laneId ?? ""}\0${src}`;
+}
+
+function inlineImageCacheKey(
+  pinKey: string | null | undefined,
+  target: MediaTarget,
+  cacheVersion?: string | null,
+): string {
+  const version = cacheVersion ? `\0${cacheVersion}` : "";
+  return `${pinKey ?? "bound"}\0${target.workspaceId}\0${target.relativePath}${version}`;
+}
+
+function peekCachedMediaTarget(key: string): MediaTarget | null {
+  return resolvedMediaTargetCache.get(key)?.target ?? null;
+}
+
+function rememberCachedMediaTarget(key: string, target: MediaTarget, pinKey: string | null): void {
+  resolvedMediaTargetCache.set(key, { target, pinKey });
+}
+
+function peekCachedInlineImageEntry(key: string): CachedInlineImageBlob | null {
+  const hit = inlineImageBlobCache.get(key);
+  if (!hit) return null;
+  inlineImageBlobCache.delete(key);
+  inlineImageBlobCache.set(key, hit);
+  return hit;
+}
+
+function retainInlineImageEntry(entry: CachedInlineImageBlob): void {
+  entry.refCount += 1;
+}
+
+function revokeInlineImageEntry(entry: CachedInlineImageBlob): void {
+  if (entry.revoked) return;
+  entry.revoked = true;
+  URL.revokeObjectURL(entry.url);
+}
+
+function releaseInlineImageEntry(entry: CachedInlineImageBlob): void {
+  entry.refCount = Math.max(0, entry.refCount - 1);
+  if (entry.evicted && entry.refCount === 0) {
+    revokeInlineImageEntry(entry);
+  }
+}
+
+function evictInlineImageEntry(key: string, entry: CachedInlineImageBlob): void {
+  inlineImageBlobCache.delete(key);
+  inlineImageBlobCacheBytes = Math.max(0, inlineImageBlobCacheBytes - entry.bytes);
+  entry.evicted = true;
+  if (entry.refCount === 0) {
+    revokeInlineImageEntry(entry);
+  }
+}
+
+function trimInlineImageBlobCache(limitBytes: number, keepKey?: string): void {
+  for (const [oldestKey, oldest] of [...inlineImageBlobCache.entries()]) {
+    if (inlineImageBlobCacheBytes <= limitBytes || inlineImageBlobCache.size <= 1) break;
+    if (oldestKey === keepKey) continue;
+    evictInlineImageEntry(oldestKey, oldest);
+  }
+}
+
+function storeCachedInlineImageBlob(
+  key: string,
+  url: string,
+  bytes: number,
+  pinKey: string | null,
+  initialRefCount = 0,
+): CachedInlineImageBlob {
+  const existing = inlineImageBlobCache.get(key);
+  if (existing) {
+    evictInlineImageEntry(key, existing);
+  }
+  const entry: CachedInlineImageBlob = {
+    url,
+    bytes,
+    pinKey,
+    refCount: initialRefCount,
+    evicted: false,
+    revoked: false,
+  };
+  inlineImageBlobCache.set(key, entry);
+  inlineImageBlobCacheBytes += bytes;
+  trimInlineImageBlobCache(INLINE_IMAGE_BLOB_CACHE_MAX_BYTES, key);
+  return entry;
+}
+
+registerAccountOwnedCache("chat: inline media", () => {
+  resolvedMediaTargetCache.deleteMatching((_key, value) => isAccountOwnedCopyKey(value.pinKey));
+  for (const [key, pending] of [...inlineImageInFlight.entries()]) {
+    if (isAccountOwnedCopyKey(pending.pinKey)) inlineImageInFlight.delete(key);
+  }
+  for (const [key, entry] of [...inlineImageBlobCache.entries()]) {
+    if (isAccountOwnedCopyKey(entry.pinKey)) evictInlineImageEntry(key, entry);
+  }
+});
+
+registerChatCacheCompactor(() => trimInlineImageBlobCache(IDLE_INLINE_IMAGE_BLOB_CACHE_MAX_BYTES));
+
+function InlineMediaPlaceholder({
+  kind,
+  reservedStyle,
+  className,
+  nodeRef,
+  extraProps,
+}: {
+  kind: InlineMediaKind;
+  reservedStyle?: CSSProperties;
+  className?: string;
+  nodeRef?: React.RefObject<HTMLSpanElement>;
+  extraProps?: Record<string, string> | null;
+}) {
+  const fallbackSize = kind === "image" ? "h-36 w-56" : "h-10 w-56";
+  return (
+    <span
+      ref={nodeRef}
+      className={cn(
+        "block max-w-full animate-pulse rounded-xl bg-(color:--chat-ink)/[0.06]",
+        reservedStyle ? null : fallbackSize,
+        className,
+      )}
+      style={reservedStyle}
+      {...extraProps}
+    />
+  );
+}
 
 /** Players that may be sounding; starting one pauses the rest. */
 const activeAudioPlayers = new Set<HTMLAudioElement>();
@@ -63,34 +236,54 @@ export function ChatInlineMedia({
   alt = "",
   pin,
   laneId,
+  cacheVersion,
   onOpen,
 }: {
   src: string;
   alt?: string;
   pin: OpenProjectBinding | null;
   laneId: string | null;
+  cacheVersion?: string | null;
   onOpen: (path: string) => void;
 }) {
   const { ref, near } = useNearViewport<HTMLSpanElement>();
   const scope = useChatRuntimeScope();
   const kind = inlineMediaKind(src);
   const name = inlineMediaFilename(src);
-  const [target, setTarget] = useState<Resolution>(null);
-  const [resolved, setResolved] = useState(false);
-  // No root of this project holds the path (a file in /tmp, another repo):
-  // the file may well exist, but chat only reads inside the project.
-  const [outside, setOutside] = useState(false);
+  const pinKey = pin?.key ?? null;
+  const accountEpoch = useAccountOwnedReadEpoch(pinKey);
+  const targetKey = mediaTargetCacheKey(pinKey, laneId, src);
+  const [resolutionState, setResolutionState] = useState<{
+    key: string;
+    target: Resolution;
+    resolved: boolean;
+    // No root of this project holds the path (a file in /tmp, another repo):
+    // the file may well exist, but chat only reads inside the project.
+    outside: boolean;
+  }>(() => {
+    const hit = peekCachedMediaTarget(targetKey);
+    return { key: targetKey, target: hit, resolved: hit != null, outside: false };
+  });
+
+  useOnAccountOwnedDrop(pinKey, () => {
+    setResolutionState({ key: "", target: null, resolved: false, outside: false });
+  });
 
   useEffect(() => {
+    const hit = peekCachedMediaTarget(targetKey);
+    if (hit) {
+      setResolutionState({ key: targetKey, target: hit, resolved: true, outside: false });
+      return;
+    }
     if (!near) return;
     let cancelled = false;
-    setTarget(null);
-    setResolved(false);
-    setOutside(false);
+    const stamp = accountReadStamp();
+    setResolutionState({ key: targetKey, target: null, resolved: false, outside: false });
     void classifyMediaPath({ path: src, pin, laneId })
       .then(async (media) => {
-        if (cancelled) return;
+        if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
         let next: Resolution = null;
+        let nextOutside = false;
         if (media.kind === "resolved") {
           next = media.target;
           await createPinnedFilesApi(requireChatPin(pin)).readFileRange({
@@ -99,17 +292,20 @@ export function ChatInlineMedia({
             offset: 0,
             length: 1,
           });
+          if (!cancelled && isReadStillOwned(pinKey, stamp)) {
+            rememberCachedMediaTarget(targetKey, next, pinKey);
+          }
         } else {
-          setOutside(media.kind === "outside");
+          nextOutside = media.kind === "outside";
         }
-        setTarget(next);
-        setResolved(true);
+        if (!cancelled && isReadStillOwned(pinKey, stamp)) {
+          setResolutionState({ key: targetKey, target: next, resolved: true, outside: nextOutside });
+        }
       })
       .catch((error: unknown) => {
-        if (cancelled) return;
+        if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
         console.warn(`[chat-media] couldn't resolve ${src}`, error);
-        setTarget(null);
-        setResolved(true);
+        setResolutionState({ key: targetKey, target: null, resolved: true, outside: false });
       });
     return () => {
       cancelled = true;
@@ -117,7 +313,7 @@ export function ChatInlineMedia({
     // Pin identity is intentionally the machine key: recreated bindings for the
     // same machine must not restart resolution.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [near, src, pin?.key, laneId]);
+  }, [near, targetKey, accountEpoch]);
 
   const open = useCallback(() => onOpen(src), [onOpen, src]);
   // Marked in every state, so a comment keeps its place while a remounted row
@@ -130,19 +326,29 @@ export function ChatInlineMedia({
       attachPath: attach ? mediaAttachPath(src, [scope.rootPath, scope.laneWorktreePath]) : null,
     })
     : null);
-  if (!near || !resolved) {
+  const stateMatches = resolutionState.key === targetKey;
+  const cachedTarget = stateMatches ? null : peekCachedMediaTarget(targetKey);
+  const effectiveTarget = stateMatches ? resolutionState.target : cachedTarget;
+  const effectiveResolved = stateMatches ? resolutionState.resolved : cachedTarget != null;
+  const effectiveOutside = stateMatches ? resolutionState.outside : false;
+  const dimsKey = `inline:${targetKey}${cacheVersion ? `\0${cacheVersion}` : ""}`;
+  if (!effectiveResolved) {
+    const rememberedDims = kind === "image" ? peekChatImageDimensions(dimsKey) : null;
+    const reservedStyle = reservedChatImageStyle(rememberedDims, { maxHeightPx: 360 });
     return (
-      <span
-        ref={ref}
-        className="my-3 block h-10 w-56 max-w-full animate-pulse rounded-lg bg-(color:--chat-ink)/[0.06]"
-        {...markMedia(false)}
+      <InlineMediaPlaceholder
+        kind={kind}
+        reservedStyle={reservedStyle}
+        className="my-3"
+        nodeRef={ref}
+        extraProps={markMedia(false)}
       />
     );
   }
-  if (!target) {
+  if (!effectiveTarget) {
     return (
       <span ref={ref} className="my-3 block" {...markMedia(false)}>
-        <MediaFileChip name={name} kind={kind} unavailable={outside ? "outside" : "missing"} onOpen={open} />
+        <MediaFileChip name={name} kind={kind} unavailable={effectiveOutside ? "outside" : "missing"} onOpen={open} />
       </span>
     );
   }
@@ -150,18 +356,27 @@ export function ChatInlineMedia({
   return (
     <span ref={ref} className="my-3 block min-w-0 max-w-full" {...markMedia(true)}>
       {kind === "image" ? (
-        <InlineImage target={target} pin={pin} name={name} alt={alt} onOpen={open} />
+        <InlineImage
+          target={effectiveTarget}
+          targetCacheKey={targetKey}
+          cacheVersion={cacheVersion}
+          pin={pin}
+          name={name}
+          alt={alt}
+          dimsKey={dimsKey}
+          onOpen={open}
+        />
       ) : null}
       {kind === "audio" ? (
         <ChatInlineAudio
           name={name}
-          target={target}
+          target={effectiveTarget}
           pin={pin}
           onOpen={open}
         />
       ) : null}
       {kind === "video" ? (
-        <InlineVideo target={target} pin={pin} name={name} onOpen={open} />
+        <InlineVideo target={effectiveTarget} pin={pin} name={name} onOpen={open} />
       ) : null}
       {kind === "file" ? <MediaFileChip name={name} kind={kind} onOpen={open} /> : null}
     </span>
@@ -245,51 +460,193 @@ export function ChatInlineAudio({
 
 function InlineImage({
   target,
+  targetCacheKey,
+  cacheVersion,
   pin,
   name,
   alt,
+  dimsKey,
   onOpen,
 }: {
   target: MediaTarget;
+  targetCacheKey: string;
+  cacheVersion?: string | null;
   pin: OpenProjectBinding | null;
   name: string;
   alt: string;
+  dimsKey: string;
   onOpen: () => void;
 }) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const pinKey = pin?.key ?? null;
+  const accountEpoch = useAccountOwnedReadEpoch(pinKey);
+  const usePersistentCache = Boolean(cacheVersion);
+  const cacheKey = inlineImageCacheKey(pinKey, target, cacheVersion);
+  const [imageState, setImageState] = useState<{
+    key: string;
+    entry: CachedInlineImageBlob | null;
+    failed: boolean;
+  }>(() => ({
+    key: cacheKey,
+    entry: usePersistentCache ? peekCachedInlineImageEntry(cacheKey) : null,
+    failed: false,
+  }));
+
+  useOnAccountOwnedDrop(pinKey, () => {
+    setImageState({ key: "", entry: null, failed: false });
+  });
 
   useEffect(() => {
+    let retained: CachedInlineImageBlob | null = null;
+    const hold = (entry: CachedInlineImageBlob) => {
+      if (retained === entry) return;
+      if (retained) releaseInlineImageEntry(retained);
+      retainInlineImageEntry(entry);
+      retained = entry;
+    };
+    const adoptRetained = (entry: CachedInlineImageBlob) => {
+      if (retained === entry) {
+        releaseInlineImageEntry(entry);
+        return;
+      }
+      if (retained) releaseInlineImageEntry(retained);
+      retained = entry;
+    };
+    const cached = usePersistentCache ? peekCachedInlineImageEntry(cacheKey) : null;
+    if (cached && !cached.revoked) {
+      hold(cached);
+      setImageState({ key: cacheKey, entry: cached, failed: false });
+      return () => {
+        if (retained) releaseInlineImageEntry(retained);
+      };
+    }
     let cancelled = false;
-    let objectUrl: string | null = null;
-    setUrl(null);
-    setFailed(false);
-    // Deferred so a chat with no known computer fails like a failed read.
-    void Promise.resolve().then(() => streamFileBytes(
-      createPinnedFilesApi(requireChatPin(pin)),
-      target.workspaceId,
-      target.relativePath,
-      { maxBytes: INLINE_IMAGE_MAX_BYTES },
-    )).then((bytes) => {
-      if (cancelled) return;
-      objectUrl = URL.createObjectURL(new Blob([bytes], { type: inlineMediaMime(name) }));
-      setUrl(objectUrl);
+    const stamp = accountReadStamp();
+    setImageState({ key: cacheKey, entry: null, failed: false });
+    if (!usePersistentCache) {
+      // Unversioned callers (no per-message scope key) bypass persistent blob
+      // reuse so rewritten workspace files never bleed stale images across
+      // separate messages.
+      void Promise.resolve()
+        .then(() => streamFileBytes(
+          createPinnedFilesApi(requireChatPin(pin)),
+          target.workspaceId,
+          target.relativePath,
+          { maxBytes: INLINE_IMAGE_MAX_BYTES },
+        ))
+        .then((bytes) => {
+          if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
+          const objectUrl = URL.createObjectURL(new Blob([bytes], { type: inlineMediaMime(name) }));
+          const localEntry: CachedInlineImageBlob = {
+            url: objectUrl,
+            bytes: bytes.byteLength,
+            pinKey,
+            refCount: 1,
+            evicted: true,
+            revoked: false,
+          };
+          adoptRetained(localEntry);
+          setImageState({ key: cacheKey, entry: localEntry, failed: false });
+        })
+        .catch((error: unknown) => {
+          if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
+          resolvedMediaTargetCache.delete(targetCacheKey);
+          console.warn(`[chat-media] couldn't load image ${target.relativePath}`, error);
+          setImageState({ key: cacheKey, entry: null, failed: true });
+        });
+      return () => {
+        cancelled = true;
+        if (retained) releaseInlineImageEntry(retained);
+      };
+    }
+
+    let pending = inlineImageInFlight.get(cacheKey);
+    if (!pending) {
+      const record: InFlightInlineImage = {
+        pinKey,
+        waiters: 0,
+        settled: false,
+        promise: Promise.resolve(null),
+      };
+      // Deferred so a chat with no known computer fails like a failed read.
+      const promise = Promise.resolve()
+        .then(() => streamFileBytes(
+          createPinnedFilesApi(requireChatPin(pin)),
+          target.workspaceId,
+          target.relativePath,
+          { maxBytes: INLINE_IMAGE_MAX_BYTES },
+        ))
+        .then((bytes) => {
+          record.settled = true;
+          if (!isReadStillOwned(pinKey, stamp)) return null;
+          const objectUrl = URL.createObjectURL(new Blob([bytes], { type: inlineMediaMime(name) }));
+          return storeCachedInlineImageBlob(cacheKey, objectUrl, bytes.byteLength, pinKey, record.waiters);
+        })
+        .finally(() => {
+          record.settled = true;
+          if (inlineImageInFlight.get(cacheKey)?.promise === promise) inlineImageInFlight.delete(cacheKey);
+        });
+      record.promise = promise;
+      pending = record;
+      inlineImageInFlight.set(cacheKey, pending);
+    }
+    const activePending = pending;
+    const joinedWhileUnsettled = !activePending.settled;
+    if (joinedWhileUnsettled) activePending.waiters += 1;
+    let waiterReleased = false;
+    void activePending.promise.then((entry) => {
+      if (!entry) {
+        waiterReleased = true;
+        return;
+      }
+      if (cancelled || !isReadStillOwned(pinKey, stamp)) {
+        if (joinedWhileUnsettled && !waiterReleased) {
+          waiterReleased = true;
+          releaseInlineImageEntry(entry);
+        }
+        return;
+      }
+      if (joinedWhileUnsettled && !waiterReleased) {
+        waiterReleased = true;
+        adoptRetained(entry);
+      } else {
+        if (entry.revoked) return;
+        hold(entry);
+      }
+      setImageState({ key: cacheKey, entry, failed: false });
     }).catch((error: unknown) => {
-      if (cancelled) return;
+      waiterReleased = true;
+      if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
+      resolvedMediaTargetCache.delete(targetCacheKey);
       console.warn(`[chat-media] couldn't load image ${target.relativePath}`, error);
-      setFailed(true);
+      setImageState({ key: cacheKey, entry: null, failed: true });
     });
     return () => {
       cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (joinedWhileUnsettled && !activePending.settled && !waiterReleased) {
+        waiterReleased = true;
+        activePending.waiters = Math.max(0, activePending.waiters - 1);
+      }
+      if (retained) {
+        releaseInlineImageEntry(retained);
+        retained = null;
+      }
     };
     // PinnedFilesApi is cached by pin.key, so object identity is not a dependency.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target.workspaceId, target.relativePath, name, pin?.key]);
+  }, [cacheKey, targetCacheKey, name, accountEpoch, usePersistentCache]);
 
+  const stateMatches = imageState.key === cacheKey;
+  const activeEntry = stateMatches
+    ? imageState.entry
+    : usePersistentCache
+      ? peekCachedInlineImageEntry(cacheKey)
+      : null;
+  const failed = stateMatches ? imageState.failed : false;
+  const url = activeEntry && !activeEntry.revoked ? activeEntry.url : null;
+  const rememberedStyle = reservedChatImageStyle(peekChatImageDimensions(dimsKey), { maxHeightPx: 360 });
   if (failed) return <MediaFileChip name={name} kind="image" onOpen={onOpen} />;
   if (!url) {
-    return <span className="block h-36 w-56 max-w-full animate-pulse rounded-xl bg-(color:--chat-ink)/[0.06]" />;
+    return <InlineMediaPlaceholder kind="image" reservedStyle={rememberedStyle} />;
   }
   return (
     <button
@@ -302,9 +659,18 @@ function InlineImage({
         src={url}
         alt={alt || name}
         className="max-h-[360px] max-w-full rounded-xl object-contain"
-        // A corrupt file reaches here with an image extension; show the chip
-        // rather than a broken picture.
-        onError={() => setFailed(true)}
+        style={rememberedStyle}
+        onLoad={(event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)}
+        // A corrupt file reaches here with an image extension; evict the broken
+        // blob so a later repair retries cleanly, while ignoring transient
+        // errors on entries evicted between render and effect retain.
+        onError={() => {
+          if (activeEntry?.revoked || (usePersistentCache && activeEntry?.evicted)) return;
+          if (usePersistentCache && activeEntry && inlineImageBlobCache.get(cacheKey) === activeEntry) {
+            evictInlineImageEntry(cacheKey, activeEntry);
+          }
+          setImageState({ key: cacheKey, entry: null, failed: true });
+        }}
       />
     </button>
   );

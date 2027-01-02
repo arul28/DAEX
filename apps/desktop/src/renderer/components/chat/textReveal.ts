@@ -424,13 +424,13 @@ export function advanceSplitScan(
         // A run of blank lines proposes its LAST line as the cut.
         pendingCut = newlineIndex + 1;
       } else {
-        // A fence opener always begins a new top-level block, including the
-        // 1-3 space indented form that `startsTopLevelBlock` would reject.
+        // Track indented fences too, but keep them with the preceding block:
+        // the indentation may put the fence inside a list item.
         const opening = fenceRunAt(line);
         if (pendingCut !== null) {
           // The proposal is decided here and cleared either way: a rejected cut
           // must not be revived by a later line of the same block.
-          if (opening !== null || startsTopLevelBlock(line)) settledEnd = pendingCut;
+          if (startsTopLevelBlock(line)) settledEnd = pendingCut;
           pendingCut = null;
         }
         if (opening !== null) fence = opening;
@@ -461,7 +461,6 @@ export function advanceSplitScan(
 function partialStartsTopLevelBlock(partial: string): boolean {
   // "1" is a paragraph; "1." is a list marker. Undecidable until more arrives.
   if (/^\d+$/.test(partial)) return false;
-  if (fenceRunAt(partial) !== null) return true;
   return startsTopLevelBlock(partial);
 }
 

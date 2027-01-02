@@ -135,17 +135,16 @@ func duoAgentItems(
 
 // MARK: - Machines
 
-/// One machine in the overview: the focused machine the pill names, then every
+/// One machine in the overview: the workspace owner the pill names, then every
 /// other paired machine the fleet keeps a roster connection to.
 struct DuoHomeMachine: Identifiable, Equatable {
   let id: String
   let name: String
   var statusWord: String
   var tone: ADEKitTone
-  var isFocused = false
   var projectCount = 0
   var workingCount = 0
-  /// Attached right now: the focused machine connected, a fleet machine live.
+  /// Attached right now: the workspace owner connected, a fleet machine live.
   /// What the rail's Machines button counts.
   var isLive = false
 
@@ -163,27 +162,27 @@ struct DuoHomeMachine: Identifiable, Equatable {
 }
 
 /// The machines the connection pill's menu lists, as overview rows. Reads the
-/// same two sources the pill does (`SyncService`'s primary connection and the
+/// same two sources the pill does (`SyncService`'s project connection and the
 /// fleet) — no separate machine fetch.
 @MainActor
 func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeMachine] {
   let health = syncService.connectionHealth
-  var rows = [
-    DuoHomeMachine(
-      id: "duo-primary-machine",
-      name: syncService.focusedMachineDisplayName,
+  var rows = [DuoHomeMachine]()
+  if let owner = syncService.workspaceMachineKey {
+    rows.append(DuoHomeMachine(
+      id: owner,
+      name: syncService.workspaceMachineDisplayName,
       statusWord: duoMachineTransportWord(health.transport),
       tone: duoMachineTransportTone(health),
-      isFocused: true,
       projectCount: syncService.projects.count,
       workingCount: syncService.runningChatSessionCount,
       isLive: health.transport == .connected
-    )
-  ]
+    ))
+  }
   // ADE Cloud is one machine however many lane computers it has: they fold
-  // into one row (the focused row when the phone is on one of them), "Live"
+  // into one row (the open checkout when available), "Live"
   // when any is, else "Asleep" while the account says they all rest.
-  let focusedIsCloud = syncService.isCloudFleetKey(syncService.focusedMachineKey)
+  let workspaceLinkIsCloud = syncService.isCloudFleetKey(syncService.workspaceMachineKey)
   var cloud: (projects: Int, working: Int, live: Bool, asleep: Bool, state: MachineFleet.MachineState?) =
     (0, 0, false, true, nil)
   var hasCloud = false
@@ -194,10 +193,10 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
     let asleep = machine.state != .live
       && syncService.cloudServerInstance(fleetKey: machine.machineKey)?.isResting == true
     if syncService.isCloudFleetKey(machine.machineKey) {
-      if focusedIsCloud {
+      if workspaceLinkIsCloud, !rows.isEmpty {
         rows[0].projectCount += machine.projects.count
         rows[0].workingCount += working
-        // ADE Cloud is up while any of its computers is, the focused one or not.
+        // ADE Cloud is up while any of its computers is, the workspace owner or not.
         if machine.state == .live, !rows[0].isLive {
           rows[0].statusWord = duoMachineFleetStateWord(machine.state)
           rows[0].tone = duoMachineFleetStateTone(machine.state)
@@ -230,7 +229,7 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
   // are awake (nothing is woken to ask).
   let instances = syncService.cloudServerInstances
   let awake = instances.filter { $0.isAwake || $0.isComingUp }.count
-  if !focusedIsCloud, hasCloud || AccountService.shared.showsSignedIn {
+  if !workspaceLinkIsCloud, hasCloud || AccountService.shared.showsSignedIn {
     let word: String
     let tone: ADEKitTone
     if cloud.live, let state = cloud.state {
@@ -251,7 +250,7 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
       }
       tone = .neutral
     }
-    rows.insert(
+    rows.append(
       DuoHomeMachine(
         id: "duo-ade-cloud",
         name: ADECloudMachine.name,
@@ -260,11 +259,13 @@ func duoHomeMachines(syncService: SyncService, fleet: MachineFleet) -> [DuoHomeM
         projectCount: cloud.projects,
         workingCount: cloud.working,
         isLive: cloud.live
-      ),
-      at: 1
+      )
     )
   }
-  return rows
+  return rows.sorted {
+    if $0.isLive != $1.isLive { return $0.isLive }
+    return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+  }
 }
 
 private func duoMachineTransportWord(_ transport: SyncTransportHealth) -> String {
@@ -1025,7 +1026,7 @@ private struct DuoHomeFixtureScreen: View {
 private enum DuoHomeFixture {
   static let machines: [DuoHomeMachine] = [
     DuoHomeMachine(id: "fixture-machine-studio", name: "Arul’s Mac Studio", statusWord: "Connected", tone: .ok,
-                   isFocused: true, projectCount: 11, workingCount: 7, isLive: true),
+                   projectCount: 11, workingCount: 7, isLive: true),
     DuoHomeMachine(id: "fixture-machine-mbp", name: "Arul’s MacBook Pro", statusWord: "Live", tone: .ok,
                    projectCount: 4, workingCount: 2, isLive: true),
     DuoHomeMachine(id: "fixture-machine-win", name: "windows", statusWord: "Live", tone: .ok,

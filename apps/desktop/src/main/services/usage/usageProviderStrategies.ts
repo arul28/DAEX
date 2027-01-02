@@ -4,6 +4,7 @@ import type {
   UsageProviderErrorKind,
   UsageProviderMessage,
   UsageProviderSource,
+  UsageResetCredits,
   UsageSnapshot,
   UsageWindow,
 } from "../../../shared/types";
@@ -12,11 +13,17 @@ export type UsageRefreshReason = "automatic" | "remote" | "user";
 
 export type UsageProviderPollContext = {
   reason: UsageRefreshReason;
+  /** A person pressed Refresh (locally or from Web/iOS), bypassing cached live/unmetered reuse while honoring rate-limit cooldowns. */
+  explicitRefresh?: boolean;
+  /** A disposed tracker releases its interest in a shared native probe. */
+  signal?: AbortSignal;
   /** Last published snapshot, used to retain facts for a preserved account. */
   previousSnapshot?: UsageSnapshot;
+  /** Current active, normal or idle cadence for reusing live turn readings. */
+  pollIntervalMs?: number;
   /**
    * A usage surface is on screen (a demand lease from `noteQuotaDemand`
-   * holds). A reader that costs a process start per read (Antigravity) reads
+   * holds). An {@link OnDemandQuotaReader} reads
    * only then or on a person's Refresh.
    */
   onScreen?: boolean;
@@ -57,9 +64,18 @@ export type FreshUsageProviderPollResult = {
   accountPlan?: string;
 };
 
+/** Native account probes carry a login verdict only when the CLI confirmed it. */
+export type NativeUsageReading = FreshUsageProviderPollResult & {
+  login?: "ok" | "signed_out";
+  noPlan?: boolean;
+  workspaceId?: string;
+  resetCredits?: UsageResetCredits;
+};
+
 type PreserveUsageProviderPollResult = {
   /** The non-interactive caller could not authoritatively check this provider. */
   disposition: "preserve_previous";
+  accountRetryAtMs?: number;
   windows: [];
   errors: [];
   source?: UsageProviderSource;
@@ -94,10 +110,14 @@ type AbsentUsageProviderPollResult = {
   accountPlan?: never;
 };
 
-export type UsageProviderPollResult =
+export type UsageProviderPollResult = (
   | FreshUsageProviderPollResult
   | PreserveUsageProviderPollResult
-  | AbsentUsageProviderPollResult;
+  | AbsentUsageProviderPollResult
+) & {
+  /** A sibling may still need its last reading. Exclude only these accounts from carry-forward. */
+  absentAccounts?: ReadonlyArray<{ accountId: string; isDefault: boolean }>;
+};
 
 /**
  * Boundary between the quota scheduler and provider-specific auth/fallback
@@ -107,4 +127,30 @@ export type UsageProviderPollResult =
 export type UsageProviderStrategy = {
   provider: UsageProvider;
   poll(context: UsageProviderPollContext): Promise<UsageProviderPollResult>;
+};
+
+/**
+ * A reader that starts the provider's own CLI for each read (Antigravity, Grok
+ * Build), so it reads only while someone looks, asks, or runs turns on it.
+ */
+export type OnDemandQuotaReader = {
+  /** The usage tracker's strategy for the provider. */
+  poll(context: UsageProviderPollContext): Promise<UsageProviderPollResult>;
+  /**
+   * Whether a surface that just came on screen should start a poll for this
+   * reader: no read running, and the last one is older than the cache. No I/O.
+   */
+  wantsRead(nowMs?: number): boolean;
+  /** A turn just ran, so background polls keep the reading fresh until it goes idle. */
+  noteActivity(nowMs?: number): void;
+  /** True while a read runs, so a second peer still sees the provider as `pending`. */
+  isReading(): boolean;
+  /**
+   * A peer's quota pull (`usage.getLiveQuota`) asks for a read. True when one
+   * will start on the next poll; the caller polls and answers `pending` so the
+   * peer pulls again. False when the cached reading stands.
+   */
+  requestRead(nowMs?: number): boolean;
+  /** Drops the reading after a sign-in, account switch or sign-out; the next poll reads again at once. */
+  invalidate(): void;
 };

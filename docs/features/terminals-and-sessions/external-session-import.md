@@ -2,7 +2,7 @@
 
 Coding CLIs run outside DAEX keep their own sessions. Import lets the user
 browse them from Work and continue one inside DAEX. Twelve providers: Claude
-Code, Codex, Cursor `cursor-agent`, Factory Droid, OpenCode, Pi, Muse Code,
+Code, Codex, Factory Droid, OpenCode, Pi, Muse Code,
 and the CLI stores of Qwen Code, Kimi Code, Grok, GitHub Copilot CLI and
 Antigravity's `agy`. (Devin has no import.)
 
@@ -24,7 +24,7 @@ Main process (`apps/desktop/src/main/services/externalSessions/`):
 |---|---|
 | `externalSessionsService.ts` | `list`, `importExternalSession`, `getDetail`: discovery, capability stamping, `home` lane, import marking, the policy guard, CLI resume/fork commands, chat import delegation. |
 | `discoverers.ts` | The one provider → discoverer table. |
-| `discoverClaude.ts`, `discoverCodex.ts`, `discoverCursor.ts`, `discoverDroid.ts`, `discoverOpenCode.ts` + `openCodeStore.ts`, `discoverPi.ts`, `discoverMuse.ts` | Per-provider discovery. |
+| `discoverClaude.ts`, `discoverCodex.ts`, `discoverDroid.ts`, `discoverOpenCode.ts` + `openCodeStore.ts`, `discoverPi.ts`, `discoverMuse.ts` | Per-provider discovery. |
 | `discoverQwen.ts`, `discoverKimi.ts`, `discoverGrok.ts`, `discoverCopilot.ts`, `discoverAntigravity.ts`, `discoverAcpShared.ts` | CLI-store discovery for the ACP-family providers. |
 | `discoverRecovery.ts` | Recovery discovery: Claude subagent transcripts, and the one provider → recovery lookup ([Recovery](#recovery)). |
 | `sessionIds.ts` | Id validation (strict UUID for Claude/Codex, a bounded token for others; ids are joined into paths). |
@@ -113,7 +113,7 @@ Presets and routes can also move four CLIs into a DAEX home
 | Provider | Variable DAEX sets | Sessions inside |
 |---|---|---|
 | Droid | `FACTORY_HOME_OVERRIDE` (a HOME; Droid adds `.factory`) | `<home>/.factory/sessions/<escaped cwd>/` |
-| Grok | `GROK_HOME` | `<home>/sessions/<percent-encoded cwd>/<id>/` |
+| Grok Build | `GROK_HOME` | `<home>/sessions/<percent-encoded cwd>/<id>/` |
 | Kimi | `KIMI_CODE_HOME` | `<home>/sessions/wd_<slug>_<hash>/<id>/` |
 | Pi | `PI_CODING_AGENT_DIR` | per Pi's rules (`piSessionRootForEnvironment`) |
 
@@ -123,6 +123,16 @@ there), `credential/droid/<id>`. DAEX never scans `<provider>/default` or walks
 the terminal; a gone preset or route logs a warning and still resumes in the
 home. These homes offer CLI continue and chat copy, not chat continue
 (`importToChat: false`).
+
+### Sessions with pinned API connections
+
+For a Claude or Codex route home, `routePresetIdForHome` recovers the
+connection from tracked launch records, including archived sessions. A
+missing or inconsistent direct route cannot fall back to the user’s login.
+Validate it before copying files. Continue in the CLI with the original
+key and model, or explicitly choose an account to import as a chat.
+A pinned OpenCode CLI keeps its original model and connection in CLI mode.
+See [tracked CLI connections](pty-and-sessions.md#tracked-cli-connections).
 
 ### Lane attribution
 
@@ -184,18 +194,17 @@ the renderer, the host guard and the iOS port all use it.
 |---|---|---|---|---|
 | Claude | `root` | `any` | `home` | `any` |
 | Codex | `any` | `any` | `any` | `any` |
-| Cursor | `none` | `any` | `home` | `none` |
 | Droid | `root` | `any` | `home` | `any` |
 | OpenCode | `root` | `any` | `home` | `home` |
 | Pi | `root` | `any` | `home` | `home` |
 | Muse | `root` | `any` | `home` | `none` |
 | Qwen | `root` | `any` | `home` | `home` |
 | Kimi | `root` | `any` | `home` | `none` |
-| Grok | `root` | `any` | `home` | `home` |
+| Grok Build | `root` | `any` | `home` | `home` |
 | Copilot | `root` | `any` | `home` | `none` |
 | Antigravity | `root` | `any` | `home` | `none` |
 
-- **Chat continue**: Claude binds the session, Codex the thread; the others seed the provider pointer. Qwen, Kimi, Grok and Antigravity seed `acpSessionId`, and the first turn opens the CLI's session with ACP `session/resume`. It is `none` for Cursor: the Cursor SDK keeps its agents in its own store, which holds no `cursor-agent` session. To enable a provider, prove with a live run that its chat path opens a CLI-created session, seed its pointer in `importNativeContinueExternalChatSession` (`agentChatService.ts`), and change both policy tables; the importer reads the shared table.
+- **Chat continue**: Claude binds the session, Codex the thread; the others seed the provider pointer. Qwen, Kimi, Grok Build and Antigravity seed `acpSessionId`, and the first turn opens the CLI's session with ACP `session/resume`. To enable a provider, prove with a live run that its chat path opens a CLI-created session, seed its pointer in `importNativeContinueExternalChatSession` (`agentChatService.ts`), and change both policy tables; the importer reads the shared table.
 - **Chat copy**: a native fork for Claude and Codex with a same-family model, else a full replay into the chosen model.
 - **CLI copy**: Claude `--fork-session` or a transplant, Codex `fork`, Droid/OpenCode/Pi `--fork`, Qwen and Grok `--fork-session`. A Droid or Pi copy starts with the same settings as a resume. With no picked mode, Pi uses the person's own Pi settings.
 
@@ -299,7 +308,7 @@ navigating so the first render does not race sync.
 |---|---|---|
 | Claude native | Claude, Claude-family model | Continue binds the session; Copy transplants the JSONL under a new id. |
 | Codex native | Codex, Codex-family model | Continue binds the thread; Copy calls `thread/fork` (archived again if the import fails). |
-| Native continue | Droid, OpenCode, Pi, Muse, Copilot, Qwen, Kimi, Grok, Antigravity, `mode: "resume"` | Seeds the provider pointer; refused unless the folder is the lane root and the model is same-family. OpenCode continues only sessions in DAEX's managed store. |
+| Native continue | Droid, OpenCode, Pi, Muse, Copilot, Qwen, Kimi, Grok Build, Antigravity, `mode: "resume"` | Seeds the provider pointer; refused unless the folder is the lane root and the model is same-family. OpenCode continues only sessions in DAEX's managed store. |
 | Replay copy | Everything else | Writes the history and stages a replay for the chosen model's first turn. |
 
 A chat keeps the session's model, thinking level and permission mode
@@ -347,12 +356,11 @@ What the CLI itself wrote in the "user" role is not a prompt:
 |---|---|
 | Claude, Droid | The session JSONL (shared converter). |
 | Codex | The rollout JSONL (current, legacy and bare layouts; `.jsonl.zst` is inflated first, up to 512 MB). |
-| Cursor | `agent-transcripts/<id>/<id>.jsonl`, else `store.db` (`loadCursorStorePage`). |
 | OpenCode | The owning SQLite store, read-only (v1 and v2 schemas). |
 | Pi | The session JSONL. |
 | Muse | `sessions/YYYY/MM/DD/<id>/session.jsonl`. |
 | Qwen | `chats/<id>.jsonl` (tool shapes unverified). |
-| Grok | `chat_history.jsonl`; `updates.jsonl` when the session was compacted, because a compaction rewrites the first file. |
+| Grok Build | `chat_history.jsonl`; `updates.jsonl` when the session was compacted, because a compaction rewrites the first file. |
 | Copilot | `events.jsonl` (subagent and autopilot rows dropped). |
 | Antigravity | `conversations/<id>.db` (`loadAntigravityStorePage`). |
 | Kimi | `agents/main/wire.jsonl`. |
@@ -407,13 +415,6 @@ connected computer, the Import button is off and says so.
 - Only interactive CLI rollouts import. Previews prefer `event_msg` `user_message` rows.
 - File-change items use tagged shapes; keep `externalChatHistoryImport.ts` aligned with the current app-server contract.
 
-### Cursor
-
-- One conversation can have up to four artifacts (`chats/<md5(cwd)>/<id>/store.db`, a second bucket after a resume from another cwd, `agent-transcripts`, an `empty-window` copy). Discovery groups by id and keeps the fullest; size, not recency, decides.
-- `store.db` is content-addressed; order comes from the root blob (`openCursorStoreConversation`).
-- `agent-<uuid>` (SDK runs) and the all-zero uuid are never sessions. No fork; resume always names the chat id, never `--continue`.
-- Edit mode must not map to `--mode ask` (read-only).
-
 ### Droid
 
 - `<factoryConfigHome>/sessions/<escaped-cwd>/*.jsonl`; the first row must be `session_start`. One id can appear under several cwds; the fullest copy wins.
@@ -432,7 +433,7 @@ connected computer, the Import button is off and says so.
 
 - `$XDG_DATA_HOME/muse/sessions/YYYY/MM/DD/<id>/session.jsonl` (UUIDv7 ids); `subagent/` children are not sessions. DAEX's MSP chats mark `client_info_name: "ade"`. Only a captured id resumes, never `muse resume --last`.
 
-### CLI stores (Qwen, Kimi, Grok, Copilot, Antigravity)
+### CLI stores (Qwen, Kimi, Grok Build, Copilot, Antigravity)
 
 Each discoverer reads the CLI's store directly and leaves out DAEX-launched,
 subagent and prompt-less sessions. Reads are defensive (a bad shape gives a
@@ -442,7 +443,7 @@ thinner row, never a throw) and stop once enough rows survive.
 |---|---|---|
 | Qwen | `<QWEN_RUNTIME_DIR or QWEN_HOME or ~/.qwen>/projects/<cwd>/chats/<id>.jsonl` | `## DAEX` (older: `## ADE`) first prompt |
 | Kimi | `KIMI_CODE_HOME` (`~/.kimi-code`) `sessions/wd_<slug>_<hash12>/<id>/` | `## DAEX` (older: `## ADE`) first prompt; archived, deleted and child sessions dropped |
-| Grok | `$GROK_HOME/sessions/<encoded cwd>/<id>/` | `session_kind` `subagent` or `headless`, or an `## DAEX` (older: `## ADE`) first prompt |
+| Grok Build | `$GROK_HOME/sessions/<encoded cwd>/<id>/` | `session_kind` `subagent` or `headless`, or an `## DAEX` (older: `## ADE`) first prompt |
 | Copilot | `$COPILOT_HOME/session-state/<uuid>/` | `client_name` starting with `ade` (older SDK chats: DAEX's prompt in the first system message) |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/<id>.db` | ACP system prompt opening with `## DAEX` (older: `## ADE`); subagent conversations dropped |
 
@@ -465,7 +466,7 @@ window under `wd_<slug>_<sha256(cwd)[:12]>` whose recorded `workDir` matches
 and that no other terminal adopted. If ownership cannot be proved, nothing is
 captured: a wrong resume is worse than none.
 
-**Cursor, Pi and Muse** resume only by a captured id; "most recent" can be
+**Pi and Muse** resume only by a captured id; "most recent" can be
 another terminal's.
 
 **After `/clear`.** The CLI goes on under a new session id (Codex: `/new` too;

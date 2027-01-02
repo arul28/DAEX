@@ -9,6 +9,8 @@ import {
   residentChatEventBytes,
 } from "../components/chat/chatHistoryWindow";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { reportPersistenceFailure } from "../lib/reportPersistenceFailure";
+import { storageErrorCategory } from "../lib/storageErrorCategory";
 import { accountScope, onAccountScope, type AccountScope } from "./accountScopedStorage";
 
 /**
@@ -40,9 +42,9 @@ import { accountScope, onAccountScope, type AccountScope } from "./accountScoped
  */
 
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_SESSIONS = 60;
-export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_BYTES_TOTAL = 12 * 1024 * 1024;
+export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_BYTES_TOTAL = 16 * 1024 * 1024;
 export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_BYTES_PER_SESSION = 2 * 1024 * 1024;
-export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_EVENTS = 250;
+export const CLOUD_TRANSCRIPT_DISK_CACHE_MAX_EVENTS = 600;
 export const CLOUD_TRANSCRIPT_DISK_WRITE_COALESCE_MS = 450;
 const CLOUD_TRANSCRIPT_DISK_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -246,46 +248,88 @@ function isQuotaExceededError(error: unknown): boolean {
     || code === 1014;
 }
 
+function invalidateDatabase(opening: Promise<IDBDatabase | null>, db: IDBDatabase): void {
+  if (dbPromise === opening) dbPromise = null;
+  try { db.close(); } catch { /* Already closed. */ }
+}
+
 function openDatabase(): Promise<IDBDatabase | null> {
   if (!canUseIndexedDb()) return Promise.resolve(null);
-  if (!dbPromise) {
-    dbPromise = new Promise<IDBDatabase | null>((resolve) => {
-      let request: IDBOpenDBRequest;
-      try {
-        request = indexedDB.open(DB_NAME, DB_VERSION);
-      } catch (error) {
-        diskDisabled = true;
-        warnDiskCacheIssue("indexeddb_open_threw", error);
+  if (dbPromise) return dbPromise;
+  const opening = new Promise<IDBDatabase | null>((resolve) => {
+    let request: IDBOpenDBRequest;
+    let abandoned = false;
+    try {
+      request = indexedDB.open(DB_NAME, DB_VERSION);
+    } catch (error) {
+      diskDisabled = true;
+      warnDiskCacheIssue("indexeddb_open_threw", error);
+      resolve(null);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(ENTRIES_STORE)) {
+        db.createObjectStore(ENTRIES_STORE, { keyPath: "sessionId" });
+      }
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      // A blocked request may still succeed after another open has replaced it.
+      if (abandoned || dbPromise !== opening) {
+        invalidateDatabase(opening, db);
         resolve(null);
         return;
       }
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        if (!db.objectStoreNames.contains(ENTRIES_STORE)) {
-          db.createObjectStore(ENTRIES_STORE, { keyPath: "sessionId" });
-        }
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        db.onversionchange = () => {
-          db.close();
-          dbPromise = null;
-        };
-        resolve(db);
-      };
-      request.onerror = () => {
-        dbPromise = null;
-        warnDiskCacheIssue("indexeddb_open_error", request.error);
-        resolve(null);
-      };
-      request.onblocked = () => {
-        dbPromise = null;
-        warnDiskCacheIssue("indexeddb_open_blocked");
-        resolve(null);
-      };
-    });
+      db.onclose = db.onversionchange = () => invalidateDatabase(opening, db);
+      resolve(db);
+    };
+    request.onerror = () => {
+      abandoned = true;
+      warnDiskCacheIssue("indexeddb_open_error", request.error);
+      resolve(null);
+    };
+    request.onblocked = () => {
+      abandoned = true;
+      warnDiskCacheIssue("indexeddb_open_blocked");
+      resolve(null);
+    };
+  });
+  dbPromise = opening;
+  void opening.then((db) => {
+    if (!db && dbPromise === opening) dbPromise = null;
+  });
+  return opening;
+}
+
+/** A close notification may arrive after the next transaction tries to start.
+ * Reopen once in that case, never replay requests already issued to a store. */
+async function withTransaction<T>(
+  generation: number,
+  mode: IDBTransactionMode,
+  run: (tx: IDBTransaction) => Promise<T>,
+): Promise<T | null> {
+  let closedError: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const opening = openDatabase();
+    const db = await opening;
+    if (generation !== cacheGeneration) return null;
+    if (!db) {
+      if (closedError) throw closedError;
+      return null;
+    }
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(ENTRIES_STORE, mode);
+    } catch (error) {
+      if ((error as { name?: unknown } | null)?.name !== "InvalidStateError") throw error;
+      invalidateDatabase(opening, db);
+      closedError = error;
+      continue;
+    }
+    return run(tx);
   }
-  return dbPromise;
+  throw closedError;
 }
 
 const SENSITIVE_DISK_CACHE_KEYS = new Set([
@@ -604,13 +648,17 @@ function scheduleFlush(delayMs = limits.writeCoalesceMs): void {
   }, delayMs);
 }
 
+function isCurrentWrite(entry: CloudTranscriptDiskCacheEntry): boolean {
+  return !pendingWrites.has(entry.sessionId) && !pendingDeletes.has(entry.sessionId) && hotCache.has(entry.sessionId);
+}
+
 function requeueFailedBatch(
   writes: readonly CloudTranscriptDiskCacheEntry[],
   deletes: readonly string[],
 ): boolean {
   let requeued = false;
   for (const entry of writes) {
-    if (!pendingWrites.has(entry.sessionId) && !pendingDeletes.has(entry.sessionId) && hotCache.has(entry.sessionId)) {
+    if (isCurrentWrite(entry)) {
       pendingWrites.set(entry.sessionId, entry);
       requeued = true;
     }
@@ -624,19 +672,21 @@ function requeueFailedBatch(
   return requeued;
 }
 
-async function applyDiskBatch(
-  db: IDBDatabase,
+function applyDiskBatch(
+  generation: number,
   writes: readonly CloudTranscriptDiskCacheEntry[],
   deletes: readonly string[],
-): Promise<void> {
-  const tx = db.transaction(ENTRIES_STORE, "readwrite");
-  const store = tx.objectStore(ENTRIES_STORE);
-  for (const sessionId of deletes) store.delete(sessionId);
-  for (const entry of writes) store.put(entry);
-  await transactionDone(tx);
+): Promise<void | null> {
+  return withTransaction(generation, "readwrite", (tx) => {
+    // Opening (or reopening) can yield to a newer write or delete.
+    const store = tx.objectStore(ENTRIES_STORE);
+    for (const sessionId of deletes) if (!pendingWrites.has(sessionId)) store.delete(sessionId);
+    for (const entry of writes) if (isCurrentWrite(entry)) store.put(entry);
+    return transactionDone(tx);
+  });
 }
 
-async function evictOldestHalfOnQuota(db: IDBDatabase): Promise<void> {
+async function evictOldestHalfOnQuota(generation: number): Promise<void> {
   const half = Math.max(1, Math.floor(hotCache.size / 2));
   const doomed: string[] = [];
   for (const sessionId of hotCache.keys()) {
@@ -647,11 +697,8 @@ async function evictOldestHalfOnQuota(db: IDBDatabase): Promise<void> {
     hotCacheDelete(sessionId);
     pendingWrites.delete(sessionId);
   }
-  if (doomed.length > 0) {
-    const tx = db.transaction(ENTRIES_STORE, "readwrite");
-    const store = tx.objectStore(ENTRIES_STORE);
-    for (const sessionId of doomed) store.delete(sessionId);
-    await transactionDone(tx);
+  if (doomed.length > 0 && await applyDiskBatch(generation, [], doomed) === null) {
+    throw new Error("IndexedDB unavailable during quota eviction");
   }
 }
 
@@ -678,49 +725,57 @@ export async function flushCloudTranscriptDiskWrites(): Promise<void> {
   pendingWrites.clear();
   pendingDeletes.clear();
 
-  const run = (async () => {
-    const db = await openDatabase();
-    if (generation !== cacheGeneration) return;
-    if (!db) {
-      if (!diskDisabled && consecutiveFlushFailures < MAX_CONSECUTIVE_FLUSH_RETRIES) {
-        consecutiveFlushFailures += 1;
-        if (requeueFailedBatch(writes, deletes)) {
-          scheduleFlush(limits.writeCoalesceMs * (consecutiveFlushFailures + 1));
-        }
-      }
-      return;
+  const retry = () => {
+    consecutiveFlushFailures += 1;
+    if (requeueFailedBatch(writes, deletes)) {
+      scheduleFlush(limits.writeCoalesceMs * (consecutiveFlushFailures + 1));
     }
+  };
+  const run = (async () => {
     try {
-      await applyDiskBatch(db, writes, deletes);
+      const result = await applyDiskBatch(generation, writes, deletes);
+      if (generation !== cacheGeneration) return;
+      if (result === null) {
+        if (!diskDisabled && consecutiveFlushFailures < MAX_CONSECUTIVE_FLUSH_RETRIES) retry();
+        return;
+      }
       consecutiveFlushFailures = 0;
     } catch (error) {
       if (generation !== cacheGeneration) return;
       if (isQuotaExceededError(error)) {
         try {
-          await evictOldestHalfOnQuota(db);
+          await evictOldestHalfOnQuota(generation);
+          if (generation !== cacheGeneration) return;
           // Retry only entries still resident in `hotCache`.
           const surviving = writes.filter((entry) => hotCache.has(entry.sessionId));
           if (surviving.length > 0) {
-            await applyDiskBatch(db, surviving, deletes);
+            if (await applyDiskBatch(generation, surviving, deletes) === null) {
+              throw new Error("IndexedDB unavailable during quota retry");
+            }
+            if (generation !== cacheGeneration) return;
             consecutiveFlushFailures = 0;
           } else {
             // Even a single entry couldn't fit in storage quota: degrade cleanly to hot mirror only.
             diskDisabled = true;
+            reportPersistenceFailure("transcript_cache", "quota_exhausted");
             warnDiskCacheIssue("quota_exceeded_disk_disabled", error);
           }
         } catch (retryError) {
+          if (generation !== cacheGeneration) return;
           // Still over quota: fall back gracefully to in-memory hot mirror only.
           diskDisabled = true;
+          if (storageErrorCategory(retryError) !== "blocked") {
+            reportPersistenceFailure("transcript_cache", isQuotaExceededError(retryError) ? "quota_exhausted" : "write_exhausted");
+          }
           warnDiskCacheIssue("quota_retry_failed_disk_disabled", retryError);
         }
       } else {
         // Transient IDB error: re-queue for a bounded retry so the latest transcript survives reload.
         warnDiskCacheIssue("indexeddb_write_failed", error);
         if (consecutiveFlushFailures < MAX_CONSECUTIVE_FLUSH_RETRIES) {
-          consecutiveFlushFailures += 1;
-          if (requeueFailedBatch(writes, deletes)) {
-            scheduleFlush(limits.writeCoalesceMs * (consecutiveFlushFailures + 1));
-          }
+          retry();
+        } else if (storageErrorCategory(error) !== "blocked") {
+          reportPersistenceFailure("transcript_cache", "write_exhausted");
         }
       }
     }
@@ -796,13 +851,10 @@ export function hydrateCloudTranscriptDiskCache(): Promise<void> {
   if (hydrationInFlight) return hydrationInFlight;
   const generation = cacheGeneration;
   const run = (async () => {
-    const db = await openDatabase();
-    if (!db || generation !== cacheGeneration) return;
     try {
-      const raw = await requestResult(
-        db.transaction(ENTRIES_STORE, "readonly").objectStore(ENTRIES_STORE).getAll(),
-      ) as unknown[];
-      if (generation !== cacheGeneration) return;
+      const raw = await withTransaction(generation, "readonly", (tx) =>
+        requestResult(tx.objectStore(ENTRIES_STORE).getAll()));
+      if (raw === null || generation !== cacheGeneration) return;
       const valid = Array.isArray(raw) ? raw.filter(isValidStoredEntry) : [];
       hydratedGeneration = generation;
       adoptHydratedEntries(valid, currentAccountOwner());
@@ -1015,14 +1067,17 @@ export function deleteCloudTranscriptDiskCache(sessionId: string | null | undefi
 }
 
 async function clearIndexedDbStore(generation: number): Promise<void> {
-  const db = await openDatabase();
-  if (!db) return;
   try {
-    const tx = db.transaction(ENTRIES_STORE, "readwrite");
-    tx.objectStore(ENTRIES_STORE).clear();
-    await transactionDone(tx);
+    const result = await withTransaction(generation, "readwrite", (tx) => {
+      tx.objectStore(ENTRIES_STORE).clear();
+      return transactionDone(tx);
+    });
+    if (result === null) return;
   } catch (error) {
     // Best effort: account-switch clear never throws.
+    if (generation === cacheGeneration && storageErrorCategory(error) !== "blocked") {
+      reportPersistenceFailure("transcript_cache", "clear_failed");
+    }
     warnDiskCacheIssue("indexeddb_clear_failed", error);
   }
   if (generation === cacheGeneration) hydratedGeneration = generation;

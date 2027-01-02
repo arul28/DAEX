@@ -84,7 +84,7 @@ export type DraftLaneStartPopoverProps = {
   /** Saves `start` as the project's default (Settings › Lanes & pull requests). */
   onMakeDefault?: () => void;
   /**
-   * The lane starts on a cloud computer (DAEX Cloud, Cursor Cloud, Devin
+   * The lane starts on a cloud computer (DAEX Cloud, Devin
    * Cloud): it can only check out what is pushed, so Local is locked.
    */
   remoteOnly?: boolean;

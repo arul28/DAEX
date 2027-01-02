@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildCliPlan, parseCliArgs } from "./cli";
-import { assertAppleReleasePlatform, cloudReleaseTeamRefusal, parseAppleReleaseFlags, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
+import { DAEX_CLOUD_WHERE_KEY } from "../../desktop/src/shared/whereScope";
+import { assertAppleReleasePlatform, cloudReleaseDryRunResult, cloudReleaseTeamRefusal, parseAppleReleaseFlags, parseCloudAppleReleaseFlags } from "./cliAppleRelease";
 import { cloudMachineAppleCommand } from "./cliCloudIphone";
 import { extractMachineTargeting } from "./cliMachineTargeting";
 
@@ -119,6 +120,21 @@ describe("cloud release and peer Mac source contracts", () => {
     // Unconfirmed status is refused, never assumed to be the default team.
     expect(cloudReleaseTeamRefusal({ connected: false }, ["repo:github.com/client/app"])).toMatch(/nothing was uploaded/);
     expect(cloudReleaseTeamRefusal({ offHere: true }, ["repo:github.com/client/app"])).toMatch(/nothing was uploaded/);
+  });
+
+  it("checks cloud access to the signing key before a dry run or upload, even with one team", () => {
+    const status = { connected: true, storage: "account", teams: [{ id: "issuer-a", isDefault: true }] };
+    const where = { mode: "only", machines: ["laptop"] };
+    const result = cloudReleaseDryRunResult({
+      ascStatus: { ...status, where }, projectKeys: [],
+      app: { root: "/app", stack: "swiftui-xcode", bundleIdentifier: "com.acme.mobile" },
+      bundleIdFlag: null, teamIdFlag: null,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.checks).toContainEqual(expect.objectContaining({ status: "fail", detail: expect.stringContaining("DAEX Cloud") }));
+    expect(cloudReleaseTeamRefusal({ ...status, storage: "device" }, [])).toBeTruthy();
+    expect(cloudReleaseTeamRefusal({ ...status, where: { mode: "except", machines: [DAEX_CLOUD_WHERE_KEY] } }, [])).toBeTruthy();
+    expect(cloudReleaseTeamRefusal({ ...status, where: { mode: "only", machines: [DAEX_CLOUD_WHERE_KEY] } }, [])).toBeNull();
   });
 
   it("treats --lane <this chat's lane> on a peer Mac build as the source and syncs the work copy", () => {

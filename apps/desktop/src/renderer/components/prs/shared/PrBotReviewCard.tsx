@@ -15,18 +15,7 @@ import { PrMarkdown } from "./PrMarkdown";
 import { PrUserAvatar } from "./PrUserAvatar";
 
 export type BotProvider =
-  | "greptile"
-  | "seer"
-  | "coderabbit"
-  | "claude"
-  | "codex"
-  | "copilot"
-  | "sourcery"
-  | "cursor"
-  | "vercel"
-  | "linear"
-  | "codecov"
-  | "devin";
+  "greptile" | "seer" | "coderabbit" | "claude" | "codex" | "copilot" | "sourcery" | "vercel" | "linear" | "codecov" | "devin";
 
 type ProviderVisual = {
   label: string;
@@ -48,7 +37,6 @@ const PROVIDERS: Record<BotProvider, ProviderVisual> = {
   codex: { label: "Codex", accent: COLORS.textSecondary, initial: "C", mark: codexMark },
   copilot: { label: "Copilot", accent: COLORS.info, initial: "C", mark: copilotMark },
   sourcery: { label: "Sourcery", accent: COLORS.warning, initial: "Y" },
-  cursor: { label: "Cursor", accent: COLORS.accent, initial: "C" },
   vercel: { label: "Vercel", accent: COLORS.textPrimary, initial: "V", mark: vercelMark },
   linear: { label: "Linear", accent: COLORS.accent, initial: "L" },
   codecov: { label: "Codecov", accent: COLORS.danger, initial: "C" },

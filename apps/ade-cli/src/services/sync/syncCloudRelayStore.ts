@@ -66,6 +66,8 @@ const MAX_RETAINED_PREVIOUS_MACHINE_KEYS = 5;
 export type SyncCloudRelayConfig = {
   /** Per-machine identifier phones dial through the relay (32 hex chars). */
   machineKey: string;
+  /** Require explicit inclusion for account keys on this computer. */
+  keptSeparate?: boolean;
   /** HMAC secret shared with the relay for signed host/pipe upgrades. */
   secret: string;
   /** Optional override for the relay base URL (http/https). */
@@ -437,6 +439,7 @@ export function createSyncCloudRelayStore(args: {
     const fileValue = {
       machineKey: state.config.machineKey,
       secret: state.config.secret,
+      ...(state.config.keptSeparate ? { keptSeparate: true } : {}),
       ...(state.config.relayUrl ? { relayUrl: state.config.relayUrl } : {}),
       ...(identityRotations ? { identityRotations } : {}),
       ...(pairingAutoRepairs ? { pairingAutoRepairs } : {}),
@@ -586,6 +589,7 @@ export function createSyncCloudRelayStore(args: {
       previousMachineKeys = [];
     }
 
+    if (source.keptSeparate === true) config.keptSeparate = true;
     const needsIdentityWrite = primary.raw.machineKey !== config.machineKey
       || primary.raw.secret !== config.secret;
     const hasDeprecatedKillSwitchFields = Object.prototype.hasOwnProperty.call(primary.raw, "enabled")
@@ -877,6 +881,7 @@ export function createSyncCloudRelayStore(args: {
             };
           }
           const next = mintIdentity(current.config.relayUrl);
+          if (current.config.keptSeparate) next.keptSeparate = true;
           const previousMachineKeys = [
             current.config.machineKey,
             ...current.previousMachineKeys.filter((key) => key !== current.config.machineKey),
@@ -1021,30 +1026,33 @@ export function createSyncCloudRelayStore(args: {
   };
 }
 
+type RelayMachineScope = Readonly<{ machineKey: string; keptSeparate: boolean }>;
+
 type SyncMachineKeyCacheEntry = {
   mtimeMs: number;
+  ctimeMs: number;
   size: number;
-  value: string | null;
+  value: RelayMachineScope | null;
 };
 
 const readOnlyMachineKeyMemo = new Map<string, SyncMachineKeyCacheEntry>();
 
-function parseMachineKeyText(raw: string, filePath: string): string | null {
+function parseMachineKeyText(raw: string, filePath: string): RelayMachineScope | null {
   try {
-    const parsed = JSON.parse(raw) as { machineKey?: unknown; machine_key?: unknown };
+    const parsed = JSON.parse(raw) as { machineKey?: unknown; machine_key?: unknown; keptSeparate?: unknown };
     const key = typeof parsed.machineKey === "string"
       ? parsed.machineKey.trim()
       : typeof parsed.machine_key === "string"
         ? parsed.machine_key.trim()
         : "";
-    return key || null;
+    return key ? { machineKey: key, keptSeparate: parsed.keptSeparate === true } : null;
   } catch (error) {
     console.warn("[sync-relay] failed to parse machine key file:", filePath, error instanceof Error ? error.message : String(error));
     return null;
   }
 }
 
-function readCachedMachineKeyFile(filePath: string): string | null {
+function readCachedMachineKeyFile(filePath: string): RelayMachineScope | null {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(filePath);
@@ -1057,7 +1065,7 @@ function readCachedMachineKeyFile(filePath: string): string | null {
     return null;
   }
   const cached = readOnlyMachineKeyMemo.get(filePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.size === stat.size) {
     return cached.value;
   }
   let raw: string;
@@ -1075,7 +1083,7 @@ function readCachedMachineKeyFile(filePath: string): string | null {
   if (readOnlyMachineKeyMemo.size >= 32) {
     readOnlyMachineKeyMemo.clear();
   }
-  readOnlyMachineKeyMemo.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+  readOnlyMachineKeyMemo.set(filePath, { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, value });
   return value;
 }
 
@@ -1084,9 +1092,13 @@ function readCachedMachineKeyFile(filePath: string): string | null {
  * `<secretsDir>/sync-cloud-relay.json` (with `.bak` fallback). Never mints a
  * new identity, and skips re-reading the file while its mtime and size hold.
  */
-export function readRelayMachineKey(secretsDir: string): string | null {
+export function readRelayMachineScope(secretsDir: string): RelayMachineScope | null {
   const primaryPath = path.join(secretsDir, SYNC_CLOUD_RELAY_FILE_NAME);
   const primary = readCachedMachineKeyFile(primaryPath);
   if (primary) return primary;
   return readCachedMachineKeyFile(`${primaryPath}${IDENTITY_BACKUP_SUFFIX}`);
+}
+
+export function readRelayMachineKey(secretsDir: string): string | null {
+  return readRelayMachineScope(secretsDir)?.machineKey ?? null;
 }

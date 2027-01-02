@@ -20,10 +20,11 @@ import {
   ZAI,
 } from "../../lib/lobeIcons";
 import {
-  parseDynamicCursorModelRef,
+  decodeOpenCodeRegistryId,
   parseDynamicDroidModelRef,
   type ProviderFamily,
 } from "../../../shared/modelRegistry";
+import { isOpenCodeApiConnectionProviderId } from "../../../shared/apiConnections";
 import { ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelById } from "../../../shared/adeFreeModels";
 import { isOneInkProviderIcon, lobeProviderIconSrc } from "../../lib/lobeProviderIconSrc";
 import { cn } from "../ui/cn";
@@ -41,8 +42,8 @@ function lobeMarkClass(className?: string) {
 }
 
 /**
- * The Codex avatar. The icon set draws it as a pale lilac mark on a white
- * disc, which vanishes on a light page. The disc takes its color from
+ * Compact composer and sign-in marks use the flat, current-color OpenAI logo.
+ * At larger sizes the Codex avatar's disc takes its color from
  * `--ade-codex-avatar-bg` (set dark under `[data-theme="light"]` in
  * foundation.css) and stays white everywhere else, so the dark theme is
  * unchanged.
@@ -56,6 +57,7 @@ export function CodexAvatarMark({
   className?: string;
   shape?: "circle" | "square";
 }) {
+  if (size <= 16) return <OpenAI size={size} className={lobeMarkClass(className)} />;
   return (
     <Codex.Avatar
       size={size}
@@ -137,16 +139,45 @@ export function MuseLogo({ size = 16, className }: LogoProps) {
   return <LobeStaticMark src={museMarkSrc} size={size} className={className} />;
 }
 
+/**
+ * Particle's geometric halftone-sphere emblem, drawn in `currentColor` with
+ * graduated dot radii and contrast so it stays crisp on both dark and light themes.
+ */
+export function ParticleLogo({ size = 16, className }: LogoProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="currentColor"
+      aria-hidden
+      className={cn("block shrink-0", className)}
+    >
+      <circle cx="12" cy="12" r="10.25" fill="none" stroke="currentColor" strokeWidth="1.25" strokeOpacity="0.26" />
+      {/* Upper-left highlight cluster (dense, full ink) */}
+      <circle cx="8.2" cy="7.4" r="2.05" fillOpacity="0.96" />
+      <circle cx="12.3" cy="6.2" r="1.8" fillOpacity="0.92" />
+      <circle cx="6.2" cy="11.3" r="1.8" fillOpacity="0.92" />
+      <circle cx="10.3" cy="10.6" r="1.75" fillOpacity="0.88" />
+      {/* Mid-band transition */}
+      <circle cx="16.1" cy="7.7" r="1.45" fillOpacity="0.72" />
+      <circle cx="14.2" cy="10.8" r="1.45" fillOpacity="0.74" />
+      <circle cx="7.4" cy="15.3" r="1.45" fillOpacity="0.72" />
+      <circle cx="11.5" cy="14.5" r="1.35" fillOpacity="0.66" />
+      {/* Lower-right halftone tail */}
+      <circle cx="17.8" cy="11.6" r="1.15" fillOpacity="0.48" />
+      <circle cx="15.5" cy="14.6" r="1.1" fillOpacity="0.46" />
+      <circle cx="10.5" cy="18.1" r="1.05" fillOpacity="0.44" />
+      <circle cx="14.4" cy="17.9" r="0.9" fillOpacity="0.34" />
+      <circle cx="17.4" cy="15.7" r="0.85" fillOpacity="0.3" />
+    </svg>
+  );
+}
+
 export function DevinLogo({ size = 16, className }: LogoProps) {
   return <LobeStaticMark src={devinMarkSrc} size={size} className={cn("rounded-[3px]", className)} />;
 }
 
-/**
- * The bare Cognition glyph with no tile/box, tinted by the surrounding text
- * color. Used where the mark sits inline next to other providers' bare marks
- * (the top-bar quick-view), so it reads at the same weight as Cursor Cloud
- * rather than as a tiny boxed app icon.
- */
 /**
  * The round DAEX mark: the white "æ" glyph on the app icon's violet, as a
  * disc. The glyph is the dark-theme wordmark picture (`logo.png`, white with
@@ -184,37 +215,6 @@ export function DaexRoundMark({ size = 16, className }: LogoProps) {
       />
     </span>
   );
-}
-
-function CursorSubscriptionModelMark({ providerModelId, size, className }: { providerModelId: string; size: number; className?: string }) {
-  const s = providerModelId.trim().toLowerCase();
-  const c = lobeMarkClass(className);
-  if (s === "auto" || s.includes("composer")) {
-    return <Cursor.Avatar size={size} className={c} />;
-  }
-  if (/gemini/.test(s)) {
-    return <Gemini.Color size={size} className={c} />;
-  }
-  if (/grok/.test(s)) {
-    return <Grok.Avatar size={size} className={c} />;
-  }
-  if (/kimi/.test(s)) {
-    return <Kimi.Color size={size} className={cn(c, "ade-mark-kimi")} />;
-  }
-  if (/claude|sonnet|opus|haiku/.test(s)) {
-    return <Claude.Avatar size={size} className={c} />;
-  }
-  if (/^gpt|^o\d|codex/.test(s)) {
-    return <OpenAI size={size} className={c} />;
-  }
-  return <Cursor.Avatar size={size} className={c} />;
-}
-
-function resolveCursorProviderModelId(modelId: string | undefined, providerModelId: string | undefined): string {
-  const fromField = (providerModelId ?? "").trim();
-  if (fromField.length) return fromField;
-  const parsed = modelId ? parseDynamicCursorModelRef(modelId) : null;
-  return parsed?.providerModelId?.trim() ?? "";
 }
 
 function resolveDroidProviderModelId(modelId: string | undefined, providerModelId: string | undefined): string {
@@ -274,7 +274,7 @@ export function ProviderLogo({
       return <CodexAvatarMark size={size} className={className} />;
     case "openai":
       return <OpenAI size={size} className={c} />;
-    case "cursor":
+    case "grok":
       return <Cursor.Avatar size={size} className={c} />;
     case "factory":
     case "droid":
@@ -282,7 +282,10 @@ export function ProviderLogo({
     case "pi":
       return <PiLogo size={size} className={className} />;
     case "muse":
+    case "meta":
       return <MuseLogo size={size} className={className} />;
+    case "particle":
+      return <ParticleLogo size={size} className={className} />;
     case "devin":
       return <DevinLogo size={size} className={className} />;
     case "opencode":
@@ -296,8 +299,6 @@ export function ProviderLogo({
       return <ZAI size={size} className={c} />;
     case "xai":
       return <XAI.Avatar size={size} className={c} />;
-    case "grok":
-      return <Grok.Avatar size={size} className={c} />;
     case "groq":
       return <Groq.Avatar size={size} className={c} />;
     case "openrouter":
@@ -338,7 +339,7 @@ export function ProviderLogo({
   }
 }
 
-/** Per-model row: product marks (Claude, Codex, Cursor lines, etc.). */
+/** Per-model row: product marks (Claude, Codex lines, etc.). */
 export function ModelRowLogo({
   modelFamily,
   cliCommand,
@@ -372,9 +373,22 @@ export function ModelRowLogo({
   // so each row is visually distinguishable inside the OpenCode rail.
   if (fam === "opencode" && openCodeProviderId) {
     const sub = openCodeProviderId.trim().toLowerCase();
+    if (isOpenCodeApiConnectionProviderId(sub)) {
+      // Connection IDs are opaque. Use the upstream model name for known
+      // makers and the OpenCode mark for aliases we cannot identify.
+      const id = (modelId && decodeOpenCodeRegistryId(modelId)?.openCodeModelId) || providerModelId || modelId || "";
+      const name = id.split("/").pop()?.toLowerCase() ?? "";
+      const maker = /^(gemini|claude|gpt|o[134]|deepseek|qwen|kimi|grok|mistral|llama)(?:[-.:_\d]|$)/.exec(name)?.[1];
+      if (maker === "claude") return <Claude.Avatar size={size} className={c} />;
+      if (maker === "gpt" || maker?.startsWith("o")) return <OpenAI size={size} className={c} />;
+      return <ProviderLogo family={maker === "llama" ? "meta" : maker ?? "opencode"} size={size} className={className} />;
+    }
     // A DAEX Free Model wears its maker's mark; the DAEX mark stays on their tab.
     const adeFree = sub === ADE_FREE_OPENCODE_PROVIDER_ID ? adeFreeModelById(modelId) : null;
-    if (adeFree) return <ProviderLogo family={adeFree.maker} size={size} className={className} />;
+    if (adeFree) {
+      if (adeFree.maker === "anthropic") return <Claude.Avatar size={size} className={c} />;
+      return <ProviderLogo family={adeFree.maker} size={size} className={className} />;
+    }
     if (sub === "anthropic") return <Claude.Avatar size={size} className={c} />;
     if (sub === "openai") return <OpenAI size={size} className={lobeMarkClass(cn("opacity-95", className))} />;
     if (sub === "google") return <Gemini.Color size={size} className={c} />;
@@ -387,14 +401,6 @@ export function ModelRowLogo({
     // mark via the shared provider icon table instead of collapsing to the
     // OpenCode logo, which hid which company actually made the model.
     return <ProviderLogo family={sub} size={size} className={className} />;
-  }
-
-  if (fam === "cursor" || cli === "cursor") {
-    const providerModel = resolveCursorProviderModelId(modelId, providerModelId);
-    if (!providerModel.length) {
-      return <Cursor.Avatar size={size} className={c} />;
-    }
-    return <CursorSubscriptionModelMark providerModelId={providerModel} size={size} className={className} />;
   }
 
   if (fam === "muse" || cli === "muse") {

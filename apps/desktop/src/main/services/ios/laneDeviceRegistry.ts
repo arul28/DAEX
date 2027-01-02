@@ -254,6 +254,19 @@ export type LaneDeviceRegistry = {
    */
   deviceDeleteExtra(args: { laneId: string; udid: string }): Promise<boolean>;
   /**
+   * Delete an idle, already-Shutdown DAEX-owned simulator (primary or extra)
+   * without powering it off or tearing down live holds. Runs `beforeDelete`
+   * after re-checking the fresh row, then calls `simctl delete` directly and
+   * skips cleanly (returning `false` with the row intact) if CoreSimulator
+   * reports the device is no longer Shutdown.
+   */
+  deviceDeleteIdle(args: {
+    laneId: string;
+    udid: string;
+    extra?: boolean | null;
+    beforeDelete?: () => Promise<boolean> | boolean;
+  }): Promise<boolean>;
+  /**
    * Swap the bindings: the lane's extra device `udid` becomes its own device,
    * and its old ADE device becomes an extra in its place. Rows only; the
    * caller has already stopped what used the old device, and detached an
@@ -1353,6 +1366,50 @@ export function createLaneDeviceRegistry(deps: LaneDeviceRegistryDeps): LaneDevi
       await deleteAppleSimulator(device.udid, { run: deps.run, powerOff: deps.powerOffDevice });
       forgetExtra(laneId, device.udid);
       deps.logger.info("apple.lane_extra_device_deleted", { laneId, udid: device.udid });
+      return true;
+    },
+    async deviceDeleteIdle(args: {
+      laneId: string;
+      udid: string;
+      extra?: boolean | null;
+      beforeDelete?: () => Promise<boolean> | boolean;
+    }) {
+      const laneId = requireLaneId(args.laneId);
+      const udid = args.udid?.trim();
+      if (!udid) return false;
+      const isExtra = args.extra === true;
+      const device = isExtra
+        ? readExtras(laneId).find((entry) => entry.udid === udid) ?? null
+        : readOne(laneId, { fresh: true });
+      if (!device || device.udid !== udid || !isAdeOwnedLaneDevice(device.origin)) return false;
+      if (args.beforeDelete && !(await args.beforeDelete())) return false;
+      try {
+        await deps.run("xcrun", ["simctl", "delete", device.udid], { timeoutMs: 120_000 });
+      } catch (error) {
+        const message = errorMessage(error);
+        if (/Unable to delete device in current state|current state:\s*(?!Shutdown\b)|is booted|Booted|Booting|Shutting Down/i.test(message)) {
+          deps.logger.info("apple.lane_device_idle_delete_skipped_state", {
+            laneId,
+            udid: device.udid,
+            extra: isExtra,
+            error: message,
+          });
+          return false;
+        }
+        if (/Invalid device/i.test(message)) {
+          if (isExtra) forgetExtra(laneId, device.udid);
+          else forget(laneId);
+          return false;
+        }
+        throw error;
+      }
+      if (isExtra) forgetExtra(laneId, device.udid);
+      else forget(laneId);
+      deps.logger.info(isExtra ? "apple.lane_extra_device_deleted" : "apple.lane_device_deleted", {
+        laneId,
+        udid: device.udid,
+        idleCleanup: true,
+      });
       return true;
     },
     promoteExtra(args: { laneId: string; udid: string }) {

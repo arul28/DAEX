@@ -33,7 +33,9 @@ export function initRendererSentry(): void {
     beforeSendSpan: hooks.beforeSendSpan,
     beforeSendLog: hooks.beforeSendLog,
   });
-  connectSentry(Sentry);
+  // The SDK forwards the current scope to main when it records an event
+  // breadcrumb. Keep this event's tags and extras off that persistent scope.
+  connectSentry(Sentry, { packaged: false, createEventScope: () => Sentry.getCurrentScope().clone() });
   // No `process` tag here: the renderer's scope is merged into main's, where
   // it would overwrite main's own. The SDK tags each event's `event.process`.
 }

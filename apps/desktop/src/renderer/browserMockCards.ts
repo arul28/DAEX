@@ -1,5 +1,6 @@
+import { mockClaudeCard, mockClaudeChatId, mockClaudePreview, mockClaudeQuestion } from "./browserMockClaudeAuth";
 import { ADE_CLOUD_APPROVAL_METADATA_KEY } from "../shared/adeCloud";
-import { AGENT_CARD_METADATA_KEY, attachAgentCard, buildToolApprovalAgentCard, type AgentCardV1 } from "../shared/agentCard";
+import { AGENT_CARD_METADATA_KEY, type AgentCardV1 } from "../shared/agentCard";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY, CLOUD_USE_ONCE, CLOUD_USE_QUESTION, CLOUD_USE_YES } from "../shared/cloudLaneApprovalCard";
 import { COMPOSIO_CONNECT_METADATA_KEY, CONNECTION_APPROVAL_METADATA_KEY } from "../shared/composioConnections";
 import { INTEGRATION_CONNECT_METADATA_KEY } from "../shared/integrationConnect";
@@ -86,18 +87,6 @@ const agentCard = (kind: string, card: Omit<AgentCardV1, "v">, description: stri
   request: { kind, source: "claude", description, questions: [] },
   metadata: { [AGENT_CARD_METADATA_KEY]: { v: 1, ...card } },
 });
-/** Cursor's own question, shaped as `cursorSdkToolApproval.ts` raises it. */
-const cursorAsks = (title: string, reason: string, metadata: Record<string, unknown>) => {
-  const request: PendingInputRequest = {
-    requestId: "mock", source: "cursor", kind: "permissions", title, description: reason, questions: [],
-    allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false,
-    options: [option("Allow", "allow_once"), option("Deny", "reject_once")], providerMetadata: metadata,
-  };
-  attachAgentCard(request, buildToolApprovalAgentCard({ request, offersAllowForChat: false }));
-  const { requestId: _requestId, providerMetadata, questions: _questions, ...rest } = request;
-  return { request: { ...rest, questions: [] }, metadata: providerMetadata };
-};
-
 const PLAN = `## Ship the new checkout
 
 1. Move the price rules out of \`cart.ts\` into their own file.
@@ -245,6 +234,8 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   "question-multi": { questions: [{ id: "pick", question: "Which checks should I run before I merge?", multiSelect: true, options: [
     option("Unit tests", "unit"), option("Browser tests", "browser", { description: "About 6 minutes." }), option("Type check", "types"),
   ] }] },
+  "claude-cloud-sign-in": mockClaudeQuestion(true),
+  "claude-expired": mockClaudeQuestion(false),
   "cloud-delete": cloudDelete("Checkout version check", "1 saved chat"),
   "cloud-delete-2": cloudDelete("Beta 9 version check", "2 saved chats"),
   "cloud-delete-3": cloudDelete("Search experiment", "4 saved chats", "Not on GitHub, lost if you delete:\n• search-experiment: 3 commits not pushed"),
@@ -276,26 +267,21 @@ const CARDS: Record<string, { metadata?: Record<string, unknown>; questions?: Mo
   signin: { metadata: { [PASSWORD_LOGIN_REQUEST_METADATA_KEY]: { site: "vercel.com", origin: "https://vercel.com", reason: "To read why the last deploy failed." } } },
   "mcp-posthog": mcp({ name: "posthog", transport: "http", url: "https://mcp.posthog.com/mcp" }, { source: "catalog", catalogueId: "posthog" }),
   "mcp-custom": mcp({ name: "warehouse", transport: "stdio", command: "npx", args: ["-y", "@acme/warehouse-mcp", "--read-only"], envNames: ["WAREHOUSE_TOKEN", "WAREHOUSE_URL"] }, {
-    source: "imported", providers: ["claude", "cursor"],
+    source: "imported", providers: ["claude",],
     secrets: [{ field: "env", name: "WAREHOUSE_TOKEN", questionId: "mcp_secret_0", copied: false }, { field: "env", name: "WAREHOUSE_URL", questionId: "mcp_secret_1", copied: true }],
   }),
   command: approval("codex", null, { command: "npm run db:migrate -- --env staging && npm run test:payments", reason: null }, "Run the staging migration, then the payment tests."),
   "approve-short": approval("copilot", "Copilot shell permission", { input: { command: "npm test" } }),
   "approve-delete": approval("claude", "Allow Bash?", { tool: "Bash", input: { command: "rm -rf ~/Projects/shop/uploads", description: "Clear the uploads folder" } }),
-  "approve-delete-file": approval("cursor", "Cursor SDK permission required", { toolName: "Delete", risk: "write", toolInput: { file_path: "src/checkout/old-cart.ts" } }),
-  "approve-edit": approval("cursor", "Cursor SDK permission required", { toolName: "Write", risk: "write", toolInput: { file_path: "src/checkout/cart.ts" } }, "Move the price rules into their own file."),
+  "approve-delete-file": approval("grok", "Grok Build permission required", { toolName: "Delete", risk: "write", toolInput: { file_path: "src/checkout/old-cart.ts" } }),
+  "approve-edit": approval("grok", "Grok Build permission required", { toolName: "Write", risk: "write", toolInput: { file_path: "src/checkout/cart.ts" } }, "Move the price rules into their own file."),
   "approve-read": approval("copilot", "Copilot read permission", { request: { kind: "read", path: "/Users/sam/notes.md" }, input: { file_path: "/Users/sam/notes.md" } }, "Read the launch notes."),
   "approve-folder": approval("opencode", null, { type: "external_directory", resources: ["/Users/sam/Designs/*"] }, "external_directory: /Users/sam/Designs/*"),
   "approve-web": approval("claude", "Allow WebFetch?", { tool: "WebFetch", input: { url: "https://docs.stripe.com/payments/checkout" } }, "Read https://docs.stripe.com/payments/checkout"),
   "approve-app": approval("claude", "Allow mcp__linear__create_issue?", { tool: "mcp__linear__create_issue", input: { title: "Checkout fails on Safari" } }, "Use tool: mcp__linear__create_issue"),
-  "approve-app-custom": approval("cursor", "Cursor SDK permission required", { toolName: "MCP:run_query", raw: { mcp_server_name: "warehouse" } }, "Run a query in warehouse."),
+  "approve-app-custom": approval("grok", "Grok Build permission required", { toolName: "MCP:run_query", raw: { mcp_server_name: "warehouse" } }, "Run a query in warehouse."),
   "approve-screen": approval("codex", null, { mcpElicitation: true, serverName: "computer_use", toolName: "click" }, "Click Save in Figma."),
   "approve-other": approval("acp", "Devin needs permission", { toolKind: "other" }, "Restart the preview server"),
-  "cursor-command": cursorAsks("Cursor asks before running this command", "Not in allowlist: docker compose", { toolName: "Shell", input: { command: "docker compose down --volumes" } }),
-  "cursor-file": cursorAsks("Cursor asks before changing this file", "Protected config file: settings.json", {
-    toolName: "Write", input: { file_path: "/repo/acme/.vscode/settings.json" },
-    subjectText: '/repo/acme/.vscode/settings.json\n\n  {\n-   "editor.tabSize": 4\n+   "editor.tabSize": 2\n  }',
-  }),
   // Copilot explains a long command itself (`commandSummary`).
   "command-summary": { ...LONG_COMMAND, metadata: { ...LONG_COMMAND.metadata, commandSummary: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket." } },
   // The same command from a host too old to send its summary.
@@ -379,9 +365,9 @@ const ADDRESS = typeof window === "undefined" ? new URLSearchParams() : new URLS
 
 /** `?mockCard=<kind>[&mockCardChat=<sessionId>]`: raises that card by itself, so a capture tool needs no console. */
 function raiseCardFromAddress(): void {
-  const kind = ADDRESS.get("mockCard");
+  const kind = mockClaudeCard;
   if (!kind) return;
-  const sessionId = ADDRESS.get("mockCardChat") ?? undefined;
+  const sessionId = mockClaudePreview ? mockClaudeChatId : ADDRESS.get("mockCardChat") ?? undefined;
   window.setTimeout(() => {
     (window as unknown as { adeMockCard?: (kind: string, at?: { sessionId?: string }) => string[] }).adeMockCard?.(kind, { sessionId });
   }, 2_500);

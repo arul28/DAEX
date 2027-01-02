@@ -162,6 +162,34 @@ export function parseCodedErrorMessage(error: unknown): ParsedCodedError {
  */
 export const MACHINE_NEEDS_UPDATE_CODE = "machine_needs_update";
 
+export const ACCOUNT_DELETE_CODES = {
+  signed_out: "account_delete_signed_out",
+  timeout: "account_delete_timeout",
+  network: "account_delete_network",
+  unauthorized: "account_delete_unauthorized",
+  unavailable: "account_delete_unavailable",
+  refused: "account_delete_refused",
+} as const;
+
+export type AccountDeleteFailureReason = keyof typeof ACCOUNT_DELETE_CODES | "unknown";
+
+/** Read a local error, its fetch cause, or the message that survived Electron IPC. */
+export function accountDeleteFailureReason(error: unknown): AccountDeleteFailureReason {
+  const seen = new Set<unknown>();
+  while (error && !seen.has(error)) {
+    seen.add(error);
+    const { code } = parseCodedErrorMessage(error);
+    for (const [reason, refusal] of Object.entries(ACCOUNT_DELETE_CODES)) {
+      if (code === refusal) return reason as AccountDeleteFailureReason;
+    }
+    if (code === "signed_out") return "signed_out";
+    const { name, cause } = error as { name?: unknown; cause?: unknown };
+    if (name === "AbortError" || name === "TimeoutError" || code === "ETIMEDOUT" || code === "timeout") return "timeout";
+    error = cause;
+  }
+  return "unknown";
+}
+
 /**
  * Refusals whose message is written for the person, and the brain's verdicts
  * on a project's storage: their code crosses the wire as a `code: message`
@@ -169,9 +197,17 @@ export const MACHINE_NEEDS_UPDATE_CODE = "machine_needs_update";
  * for reading.
  */
 const SENTENCE_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  ...Object.values(ACCOUNT_DELETE_CODES),
   CLOUD_COMPUTER_MOVING_CODE,
   CLOUD_COMPUTER_SLEEPING_CODE,
   MACHINE_NEEDS_UPDATE_CODE,
+  "github_required",
+  "free_github_hold",
+  "free_plan_refused",
+  "unverified_ip_rate_limited",
+  "verification_required",
+  "account_blocked",
+  "rate_limited",
   "storage_read_failed",
   "storage_io_failed",
   "project_data_missing",
@@ -238,13 +274,18 @@ const UNSUPPORTED_ADE_ACTION_MESSAGE = new RegExp(
   "i",
 );
 
+/** Older provider actions refused otherwise valid providers with these exact sentences. */
+export function isLegacyProviderRefusalError(error: unknown): boolean {
+  return /^Choose Claude Code(?:, Codex or Antigravity)?\.?$/.test(parseCodedErrorMessage(error).message);
+}
+
 /** Mixed-version hosts still send the English sentence; current brains prefix a code. */
 export function isUnsupportedAdeActionError(error: unknown): boolean {
   const parsed = parseCodedErrorMessage(error);
-  if (parsed.code === ACTION_NOT_CALLABLE_CODE || parsed.code === ACTION_NOT_EXPOSED_CODE) {
+  if (parsed.code === ACTION_NOT_CALLABLE_CODE || parsed.code === ACTION_NOT_EXPOSED_CODE || parsed.code === "unsupported_action") {
     return true;
   }
-  return UNSUPPORTED_ADE_ACTION_MESSAGE.test(parsed.message);
+  return UNSUPPORTED_ADE_ACTION_MESSAGE.test(parsed.message) || isLegacyProviderRefusalError(error);
 }
 
 const UNKNOWN_ADE_ACTION_MESSAGE = new RegExp(String.raw`Unknown ${PRODUCT_NAME_PATTERN} action\b`, "i");

@@ -16,11 +16,11 @@ const chip = "grid h-8 w-8 shrink-0 place-items-center rounded-[9px] bg-white/[0
 
 const mark = (id: string) => <ProviderMark provider={providerById(id)} className="h-4 w-4" />;
 
-/** Five of the 13 agents; the last node stands for the rest and the 200+ model providers. */
+/** Five of the 12 agents; the last node stands for the rest and the 200+ model providers. */
 const LEFT: Node[] = [
   { title: "Claude Code", sub: "On your Claude plan", icon: mark("claude") },
   { title: "Codex", sub: "On your ChatGPT plan", icon: mark("codex") },
-  { title: "Cursor", sub: "On your Cursor plan", icon: mark("cursor") },
+  { title: "Grok Build", sub: "On your Grok plan", icon: mark("grok") },
   { title: "OpenCode", sub: "Any provider key", icon: mark("opencode") },
   { title: "Gemini", sub: "Google's models", icon: mark("x-gemini-color") },
 ];
@@ -259,7 +259,7 @@ const APPS: Array<{ name: string; src?: string; mark?: ReactNode }> = [
 ];
 
 /** Agent accounts, as examples (7 for one crisp row). */
-const ACCOUNTS = ["claude", "codex", "cursor", "copilot", "x-gemini-color", "opencode", "grok"];
+const ACCOUNTS = ["claude", "codex", "copilot", "x-gemini-color", "opencode", "grok"];
 
 /** Real DAEX Integrations capture, shown naturally with zero fake window chrome. */
 function IntegrationsShot() {
@@ -294,7 +294,7 @@ export function SyncLayer({ className }: { className?: string }) {
           <span className="block">Accounts and apps</span>
           <span className="dx-accent block">come with you</span>
         </h3>
-        <p className="dx-balance mt-3 text-[17px] leading-snug text-[color:var(--dx-ink-2)]">Sign in once. Every computer has them, cloud ones too.</p>
+        <p className="dx-balance mt-3 text-[17px] leading-snug text-[color:var(--dx-ink-2)]">Keys, integrations, and supported logins follow you to every computer, cloud ones too.</p>
         <div className="mt-5 flex flex-col gap-3.5">
           <div>
             <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-[0.06em] text-[color:var(--dx-ink-3)]">AI plans</p>
@@ -383,7 +383,7 @@ export function MachinesSheet() {
         </div>
         <ul aria-label="Explore surfaces and models" className="mt-5 grid grid-cols-2 gap-2.5 lg:grid-cols-4 lg:gap-3">
           {[
-            { to: "/models", label: "Agents & models", note: "13 agents, 200+ providers", Icon: Layers },
+            { to: "/models", label: "Agents & models", note: "12 agents, 200+ providers", Icon: Layers },
             { to: "/desktop", label: "Desktop app", note: "Mac, Windows and Linux", Icon: Monitor },
             { to: "/web", label: "Web app", note: "Every computer in any tab", Icon: Globe },
             { to: "/ios", label: "iPhone app", note: "Answer agents anywhere", Icon: Smartphone },

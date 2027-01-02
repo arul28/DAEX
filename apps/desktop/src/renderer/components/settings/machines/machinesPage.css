@@ -6,7 +6,6 @@
   gap: 16px;
 }
 .ade-mx-hero-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.ade-mx-hero-sub { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--kit-text-2); }
 .ade-mx-hero-why { margin-top: 3px; font-size: 13px; color: color-mix(in oklab, var(--kit-warn) 78%, var(--color-fg)); }
 .ade-mx-hero-why[data-bad="true"] { color: var(--kit-crit); }
 

@@ -163,6 +163,7 @@ struct LanesStatePreviewHost: View {
         }
       },
       manageableCount: bucket.displayCount,
+      machineName: "MacBook Pro",
       onManage: {}
     )
     .textCase(nil)
@@ -292,7 +293,7 @@ struct LanesAcrossMachinesPreviewHost: View {
           ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
               LaneMachineFilterChip(title: "All", symbol: "square.stack.3d.up", liveDot: nil, selected: filter == .all) { filter = .all }
-              LaneMachineFilterChip(title: "Arul’s Mac Studio", symbol: "desktopcomputer", liveDot: true, selected: filter == .focused) { filter = .focused }
+              LaneMachineFilterChip(title: "Arul’s Mac Studio", symbol: "desktopcomputer", liveDot: true, selected: filter == .projectLink) { filter = .projectLink }
               LaneMachineFilterChip(title: "MacBook Pro (97)", symbol: "laptopcomputer", liveDot: true, selected: filter == .machine("mbp")) { filter = .machine("mbp") }
               LaneMachineFilterChip(title: "arul", symbol: "desktopcomputer", liveDot: false, selected: filter == .machine("pc")) { filter = .machine("pc") }
             }

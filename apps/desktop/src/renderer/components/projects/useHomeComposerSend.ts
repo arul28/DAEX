@@ -10,6 +10,9 @@ import type { HomePickerNewItem, HomePickerSelection } from "../home/homeProject
 import type { CreateProjectInput, CreateProjectResult } from "../../../shared/types";
 import { fetchAccountStatus } from "../../lib/account";
 import { extractCodeFromMessage } from "../../lib/codedError";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { cloudAccountNow } from "../../state/cloudAccountStore";
+import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
 import {
@@ -22,6 +25,7 @@ import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
 import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
 import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
+import { useHomeComposerDraftStore } from "../home/homeLayout";
 import type { NoticeAction } from "../ui/notice";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
 import { createHostedProjectTracked } from "./hostedProjectCreate";
@@ -151,6 +155,7 @@ export function useHomeComposerSend(args: {
       attachments,
       launch,
       laneId,
+      homeDestination: useHomeComposerDraftStore.getState().destination,
       ...(payload.action ? { action: payload.action } : {}),
       ...(onLaunchAccepted ? { onLaunchAccepted } : {}),
       ...(onLaunchRejected ? { onLaunchRejected } : {}),
@@ -166,8 +171,8 @@ export function useHomeComposerSend(args: {
               setRowError("No online computer is available for personal chats right now.");
               return false;
             }
-            const targetId = await workspace.connectMachineEntry(activeWebMachine);
-            await workspace.adapter.activateChats(targetId);
+            // Something else opened meanwhile: the prompt stays here, never on another machine.
+            if (!await workspace.adapter.activateChats((choice) => workspace.connectMachineEntry(activeWebMachine, choice))) return false;
           } else {
             cancelNewTab();
           }
@@ -192,6 +197,13 @@ export function useHomeComposerSend(args: {
         if (!openHomeWorkDraft(laneId ?? "", THIS_MACHINE_ID)) return false;
         queueHomePromptHandoff({
           ...prompt,
+          // The new project exists now: a prompt that comes back must not make another.
+          ...(target.kind === "new" ? {
+            homeDestination: {
+              target: { kind: "local-folder" as const, id: `folder:${activeRootPath}`, rootPath: activeRootPath, displayName: latest.project?.displayName ?? "" },
+              machine: null,
+            },
+          } : {}),
           target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
         });
         navigate("/work");
@@ -274,12 +286,34 @@ export function useHomeComposerSend(args: {
               cloudSizeId: prompt.launch.cloudSizeId ?? "small",
               cloudOs: prompt.launch.cloudOs ?? "linux",
             },
+            homeDestination: { target: { kind: "project", id: `account:${activeBinding.projectId}` }, machine: null },
             target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
           });
           navigate("/work");
           return true;
         } catch (error) {
-          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`));
+          const code = extractCodeFromMessage(error);
+          const message = plainErrorText(error, `${BRAND.NAME} couldn't create the new project.`);
+          let action: NoticeAction | undefined;
+          if (code === "verification_required" || code === "unverified_ip_rate_limited") {
+            const account = cloudAccountNow();
+            const isDeviceCreditRefusal = code === "verification_required" && (
+              account?.freePlan?.state === "refused"
+              || /another account already used this computer|paid plan|another computer/i.test(message)
+            );
+            if (isDeviceCreditRefusal) {
+              action = { label: "See plans", onClick: openCloudPlanSettings };
+            } else {
+              const gh = account?.freePlan?.github;
+              const shouldSwitch = gh?.state === "too_new"
+                || gh?.state === "used"
+                || Boolean(gh?.githubLogin?.trim() && gh?.oldEnoughAt != null);
+              action = shouldSwitch
+                ? { label: "Switch GitHub account", onClick: () => connectGithubForCloud("tool_gate", { pickAccount: true, waitingToast: true }) }
+                : { label: "Connect GitHub", onClick: () => connectGithubForCloud("tool_gate", { waitingToast: true }) };
+            }
+          }
+          setRowError(message, action);
           return false;
         }
       }

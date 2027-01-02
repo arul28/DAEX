@@ -650,7 +650,7 @@ private struct WorkPointerShape: Shape {
 }
 
 #if DEBUG
-/// `-adePreviewScreen duo-cloud-cards-<cloud|ask|multi|agent>`: the cards on
+/// `-adePreviewScreen duo-cloud-cards-<cloud|ask|multi|agent|agent-linear>`: the cards on
 /// one page, in a scout's chat (`agent-…`, as `agent-mockups`: another agent's). `cloud-short` and
 /// `cloud-tiny`: with a keyboard up, and on a phone on its side. Names are made up.
 struct WorkPromptCardsFixture: View {
@@ -670,6 +670,23 @@ struct WorkPromptCardsFixture: View {
       id: "fixture-\(os)", questions: [WorkPendingQuestion(questionId: "decision", question: question, options: [], allowsFreeform: false)],
       isCloudApproval: true, cloudLaneApproval: card
     )
+  }
+
+  /// As the host sends it (`integrationConnectRequest.ts`).
+  private func linearConnect(_ id: String, savedNote: String?) -> WorkPendingQuestionModel? {
+    var card: [String: Any] = ["provider": "linear", "reason": "I need ACME-142 to know what the new checkout must do."]
+    card["savedNote"] = savedNote
+    let request: [String: Any] = [
+      "kind": "structured_question", "title": "Connect Linear", "description": "How do you want to connect Linear?", "source": "ade",
+      "providerMetadata": ["integrationConnectRequest": card],
+      "questions": [
+        ["id": "connect_method", "header": "Linear", "question": "How do you want to connect Linear?", "allowsFreeform": false,
+         "options": [["label": "API key", "value": "api_key", "description": "A personal API key from your Linear settings.", "recommended": true]]],
+        ["id": "connect_linear_key", "header": "Linear", "question": "API key", "allowsFreeform": true, "isSecret": true],
+      ],
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: ["request": request]) else { return nil }
+    return pendingWorkQuestionFromApproval(description: "Connect Linear", detail: String(data: data, encoding: .utf8), itemId: "fixture-linear-\(id)")
   }
 
   private func option(_ label: String, _ description: String? = nil, value: String? = nil, recommended: Bool = false, preview: String? = nil) -> WorkPendingQuestionOption {
@@ -765,6 +782,11 @@ struct WorkPromptCardsFixture: View {
         cloud("iphone", "Start the \(Brand.cloudName) iPhone?", "iPhone 17 Pro · 5 credits a minute · 4 with ads", nil, "Start the iPhone",
               notice: "\(Brand.name) couldn't verify your \(Brand.cloudName) credits right now, so it asked first."),
       ]
+    case "agent-linear":
+      return [
+        linearConnect("shared", savedNote: nil),
+        linearConnect("local", savedNote: "This project has no Git remote, so this connection stays on this computer."),
+      ].compactMap { $0 }
     case "delete":
       return [WorkPendingQuestionModel(id: "fixture-delete", questions: [
         WorkPendingQuestion(questionId: "q", question: "Delete 3 messages in Gmail?", options: [
@@ -909,7 +931,8 @@ struct WorkPromptCardsFixture: View {
           WorkStructuredQuestionCard(
             question: card, busy: false,
             onSelectOption: { _, _ in true }, onSubmitAll: { _, _ in true }, onDecline: { true },
-            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenAlwaysAllowed: {}
+            fallbackProvider: set.hasPrefix("agent") ? "codex" : "claude", maxCardHeight: set == "cloud-short" ? 262 : set == "cloud-tiny" ? 160 : 470, onOpenAlwaysAllowed: {},
+            linearSignInChatId: WorkLinearConnectCard.previewChatId
           )
         }
       }

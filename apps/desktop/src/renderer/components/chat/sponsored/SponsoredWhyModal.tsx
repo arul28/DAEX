@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Megaphone, Question } from "@phosphor-icons/react";
+import { ArrowRight, ArrowUpRight, ChatCircleText, Cloud, DeviceMobile, Megaphone, Question } from "@phosphor-icons/react";
 import type { CloudSponsoredSidebarContext } from "../../../../shared/adeCloud";
+import { cloudRoutedCardLabel } from "../../../../shared/cloudAdPriceWords";
 import { BRAND } from "../../../../shared/brand";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import { navigateToAppTarget, openExternalUrl } from "../../../lib/openExternal";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { Dialog } from "../../ui/dialog";
+import { getActiveSponsoredChatContext } from "./sponsoredPrefetch";
 
 /**
  * Consumer-facing "Why am I seeing this?" dialog & tiny `?` button shown on
@@ -14,13 +16,13 @@ import { Dialog } from "../../ui/dialog";
  */
 
 export type SponsoredWhyContext =
-  | { kind: "cloud"; chatTitle?: string | null }
-  | { kind: "runner"; chatTitle?: string | null }
-  | { kind: "phone"; chatTitle?: string | null }
-  | { kind: "timed"; chatTitle?: string | null }
-  | { kind: "routed"; laneName?: string | null; proved?: boolean }
+  | { kind: "cloud"; chatId?: string | null; chatTitle?: string | null; laneId?: string | null; laneName?: string | null }
+  | { kind: "runner"; chatId?: string | null; chatTitle?: string | null; laneId?: string | null; laneName?: string | null }
+  | { kind: "phone"; chatId?: string | null; chatTitle?: string | null; laneId?: string | null; laneName?: string | null }
+  | { kind: "timed"; chatId?: string | null; chatTitle?: string | null; laneId?: string | null; laneName?: string | null }
+  | { kind: "routed"; chatId?: string | null; laneId?: string | null; laneName?: string | null; proved?: boolean }
   | { kind: "sidebar"; sidebar: CloudSponsoredSidebarContext; proved?: boolean }
-  | { kind: "free_models"; chatTitle?: string | null };
+  | { kind: "free_models"; chatId?: string | null; chatTitle?: string | null; laneId?: string | null; laneName?: string | null };
 
 const listeners = new Set<(next: SponsoredWhyContext | null) => void>();
 let currentWhy: SponsoredWhyContext | null = null;
@@ -60,22 +62,21 @@ export function SponsoredWhyButton({
   );
 }
 
+type SourceIconKind = "chat" | "cloud" | "phone";
+
 type ModalCopy = {
-  kicker: string;
   title: string;
   lead: string;
-  sectionLabel: string;
-  item: { name: string; meta: string };
-  /** One more fact about the item, under it. */
-  note?: string;
-  turnOff: string;
+  sourceName: string;
+  sourceStatus: string;
+  sourceIcon: SourceIconKind;
+  live?: boolean;
+  controlsNote: string;
 };
 
-function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountPct: number, timedMinutes: number): ModalCopy {
-  const discount = discountPct > 0 ? `${discountPct}% off` : "ad-supported pricing";
-  const localAndPlan = paidPlan
-    ? `You can turn ads off anytime in Settings → ${BRAND.CLOUD_NAME}. Using ${BRAND.NAME} on your own computer is always free with zero ads, and your Small cloud computers stay free on your plan — turning ads off simply switches bigger cloud computers and the Cloud iPhone from ${discount} to standard pricing.`
-    : `You can turn ads off anytime in Settings → ${BRAND.CLOUD_NAME}. Using ${BRAND.NAME} on your own computer is always free with zero ads, and your monthly free credits still work — turning ads off simply switches Small cloud computers, bigger computers, and the Cloud iPhone from ad-supported pricing to standard credit rates.`;
+function modalCopyFor(context: SponsoredWhyContext, discountPct: number, timedMinutes: number): ModalCopy {
+  const rateLabel = discountPct > 0 ? `${discountPct}% off` : "Ad-supported";
+  const cloudControls = `Turn off anytime in Settings → ${BRAND.CLOUD_NAME}. Local chats using your own providers are always ad-free.`;
 
   switch (context.kind) {
     case "sidebar": {
@@ -83,87 +84,98 @@ function modalCopyFor(context: SponsoredWhyContext, paidPlan: boolean, discountP
       const lane = s.laneName ? laneDisplayName({ name: s.laneName }) : null;
       const count = s.count ?? 1;
       if (s.kind === "computer") {
-        const extra = count > 1 ? ` (+${count - 1} more running)` : "";
+        const extra = count > 1 ? ` (+${count - 1} more)` : "";
         const label = s.runnerChatId
           ? `${lane ?? `Borrowed ${BRAND.CLOUD_NAME} computer`}${extra}`
           : `${lane ?? `${BRAND.CLOUD_NAME} computer`}${extra}`;
         return {
-          kicker: "Bottom-left sidebar card",
-          title: `Your background ${BRAND.CLOUD_NAME} work is on ad-supported pricing`,
-          lead: `You have ads turned on so ${BRAND.CLOUD_NAME} stays super affordable. Even while you work elsewhere, you have cloud compute running in the background — showing one quiet card here keeps it at ${discount} without interrupting your open chat.`,
-          sectionLabel: s.runnerChatId ? "Borrowed cloud computer" : "Background cloud work",
-          item: { name: label, meta: context.proved ? `Running · ${discount} active` : "Running · ad-supported pricing" },
-          turnOff: localAndPlan,
+          title: s.runnerChatId ? "Borrowed cloud computer" : "Background cloud lane",
+          lead: "One quiet sidebar card keeps your running background cloud work on ad-supported pricing.",
+          sourceName: label,
+          sourceStatus: context.proved ? `Running · ${rateLabel}` : "Running",
+          sourceIcon: "cloud",
+          live: true,
+          controlsNote: cloudControls,
         };
       }
       return {
-        kicker: "Bottom-left sidebar card",
-        title: `Your ${BRAND.CLOUD_NAME} iPhone is running on ad-supported pricing`,
-        lead: `You have ads turned on to lower ${BRAND.CLOUD_NAME} iPhone costs. While your hosted iPhone runs in the background, showing one quiet card here keeps its ${discount} active.`,
-        sectionLabel: "Active Cloud iPhone",
-        item: { name: `${BRAND.CLOUD_NAME} iPhone`, meta: context.proved ? `Live · ${discount} active` : "Live · ad-supported pricing" },
-        turnOff: localAndPlan,
+        title: `${BRAND.CLOUD_NAME} iPhone`,
+        lead: `One quiet sidebar card keeps your running ${BRAND.CLOUD_NAME} iPhone on ad-supported pricing.`,
+        sourceName: `${BRAND.CLOUD_NAME} iPhone`,
+        sourceStatus: context.proved ? `Live · ${rateLabel}` : "Live",
+        sourceIcon: "phone",
+        live: true,
+        controlsNote: cloudControls,
       };
     }
     case "routed": {
       const lane = context.laneName ? laneDisplayName({ name: context.laneName }) : null;
       return {
-        kicker: "Local chat with a cloud lane",
-        title: `This chat started a ${BRAND.CLOUD_NAME} lane in the background`,
-        lead: `Your agent in this local chat spun up a ${BRAND.CLOUD_NAME} computer to do work for you. Because you have ads on for lower cloud pricing, showing a card here keeps that background cloud computer at ${discount} while you stay in this conversation.`,
-        sectionLabel: "Cloud lane started by this chat",
-        item: { name: lane ?? `${BRAND.CLOUD_NAME} lane`, meta: context.proved ? `${discount} active` : "Ad-supported pricing" },
-        turnOff: localAndPlan,
+        title: "Background cloud lane",
+        lead: context.proved ? `${cloudRoutedCardLabel(lane)}.` : `This ad is for ${lane ?? "a lane started here"} on ${BRAND.CLOUD_NAME}.`,
+        sourceName: lane ?? `${BRAND.CLOUD_NAME} lane`,
+        sourceStatus: context.proved ? `Running · ${rateLabel}` : "Running",
+        sourceIcon: "cloud",
+        live: true,
+        controlsNote: cloudControls,
       };
     }
     case "runner":
       return {
-        kicker: `Borrowed ${BRAND.CLOUD_NAME} computer`,
-        title: `This chat is running tools on ${BRAND.CLOUD_NAME} at ad-supported pricing`,
-        lead: `Your chat stays local while its apps, screens, or builds run on a borrowed ${BRAND.CLOUD_NAME} computer. Because you have ads turned on, showing a card here keeps that cloud computer at ${discount} while you work in this chat.`,
-        sectionLabel: "Borrowed cloud computer",
-        item: { name: context.chatTitle?.trim() || "This chat", meta: `Borrowed computer · ${discount}` },
-        turnOff: localAndPlan,
+        title: "Borrowed cloud computer",
+        lead: `Ads lower the credit rate on the borrowed ${BRAND.CLOUD_NAME} computer used by this chat.`,
+        sourceName: context.chatTitle?.trim() || "This chat",
+        sourceStatus: rateLabel,
+        sourceIcon: "cloud",
+        live: true,
+        controlsNote: cloudControls,
       };
     case "phone":
       return {
-        kicker: `${BRAND.CLOUD_NAME} iPhone`,
-        title: `This chat used the ${BRAND.CLOUD_NAME} iPhone on ad-supported pricing`,
-        lead: `Running a hosted Mac and iOS Simulator in the cloud isn't cheap. Having ads on gives you ${discount} on your Cloud iPhone time, and showing a card here pays for that discount.`,
-        sectionLabel: "Cloud iPhone session",
-        item: { name: context.chatTitle?.trim() || "This chat", meta: `${BRAND.CLOUD_NAME} iPhone · ${discount}` },
-        turnOff: localAndPlan,
+        title: `${BRAND.CLOUD_NAME} iPhone`,
+        lead: `Ads lower the credit rate on this ${BRAND.CLOUD_NAME} iPhone session.`,
+        sourceName: context.chatTitle?.trim() || `${BRAND.CLOUD_NAME} iPhone`,
+        sourceStatus: rateLabel,
+        sourceIcon: "phone",
+        live: true,
+        controlsNote: cloudControls,
       };
     case "timed":
       return {
-        kicker: `Long cloud run (${timedMinutes}+ minutes)`,
-        title: `Keeping a long ${BRAND.CLOUD_NAME} turn discounted`,
-        lead: `This chat has been running on ad-supported ${BRAND.CLOUD_NAME} compute for over ${timedMinutes} minutes. Showing a card occasionally during long runs helps cover server costs so we can keep ${BRAND.CLOUD_NAME} as cheap as possible.`,
-        sectionLabel: "Currently running",
-        item: { name: context.chatTitle?.trim() || "This chat", meta: `${BRAND.CLOUD_NAME} · ${discount}` },
-        turnOff: localAndPlan,
+        title: "Long cloud run",
+        lead: `Occasional cards during runs over ${timedMinutes} minutes keep this ${BRAND.CLOUD_NAME} session on ad-supported pricing.`,
+        sourceName: context.chatTitle?.trim() || "This chat",
+        sourceStatus: `Running · ${rateLabel}`,
+        sourceIcon: "cloud",
+        live: true,
+        controlsNote: cloudControls,
       };
     case "free_models":
       return {
-        kicker: `${BRAND.NAME} Free Models`,
-        title: `Ads pay for ${BRAND.NAME} Free Models so you don't have to`,
-        lead: `This chat uses ${BRAND.NAME} Free Models — hosted AI models we provide with no API key or paid subscription required. Showing a sponsored card here helps pay for the model so we can keep offering them free.`,
-        sectionLabel: "Model in this chat",
-        item: { name: `${BRAND.NAME} Free Models`, meta: "Supported by ads · no credits used" },
-        note: "If no ad can be served on your connection, some of these models pause until one can.",
-        turnOff: `Switch this chat to your own provider, or turn ${BRAND.NAME} Free Models off in Settings → ${BRAND.CLOUD_NAME}. They have their own switch: the Ads switch there is for ${BRAND.CLOUD_NAME} prices and doesn't change these chats.`,
+        title: `${BRAND.NAME} Free Models`,
+        lead: `Ads pay for ${BRAND.NAME} Free Models so you can run them without an API key.`,
+        sourceName: context.chatTitle?.trim() || `${BRAND.NAME} Free Models`,
+        sourceStatus: "No credits used",
+        sourceIcon: "chat",
+        controlsNote: `Switch to your own provider anytime, or turn off ${BRAND.NAME} Free Models in Settings → ${BRAND.CLOUD_NAME}.`,
       };
     case "cloud":
     default:
       return {
-        kicker: `${BRAND.CLOUD_NAME} chat`,
-        title: `Sponsored cards keep ${BRAND.CLOUD_NAME} affordable`,
-        lead: `This chat runs on a ${BRAND.CLOUD_NAME} computer with ads turned on. Ads help pay for the cloud server behind this chat — keeping Small computers free on the Free plan and giving ${discount} on larger computers.`,
-        sectionLabel: "This chat",
-        item: { name: context.chatTitle?.trim() || "This chat", meta: `${BRAND.CLOUD_NAME} computer · ad-supported pricing` },
-        turnOff: localAndPlan,
+        title: `${BRAND.CLOUD_NAME} computer`,
+        lead: `Ads lower the credit rate on this ${BRAND.CLOUD_NAME} computer.`,
+        sourceName: context.chatTitle?.trim() || "This chat",
+        sourceStatus: rateLabel,
+        sourceIcon: "cloud",
+        controlsNote: cloudControls,
       };
   }
+}
+
+function SourceGlyph({ kind }: { kind: SourceIconKind }) {
+  if (kind === "phone") return <DeviceMobile size={15} weight="duotone" aria-hidden />;
+  if (kind === "cloud") return <Cloud size={15} weight="duotone" aria-hidden />;
+  return <ChatCircleText size={15} weight="duotone" aria-hidden />;
 }
 
 /** App-level dialog host mounted once beside `DialogHost`. */
@@ -181,15 +193,56 @@ export function SponsoredWhyModalHost() {
 
   if (!context) return null;
 
-  const paidPlan = account?.plan === "paid" && account?.rules !== "free";
   const discountPct = account?.pricing?.ads.discountPct ?? 0;
   const timedMinutes = Math.max(1, Math.round(account?.sponsoredCards?.timed?.everyMinutes ?? 15));
-  const copy = modalCopyFor(context, paidPlan, discountPct, timedMinutes);
+  const copy = modalCopyFor(context, discountPct, timedMinutes);
+
+  const rawChatId = context.kind === "sidebar"
+    ? (context.sidebar.runnerChatId ?? context.sidebar.chatId ?? null)
+    : (context.chatId ?? null);
+  const targetChatId = rawChatId && rawChatId !== "sidebar" && !rawChatId.startsWith("sidebar:") ? rawChatId : null;
+  const targetLaneId = context.kind === "sidebar" ? null : (context.laneId ?? null);
+  const currentChatId = getActiveSponsoredChatContext().chatId;
+  const isCurrentChat = Boolean(targetChatId && currentChatId && targetChatId === currentChatId)
+    || (!targetChatId && !targetLaneId && context.kind !== "sidebar" && context.kind !== "routed");
+  const canNavigate = Boolean((targetChatId && !isCurrentChat) || (!targetChatId && targetLaneId));
+
+  const openSource = () => {
+    if (!canNavigate) return;
+    closeSponsoredWhyModal();
+    if (targetChatId) {
+      navigateToAppTarget({ kind: "chat", sessionId: targetChatId, ...(targetLaneId ? { laneId: targetLaneId } : {}) });
+    } else if (targetLaneId) {
+      navigateToAppTarget({ kind: "work", laneId: targetLaneId });
+    }
+  };
 
   const openSettings = () => {
     closeSponsoredWhyModal();
     navigateToAppTarget({ kind: "settings", tab: "ade-cloud" });
   };
+
+  const sourceInner = (
+    <>
+      <span className="ade-sponsored-why-source-icon" aria-hidden>
+        <SourceGlyph kind={copy.sourceIcon} />
+        {copy.live ? <i className="ade-sponsored-why-live-dot" /> : null}
+      </span>
+      <span className="ade-sponsored-why-source-main">
+        <span className="ade-sponsored-why-source-name">{copy.sourceName}</span>
+        <span className="ade-sponsored-why-source-meta">
+          <span className="ade-sponsored-why-pill">{copy.sourceStatus}</span>
+          {isCurrentChat ? <span className="ade-sponsored-why-pill ade-sponsored-why-pill--current">Current session</span> : null}
+        </span>
+      </span>
+      {canNavigate ? (
+        <span className="ade-sponsored-why-source-action">
+          <span>{targetChatId ? "Open session" : "Open lane"}</span>
+          <ArrowRight size={12} weight="bold" aria-hidden />
+        </span>
+      ) : null}
+    </>
+  );
 
   return (
     <Dialog
@@ -198,15 +251,10 @@ export function SponsoredWhyModalHost() {
         if (!open) closeSponsoredWhyModal();
       }}
       title={copy.title}
-      titleContent={
-        <div>
-          <div className="ade-sponsored-why-kicker">{copy.kicker}</div>
-          <div className="ade-sponsored-why-title">{copy.title}</div>
-        </div>
-      }
+      titleContent={<div className="ade-sponsored-why-title">{copy.title}</div>}
       icon={<Megaphone size={16} weight="duotone" />}
       tone="accent"
-      width={460}
+      width={440}
       testId="sponsored-why-modal"
       footerStart={
         <button
@@ -219,24 +267,30 @@ export function SponsoredWhyModalHost() {
         </button>
       }
       actions={[
-        { label: "Got it", variant: "solid", autoFocus: true, onClick: closeSponsoredWhyModal },
-        { label: "Manage ads in Settings", variant: "secondary", onClick: openSettings },
+        { label: "Done", variant: "solid", autoFocus: true, onClick: closeSponsoredWhyModal },
+        { label: "Manage ads", variant: "secondary", onClick: openSettings },
       ]}
     >
       <div className="ade-sponsored-why-body">
         <p className="ade-sponsored-why-lead">{copy.lead}</p>
-        <div className="ade-sponsored-why-box">
-          <div className="ade-sponsored-why-box-label">{copy.sectionLabel}</div>
-          <div className="ade-sponsored-why-row">
-            <span className="ade-sponsored-why-row-name">{copy.item.name}</span>
-            <span className="ade-sponsored-why-row-meta">{copy.item.meta}</span>
-          </div>
-          {copy.note ? <p className="ade-sponsored-why-note">{copy.note}</p> : null}
+        <div className="ade-sponsored-why-source-wrap">
+          <div className="ade-sponsored-why-box-label">From</div>
+          {canNavigate ? (
+            <button
+              type="button"
+              className="ade-sponsored-why-source ade-sponsored-why-source--link"
+              data-testid="sponsored-why-source-link"
+              onClick={openSource}
+            >
+              {sourceInner}
+            </button>
+          ) : (
+            <div className="ade-sponsored-why-source" data-testid="sponsored-why-source">
+              {sourceInner}
+            </div>
+          )}
         </div>
-        <div className="ade-sponsored-why-turnoff">
-          <div className="ade-sponsored-why-turnoff-title">Want to turn ads off? No problem.</div>
-          <p className="ade-sponsored-why-turnoff-copy">{copy.turnOff}</p>
-        </div>
+        <p className="ade-sponsored-why-controls">{copy.controlsNote}</p>
       </div>
     </Dialog>
   );

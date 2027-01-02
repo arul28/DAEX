@@ -1,7 +1,9 @@
 import { currentRepositoryAddressHere, sameRepositoryHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
+import { markCloudLanePhase } from "../../sentry/ipcCallScope";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { app, ipcMain } from "electron";
+import { parseResumeCloudCliSignInArgs } from "../chat/chatLaunchArgs";
 import { parseCloudLaneLaunchAttachmentSources, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchCallRequest, type CloudLaneLaunchCallResult } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { IPC } from "../../../shared/ipc";
@@ -16,12 +18,14 @@ import type {
   ChatLaunchSnapshot,
   OpenProjectBinding,
 } from "../../../shared/types";
-import { AdeExpectedError } from "../../../shared/expectedError";
+import { CLI_SIGN_IN_NOT_SUBMITTED } from "../../../shared/cloudCliSignInRecovery";
+import { codedError, encodeCodedErrorMessage, isCodedError } from "../../../shared/codedError";
+import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import type { RuntimeBridgeRegistration } from "../ipc/runtimeBridge";
 import { resolveProjectRepoOrigin, type ProjectRepoOrigin } from "../projects/projectRepoOrigin";
 import { isTrustedAdeRendererSenderOrWarn } from "../ipc/trustedRendererSender";
 import type { Logger } from "../logging/logger";
-import { isRecord } from "../shared/utils";
+import { getErrorMessage, isRecord } from "../shared/utils";
 import { sendToAllWindows } from "./broadcast";
 import type { CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { createCloudLaneLaunchService, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
@@ -111,9 +115,11 @@ export function registerCloudLaneLaunchIpc(args: {
     ),
   };
   const service = createCloudLaneLaunchService({
+    connectMachine: args.connectMachine,
     ...transport,
     recordsDir,
     emit: (event: ChatLaunchEvent) => {
+      if (event.type === "launch-updated" && !service.owns(event.launch.launchId)) return;
       show(event);
       countOutcome(event);
     },
@@ -127,6 +133,7 @@ export function registerCloudLaneLaunchIpc(args: {
   // else the tab's stamped origin, this computer's copy (the file, then git
   // itself), or the machine that holds the copy (`resolveProjectRepoOrigin`).
   const readOrigin = async (request: Partial<CloudLaneLaunchCallRequest>): Promise<ProjectRepoOrigin> => {
+    markCloudLanePhase("resolve_origin");
     const source = isRecord(request.source) ? request.source : null;
     const carried = isRecord(request.args) && isRecord(request.args.cloud) && typeof request.args.cloud.originUrl === "string"
       ? request.args.cloud.originUrl.trim() || null
@@ -154,6 +161,7 @@ export function registerCloudLaneLaunchIpc(args: {
     launchId: string,
     attachments: AgentChatFileRef[] | undefined,
   ): Promise<Record<string, string>> => {
+    markCloudLanePhase("copy_files");
     const source = isRecord(request.source) && isRecord(request.source.remote) ? request.source.remote : null;
     const targetId = typeof source?.targetId === "string" ? source.targetId : null;
     const projectId = typeof source?.projectId === "string" ? source.projectId : null;
@@ -204,8 +212,12 @@ export function registerCloudLaneLaunchIpc(args: {
       });
     },
   });
-  const stopAccountWatch = onCloudAccountChanged(found.lookAgain);
-  app.on("browser-window-focus", found.lookAgain);
+  const lookAgain = () => {
+    service.lookAgain();
+    found.lookAgain();
+  };
+  const stopAccountWatch = onCloudAccountChanged(lookAgain);
+  app.on("browser-window-focus", lookAgain);
   const startLaunch = async (
     request: Partial<CloudLaneLaunchCallRequest>,
     launchArgs: ChatLaunchArgs,
@@ -253,7 +265,10 @@ export function registerCloudLaneLaunchIpc(args: {
         const launchId = requireLaunchId(launchArgs?.launchId);
         // A second Send while the first still copies: one start, one set of copies.
         const already = starting.get(launchId);
-        if (already) return await already;
+        if (already) {
+          markCloudLanePhase("pending_start");
+          return await already;
+        }
         const run = startLaunch(request, launchArgs, launchId);
         starting.set(launchId, run);
         try {
@@ -273,6 +288,7 @@ export function registerCloudLaneLaunchIpc(args: {
       }
       case "get":
       case "cancel":
+      case "resumeCloudCliSignIn":
       case "retry":
       case "startNow":
       case "queueMessage":
@@ -280,15 +296,32 @@ export function registerCloudLaneLaunchIpc(args: {
         const launchId = launchIdOf(request.args);
         // A start still copying its files: a Cancel pressed meanwhile waits for it, then cancels the launch it made.
         const pending = launchId && !service.owns(launchId) ? starting.get(launchId.trim().toLowerCase()) : undefined;
-        if (pending) await pending.catch(() => undefined);
+        if (pending) {
+          markCloudLanePhase("pending_start");
+          await pending.catch(() => undefined);
+        }
         const host = !launchId ? null : service.owns(launchId) ? service : found.owns(launchId) ? found : null;
         if (!launchId || !host) return { owned: false };
+        markCloudLanePhase(host === found ? "found_launch" : "dispatch");
         const idArgs = request.args as ChatLaunchIdArgs;
         switch (request.method) {
           case "get":
             return { owned: true, result: await host.get(idArgs) };
           case "cancel":
             return { owned: true, result: await host.cancel(request.args as ChatLaunchCancelArgs) };
+          case "resumeCloudCliSignIn": {
+            const pin = request.resumePin;
+            if (pin?.kind !== "remote" || !pin.targetId || !pin.projectId) throw new Error("Reconnect the original Cloud project.");
+            try {
+              return { owned: true, result: await host.resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(request.args), pin) };
+            } catch (error) {
+              // Electron drops `error.code`, and only this one lets the card offer the CLI again.
+              if (!isCodedError(error, CLI_SIGN_IN_NOT_SUBMITTED)) throw error;
+              throw carryExpected(error, codedError(
+                encodeCodedErrorMessage(CLI_SIGN_IN_NOT_SUBMITTED, getErrorMessage(error)), CLI_SIGN_IN_NOT_SUBMITTED,
+              ));
+            }
+          }
           case "retry":
             return { owned: true, result: await host.retry(idArgs) };
           case "startNow":
@@ -298,6 +331,7 @@ export function registerCloudLaneLaunchIpc(args: {
             const normalizedLaunchId = requireLaunchId(launchId);
             const localCopies = await copyFilesFromSource(request, normalizedLaunchId, queued.attachments);
             try {
+              markCloudLanePhase(host === found ? "found_launch" : "dispatch");
               return { owned: true, result: await host.queueMessage(queued, localCopies) };
             } catch (error) {
               await Promise.all(Object.values(localCopies).map((copyPath) =>
@@ -368,7 +402,7 @@ export function registerCloudLaneLaunchIpc(args: {
   app.once("will-quit", () => {
     service.dispose();
     stopAccountWatch();
-    app.removeListener("browser-window-focus", found.lookAgain);
+    app.removeListener("browser-window-focus", lookAgain);
     found.dispose();
     ctoCloudHome.dispose();
   });

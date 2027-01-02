@@ -189,7 +189,10 @@ export async function takeBackDelete(env: Pick<CloudEnv, "DB">, userId: string, 
         and not exists (select 1 from cloud_session_edits r where r.user_id = ?1 and r.session_id = ?2 and r.deleted_at is not null and r.taken_at is not null)`;
   const takeBack = "update cloud_session_edits set deleted_at = null, deleted_with = null, handed_to = null, undo_with = null, updated_at = max(updated_at + 1, ?3)";
   // The subagents first: they read the chat's row as it waits. Another change of the chat that waits says nothing of its delete.
-  const [, result] = await env.DB.batch([
+  const [, , result] = await env.DB.batch([
+    // What they borrowed stays with them, when its delete is still to come (`releaseBorrowedComputersForChats`).
+    env.DB.prepare(`delete from cloud_delete_asks where user_id = ?1 and ${inTime}
+      and (chat_id = ?2 or chat_id in (select session_id from cloud_session_edits where user_id = ?1 and deleted_with = ?2))`).bind(userId, root),
     env.DB.prepare(`${takeBack} where user_id = ?1 and session_id <> ?2 and (deleted_with = ?2 or (undo_with = ?2 and taken_at is null)) and ${inTime}`).bind(userId, root, now),
     env.DB.prepare(`${takeBack} where user_id = ?1 and session_id = ?2 and deleted_at is not null and ${inTime}`).bind(userId, root, now),
     env.DB.prepare("delete from cloud_session_edits where user_id = ? and title_sealed is null and pinned is null and snoozed_until is null and settled_at is null and deleted_at is null")

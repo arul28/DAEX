@@ -777,6 +777,19 @@ describe("PersonalChatScope", () => {
     expect(service.setScheduledWorkPaused).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses a project reconnect before a personal update can reach the runtime", async () => {
+    const { createRuntime, service } = fixture();
+    const scope = new PersonalChatScope({ createRuntime });
+    const update = { sessionId: "chat-1", modelId: "opencode/opencode/model" };
+    for (const userClient of [false, true]) {
+      await expect(scope.call("updateSession", { ...update, openCodeReconnect: null }, { userClient })).rejects.toThrow();
+    }
+    expect(createRuntime).not.toHaveBeenCalled();
+    await scope.call("updateSession", { sessionId: "chat-1", title: "Renamed" });
+    expect(service.updateSession).toHaveBeenCalledOnce();
+    expect(service.updateSession).toHaveBeenCalledWith({ sessionId: "chat-1", title: "Renamed" });
+  });
+
   it("exposes only the hard allowlisted personal-chat actions", () => {
     const scope = new PersonalChatScope();
     const capabilities = scope.capabilities();

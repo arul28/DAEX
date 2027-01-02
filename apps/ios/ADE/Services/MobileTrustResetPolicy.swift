@@ -40,6 +40,7 @@ enum MobileTrustResetPolicy {
     for key in userDefaultsKeys {
       defaults.removeObject(forKey: key)
     }
+    SyncSavedActions.removeAll(defaults: defaults)
     defaults.set(true, forKey: migrationKey)
     return true
   }

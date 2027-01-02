@@ -3,6 +3,7 @@ import { CaretDown, X } from "@phosphor-icons/react";
 import type { AdeCardPayload } from "../../../shared/adeCard";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot } from "../../../shared/cloudLaneLife";
+import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import {
   CLOUD_TIER_REQUEST_CARD_VARIANT,
   cloudTierRequestAnswerOfCard,
@@ -290,9 +291,13 @@ function useRequestFacts(request: CloudTierRequest | null, enabled: boolean): {
   const account = result?.account ?? null;
   const box = (request && result?.machines.find((entry) => entry.instanceId === request.instanceId)) || null;
   const why = result && !result.computersUnread && !machines.loadError ? "gone" : "unreachable";
+  const laneOnCloud = Boolean(
+    box?.runnerLaneId
+    && result?.machines.some((entry) => (entry as CloudLaneMachine).lane?.laneId === box.runnerLaneId),
+  );
   return {
     account,
-    computer: box ? tierChangeComputerOf(box) : null,
+    computer: box ? tierChangeComputerOf(box, Date.now(), { laneOnCloud }) : null,
     unread: box || !asked || machines.loading ? null : { why, onReadAgain: machines.refresh },
     computerSize: box ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null : null,
   };

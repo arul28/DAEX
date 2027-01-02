@@ -512,9 +512,9 @@ final class GitHubIssuesPaneStore: ObservableObject {
 
   func refreshWriteAccess() async {
     guard let repo else { return }
-    let machineKey = sync.focusedMachineKey
+    let machineKey = sync.workspaceMachineKey
     if machineKey != writeAccessMachineKey { canWrite = nil }
-    if let access = try? await sync.fetchGitHubIssueWriteAccess(repo), sync.focusedMachineKey == machineKey {
+    if let access = try? await sync.fetchGitHubIssueWriteAccess(repo), sync.workspaceMachineKey == machineKey {
       canWrite = access.writeSource != nil
       writeAccessMachineKey = machineKey
       if ownsAnswers {
@@ -526,14 +526,14 @@ final class GitHubIssuesPaneStore: ObservableObject {
 
   /// For an open issue: asks when the answer is not there, or is another computer's.
   func ensureWriteAccess() async {
-    if canWrite == nil || sync.focusedMachineKey != writeAccessMachineKey { await refreshWriteAccess() }
+    if canWrite == nil || sync.workspaceMachineKey != writeAccessMachineKey { await refreshWriteAccess() }
   }
 
   /// Call right before an edit goes out: it is made with the computer's GitHub
   /// sign-in, so it stops when the phone moved to another computer since
   /// `canWrite` was answered.
   func requireWriteAccess() throws {
-    guard canWrite == true, sync.focusedMachineKey == writeAccessMachineKey else {
+    guard canWrite == true, sync.workspaceMachineKey == writeAccessMachineKey else {
       throw GitHubIssueComputerChangedError()
     }
   }

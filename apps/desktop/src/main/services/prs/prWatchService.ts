@@ -114,6 +114,7 @@ export type PrWatchRestSnapshot = {
  */
 function prWatchChecksPending(state: PrWatchState, pr: Pick<PrSummary, "checksStatus" | "headSha">): boolean {
   if (pr.checksStatus === "pending") return true;
+  if ((state.pendingReviewBotChecks?.length ?? 0) > 0) return true;
   // A head the watch has not recorded yet: nothing about its CI has been told.
   if (pr.headSha && state.headSha && pr.headSha !== state.headSha) return true;
   return !state.passed && state.failedChecks.length === 0 && !state.noChecksTold;
@@ -230,8 +231,11 @@ function toRemarks(comments: PrComment[] | null, reviews: PrReview[] | null, ign
   }
   for (const review of reviews ?? []) {
     if (!review.submittedAt || review.state === "pending") continue;
+    // Empty-body `COMMENTED` reviews are GitHub wrappers around inline review
+    // comments (which are already delivered via `comments`); emitting them
+    // produces empty `<bot>: reviewed` wakes.
+    if (review.state === "commented" && !review.body?.trim()) continue;
     const id = `review:${review.submittedAt}:${review.reviewer}`;
-    if (review.state === "commented" && !review.body?.trim() && ignored.has(`reply-${id}`)) continue;
     if (ignored.has(adeReviewRemarkKey(review.submittedAt))) ignoredWithReviews.add(id);
     out.push({
       id,
@@ -645,6 +649,8 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         checks,
       };
       const summary = summarizePrWatchChanges(evaluation.changes);
+      const changeKinds = [...new Set(evaluation.changes.map((change) => change.kind))];
+      const checksPassed = changeKinds.includes("checks_passed");
       try {
         await deps.messageSession({
           sessionId: record.sessionId,
@@ -655,7 +661,12 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
               watchId: record.id,
               prId: pr.id,
               githubPrNumber: pr.githubPrNumber,
+              ...(pr.repoOwner ? { repoOwner: pr.repoOwner } : {}),
+              ...(pr.repoName ? { repoName: pr.repoName } : {}),
               mode: record.mode,
+              ...(checksPassed ? { checksPassed: true as const } : {}),
+              changeKinds,
+              ...(evaluation.stop ? { stopReason: evaluation.stop } : {}),
               card: {
                 ...buildPrWatchWakeCard({ ...ctx, watchId: record.id, deliveredAt }),
                 navTarget: {

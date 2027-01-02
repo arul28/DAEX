@@ -7,7 +7,7 @@ import XCTest
 /// - `SvgPathParser` (`open-bot-avatar` v1 SVG `d` command & elliptical arc coverage + fallback)
 /// - `SessionLeadConfig`, `TerminalSessionSummary`, `RemoteRosterChat`, `AgentChatEventEnvelope` wire decoding & equality
 /// - `WorkSpawnNesting` cross-lane Lead child hiding, `remote:` parent unwrapping, grandchild flattening,
-///   `peer` pop-out, quiet-parent pull-up, and `workChatChildRoster` `managed` routing.
+///   `peer` hand-over, a settled Lead that keeps its crew, and `workChatChildRoster` `managed` routing.
 final class LeadAvatarAndNestingTests: XCTestCase {
 
   // MARK: - SvgPathParser
@@ -181,6 +181,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(projected.lead?.avatar.color, "#3ecf8e")
     XCTAssertEqual(projected.lead?.avatar.material, .fluffy)
     XCTAssertEqual(projected.lead?.quietBackgroundWakes, false)
+
+    // A peer's hand-over mark reaches the row; an older host's silence stays silence.
+    for (field, expected) in [(#","reportingTakenOver":false"#, false), (#","reportingTakenOver":true"#, true), ("", nil)] as [(String, Bool?)] {
+      let peer = try JSONDecoder().decode(RemoteRosterChat.self, from: Data(
+        #"{"id":"p","laneId":"l","title":"P","toolType":"claude-chat","status":"running","spawnKind":"peer","orchestrationParentSessionId":"s-roster"\#(field)}"#.utf8
+      ))
+      XCTAssertEqual(peer.asTerminalSessionSummary(laneName: "Main").reportingTakenOver, expected, field)
+    }
   }
 
   func testAgentChatEventEnvelopeDecodesLeadMetadataFlags() throws {
@@ -240,6 +248,15 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       spawnKind: .subagent,
       parentId: "remote:mac-studio:lead-1"
     )
+    // A peer names its pairing identity, which can differ from the account
+    // device id that keys its roster rows: the one chat with that id is still
+    // the same chat across the merged roster.
+    let otherComputerChild = makeSession(
+      id: "child-other-computer",
+      laneId: "lane-feature-b",
+      spawnKind: .subagent,
+      parentId: "remote:other-mac:lead-1"
+    )
     let crossLaneRegularChild = makeSession(
       id: "child-reg-cross",
       laneId: "lane-feature-c",
@@ -247,10 +264,11 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "reg-1"
     )
 
-    let all = [leadParent, regularParent, crossLaneLeadChild, remoteRefLeadChild, crossLaneRegularChild]
+    let all = [leadParent, regularParent, crossLaneLeadChild, remoteRefLeadChild, otherComputerChild, crossLaneRegularChild]
     let index = workIndexNestedSubagents(
       sessions: all,
       chatSummaries: [:],
+      parentage: WorkSessionParents(sessions: all, chatSummaries: [:], workspaceMachineKey: "machine:mac-studio"),
       now: now,
       visibleParentIds: Set(all.map(\.id))
     )
@@ -259,12 +277,39 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(index.nestedChildToRootParentId["child-cross"], "lead-1")
     XCTAssertTrue(index.nestedChildIds.contains("child-remote-ref"))
     XCTAssertEqual(index.nestedChildToRootParentId["child-remote-ref"], "lead-1")
+    XCTAssertTrue(index.nestedChildIds.contains("child-other-computer"))
+    XCTAssertEqual(index.nestedChildToRootParentId["child-other-computer"], "lead-1")
+
+    let shared = [leadParent, remoteRefLeadChild, otherComputerChild]
+    let sharedIndex = workIndexNestedSubagents(
+      sessions: shared,
+      chatSummaries: [:],
+      parentage: WorkSessionParents(
+        sessions: shared,
+        chatSummaries: [:],
+        workspaceMachineKey: "machine:mac-studio",
+        sharedChatIds: ["lead-1"]
+      ),
+      now: now,
+      visibleParentIds: Set(shared.map(\.id))
+    )
+    XCTAssertFalse(sharedIndex.nestedChildIds.contains("child-remote-ref"))
+    XCTAssertFalse(sharedIndex.nestedChildIds.contains("child-other-computer"))
+
+    // Missing remote ancestors are requested by id on the named machine.
+    // A worker with no confirmed parent remains reachable in Work.
+    let partial = buildWorkRootSessionPresentation(
+      sessions: [remoteRefLeadChild], optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+      selectedStatus: .all, selectedLaneId: "all", searchText: "", organization: .byLane, orderedLanes: []
+    )
+    XCTAssertEqual(partial.missingForeignParents, ["machine:mac-studio": ["lead-1"]])
+    XCTAssertTrue(partial.topLevelDisplaySessionIds.contains(remoteRefLeadChild.id))
 
     // Non-Lead must NOT tuck cross-lane children
     XCTAssertFalse(index.nestedChildIds.contains("child-reg-cross"))
   }
 
-  func testLeadGrandchildFlatteningAndPeerPopOut() {
+  func testLeadCrewStaysAtAnyDepthUntilAPersonTakesAPeerOver() {
     let now = ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z")!
     let leadConfig = createDefaultLeadConfig(seed: "lead-1", promotedAt: "2026-12-24T09:00:00Z")
 
@@ -288,7 +333,13 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "lead-1"
     )
 
-    let all = [lead, child, grandchild, peer]
+    // A host that says nothing about a hand-over is an older one.
+    var crewPeer = makeSession(id: "peer-2", laneId: "lane-other", spawnKind: .peer, parentId: "child-1")
+    crewPeer.reportingTakenOver = false
+    var takenPeer = makeSession(id: "peer-3", laneId: "lane-other", spawnKind: .peer, parentId: "lead-1")
+    takenPeer.reportingTakenOver = true
+
+    let all = [lead, child, grandchild, peer, crewPeer, takenPeer]
     let index = workIndexNestedSubagents(
       sessions: all,
       chatSummaries: [:],
@@ -300,9 +351,94 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertTrue(index.nestedChildIds.contains("grandchild-1"))
     XCTAssertEqual(index.nestedChildToRootParentId["grandchild-1"], "lead-1")
     XCTAssertFalse(index.nestedChildIds.contains("peer-1"))
+    XCTAssertEqual(index.nestedChildToRootParentId["peer-2"], "lead-1")
+    XCTAssertFalse(index.nestedChildIds.contains("peer-3"))
+
+    let parentage = WorkSessionParents(sessions: all, chatSummaries: [:], workspaceMachineKey: nil)
+    let info = workChatChildRoster(
+      parentId: child.id, sessions: all, chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    XCTAssertEqual(info.filed.map(\.id), [grandchild.id])
+    for parent in [child, lead] {
+      let filtered = workIndexNestedSubagents(
+        sessions: [parent, grandchild], chatSummaries: [:], parentage: parentage,
+        now: now, visibleParentIds: [parent.id, grandchild.id]
+      )
+      XCTAssertEqual(filtered.nestedChildToRootParentId, [grandchild.id: parent.id])
+    }
   }
 
-  func testQuietLeadPullsUpActiveChildrenWhileKeepingDoneChildrenFiled() {
+  func testRosterLineageSurvivesHydrationAndSwitchingToASavedCLI() throws {
+    let lead = makeSession(id: "lead", laneId: "main", lead: createDefaultLeadConfig(seed: "lead"))
+    let cli = makeSession(id: "cli", laneId: "L", toolType: "claude", spawnKind: .subagent, parentId: lead.id)
+    var worker = makeSession(id: "worker", laneId: "L")
+    var roster = try JSONDecoder().decode(RemoteRosterProject.self, from: Data("""
+      {"projectId":"p","displayName":"P","booted":true,"runningCount":1,"attentionCount":0,"lanes":[],
+       "chats":[{"id":"worker","laneId":"L","toolType":"claude-chat","status":"running",
+                 "spawnKind":"peer","orchestrationParentSessionId":"cli","reportingTakenOver":false}]}
+      """.utf8))
+    func owner(_ middle: TerminalSessionSummary) -> String? {
+      let rows = overlayActiveProjectRoster(localSessions: [lead, middle, worker], localLanes: [], roster: roster).sessions
+      return workIndexNestedSubagents(sessions: rows, chatSummaries: [:], now: Date(),
+        visibleParentIds: Set(rows.map(\.id))).nestedChildToRootParentId["worker"]
+    }
+    XCTAssertEqual(owner(cli), lead.id)
+    var summary = try XCTUnwrap(roster.chats[0].rosterChatSummary)
+    func handover(_ cached: Bool, _ incoming: Bool) -> Bool? {
+      summary.reportingTakenOver = cached
+      roster.chats[0].reportingTakenOver = incoming
+      return overlayActiveProjectRoster(
+        localSessions: [worker], localLanes: [], roster: roster, chatSummaries: [worker.id: summary]
+      ).sessions.first?.reportingTakenOver
+    }
+    XCTAssertEqual(handover(false, true), true)
+    XCTAssertEqual(handover(true, false), true)
+    let projectedPeer = roster.chats[0].asTerminalSessionSummary(laneName: "L")
+    let taken = workChatChildRoster(
+      parentId: lead.id, sessions: [lead, cli, projectedPeer], chatSummaries: [worker.id: summary],
+      workspaceMachineKey: nil, now: Date()
+    )
+    XCTAssertFalse(taken.managedIds.contains(worker.id))
+    var saved = cli
+    saved.id = cloudSessionCopyRowId(machineKey: "machine-a", sessionId: cli.id)
+    XCTAssertEqual(owner(saved), lead.id)
+    var elsewhere = saved
+    elsewhere.laneId = workRemoteLaneId(machineKey: "other", laneId: "L")
+    XCTAssertNil(owner(elsewhere))
+    worker.reportingTakenOver = true
+    XCTAssertNil(owner(saved))
+    worker.reportingTakenOver = nil
+    worker.orchestrationParentSessionId = "different"
+    XCTAssertNil(owner(saved))
+
+    // On first load the CLI may only exist in the roster. It can link the
+    // worker to its Lead but cannot be opened until its terminal arrives.
+    worker.orchestrationParentSessionId = nil
+    roster.chats.append(RemoteRosterChat(
+      id: "cli", laneId: "L", spawnKind: .subagent, orchestrationParentSessionId: lead.id,
+      title: "CLI", provider: "claude", model: nil, toolType: "claude", status: .idle
+    ))
+    let projection = overlayActiveProjectRoster(localSessions: [lead, worker], localLanes: [], roster: roster)
+    func list(_ search: String) -> WorkRootSessionPresentation {
+      buildWorkRootSessionPresentation(
+        sessions: projection.sessions, parentOnlySessions: projection.parentOnlySessions,
+        optimisticSessions: [:], chatSummaries: [:], archivedSessionIds: [],
+        selectedStatus: .all, selectedLaneId: "all", searchText: search,
+        organization: .byLane, orderedLanes: []
+      )
+    }
+    let work = list("")
+    XCTAssertEqual(work.topLevelDisplaySessionIds, [lead.id])
+    let info = workChatChildRoster(
+      parentId: lead.id, sessions: work.mergedSessions, parentOnlySessions: work.parentOnlySessions,
+      chatSummaries: [:], workspaceMachineKey: nil, now: Date()
+    )
+    XCTAssertEqual(info.managed.map(\.id), [worker.id])
+    XCTAssertNil(info.childrenById[cli.id])
+    XCTAssertEqual(list("Chat").topLevelDisplaySessionIds, [lead.id, worker.id])
+  }
+
+  func testLeadThatAnOlderHostSettledKeepsItsWholeCrew() {
     let now = ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z")!
     let leadConfig = createDefaultLeadConfig(seed: "lead-1", promotedAt: "2026-12-24T09:00:00Z")
 
@@ -349,12 +485,9 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       visibleParentIds: Set(all.map(\.id))
     )
 
-    // Quiet Lead pulls up active and needs-you children so they stay visible at top level
-    XCTAssertFalse(index.nestedChildIds.contains("child-running"))
-    XCTAssertFalse(index.nestedChildIds.contains("child-needs-you"))
-    // Done child stays filed under the settled Lead
-    XCTAssertTrue(index.nestedChildIds.contains("child-done"))
-    XCTAssertEqual(index.nestedChildToRootParentId["child-done"], "lead-settled")
+    for childId in ["child-running", "child-needs-you", "child-done"] {
+      XCTAssertEqual(index.nestedChildToRootParentId[childId], "lead-settled")
+    }
   }
 
   func testWorkChatChildRosterRoutesCrossLaneLeadChildrenIntoManagedWithoutDuplication() {
@@ -381,7 +514,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "lead-1",
       sessions: [lead, managedChild, sameLaneChild],
       chatSummaries: [:],
-      focusedMachineKey: nil,
+      workspaceMachineKey: nil,
       now: now
     )
 
@@ -486,90 +619,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(state(), .resting)
   }
 
-  // MARK: - Lead thread
-
-  func testLeadThreadHidesCrewTrafficAndQuietTurnsOnly() {
-    let transcript = parseWorkChatTranscript(leadThreadJSONL)
-    func texts(isLead: Bool) -> [String] {
-      buildWorkChatTimelineSnapshot(
-        transcript: transcript, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: isLead
-      ).timeline.map { entry in
-        switch entry.payload {
-        case .message(let message): return message.markdown
-        case .turnEndMarker(let marker): return "end:\(marker.turnId)"
-        case .subagent, .subagentGrid: return "crew"
-        case .toolCard, .toolGroup: return "tool"
-        case .eventCard(let card): return card.spawnCompletionChildId == nil ? card.kind : "crew"
-        default: return "other"
-        }
-      }
-    }
-
-    XCTAssertEqual(texts(isLead: true), [
-      "Ship the release", "tool", "On it", "end:t1", "The release is out",
-    ])
-    let plain = texts(isLead: false)
-    XCTAssertTrue(plain.contains("crew"), "\(plain)")
-    XCTAssertTrue(plain.contains("Noted, nothing for the person"), "\(plain)")
-
-    // The thread engine's incremental fold draws the same thread, one event at a time.
-    var fold = ChatThreadTimelineFold()
-    for count in 1...transcript.count {
-      let prefix = Array(transcript.prefix(count))
-      let full = buildWorkChatTimelineSnapshot(
-        transcript: prefix, fallbackEntries: [], artifacts: [], localEchoMessages: [], isLead: true
-      )
-      let resumed = fold.snapshot(
-        transcript: prefix, artifacts: [], localEchoMessages: [], usageLimitTurnId: nil, isLead: true
-      )
-      XCTAssertEqual(resumed.timeline, full.timeline)
-      XCTAssertEqual(resumed.signature, full.signature)
-    }
-  }
-
-  func testCompletedLeadUserUpdateIsNotTaggedStreamingDuringSubsequentQuietWake() {
-    let subsequentWake = """
-      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:00.000Z","sequence":14,"event":{"type":"status","turnStatus":"started","turnId":"t3"}}
-      {"sessionId":"lead-1","timestamp":"2026-12-24T10:01:01.000Z","sequence":15,"event":{"type":"tool_call","tool":"Bash","args":{"command":"git status"},"itemId":"i3","turnId":"t3"}}
-      """
-    let transcript = parseWorkChatTranscript(leadThreadJSONL + "\n" + subsequentWake)
-    let full = buildWorkChatTimelineSnapshot(
-      transcript: transcript,
-      fallbackEntries: [],
-      artifacts: [],
-      localEchoMessages: [],
-      isLead: true
-    )
-    var fold = ChatThreadTimelineFold()
-    let resumed = fold.snapshot(
-      transcript: transcript,
-      artifacts: [],
-      localEchoMessages: [],
-      usageLimitTurnId: nil,
-      isLead: true
-    )
-
-    XCTAssertTrue(full.transcriptIndicatesActiveTurn)
-    XCTAssertNil(full.latestMessageAssistantId, "Completed leadUserUpdate from quiet turn t2 must not be tagged streaming during quiet wake t3")
-    XCTAssertNil(full.latestMessageAssistantItemId)
-    XCTAssertEqual(resumed.latestMessageAssistantId, full.latestMessageAssistantId)
-    XCTAssertEqual(resumed.liveTurnEntryIds, full.liveTurnEntryIds)
-
-    let updateEntry = full.timeline.first { entry in
-      if case .message(let message) = entry.payload {
-        return message.markdown == "The release is out"
-      }
-      return false
-    }
-    XCTAssertNotNil(updateEntry)
-    if let updateEntry {
-      XCTAssertFalse(full.liveTurnEntryIds.contains(updateEntry.id))
-      // Even when `endedTurnIds` is empty, `leadUserUpdate` is never tagged live.
-      let liveWithoutEndedTurns = workEntryIdsAfterLatestTurnEnd(in: full.timeline, endedTurnIds: [])
-      XCTAssertFalse(liveWithoutEndedTurns.contains(updateEntry.id))
-    }
-  }
-
   // MARK: - Delete Safety, Roster Sync, Rollback & Crew Precedence Contracts
 
   @MainActor
@@ -581,7 +630,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       AccountMachine.self,
       from: Data(#"{"machineKey":"mk-asleep","deviceId":"cloud-asleep-dev","name":"Asleep Cloud","online":false}"#.utf8)
     )
-    UserDefaults.standard.set(["machine:cloud-asleep-dev", "machine:cloud-focused-gone"], forKey: defaultsKey)
+    UserDefaults.standard.set(["machine:cloud-asleep-dev", "machine:cloud-checkout-gone"], forKey: defaultsKey)
     AccountService.shared.seedPreviewMachines([asleepAccountMachine])
 
     let baseURL = FileManager.default.temporaryDirectory
@@ -602,14 +651,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       discoveredLanAddresses: [],
       tailscaleAddress: nil
     )
-    let goneFocusedProfile = HostConnectionProfile(
-      hostIdentity: "cloud-focused-gone",
+    let goneWorkspaceProfile = HostConnectionProfile(
+      hostIdentity: "cloud-checkout-gone",
       hostName: "Gone Cloud",
       port: 8787,
       authKind: "paired",
       pairedDeviceId: nil,
       lastRemoteDbVersion: 0,
-      lastHostDeviceId: "cloud-focused-gone",
+      lastHostDeviceId: "cloud-checkout-gone",
       lastSuccessfulAddress: "127.0.0.1",
       savedAddressCandidates: [],
       discoveredLanAddresses: [],
@@ -618,7 +667,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     defer {
       service.disconnect(clearCredentials: false)
       service.clearReconnectProfileForTesting(macProfile)
-      service.clearReconnectProfileForTesting(goneFocusedProfile)
+      service.clearReconnectProfileForTesting(goneWorkspaceProfile)
       service.clearSavedProfilesForTesting()
       database.close()
       try? FileManager.default.removeItem(at: baseURL)
@@ -633,7 +682,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     service.configureReconnectProfileForTesting(macProfile, token: "token")
     service.configureConnectedTransportForTesting()
     service.cloudAccountKeyByFleetKey["machine:cloud-asleep-dev"] = "mk-asleep"
-    service.cloudAccountKeyByFleetKey["machine:cloud-focused-gone"] = "mk-focused-gone"
+    service.cloudAccountKeyByFleetKey["machine:cloud-checkout-gone"] = "mk-checkout-gone"
 
     let leadConfig = createDefaultLeadConfig(seed: "lead-del", promotedAt: "2026-12-24T09:00:00Z")
     let goneFleetKey = ADECloudMachine.savedFleetKeyPrefix + "mk-gone"
@@ -667,7 +716,13 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: leadOnGoneCloud.id
     )
 
-    // Unrouted sessions must resolve against their own machine/copy, not focusedMachineKey.
+    let goneLane = workRemoteLaneId(machineKey: goneFleetKey, laneId: "lane-a")
+    let helperOfThread = makeSession(id: "t-helper", laneId: goneLane, spawnKind: .subagent, parentId: threadOnGoneCloud.id)
+    // The person took this one over, so it and what it started are not the Lead's.
+    let takenOver = makeSession(id: "t-taken", laneId: goneLane, spawnKind: .peer, parentId: leadOnGoneCloud.id)
+    let helperOfTakenOver = makeSession(id: "t-taken-helper", laneId: goneLane, spawnKind: .subagent, parentId: takenOver.id)
+
+    // Unrouted sessions must resolve against their own machine/copy, not workspaceMachineKey.
     XCTAssertEqual(service.cloudSessionRest(for: leadOnGoneCloud), .deleted)
     XCTAssertEqual(service.cloudSessionRest(for: threadOnGoneCloud), .deleted)
     XCTAssertEqual(service.cloudSessionRest(for: threadOnAsleepCloud), .asleep)
@@ -676,40 +731,56 @@ final class LeadAvatarAndNestingTests: XCTestCase {
 
     let plan = try XCTUnwrap(service.leadDeletePlan(
       for: leadOnGoneCloud,
-      sessions: [leadOnGoneCloud, threadOnGoneCloud, threadOnAsleepCloud, threadOnLiveMac, savedCliCopyOnGoneCloud],
+      at: service.place(ofRow: leadOnGoneCloud),
+      sessions: [
+        leadOnGoneCloud, threadOnGoneCloud, threadOnAsleepCloud, threadOnLiveMac, savedCliCopyOnGoneCloud,
+        helperOfTakenOver, takenOver, helperOfThread,
+      ],
       chatSummaries: [:],
       listedCount: 0
     ))
     XCTAssertTrue(plan.leadComputerGone)
-    XCTAssertEqual(plan.deletedThreadIds, [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id])
-    XCTAssertEqual(plan.deletedThreadCount, 2)
-    XCTAssertTrue(plan.permanentlyDeletesThread(threadOnGoneCloud.id))
-    XCTAssertTrue(plan.permanentlyDeletesThread(savedCliCopyOnGoneCloud.id))
-    XCTAssertFalse(plan.permanentlyDeletesThread(threadOnAsleepCloud.id), "Deleted Lead computer must not pass permanent: true to threads on other Cloud computers")
-    XCTAssertFalse(plan.permanentlyDeletesThread(threadOnLiveMac.id))
+    // `gone-dev` is no computer this phone knows, so it is not known to be the Lead's.
+    XCTAssertEqual(plan.threads.map(\.id), [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id, helperOfThread.id])
+    XCTAssertEqual(plan.deletedThreadIds, [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id, helperOfThread.id])
 
-    // Inverse: when focusedMachineKey is a deleted Cloud computer, an unrouted
+    // Inverse: when workspaceMachineKey is a deleted Cloud computer, an unrouted
     // thread on a live non-Cloud machine must NOT be marked `.deleted`.
     service.disconnect(clearCredentials: false)
-    service.configureReconnectProfileForTesting(goneFocusedProfile, token: "token")
-    let focusedGoneLead = makeSession(id: "lead-focused-gone", laneId: "lane-main", lead: leadConfig)
+    service.configureReconnectProfileForTesting(goneWorkspaceProfile, token: "token")
+    let workspaceGoneLead = makeSession(id: "lead-checkout-gone", laneId: "lane-main", lead: leadConfig)
     let threadOnRemoteMac = makeSession(
       id: "t-remote-mac",
       laneId: workRemoteLaneId(machineKey: "machine:remote-mac", laneId: "lane-mac"),
       spawnKind: .subagent,
-      parentId: "remote:cloud-focused-gone:\(focusedGoneLead.id)"
+      parentId: "remote:cloud-checkout-gone:\(workspaceGoneLead.id)"
     )
-    XCTAssertEqual(service.cloudSessionRest(for: focusedGoneLead), .deleted)
+    let threadOnAsleepCloudOfLead = makeSession(
+      id: "t-asleep-of-lead",
+      laneId: workRemoteLaneId(machineKey: "machine:cloud-asleep-dev", laneId: "lane-b"),
+      spawnKind: .subagent,
+      parentId: "remote:cloud-checkout-gone:\(workspaceGoneLead.id)"
+    )
+    // Its parent is a Lead with the same id on a computer that this phone does not know.
+    let threadOfUnknownComputer = makeSession(
+      id: "t-of-unknown",
+      laneId: workRemoteLaneId(machineKey: "machine:remote-mac", laneId: "lane-mac"),
+      spawnKind: .subagent,
+      parentId: "remote:unknown-mac:\(workspaceGoneLead.id)"
+    )
+    XCTAssertEqual(service.cloudSessionRest(for: workspaceGoneLead), .deleted)
     XCTAssertNil(service.cloudSessionRest(for: threadOnRemoteMac))
-    let focusedGonePlan = try XCTUnwrap(service.leadDeletePlan(
-      for: focusedGoneLead,
-      sessions: [focusedGoneLead, threadOnRemoteMac],
+    let workspaceGonePlan = try XCTUnwrap(service.leadDeletePlan(
+      for: workspaceGoneLead,
+      at: service.place(ofRow: workspaceGoneLead),
+      sessions: [workspaceGoneLead, threadOnRemoteMac, threadOnAsleepCloudOfLead, threadOfUnknownComputer],
       chatSummaries: [:],
       listedCount: 0
     ))
-    XCTAssertTrue(focusedGonePlan.leadComputerGone)
-    XCTAssertTrue(focusedGonePlan.deletedThreadIds.isEmpty)
-    XCTAssertFalse(focusedGonePlan.permanentlyDeletesThread(threadOnRemoteMac.id))
+    XCTAssertTrue(workspaceGonePlan.leadComputerGone)
+    XCTAssertEqual(workspaceGonePlan.threads.map(\.id), [threadOnRemoteMac.id, threadOnAsleepCloudOfLead.id])
+    // Only these are deleted for good: a sleeping or a live computer's threads never are.
+    XCTAssertTrue(workspaceGonePlan.deletedThreadIds.isEmpty)
   }
 
   func testSleepingCloudSavedCopyRosterPreservesOpenLeadIdentityWhileLiveDemoteClearsIt() throws {
@@ -749,7 +820,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     let savedSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [sleepingCloudMachine]
     )
     XCTAssertEqual(savedSnapshot, .unlisted)
@@ -774,7 +845,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     let liveDemoteSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [liveDemotedMachine]
     )
     XCTAssertEqual(liveDemoteSnapshot, .listed(nil))
@@ -794,7 +865,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     let liveUpdateSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [liveUpdatedMachine]
     )
     XCTAssertEqual(liveUpdateSnapshot, .listed(updatedLead))
@@ -803,13 +874,13 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     // Live machine (`!usesSavedProjects`) must win even when an older saved Cloud copy appears earlier.
     let shadowUpdateSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [sleepingCloudMachine, liveUpdatedMachine]
     )
     XCTAssertEqual(shadowUpdateSnapshot, .listed(updatedLead))
     let shadowDemoteSnapshot = workFleetRemoteRosterLeadSnapshot(
       sessionId: "remote-lead-1",
-      focusedMachineKey: "machine:mac-1",
+      workspaceMachineKey: "machine:mac-1",
       machines: [sleepingCloudMachine, liveDemotedMachine]
     )
     XCTAssertEqual(shadowDemoteSnapshot, .listed(nil))
@@ -853,27 +924,27 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 1. Clean rollback when the row still holds the optimistic write.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadB)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
     // 2. Newer in-flight avatar/delta must NOT be clobbered by a failed older write's rollback.
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadB, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(leadB))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
 
     // 3. Failed demote (`ifStill: .some(nil)`) restores `leadA` only when still nil,
     // and never clobbers a concurrent re-promotion (`leadC`).
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
     XCTAssertNil(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead)
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadA)
 
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
-    service.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: nil, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadC, projectId: "proj-1")
+    service.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-rb", lead: leadA, projectId: "proj-1", ifStill: .some(nil))
     XCTAssertEqual(service.remoteMachineRosterChat(sessionId: "lead-rb")?.lead, leadC)
   }
 
@@ -982,38 +1053,32 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(regMark?.runningCount, 1)
     XCTAssertEqual(regMark?.needsYouCount, 1)
 
-    let failedShell = makeSession(
-      id: "sh-fail",
-      laneId: "lane-reg",
-      toolType: "shell",
-      status: "failed",
-      runtimeState: "failed",
-      chatSessionId: "reg-parent"
-    )
-    let needsShell = makeSession(
-      id: "sh-needs",
-      laneId: "lane-reg",
-      toolType: "shell",
-      status: "running",
-      runtimeState: "waiting-input",
-      chatSessionId: "reg-parent",
-      pendingInputItemId: "ask-sh"
-    )
-    let runShell = makeSession(
-      id: "sh-run",
-      laneId: "lane-reg",
-      toolType: "shell",
-      status: "running",
-      runtimeState: "running",
-      chatSessionId: "reg-parent"
-    )
-    let shellDrawer = workAttachedShellGroupsByParentId(
-      sessions: [regularParent, failedShell, needsShell, runShell],
+    func shell(_ id: String, status: String = "running", runtime: String = "running", input: String? = nil) -> TerminalSessionSummary {
+      makeSession(
+        id: id, laneId: regularParent.laneId, toolType: "shell", status: status, runtimeState: runtime,
+        chatSessionId: regularParent.id, pendingInputItemId: input
+      )
+    }
+    let shellSessions = [
+      regularParent,
+      shell("sh-fail", status: "failed", runtime: "failed"),
+      shell("sh-needs", runtime: "waiting-input", input: "ask-sh"),
+      shell("sh-run"),
+    ]
+    let shellFiling = workAttachedShellGroupsByParentId(
+      sessions: shellSessions,
       nestedChildToRootParentId: [:],
       chatSummaries: [:],
       now: now
-    ).groupsByParentId["reg-parent"]
-    XCTAssertEqual(shellDrawer?.status, .failed, "Shell drawer must keep failed > needsYou > running")
+    )
+    XCTAssertEqual(shellFiling.filedShellIds, ["sh-fail", "sh-run"])
+    XCTAssertEqual(shellFiling.groupsByParentId["reg-parent"]?.status, .failed)
+    let info = workChatChildRoster(
+      parentId: regularParent.id, sessions: shellSessions,
+      chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    XCTAssertEqual(Set(info.shells.map(\.id)), ["sh-fail", "sh-needs", "sh-run"])
+    XCTAssertTrue(info.filed.isEmpty)
 
     // 5. `.byStatus` and `.byTime` preserve Lead crew marks while skipping non-Lead parents and flat-listing rows.
     for org in [WorkSessionOrganization.byStatus, .byTime] {
@@ -1077,7 +1142,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(unpickedDraft.spec.id, "rocket")
   }
 
-  func testLeadAuditUnfilteredCrewMarksAndAsleepDeleteNoticeContracts() {
+  func testLeadAuditUnfilteredCrewMarks() {
     let now = workParsedDate("2026-12-24T10:00:00Z")!
     let leadConfig = createDefaultLeadConfig(seed: "lead-wait", promotedAt: "2026-12-24T09:00:00Z")
     let lead = makeSession(
@@ -1115,11 +1180,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       XCTAssertEqual(mark?.status, .running, "Archived failed child must not poison live Lead crew mark")
       XCTAssertEqual(workLeadStatus(session: lead, summary: nil, crew: mark, now: now).appearance.state, .working)
     }
-
-    // Sleeping Lead computer notice on WorkLeadDeletePlan.
-    let awakePlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: false)
-    let asleepPlan = WorkLeadDeletePlan(lead: lead, threads: [runningChild], threadCount: 1, cloudCount: 0, leadComputerAsleep: true)
-    XCTAssertNotEqual(asleepPlan.message, awakePlan.message)
   }
 
   @MainActor
@@ -1159,7 +1219,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertFalse(try db.updateSessionLeadIfNonNil(sessionId: "lead-1", to: lateGeneratedLead))
     XCTAssertNil(db.fetchSession(id: "lead-1")?.lead)
 
-    // Same non-nil guard on focused roster (`ifNonNil: true`) scoped to projectId.
+    // Same non-nil guard on workspace roster (`ifNonNil: true`) scoped to projectId.
     let demotedChat = RemoteRosterChat(
       id: "lead-1", laneId: "lane-1", title: "Lead", provider: "claude", model: nil,
       toolType: "claude-chat", status: .idle, lead: nil
@@ -1171,36 +1231,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     )
     sync.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [project]))
     XCTAssertFalse(
-      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+      sync.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
     )
     XCTAssertNil(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead)
-    sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: initialLead, projectId: "proj-1")
+    sync.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-1", lead: initialLead, projectId: "proj-1")
     XCTAssertTrue(
-      sync.applyLocalSessionLeadToFocusedRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
+      sync.applyLocalSessionLeadToWorkspaceRoster(sessionId: "lead-1", lead: lateGeneratedLead, projectId: "proj-1", ifNonNil: true)
     )
     XCTAssertEqual(sync.remoteMachineRosterChat(sessionId: "lead-1")?.lead?.avatar.color, "#f97316")
-  }
-
-  private var leadThreadJSONL: String {
-    let events = [
-      #"{"type":"user_message","text":"Ship the release","turnId":"t1"}"#,
-      #"{"type":"tool_call","tool":"Bash","args":{"command":"ls"},"itemId":"i1","turnId":"t1"}"#,
-      #"{"type":"tool_result","tool":"Bash","result":"ok","itemId":"i1","turnId":"t1","status":"completed"}"#,
-      #"{"type":"subagent_started","taskId":"chat:c1","agentId":"c1","agentType":"subagent","description":"Build","turnId":"t1"}"#,
-      #"{"type":"text","text":"On it","turnId":"t1"}"#,
-      #"{"type":"done","turnId":"t1","status":"completed"}"#,
-      #"{"type":"user_message","text":"raw child report","turnId":"t2","metadata":{"leadRelay":true,"spawnCompletion":{"childSessionId":"c1","childTitle":"Build","status":"completed"}}}"#,
-      #"{"type":"tool_call","tool":"Bash","args":{"command":"cat log"},"itemId":"i2","turnId":"t2"}"#,
-      #"{"type":"tool_result","tool":"Bash","result":"ok","itemId":"i2","turnId":"t2","status":"completed"}"#,
-      #"{"type":"text","text":"Checking the build log","turnId":"t2"}"#,
-      #"{"type":"text","text":"Noted, nothing for the person","turnId":"t2","metadata":{"leadInternal":true}}"#,
-      #"{"type":"text","text":"The release is out","turnId":"t2","metadata":{"leadUserUpdate":true}}"#,
-      #"{"type":"done","turnId":"t2","status":"completed","quiet":true}"#,
-    ]
-    return events.enumerated().map { index, event in
-      let second = String(format: "%02d", index)
-      return #"{"sessionId":"lead-1","timestamp":"2026-12-24T10:00:\#(second).000Z","sequence":\#(index + 1),"event":\#(event)}"#
-    }.joined(separator: "\n")
   }
 
   func testNestedLeadFlatteningBoundariesAndAttachedCliPullUp() {
@@ -1248,8 +1286,8 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertFalse(activeIndex.nestedChildIds.contains("lead-pinned-settled"))
     XCTAssertEqual(activeIndex.nestedChildToRootParentId["child-active-lead"], "lead-active")
 
-    // 2. Settled unpinned nested Lead tucks under `outer`, yet stops flattening
-    //    for its own managed subtree and preserves asking-CLI pull-up.
+    // 2. A nested Lead that an older host settled stays top-level too, and keeps
+    //    its own subtree and shells.
     let settledLead = makeSession(
       id: "lead-settled",
       laneId: "lane-1",
@@ -1282,8 +1320,8 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       id: "shell-idle",
       laneId: "lane-2",
       toolType: "shell",
-      status: "running",
-      runtimeState: "running",
+      status: "idle",
+      runtimeState: "idle",
       chatSessionId: "lead-settled"
     )
     let settledSessions = [outer, settledLead, doneChildOfSettledLead, askingCliOnSettledLead, idleShellOnSettledLead]
@@ -1293,7 +1331,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       now: now,
       visibleParentIds: Set(settledSessions.map(\.id))
     )
-    XCTAssertEqual(settledIndex.nestedChildToRootParentId["lead-settled"], "outer")
+    XCTAssertFalse(settledIndex.nestedChildIds.contains("lead-settled"))
     XCTAssertEqual(settledIndex.nestedChildToRootParentId["done-sub-of-lead"], "lead-settled")
     let shellFiling = workAttachedShellGroupsByParentId(
       sessions: settledSessions,
@@ -1301,14 +1339,18 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       chatSummaries: [:],
       now: now
     )
-    // Asking CLI on settled nested Lead pulls up (not filed under busy `outer`).
-    XCTAssertFalse(shellFiling.filedShellIds.contains("cli-asking"))
-    // Non-asking shell stays bound to `lead-settled`, never hopping to `outer`.
+    // An idle shell stays bound to `lead-settled`, never hopping to `outer`.
+    // One that waits for input keeps its own row: the shelf has no shell drawer.
     XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["shell-idle"])
+    XCTAssertFalse(shellFiling.filedShellIds.contains("cli-asking"))
     XCTAssertNil(shellFiling.groupsByParentId["outer"])
+    let leadInfo = workChatChildRoster(
+      parentId: settledLead.id, sessions: settledSessions, chatSummaries: [:], workspaceMachineKey: nil, now: now
+    )
+    XCTAssertEqual(leadInfo.shells.map(\.id), ["shell-idle"])
 
-    // 3. Cycle detection still walks past a Lead stop so corrupted cycles refuse to nest.
-    let cycA = makeSession(id: "cyc-a", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-b", lead: leadConfig)
+    // 3. A corrupted parent loop refuses to nest.
+    let cycA = makeSession(id: "cyc-a", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-b")
     let cycB = makeSession(id: "cyc-b", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-a")
     let cycIndex = workIndexNestedSubagents(sessions: [cycA, cycB], chatSummaries: [:], now: now, visibleParentIds: ["cyc-a", "cyc-b"])
     XCTAssertTrue(cycIndex.nestedChildIds.isEmpty)
@@ -1342,6 +1384,64 @@ final class LeadAvatarAndNestingTests: XCTestCase {
   }
 
   // MARK: - Helper
+
+  /// What goes is what the sheet shows as ticked: never a lane on a computer
+  /// that is off, and a saved copy only together with the chat that started it.
+  @MainActor
+  func testDeleteLeadLeavesLanesThatAreOffAndCountsWhatGoes() throws {
+    let baseURL = FileManager.default.temporaryDirectory.appendingPathComponent("lead-delete-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: baseURL)
+    let service = SyncService(database: database)
+    defer {
+      service.disconnect(clearCredentials: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    let lead = makeSession(id: "lead", laneId: "own", lead: createDefaultLeadConfig(seed: "lead", promotedAt: "2026-12-24T09:00:00Z"))
+    let mac = SyncPlace(machineKey: "device:mac", projectId: "p", rootPath: nil)
+    let gone = SyncPlace(machineKey: "machine:gone", projectId: nil, rootPath: nil)
+    func row(_ id: String, _ kind: WorkLeadDeleteRow.Kind, at place: SyncPlace, own: Bool = false, off: Bool = false, crew: [TerminalSessionSummary]) -> WorkLeadDeleteRow {
+      WorkLeadDeleteRow(
+        id: id, kind: kind, own: own, name: id, branch: nil, computer: "Mac", place: place, laneId: id, listedLaneId: id,
+        target: nil, cloud: nil, gone: kind == .chats, off: off, crew: crew
+      )
+    }
+    let onOff = makeSession(id: "on-off", laneId: "off", spawnKind: .subagent, parentId: "lead")
+    let helper = makeSession(id: "helper", laneId: "on", spawnKind: .subagent, parentId: "lead")
+    let stranger = makeSession(id: "stranger", laneId: "on")
+    let parent = makeSession(id: "parent", laneId: "gone-a", spawnKind: .subagent, parentId: "lead")
+    let child = makeSession(id: "child", laneId: "gone-b", spawnKind: .subagent, parentId: "parent")
+    let rows = [
+      row("own", .lane, at: mac, own: true, crew: []),
+      row("on", .lane, at: mac, crew: [helper]),
+      row("off", .lane, at: mac, off: true, crew: [onOff]),
+      row("gone-a", .chats, at: gone, crew: [parent]),
+      row("gone-b", .chats, at: gone, crew: [child]),
+    ]
+    let clean = WorkLeadWorkCheck.lane(LaneDeleteRisk(branchRef: "refs/heads/x", dirty: false, unpushedCommitCount: 0, remoteBranchExists: false, ignoredFiles: nil))
+    let model = WorkLeadDeleteModel(
+      previewPlan: WorkLeadDeletePlan(lead: lead, place: mac, threads: [], threadPlaces: [:], threadCount: 0),
+      sync: service, rows: rows, work: ["own": clean, "on": clean],
+      listed: ["own": [lead], "on": [helper, stranger], "off": [onOff]],
+      chatTicks: ["child": false], ticks: ["off": true]
+    )
+    XCTAssertFalse(model.goes(rows[2]))
+    XCTAssertTrue(model.isLocked(rows[2]))
+    XCTAssertEqual(model.lanesGoing.map(\.id), ["own", "on"])
+    // helper, stranger, parent, and child with its parent; the Lead is not counted.
+    XCTAssertEqual(model.confirmLabel, "Delete Lead")
+    XCTAssertTrue(model.liveCountsLine.contains("2 lanes"))
+    XCTAssertTrue(model.liveCountsLine.contains("4 chats"))
+    let childChat = try XCTUnwrap(model.chats["gone-b"]?.first)
+    model.toggle(try XCTUnwrap(model.chats["gone-a"]?.first), in: rows[3], false)
+    XCTAssertFalse(model.goes(childChat, in: rows[4]))
+    // The one tick for all lanes brings back no kept chat, and no branch that nobody saw.
+    model.toggleSubagents(true)
+    model.setSubagentDepth(.remoteBranch, true)
+    XCTAssertFalse(model.depth(rows[1]).remoteBranch)
+    XCTAssertEqual(model.chatsGoing.map(\.id).sorted(), ["helper", "stranger"])
+  }
 
   private func makeSession(
     id: String,

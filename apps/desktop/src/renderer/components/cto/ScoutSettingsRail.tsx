@@ -1,5 +1,6 @@
 import React from "react";
 import { ArrowLeft } from "@phosphor-icons/react";
+import { BRAND } from "../../../shared/brand";
 import type { BotSummary } from "../../../shared/types/bots";
 import { BotAvatar } from "../bots/avatar/BotAvatar";
 import { botAnimalLabel } from "../bots/avatar/BotLookPicker";
@@ -19,15 +20,15 @@ export type ScoutSettingsNavEntry = {
   description: string;
   icon: React.ReactNode;
   tone: SettingsTone;
-  group: "identity" | "intelligence" | "workspace" | "danger";
+  group: "scout" | "workspace" | "danger";
   danger?: boolean;
 };
 
-const NAV_GROUPS: ReadonlyArray<{ id: ScoutSettingsNavEntry["group"]; label: string | null }> = [
-  { id: "identity", label: "Identity" },
-  { id: "intelligence", label: "Intelligence" },
-  { id: "workspace", label: "Workspace" },
-  { id: "danger", label: null },
+/** `heading: false`: the group is named for screen readers only. */
+const NAV_GROUPS: ReadonlyArray<{ id: ScoutSettingsNavEntry["group"]; label: string; heading: boolean }> = [
+  { id: "scout", label: BRAND.BOT_NOUN, heading: false },
+  { id: "workspace", label: "Workspace", heading: true },
+  { id: "danger", label: "Danger zone", heading: false },
 ];
 
 /**
@@ -104,9 +105,9 @@ export function ScoutSettingsRail({
               key={group.id}
               className={cn("ade-settings-nav-group", group.id === "danger" && "ade-scout-settings-nav-danger-group")}
               role="group"
-              aria-label={group.label ?? "Danger zone"}
+              aria-label={group.label}
             >
-              {group.label ? <h2>{group.label}</h2> : null}
+              {group.heading ? <h2>{group.label}</h2> : null}
               {groupEntries.map((entry) => (
                 <button
                   key={entry.id}

@@ -41,6 +41,7 @@ import type {
   AutomationIngressStatus,
   AutomationWebhookGatewayStatus,
   AutomationManualTriggerRequest,
+  ModelConfig,
   AutomationRunRequester,
   AutomationRule,
   AutomationRuleOrigin,
@@ -113,10 +114,12 @@ import { spawnParentOfStoredMetadata } from "../sessions/sessionService";
 import { createPerKeyThrottle } from "../device/deviceMaintenance";
 import { watchCommandEnd } from "../shared/commandEnd";
 import { terminateProcessTree } from "../shared/processExecution";
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
+import { automationChatAction, resolveAutomationModelRoute, resolveCloudAutomationModelRoute, usesCloudAutomationKey } from "./automationModelRoute";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { getDefaultModelDescriptor, getModelById, getModelDescriptorForPermissionMode, modelSupportsFastMode, resolveChatProviderForDescriptor, resolveProviderGroupForModel } from "../../../shared/modelRegistry";
 import { isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { ADE_FREE_MODELS_UNWATCHED_MESSAGE } from "../freeModels/adeFreeModelsLaunch";
-import { cursorPermissionFromMisfiledOpenCode } from "../../../shared/cursorModes";
 import { resolveTailscaleCliPath } from "../sync/resolveTailscaleCliPath";
 import {
   normalizeAutomationAgentLimits,
@@ -133,7 +136,7 @@ import { BRAND } from "../../../shared/brand";
 import { cloudSizeFieldsOf } from "../../../shared/cloudTiers";
 import { AUTOMATION_START_ACTIONS } from "../../../shared/adeActionAccess";
 import { ADE_CLI_COMMAND_NAMES } from "../../../shared/cliCommandNames";
-import { ADE_DIR_NAME_PATTERN, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
+import { ADE_DIR_NAME_PATTERN, isAtOwnPlace, isUnderAdeDirRelative } from "../../../shared/adeDirNames";
 
 const execFileAsync = promisify(execFile);
 
@@ -579,11 +582,7 @@ type WatchedFileRoot = {
   branchRef?: string;
 };
 
-/** Read on use: the app-wide default can move with model-manifest.json. */
-export const defaultAutomationChatModelId = (): string =>
-  getAppDefaultModelDescriptor()?.id
-  ?? getDefaultModelDescriptor("opencode")?.id
-  ?? "anthropic/claude-sonnet-5";
+export const defaultAutomationChatModelId = (onCloud = isAdeCloudComputer()): string => defaultBackgroundModelId(onCloud);
 
 type AutomationRunRow = {
   id: string;
@@ -728,8 +727,18 @@ const CLI_TURN_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.launchCli", "pt
 /** `chat` actions whose `text` can go on to a chat that moved to another machine. */
 const MOVED_CHAT_MESSAGE_ACTIONS: ReadonlySet<string> = new Set(["messageSession", "sendMessage", "steer"]);
 
-/** Steps that write into an existing chat: that chat is the run's own, so its echo event is too. */
+/** Steps that write into an existing chat now: that chat is the run's own, so its echo event is too. */
 const CHAT_WRITE_ADE_ACTIONS: ReadonlySet<string> = new Set(["chat.sendMessage", "chat.messageSession", "chat.steer"]);
+
+/** The chat an ADE action step writes into, now or once its wait is over. */
+function chatWrittenByAction(domain: string, action: string, args: unknown): string | null {
+  // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
+  const target = Array.isArray(args) ? args[0] : args;
+  if (!isRecord(target)) return null;
+  const name = `${domain}.${action}`;
+  const sessionId = name === "chat.armWait" ? target.sendToSessionId : CHAT_WRITE_ADE_ACTIONS.has(name) ? target.sessionId : null;
+  return typeof sessionId === "string" ? sessionId : null;
+}
 
 /** The terminal session an action started or prompted, from its result or its arguments. */
 function cliSessionIdOfActionResult(result: unknown, args: unknown): string | null {
@@ -990,8 +999,29 @@ export function scopeAutomationAdeActionArgs(
   runChatSessionId?: string | null,
   /** False for a rule last saved by an agent: it does not get unattended cloud spend trust. */
   personSaved = true,
+  runId?: string,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  if ((domain === "pty" && (action === "create" || action === "sendToSession" || action === "write"))
+    || (domain === "terminal" && action === "write") || (domain === "chat" && action === "typeIntoCli")) {
+    const input = candidates[0];
+    if (isRecord(input)) {
+      const origin = { automationId: ruleId, automationRunId: runId, surface: "automation" };
+      Object.assign(input, origin);
+      if (isRecord(input.runtimeCliLaunch)) Object.assign(input.runtimeCliLaunch, origin);
+    }
+  }
+  const chat = automationChatAction(domain, action ?? "", resolvedArgs);
+  if (chat) {
+    delete chat.create.lead;
+    if (chat.cli && chat.launch !== chat.create) chat.launch.cli = chat.create;
+    for (const target of new Set([chat.create, chat.launch])) {
+      target.automationId = ruleId;
+      target.surface = "automation";
+      if (runId) target.automationRunId = runId;
+      else delete target.automationRunId;
+    }
+  }
   if (domain === "chat" || domain === "cloud") {
     // An automation's own step makes no Lead: the args of a new chat, alone, with a message or in a launch.
     for (const candidate of candidates) {
@@ -1045,6 +1075,20 @@ export function scopeAutomationAdeActionArgs(
       if (action === "runScheduledWorkNow" && isRecord(candidate)) candidate.requestedBy = "agent";
       if (isRecord(candidate) && isRecord(candidate.metadata)) {
         stripHostAuthoredMessageProvenance(candidate.metadata);
+      }
+      // A message a rule writes into an existing chat is the rule's, not the
+      // person's, wherever the chat is (a local Scout included). Stamp the run
+      // it came from after the strip, so the spend gate reads the host's mark.
+      // A queued prompt and a side chat's message carry the same mark.
+      if (isRecord(candidate)) {
+        const automationRun = { automationId: ruleId, ...(runId ? { runId } : {}) };
+        if (CHAT_WRITE_ADE_ACTIONS.has(`chat.${action ?? ""}`)) {
+          candidate.metadata = { ...(isRecord(candidate.metadata) ? candidate.metadata : {}), automationRun };
+        } else if (action === "armWait") {
+          candidate.sendMetadata = { automationRun };
+        } else if (action === "startSideChat") {
+          candidate.automationRun = automationRun;
+        }
       }
     }
   } else if (domain === "cloud" || domain === "cloud_phone") {
@@ -1814,7 +1858,6 @@ export function createAutomationService({
   budgetCapService,
   adeActionRegistry,
   linearIngressAvailable,
-  cursorCloudIngressAvailable,
   githubPollingAvailable,
   prService,
   onEvent,
@@ -1842,8 +1885,6 @@ export function createAutomationService({
   adeActionRegistry?: AutomationAdeActionRegistry | null;
   /** True when Linear event ingress is connected and able to deliver events. */
   linearIngressAvailable?: () => boolean;
-  /** True when Cursor Cloud webhook ingress is connected and able to deliver events. */
-  cursorCloudIngressAvailable?: () => boolean;
   /** True when direct GitHub polling can resolve a configured repository. */
   githubPollingAvailable?: () => boolean;
   /** Imports a PR's head branch as a lane, for `execution.laneMode: "pr-branch"`. */
@@ -1872,7 +1913,6 @@ export function createAutomationService({
   let adeActionRegistryRef: AutomationAdeActionRegistry | null = adeActionRegistry ?? null;
   let linearIngressAvailableRef = linearIngressAvailable ?? (() => false);
   let linearAgentHooksRef: AutomationLinearAgentHooks | null = null;
-  let cursorCloudIngressAvailableRef = cursorCloudIngressAvailable ?? (() => false);
   let githubPollingAvailableRef = githubPollingAvailable ?? (() => hasConfiguredGitHubOrigin(projectRoot));
   const prServiceRef: AutomationPrLaneService | null = prService ?? null;
   const readWebhookGatewayPublicUrl = (): string | null => {
@@ -2326,13 +2366,12 @@ export function createAutomationService({
    * save, delete and move through this service runs it).
    */
   const TRIGGER_FAMILIES_TTL_MS = 15_000;
-  let triggerFamilies: { atMs: number; github: boolean; linear: boolean; cursor: boolean } | null = null;
-  const enabledTriggerFamilies = (): { github: boolean; linear: boolean; cursor: boolean } => {
+  let triggerFamilies: { atMs: number; github: boolean; linear: boolean; } | null = null;
+  const enabledTriggerFamilies = (): { github: boolean; linear: boolean; } => {
     const nowMs = Date.now();
     if (triggerFamilies && nowMs - triggerFamilies.atMs < TRIGGER_FAMILIES_TTL_MS) return triggerFamilies;
     let github = false;
     let linear = false;
-    let cursor = false;
     for (const rule of listRunnableRules()) {
       if (!rule.enabled) continue;
       for (const trigger of rule.triggers) {
@@ -2340,10 +2379,9 @@ export function createAutomationService({
         // `github.pr_checks_failed` comes from the PR poller, not the repo poller.
         if (type.startsWith("github.") && type !== "github.pr_checks_failed") github = true;
         else if (type.startsWith("linear.")) linear = true;
-        else if (type.startsWith("cursor.")) cursor = true;
       }
     }
-    triggerFamilies = { atMs: nowMs, github, linear, cursor };
+    triggerFamilies = { atMs: nowMs, github, linear };
     return triggerFamilies;
   };
   const notHomeMessage = (rule: AutomationRule): string =>
@@ -2472,7 +2510,6 @@ export function createAutomationService({
       && (ingressStatusRef.githubRelay.status === "polling" || ingressStatusRef.githubRelay.status === "ready");
     const pollingAvailable = capabilityAvailable(githubPollingAvailableRef);
     const linearAvailable = capabilityAvailable(linearIngressAvailableRef);
-    const cursorAvailable = capabilityAvailable(cursorCloudIngressAvailableRef);
     const localWebhookAvailable = ingressStatusRef.localWebhook.listening && ingressStatusRef.localWebhook.healthy;
     const publicGatewayAvailable = ingressStatusRef.webhookGateway.ready;
 
@@ -2524,11 +2561,6 @@ export function createAutomationService({
         ready: linearAvailable,
         via: linearAvailable ? "linear-relay" : null,
         setupError: linearAvailable ? null : "Connect Linear events in Automations settings.",
-      },
-      cursor: {
-        ready: cursorAvailable,
-        via: cursorAvailable ? "cursor-relay" : null,
-        setupError: cursorAvailable ? null : "Cursor Cloud webhook ingress is not configured.",
       },
     };
   };
@@ -2671,29 +2703,16 @@ export function createAutomationService({
       ...(ruleProviders ?? {}),
       ...(actionProviders ?? {}),
     };
-    const actionCursorRaw = actionProviders?.cursor as string | undefined;
-    const ruleCursorRaw = ruleProviders?.cursor as string | undefined;
-    const actionClearedCursor = actionCursorRaw === "inherit";
-    const actionCursor = actionClearedCursor ? undefined : actionProviders?.cursor;
-    const ruleCursor = ruleCursorRaw === "inherit" ? undefined : ruleProviders?.cursor;
     const dryRun = rule.verification.mode === "dry-run";
     // A rule held for review before it publishes keeps its narrower default.
     const defaultMode = <T extends string>(gatedMode: T) =>
       requiresPublishGate(rule) ? gatedMode : AUTOMATION_DEFAULT_PERMISSION_MODE;
-    const cursorMode = dryRun
-      ? "plan"
-      : (actionCursor
-        ?? (actionClearedCursor ? undefined : cursorPermissionFromMisfiledOpenCode(actionProviders?.opencode))
-        ?? ruleCursor
-        ?? cursorPermissionFromMisfiledOpenCode(ruleProviders?.opencode)
-        ?? defaultMode("edit" as const));
     const codexMode = dryRun ? "plan" : (providers.codex ?? defaultMode("default" as const));
     return {
       ...(inProcess ? { inProcess } : {}),
       providers: {
         claude: dryRun ? "plan" : (providers.claude ?? defaultMode("edit" as const)),
         codex: codexMode,
-        cursor: cursorMode,
         opencode: dryRun ? "plan" : (providers.opencode ?? defaultMode("edit" as const)),
         // Only the default widens the sandbox. A rule that picked full-auto
         // without naming a sandbox keeps the one it has always had.
@@ -2711,15 +2730,7 @@ export function createAutomationService({
   ) => {
     if (providerGroup === "claude") return permissionConfig.providers.claude;
     if (providerGroup === "codex") return permissionConfig.providers.codex;
-    if (providerGroup === "cursor") return permissionConfig.providers.cursor;
     return permissionConfig.providers.opencode;
-  };
-
-  const cursorModeIdForPermissionMode = (mode: string | null | undefined): string => {
-    if (mode === "full-auto") return "full-auto";
-    if (mode === "plan") return "plan";
-    if (mode === "read-only") return "ask";
-    return "agent";
   };
 
   const requiresPublishGate = (rule: AutomationRule): boolean =>
@@ -3673,6 +3684,11 @@ export function createAutomationService({
     }
   };
 
+  const automationSource = (sessionId: string) =>
+    db.get<{ laneId: string; toolType: string | null }>(
+      "select lane_id as laneId, tool_type as toolType from terminal_sessions where id = ? limit 1", [sessionId],
+    ) ?? null;
+
   /** The chat that started a chat, from its saved session row; null when unknown. */
   const parentLookupWarnThrottle = createPerKeyThrottle(10 * 60_000);
   const parentSessionOf = (sessionId: string): string | null => {
@@ -4154,16 +4170,28 @@ export function createAutomationService({
 
     try {
       const personSaved = findRule(ruleId)?.savedBy !== "agent";
-      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved);
-      if (CHAT_WRITE_ADE_ACTIONS.has(`${domain}.${actionName}`)) {
-        // Object args, or the first positional arg (`args: [{ sessionId, text }]`).
-        const target = Array.isArray(resolvedArgs) ? resolvedArgs[0] : resolvedArgs;
-        if (isRecord(target) && typeof target.sessionId === "string") noteRunFootprint(trigger, { sessionId: target.sessionId });
+      scopeAutomationAdeActionArgs(domain, resolvedArgs, ruleId, actionName, trigger.run?.chatSessionId ?? null, personSaved, runId);
+      const chat = automationChatAction(domain, actionName, resolvedArgs, automationSource);
+      if (chat) {
+        // A Cloud launch uses the executing computer's key store and turn gate.
+        if (chat.cloud) {
+          resolveCloudAutomationModelRoute(chat.config, "lane", chat.provider, chat.cli);
+        } else if (!chat.fork) {
+          // A missing or unsupported key fails here, before anything starts.
+          resolveAutomationModelRoute(chat.config, chat.cliProvider);
+        }
       }
+      const writtenChatId = chatWrittenByAction(domain, actionName, resolvedArgs);
+      if (writtenChatId) noteRunFootprint(trigger, { sessionId: writtenChatId });
       const callable = fn as (...a: unknown[]) => unknown;
       const result = Array.isArray(resolvedArgs)
         ? await callable(...resolvedArgs)
         : await callable(resolvedArgs);
+      // A hold owns the prompt but has not submitted it. A later turn or
+      // exit is not its completion, and an automatic retry could duplicate it.
+      if (startsCliTurn && isRecord(result) && result.outcome === "held_for_sign_in") {
+        return { status: "failed", retryable: false, output: "The CLI is holding this message for sign-in. Sign in on the session before continuing." };
+      }
       const cliSessionId = waitForCliTurn ? cliSessionIdOfActionResult(result, resolvedArgs) : null;
       if (cliSessionId && agentChatServiceRef?.waitForCliTurn) {
         const turn = await agentChatServiceRef.waitForCliTurn({
@@ -4400,6 +4428,7 @@ export function createAutomationService({
       }
       try {
         const result = await agentChatServiceRef.handoffSession({
+          automationId: rule.id, automationRunId: runId, surface: "automation",
           sourceSessionId,
           targetModelId: targetModelId as ModelId,
           mode,
@@ -4446,7 +4475,13 @@ export function createAutomationService({
           trigger.laneName = triggerLaneBeforeCreate.laneName;
           trigger.branch = triggerLaneBeforeCreate.branch;
           try {
-            await laneService.delete({ laneId: createdLaneId });
+            const checkout = laneService.getLaneWorktreePath(createdLaneId);
+            // Missing checkouts only need their lane record removed. A redirected
+            // checkout (including a dangling symlink) must never be followed.
+            if (fs.lstatSync(checkout, { throwIfNoEntry: false }) && !isAtOwnPlace(projectRoot, checkout)) {
+              throw new Error("The handoff checkout is no longer at its original location.");
+            }
+            await laneService.delete({ laneId: createdLaneId }, { automatic: true });
           } catch (cleanupError) {
             // A failed cleanup must not replace the real failure below: the
             // handoff error is what the user needs to see. Record the orphan
@@ -4482,7 +4517,7 @@ export function createAutomationService({
         isWebhookTrigger(trigger) ? `${WEBHOOK_UNTRUSTED_NOTICE}\n\n${filledPrompt}` : filledPrompt,
         trigger,
       );
-      const { modelId, modelDescriptor, providerGroup } = resolveAutomationModelDescriptor(rule, action);
+      const { modelId, modelDescriptor, providerGroup, route } = resolveAutomationModelDescriptor(action.modelConfig ?? rule.modelConfig);
       const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
       const fastMode = action.fastMode === true
         && modelSupportsFastMode(modelDescriptor);
@@ -4498,11 +4533,11 @@ export function createAutomationService({
           provider: resolvedChat.provider,
           model: resolvedChat.model,
           modelId,
+          ...route?.selection,
           sessionProfile: "workflow",
           reasoningEffort,
           permissionMode,
           ...(fastMode ? { fastMode: true } : {}),
-          ...(providerGroup === "cursor" ? { cursorModeId: cursorModeIdForPermissionMode(permissionMode) } : {}),
           ...(providerGroup === "codex" && permissionConfig.providers?.codexSandbox
             ? { codexSandbox: permissionConfig.providers.codexSandbox }
             : {}),
@@ -5007,15 +5042,13 @@ export function createAutomationService({
     }
   };
 
-  const resolveAutomationModelDescriptor = (rule: AutomationRule, action?: AutomationAction | null) => {
-    const requestedModelId = action?.modelConfig?.modelId ?? rule.modelConfig?.modelId;
-    if (requestedModelId && !getModelById(requestedModelId)) {
-      throw new Error(`Unknown model '${requestedModelId}'. ${unknownModelHint()}`);
-    }
-    const modelId = requestedModelId ?? defaultAutomationChatModelId();
+  const resolveAutomationModelDescriptor = (config: ModelConfig | undefined, cloud?: "home" | "lane") => {
+    const route = cloud ? resolveCloudAutomationModelRoute(config, cloud) : resolveAutomationModelRoute(config);
+    const modelId = route?.descriptor.id ?? config?.modelId ?? defaultAutomationChatModelId(cloud ? true : undefined);
     // Nobody watches an automation's chat, and an ADE Free Model runs only in one someone has open.
     if (isAdeFreeModelId(modelId)) throw new Error(ADE_FREE_MODELS_UNWATCHED_MESSAGE);
-    const modelDescriptor = getModelById(modelId) ?? getDefaultModelDescriptor("opencode");
+    const modelDescriptor = route?.descriptor ?? getModelById(modelId)
+      ?? (config?.modelId ? undefined : getDefaultModelDescriptor("opencode"));
     if (!modelDescriptor) {
       throw new Error(`Unknown model '${modelId}'. ${unknownModelHint()}`);
     }
@@ -5024,6 +5057,7 @@ export function createAutomationService({
       modelId,
       modelDescriptor,
       providerGroup,
+      route,
       budgetProvider: (providerGroup === "claude" || providerGroup === "codex" ? providerGroup : "any") as BudgetCapProvider,
     };
   };
@@ -5132,7 +5166,15 @@ export function createAutomationService({
       throw new Error("Agent chat service is unavailable");
     }
 
-    const { modelId, modelDescriptor, providerGroup, budgetProvider } = resolveAutomationModelDescriptor(args.rule);
+    // A bound chat keeps its own model and credentials, even when the
+    // computer no longer has a key referenced by the standalone rule.
+    const boundChatId = args.trigger.linearAgent ? null : args.rule.execution?.session?.chatSessionId?.trim() || null;
+    if (args.trigger.linearAgent && args.rule.execution?.cloud && usesCloudAutomationKey(args.rule.modelConfig)) {
+      throw new AdeExpectedError("This Linear agent runs on this computer. Choose its model and key here before starting.", "user");
+    }
+    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
+    const { modelId, modelDescriptor, providerGroup, budgetProvider, route } =
+      resolveAutomationModelDescriptor(boundChatId ? undefined : args.rule.modelConfig, cloudTarget ? "lane" : undefined);
     const resolvedChat = resolveChatProviderForDescriptor(modelDescriptor);
     const confidence = computeConfidence(args.rule);
     const existingRunRow = args.existingRunId ? loadRunRow(args.existingRunId) : null;
@@ -5146,9 +5188,6 @@ export function createAutomationService({
           summary: args.rule.prompt?.trim() || `${args.rule.name} agent session dispatched`,
           ingressEventId: args.trigger.ingressEventId ?? null,
         });
-    // A rule bound to one chat runs there: no new chat, and no new lane either
-    // (the chat already lives in one).
-    const boundChatId = args.trigger.linearAgent ? null : args.rule.execution?.session?.chatSessionId?.trim() || null;
     const chatService = agentChatServiceRef;
     // The spend cap (account-wide, `budgetCapService.checkSpendCap`): a cap
     // set to block automations stops the run, and the run's history says why;
@@ -5158,14 +5197,20 @@ export function createAutomationService({
     // counts as paid.
     const spendCapRefusal = async (): Promise<string | null> => {
       let capModel: { authTypes: readonly string[] } | undefined = modelDescriptor;
+      let capModelId: string | null = resolvedChat?.model ?? modelDescriptor?.id ?? modelId ?? null;
       let capProvider: string = resolvedChat?.provider ?? budgetProvider;
       if (boundChatId) {
         capModel = undefined;
+        capModelId = null;
+        // An unreadable route must still match provider-specific caps.
+        capProvider = "any";
         try {
           const chat = await chatService.getSessionSummary(boundChatId);
-          const chatModel = chat?.modelId ?? chat?.model ?? "";
-          capModel = chatModel ? getModelDescriptorForPermissionMode(chatModel) : undefined;
-          if (chat?.provider) capProvider = chat.provider;
+          const cli = chat ? null : (await chatService.getTurnStatus(boundChatId))?.cliSession;
+          const model = chat?.modelId ?? chat?.model ?? cli?.model;
+          capModel = model ? getModelDescriptorForPermissionMode(model) : undefined;
+          capModelId = model ?? null;
+          capProvider = chat?.provider || cli?.provider || "any";
         } catch (error) {
           logger.warn("automations.spend_cap_chat_read_failed", {
             automationId: args.rule.id,
@@ -5177,12 +5222,14 @@ export function createAutomationService({
       const decision = await budgetCapServiceRef?.checkSpendCap({
         surface: "automation",
         provider: capProvider,
+        modelId: capModelId,
         automationRuleId: args.rule.id,
       });
       return decision?.action === "block"
         ? (decision.message ?? "The spend cap stopped this automation run.")
         : null;
     };
+    // Bound chats and Cloud check the route on the executing computer.
     const capRefusal = await spendCapRefusal();
     reportRunId?.(run.id);
     if (capRefusal) {
@@ -5194,7 +5241,6 @@ export function createAutomationService({
 
     // On ADE Cloud the lane is made with the chat, on its own computer (below).
     // A Linear agent run answers in its own lane here.
-    const cloudTarget = args.trigger.linearAgent ? null : automationCloudTarget(args.rule.execution);
     let laneId: string | null;
     try {
       await hooks?.beforeRun?.({ rule: args.rule, trigger: args.trigger, runId: run.id });
@@ -5238,17 +5284,19 @@ export function createAutomationService({
         provider: resolvedChat.provider,
         model: resolvedChat.model,
         modelId,
+        ...route?.selection,
         sessionProfile: "workflow",
         reasoningEffort,
         permissionMode,
         ...(fastMode ? { fastMode: true } : {}),
-        ...(providerGroup === "cursor" ? { cursorModeId: cursorModeIdForPermissionMode(permissionMode) } : {}),
         ...(providerGroup === "codex" && !verificationRequired && !dryRun && permissionConfig.providers?.codexSandbox
           ? { codexSandbox: permissionConfig.providers.codexSandbox }
           : {}),
         ...(args.rule.execution?.session?.title?.trim() ? { title: args.rule.execution.session.title.trim() } : {}),
         // The chat lives on the computer with its lane; the Work list there is where the person finds it.
         surface: "work",
+        automationId: args.rule.id,
+        automationRunId: run.id,
       } as unknown as NonNullable<ChatLaunchArgs["chat"]>["create"];
       try {
         updateRun(run.id, {
@@ -5385,11 +5433,11 @@ export function createAutomationService({
         provider: resolvedChat.provider,
         model: resolvedChat.model,
         modelId,
+        ...route?.selection,
         sessionProfile: "workflow",
         reasoningEffort,
         permissionMode,
         ...(fastMode ? { fastMode: true } : {}),
-        ...(providerGroup === "cursor" ? { cursorModeId: cursorModeIdForPermissionMode(permissionMode) } : {}),
         ...(providerGroup === "codex" && !verificationRequired && !dryRun && permissionConfig.providers?.codexSandbox
           ? { codexSandbox: permissionConfig.providers.codexSandbox }
           : {}),
@@ -6700,6 +6748,8 @@ export function createAutomationService({
       };
     },
 
+    automationSource,
+
     /**
      * Why an `ade-action` step cannot run on this machine, or null. Checked
      * when a rule is saved here, so a step this ADE lacks is refused in plain
@@ -6744,10 +6794,6 @@ export function createAutomationService({
         .some((rule) => rule.triggers.some((candidate) => triggerMatches(candidate, trigger, undefined, undefined)));
     },
 
-    setCursorCloudIngressAvailable(check: () => boolean) {
-      cursorCloudIngressAvailableRef = check;
-    },
-
     setGithubPollingAvailable(check: () => boolean) {
       githubPollingAvailableRef = check;
     },
@@ -6758,10 +6804,6 @@ export function createAutomationService({
 
     hasEnabledLinearRules(): boolean {
       return enabledTriggerFamilies().linear || eventWaits.has("linear");
-    },
-
-    hasEnabledCursorCloudRules(): boolean {
-      return enabledTriggerFamilies().cursor;
     },
 
     listScheduledCleanups(): AutomationScheduledCleanup[] {
@@ -6891,11 +6933,12 @@ export function createAutomationService({
       if (problem) return { problem };
       let resolved: ReturnType<typeof resolveAutomationModelDescriptor>;
       try {
-        resolved = resolveAutomationModelDescriptor(rule);
+        resolved = resolveAutomationModelDescriptor(rule.modelConfig, "home");
       } catch (error) {
         return { problem: error instanceof Error ? error.message : String(error) };
       }
       const resolvedChat = resolveChatProviderForDescriptor(resolved.modelDescriptor);
+      const selection = resolved.route?.selection;
       const permissionConfig = buildPermissionConfig(rule, { publishPhase: false });
       const held = requiresPublishGate(rule) || rule.verification.mode === "dry-run";
       const permissions = held ? "plan" : resolveProviderPermissionMode(resolved.providerGroup, permissionConfig) ?? "full-auto";
@@ -6924,6 +6967,7 @@ export function createAutomationService({
           chat: {
             provider: resolvedChat.provider,
             modelId: resolved.modelId,
+            ...(selection ? { credentialId: "default" as const } : {}),
             ...(effort ? { effort } : {}),
             permissions,
             ...(rule.execution?.session?.fastMode === true && modelSupportsFastMode(resolved.modelDescriptor) ? { fast: true } : {}),

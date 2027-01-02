@@ -9,12 +9,14 @@
  * parts of its own state the checks read (the Copilot probe, Pi's inventory,
  * OpenCode's provider list, its status caches).
  */
+import { withTimeout } from "../shared/withTimeout";
 import type { Logger } from "../logging/logger";
 import type { AiProviderSignInCheck, AiProviderSignInState, OpenCodeProviderSummary } from "../../../shared/types";
 import { ACP_PROVIDER_IDS } from "../../../shared/acpProviderMetadata";
 import { AcpProbeLimitError, probeAcpProviderAuth } from "./acpAuthProbe";
 import { checkCliSignInLive, savedCliSignInPresent, verifyProviderApiKey, type DetectedAuth } from "./authDetector";
-import { getCursorSdkAuthSnapshot } from "./cursorSdkAuth";
+import { codexCustomProviderRouteConfigured } from "./codexCustomProviderRoute";
+import { antigravityStatusEmail, canProbeAntigravityLogin } from "./antigravityStatusEmail";
 import { inspectMuseCredentials } from "./museAuth";
 import { resolvePiInstallation, withPiSignInRefusals, type PiInstallation, type PiProfileInventory } from "./piInstallation";
 import type { CopilotSdkAuthProbe } from "./providerConnectionStatus";
@@ -63,29 +65,16 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
       case "claude":
       case "codex":
       case "droid": {
-        const verdict = await checkCliSignInLive(provider);
+        let verdict = await checkCliSignInLive(provider);
+        // `codex login status` exits non-zero even when config.toml routes to a
+        // local or custom non-OpenAI provider (ollama, lmstudio, bedrock, etc.).
+        if (provider === "codex" && verdict.state === "signed-out" && await codexCustomProviderRouteConfigured()) {
+          verdict = { state: "signed-in", reason: null };
+        }
         // What the CLI says now replaces what an older chat reported.
         if (verdict.state === "signed-in") reportProviderRuntimeReady(provider);
         if (verdict.state === "signed-out") reportProviderRuntimeAuthFailure(provider, verdict.reason ?? "Not signed in.");
         return verdict;
-      }
-      case "cursor": {
-        const auth = await deps.detectAuth();
-        const keyEntry = auth.find(
-          (entry): entry is Extract<DetectedAuth, { type: "api-key" }> => entry.type === "api-key" && entry.provider === "cursor",
-        );
-        if (!keyEntry) return { state: "signed-out", reason: null };
-        const verification = await verifyProviderApiKey("cursor", keyEntry.key);
-        if (verification.ok) {
-          reportProviderRuntimeReady("cursor");
-          const snapshot = await getCursorSdkAuthSnapshot().catch(() => null);
-          return { state: "signed-in", reason: null, account: snapshot?.email ?? null };
-        }
-        if (verification.statusCode === 401 || verification.statusCode === 403) {
-          reportProviderRuntimeAuthFailure("cursor", verification.message);
-          return { state: "signed-out", reason: "Cursor turned down the saved key." };
-        }
-        return { state: "unknown", reason: verification.message || "Cursor did not answer." };
       }
       case "copilot": {
         const probe = await deps.copilotAuthStatus(await deps.detectAuth(), { limitMs: PROVIDER_SIGN_IN_CHECK_LIMIT_MS });
@@ -135,14 +124,24 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
         }
         const acpProvider = provider as (typeof ACP_PROVIDER_IDS)[number];
         try {
+          const deadline = Date.now() + PROVIDER_SIGN_IN_CHECK_LIMIT_MS;
+          if (provider === "antigravity" && !await canProbeAntigravityLogin()) {
+            return { state: "unknown", reason: "The keyring is locked or unreadable. Unlock it and check again." };
+          }
           const result = await probeAcpProviderAuth({
             provider: acpProvider,
             cwd: deps.projectRoot,
             logger,
             force: true,
-            limitMs: PROVIDER_SIGN_IN_CHECK_LIMIT_MS,
+            limitMs: Math.max(1, deadline - Date.now()),
           });
-          if (result.state === "ready") return { state: "signed-in", reason: null };
+          if (result.state === "ready") {
+            // A slow label must not turn a successful ACP verdict into a timeout.
+            const remaining = deadline - Date.now() - 100;
+            const account = provider === "antigravity" && remaining > 0
+              ? await withTimeout(antigravityStatusEmail(), remaining) : null;
+            return { state: "signed-in", reason: null, account };
+          }
           if (result.state === "auth-failed") return { state: "signed-out", reason: result.message ?? null };
           return { state: "unknown", reason: result.message ?? "The agent did not start." };
         } catch (error) {

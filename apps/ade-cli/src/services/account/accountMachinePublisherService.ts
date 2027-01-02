@@ -1,3 +1,5 @@
+import { createSyncStallTracker, isLocalServiceDefect, reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
+import type { SnapshotFailure } from "../../../../desktop/src/shared/sentry/isolatedFailures";
 import { isPresetSourceAvailableLocally } from "../../../../desktop/src/main/services/chat/harnessRouteCatalog";
 import { ACCOUNT_PROJECTS_CURSOR_FIELD } from "../../../../account-directory/src/accountProjects/contract";
 import { sign as cryptoSign } from "node:crypto";
@@ -44,6 +46,7 @@ import {
   type MachineInventoryProviderInput,
   type MachineInventorySummary,
 } from "../../../../desktop/src/shared/types/machineInventory";
+import { readRelayMachineScope } from "../sync/syncCloudRelayStore";
 import type { ProviderInstance } from "../../../../desktop/src/shared/types/providerInstances";
 import type { ProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import {
@@ -127,6 +130,7 @@ export const PUBLISH_FAILURE_DIAGNOSTICS_THRESHOLD_MS = 5 * 60_000;
 
 export type AccountMachineRegistration = {
   machineKey: string;
+  keptSeparate?: boolean;
   deviceId: string;
   /**
    * A per-account hash of this computer's OS-level machine identifier, when one
@@ -568,6 +572,26 @@ async function readRegisterAnswerBounded(response: Response): Promise<Record<str
   });
 }
 
+function classifySnapshotFailure(error: unknown): SnapshotFailure {
+  try {
+    if (!(error instanceof Error)) return "other";
+    const { errcode, code } = error as Error & { errcode?: unknown; code?: unknown };
+    if (typeof errcode === "number" && Number.isSafeInteger(errcode) && errcode > 0) {
+      // SQLite extended results retain the primary BUSY (5) or LOCKED (6) code in the low byte.
+      return [5, 6].includes(errcode & 0xff) ? "sqlite_busy" : "sqlite_other";
+    }
+    if (typeof code === "string") {
+      if (/^(?:ERR_)?SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code)) return "sqlite_busy";
+      if (/^(?:ERR_)?SQLITE_/.test(code)) return "sqlite_other";
+      if (code === "EACCES" || code === "EPERM") return "permission";
+      if (code === "EIO") return "io";
+    }
+  } catch {
+    // Thrown values can have throwing getters. Never inspect their messages.
+  }
+  return "other";
+}
+
 function failureLegForState(
   state: SyncAccountDirectoryHealth["state"],
 ): AccountMachinePublishLeg {
@@ -779,6 +803,7 @@ function readBrainShellIdentity(): { shellVersion: string | null; layerApplied: 
 
 export function buildAccountMachineRegistration(args: {
   machineKey: string;
+  keptSeparate?: boolean;
   snapshot: AccountMachineRegistrationSnapshot;
   packageChannel?: string | null;
   publicKeyRawBase64?: string | null;
@@ -861,6 +886,7 @@ export function buildAccountMachineRegistration(args: {
   const identity = connectInfo.hostIdentity;
   return withMachinePowerPublication({
     machineKey,
+    ...(args.keptSeparate !== undefined ? { keptSeparate: args.keptSeparate } : {}),
     deviceId: identity.deviceId,
     name: publishedMachineName(
       args.snapshot.runtimeName?.trim() || identity.name,
@@ -912,6 +938,7 @@ export function relayPublishStateSignature(
     relayEndToEndVerified: Boolean(relay.relayEndToEndVerifiedAt)
       && relay.relayEndToEndFailure == null,
     relayEndToEndFailure: relay.relayEndToEndFailure ?? null,
+    keptSeparate: registration.keptSeparate,
     pubkey: registration.pubkey,
     reachableEndpoints,
   });
@@ -1018,6 +1045,7 @@ export function createAccountMachinePublisherService(options: {
   readUpdateTrack?: () => UpdateTrack | null;
   /** The running DAEX version sent on every machine heartbeat. */
   readRunningVersion?: () => string | null;
+  readKeptSeparate?: (machineKey: string) => boolean | undefined;
   /** Whether a chat turn has run on this install; read on every publish, null sends none. */
   readChatStarted?: () => boolean | null;
   /**
@@ -1171,6 +1199,9 @@ export function createAccountMachinePublisherService(options: {
 
   /** Edge-triggered like the analytics episode, on its own longer threshold. */
   let sustainedFailureReported = false;
+  // Diagnostics group all failures together. For an issue the same fault must persist:
+  // five minutes offline followed by a single server error is not an outage.
+  const observePublish = createSyncStallTracker("account_publish");
   const captureAnalytics = () => options.captureAnalytics;
   const publishFailureAnalytics = createEpisodeAnalytics({
     event: "ade_publish_failing",
@@ -1397,6 +1428,8 @@ export function createAccountMachinePublisherService(options: {
       /** The leg that failed, when the state alone names the wrong one. */
       leg?: AccountMachinePublishLeg;
       cause?: AccountPublishFailureCause;
+      readFailure?: AccountSessionReadFailureReason | null;
+      snapshotFailure?: SnapshotFailure;
     },
   ): void => {
     const failureStates = new Set<SyncAccountDirectoryHealth["state"]>([
@@ -1443,6 +1476,17 @@ export function createAccountMachinePublisherService(options: {
         skipReason: args.skipReason,
       });
     }
+    const unreadable = args.cause === "status_read_error" || (args.cause === "session_unreadable"
+      && args.readFailure != null && args.readFailure !== "no_os_key_material");
+    observePublish(
+      state === "snapshot_failed" ? "snapshot_stalled"
+        : state === "machine_key_unavailable" ? "machine_key_stalled"
+        : state === "http_error" && (args.lastHttpStatus ?? 0) >= 500 && args.lastHttpStatus !== 507 ? "directory_stalled_http_5xx"
+        : state === "token_unreadable" && unreadable ? "session_read_stalled"
+        : null,
+      args.attemptAt,
+      args.snapshotFailure,
+    );
     if (health.failingSinceMs == null) {
       publishFailureAnalytics.end();
       sustainedFailureReported = false;
@@ -1524,6 +1568,7 @@ export function createAccountMachinePublisherService(options: {
         directoryOrigin,
         reachableEndpointCount,
         cause: sessionNeedsSignInCause(status),
+        readFailure: status.sessionReadFailureReason,
       });
     };
     const runTokenLeg = async (
@@ -1664,10 +1709,11 @@ export function createAccountMachinePublisherService(options: {
     const snapshotStartedAt = now();
     try {
       snapshot = await options.getSnapshot();
-    } catch {
+    } catch (error) {
       if (disposed) return;
       outcome("snapshot_failed", {
         attemptAt,
+        snapshotFailure: classifySnapshotFailure(error),
         skipReason: "The active sync snapshot could not be read.",
         directoryOrigin,
       });
@@ -1741,6 +1787,7 @@ export function createAccountMachinePublisherService(options: {
     }
     const observedRegistration = buildAccountMachineRegistration({
       machineKey,
+      keptSeparate: options.readKeptSeparate?.(machineKey),
       snapshot,
       packageChannel: process.env.ADE_PACKAGE_CHANNEL,
       publicKeyRawBase64,
@@ -2142,6 +2189,7 @@ export function createAccountMachinePublisherService(options: {
       }
     } catch (error) {
       if (disposed) return;
+      if (isLocalServiceDefect(error)) reportBrainServiceProblem("account_publish", "http_defect");
       const isHttpTimeout = error instanceof AccountMachinePublishLegTimeoutError
         && error.leg === "http";
       const state = isHttpTimeout ? "http_timeout" : "transport_error";
@@ -2166,6 +2214,7 @@ export function createAccountMachinePublisherService(options: {
     const stopTracking = trackBrainLoopWatchdogCommand("account.machine_publish");
     const current = publish()
       .catch((error) => {
+        if (isLocalServiceDefect(error)) reportBrainServiceProblem("account_publish", "setup_defect");
         const attemptAt = now();
         recordOutcome("transport_error", {
           attemptAt,
@@ -2333,6 +2382,7 @@ export function createAccountMachinePublisherService(options: {
     if (options.getMachineIdentitySigningPublicKey && !publicKeyRawBase64) return;
     const registration = buildAccountMachineRegistration({
       machineKey,
+      keptSeparate: options.readKeptSeparate?.(machineKey),
       snapshot,
       packageChannel: process.env.ADE_PACKAGE_CHANNEL,
       publicKeyRawBase64,
@@ -2641,6 +2691,10 @@ export function createBrainAccountMachinePublisherService(options: {
     isSyncEnabled: options.isSyncEnabled,
     getSnapshot: options.getSnapshot,
     getMachineKey: options.getMachineKey,
+    readKeptSeparate: (machineKey) => {
+      const local = readRelayMachineScope(options.secretsDir);
+      return local?.machineKey === machineKey ? local.keptSeparate : undefined;
+    },
     getInventorySummary: options.getInventorySummary,
     readUpdateAnnouncement: () => {
       const updating = readHostUpdatingState();

@@ -6,7 +6,9 @@ import type {
   IosElementContextItem,
   OpenProjectBinding,
   TerminalToolType,
+  TerminalSessionSummary,
 } from "../../../shared/types";
+import { readCliInputDraft, useCliInputMode, writeCliInputDraft } from "./cliInputBoxState";
 import type { WorkDraftKind } from "../../state/appStore";
 import {
   formatBrowserTabMentionForPrompt,
@@ -37,7 +39,7 @@ import {
  *
  * The rules it encodes are the ones the pane already had: a chat or draft
  * target gets a DOM event the composer listens for, a PTY target gets the same
- * text bracketed-pasted into the terminal, and an absent or disabled target
+ * text in its input box or bracketed-pasted in terminal mode, and an absent or disabled target
  * throws with the reason so the tool can surface it rather than silently
  * swallowing the click.
  */
@@ -46,6 +48,32 @@ export type WorkSidebarContextTarget =
   | { kind: "chat"; sessionId: string }
   | { kind: "draft"; draftTargetId: string; laneId: string; draftKind: WorkDraftKind }
   | { kind: "pty"; sessionId: string; ptyId: string; toolType: TerminalToolType | null };
+
+export function workToolSessionId(target: WorkSidebarContextTarget | null, active: TerminalSessionSummary | null): string | null {
+  if (target?.kind === "chat") return target.sessionId;
+  return target?.kind === "pty" && active?.tracked && active.id === target.sessionId ? target.sessionId : null;
+}
+
+// The controlled textarea owns the live draft. Its storage copy can lag a
+// keystroke, and several sessions can be mounted at once in a grid.
+function appendCliContext(sessionId: string, text: string): void {
+  const box = document.querySelector<HTMLTextAreaElement>(`[data-cli-draft-session="${CSS.escape(sessionId)}"] textarea`);
+  const draft = box?.value ?? readCliInputDraft(sessionId);
+  const addition = (draft && !draft.endsWith("\n") ? "\n" : "") + text + "\n";
+  if (box) {
+    // Bypass React's per-element value tracker so the input event reaches
+    // updateDraft and its normal save path. It reads the caret synchronously.
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    if (!setValue) throw new Error("Could not update the CLI draft.");
+    setValue.call(box, draft + addition);
+    box.setSelectionRange(box.value.length, box.value.length);
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    box.focus();
+  } else if (!writeCliInputDraft(sessionId, draft + addition)) {
+    // An approval card can temporarily replace the box. Never type into it.
+    throw new Error("Could not save the CLI draft.");
+  }
+}
 
 export const NO_CONTEXT_TARGET_ERROR =
   "Open a chat, draft, or agent CLI session in this lane before inserting tool context.";
@@ -98,11 +126,13 @@ export type WorkToolContextInsertion = {
 };
 
 export function useWorkToolContextInsertion(args: {
+  trackedSessionId: string | null;
   contextTarget: WorkSidebarContextTarget | null;
   contextDisabledReason: string | null;
   runtimePin: OpenProjectBinding | null;
 }): WorkToolContextInsertion {
-  const { contextTarget, contextDisabledReason, runtimePin } = args;
+  const { contextTarget, contextDisabledReason, runtimePin, trackedSessionId } = args;
+  const mode = useCliInputMode();
 
   // Read through a ref so every callback below keeps a stable identity: they
   // are handed to memoized panels, and a new function per target change would
@@ -116,7 +146,12 @@ export function useWorkToolContextInsertion(args: {
     kind: WorkPtyContextInsertKind,
   ) => {
     const payload = text.trimEnd();
-    if (!payload || !runtimePin) return;
+    if (!payload) return;
+    if (mode === "box" && trackedSessionId === target.sessionId) {
+      appendCliContext(target.sessionId, payload);
+      return;
+    }
+    if (!runtimePin) return;
     void window.ade.terminal.write({
       terminalId: target.sessionId,
       ptyId: target.ptyId,
@@ -137,7 +172,7 @@ export function useWorkToolContextInsertion(args: {
           error,
         });
       });
-  }, [runtimePin]);
+  }, [mode, runtimePin, trackedSessionId]);
 
   const withContextTarget = useCallback((
     fallbackError: string,

@@ -1,11 +1,21 @@
-import { describe, expect, it } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 // Composio's real `tools/list` for the three meta tools, captured 2026-12-09.
 import COMPOSIO_META_TOOLS from "./__fixtures__/composioMetaTools.json";
+import {
+  clearComposioActiveCache,
+  hasActiveComposioApps,
+  readComposioActiveCache,
+  writeComposioActiveCache,
+} from "./composioAppsCache";
 import {
   COMPOSIO_APPS_MCP_INSTRUCTIONS,
   MAX_COMPACT_TOOL_BYTES,
   compactComposioMcpResponse,
 } from "./composioMcpCompact";
+import type { ComposioConnectionRecord } from "../../../shared/composioConnections";
 
 const ANTIGRAVITY_EAGER_CUTOFF_BYTES = 717;
 
@@ -184,5 +194,68 @@ describe("compactComposioMcpResponse", () => {
 
     const error = { jsonrpc: "2.0", id: 3, error: { code: -32000, message: "boom" } };
     expect(compactComposioMcpResponse("tools/list", error)).toBe(error);
+  });
+});
+
+describe("composio active cache", () => {
+  const homes: string[] = [];
+
+  afterEach(() => {
+    for (const home of homes.splice(0)) {
+      clearComposioActiveCache(home);
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  function tempHome(): string {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-composio-active-"));
+    homes.push(home);
+    return home;
+  }
+
+  const connection = (id: string, toolkitSlug: string, status: "active" | "pending" = "active") =>
+    ({ id, toolkitSlug, status }) as unknown as ComposioConnectionRecord;
+
+  it("writes atomically and returns the last good cache through partial reads and transient read errors", () => {
+    const home = tempHome();
+    writeComposioActiveCache(home, [connection("c1", "gmail"), connection("c2", "slack", "pending")]);
+    // No stray temp files beside the cache after the atomic write.
+    expect(fs.readdirSync(home)).toEqual(["composio-active.json"]);
+    expect(readComposioActiveCache(home)).toMatchObject({ activeCount: 1, toolkits: ["gmail"] });
+    expect(hasActiveComposioApps(home)).toBe(true);
+
+    // A concurrent partial write / corrupt read does not look like zero apps.
+    fs.writeFileSync(path.join(home, "composio-active.json"), '{"activeCount":');
+    expect(readComposioActiveCache(home)).toMatchObject({ activeCount: 1, toolkits: ["gmail"] });
+    expect(hasActiveComposioApps(home)).toBe(true);
+    // One home spelled with a trailing separator is the same cache entry.
+    expect(readComposioActiveCache(`${home}${path.sep}`)).toMatchObject({ activeCount: 1, toolkits: ["gmail"] });
+
+    // A transient file lock (Windows EPERM) keeps the last good snapshot too.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const read = vi.spyOn(fs, "readFileSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("locked"), { code: "EPERM" });
+    });
+    expect(readComposioActiveCache(home)).toMatchObject({ activeCount: 1, toolkits: ["gmail"] });
+    expect(read).toHaveBeenCalledOnce();
+    read.mockRestore();
+    warn.mockRestore();
+
+    // Clearing drops both the file and the in-memory fallback.
+    clearComposioActiveCache(home);
+    fs.writeFileSync(path.join(home, "composio-active.json"), '{"activeCount":');
+    expect(readComposioActiveCache(home)).toMatchObject({ activeCount: 0, toolkits: [], updatedAt: 0 });
+  });
+
+  it("forgets the last good cache only on a genuine missing file, not on a corrupt one", () => {
+    const home = tempHome();
+    writeComposioActiveCache(home, [connection("c1", "gmail")]);
+    const file = path.join(home, "composio-active.json");
+    fs.rmSync(file);
+    expect(readComposioActiveCache(home)).toMatchObject({ activeCount: 0, toolkits: [], updatedAt: 0 });
+
+    // The deleted file cleared the snapshot: a later corrupt file starts empty.
+    fs.writeFileSync(file, "{ not json");
+    expect(readComposioActiveCache(home)).toMatchObject({ activeCount: 0, toolkits: [], updatedAt: 0 });
   });
 });

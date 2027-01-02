@@ -68,7 +68,7 @@ export function GeneralPage() {
       {web ? null : (
         <NeedsAttentionStrip attention={attention} hasProject={hasProject} projectRoot={sources.report?.projectRoot ?? project?.rootPath ?? null} />
       )}
-      <GlanceCards sources={sources} hasProject={hasProject} />
+      <GlanceCards sources={sources} />
       {web ? null : <UpdatesRows info={sources.info} />}
       {status.signedIn ? <SettingsMore title="Account"><AccountDetailsRows status={status} /></SettingsMore> : null}
     </div>

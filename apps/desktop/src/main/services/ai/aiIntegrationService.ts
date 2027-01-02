@@ -21,16 +21,6 @@ import type {
   AiRuntimeConnections,
   AiRuntimeConnectionStatus,
   AiPiInstallationStatus,
-  CursorCloudAgentSummary,
-  CursorCloudCreateRunRequest,
-  CursorCloudCreateRunResult,
-  CursorCloudListAgentsResult,
-  CursorCloudListRunsResult,
-  CursorCloudModelParameter,
-  CursorCloudRepository,
-  CursorCloudRunSummary,
-  CursorAgentUsage,
-  CursorAgentUsageRequest,
   OpenCodeProviderSummary,
 } from "../../../shared/types";
 import {
@@ -68,7 +58,6 @@ import {
 } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import type { ProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { CURSOR_CLOUD_ARTIFACT_MAX_BYTES } from "../../../shared/cursorCloudArtifactLimits";
 import { providerLoginGeneration } from "./providerLoginChanged";
 import { loadProviderModelList } from "./providerModelList";
 import { createProviderSignInCheck } from "./providerSignInCheck";
@@ -102,8 +91,8 @@ import { getErrorMessage, isRecord, toOptionalString } from "../shared/utils";
 import { withDeadline } from "../shared/withTimeout";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
 import { parseStructuredOutput } from "./utils";
+import { deleteProviderApiKey } from "../opencode/openCodeAccountGuard";
 import {
-  deleteApiKey as deleteStoredApiKey,
   getAllApiKeys,
   getApiCredentialSummary,
   getApiKey as getStoredApiKey,
@@ -112,13 +101,6 @@ import {
   storeApiKey as storeStoredApiKey,
 } from "./apiKeyStore";
 import { inspectLocalProvider } from "./localModelDiscovery";
-import {
-  discoverCursorSdkModelDescriptors,
-  clearCursorCliModelsCache,
-  markCursorModelCachesStale,
-  probeCursorSdkModelDiscovery,
-} from "../chat/cursorModelsDiscovery";
-import { verifyExplicitCursorModelSelection } from "../chat/cursorModelSelection";
 import { discoverDroidCliModelDescriptors, markDroidModelCachesStale } from "../chat/droidModelsDiscovery";
 import { resolveDroidExecutable } from "./droidExecutable";
 import { buildProviderConnections, type CopilotSdkAuthProbe } from "./providerConnectionStatus";
@@ -145,14 +127,6 @@ import {
 import { ensureClaudeAccountSkillsSynced } from "./claudeAccountSkillSync";
 import { runProviderTask } from "./providerTaskRunner";
 import { resolveClaudeCodeExecutable } from "./claudeCodeExecutable";
-import { loadCursorSdk } from "./cursorSdkLoader";
-import {
-  CursorCloudApiError,
-  getCursorApiCloudAgent,
-  isCursorCloudAgentId,
-  listCursorApiCloudAgents,
-  listCursorApiRepositories,
-} from "./cursorCloudApi";
 import { resolveCopilotSdkRuntime } from "./acpExecutables";
 import { ACP_PROVIDER_IDS } from "../../../shared/acpProviderMetadata";
 import { copilotConfigHome } from "../shared/providerConfigHomes";
@@ -161,12 +135,6 @@ import { COPILOT_MODELS_TTL_MS, copilotLoginKey, invalidateCopilotModelCatalogCa
 import { resolveAdeCacheFile } from "../shared/adeCacheFile";
 import { buildFreeModelsStatus } from "./freeModelsStatus";
 import { writeTextAtomic } from "../shared/utils";
-import {
-  cursorUsageCostUsd,
-  mapCursorAgentUsageToTokenEntry,
-  selectCursorAgentTurnUsage,
-} from "../usage/cursorUsageMapping";
-import { recordCursorBilledUsage } from "../usage/cursorBilledUsageStore";
 import { pinnedToolInstallGeneration, retryPinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
 import {
   installAgentToolSignInFetch,
@@ -174,12 +142,11 @@ import {
   requestSavedKeyAgentTool,
 } from "../tools/agentToolSignInFetch";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
+import { captureProblem, isSentryActive, wasReportedToSentry } from "../../../shared/sentry/capture";
+import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
+import { createEventLimiter } from "../../../shared/sentry/guardrails";
+import type { ISOLATED_FAILURES } from "../../../shared/sentry/isolatedFailures";
 import { isSecureStorageCheckPending } from "../shared/secureStorage";
-import {
-  openCursorCloudCredentialStore,
-  readCursorCloudLaneSecretNames,
-  resolveCursorCloudCreateCloudExtras,
-} from "../chat/cursorCloudCreateOptions";
 
 export type AiTaskType =
   | "planning"
@@ -214,7 +181,6 @@ export type AiIntegrationStatus = {
   availableProviders: {
     claude: AiClaudeAvailability;
     codex: boolean;
-    cursor: boolean;
     droid: boolean;
     // Optional, mirroring `AiSettingsStatus`: a host on an older build has no
     // arm for these and its payload must still deserialise.
@@ -229,7 +195,6 @@ export type AiIntegrationStatus = {
   models: {
     claude: AgentModelDescriptor[];
     codex: AgentModelDescriptor[];
-    cursor: AgentModelDescriptor[];
     droid: AgentModelDescriptor[];
     muse?: AgentModelDescriptor[];
     qwen?: AgentModelDescriptor[];
@@ -241,7 +206,7 @@ export type AiIntegrationStatus = {
   };
   detectedAuth?: Array<{
     type: "cli-subscription" | "api-key" | "oauth" | "openrouter" | "local";
-    cli?: "claude" | "codex" | "cursor" | "droid" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
+    cli?: "claude" | "codex" | "droid" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
     provider?: string;
     source?: "config" | "env" | "store" | "file";
     endpointSource?: "auto" | "config";
@@ -342,12 +307,6 @@ export type ExecuteAiTaskResult = {
   durationMs: number;
   imagesSent?: boolean;
 };
-
-function readCursorSdkAgentName(agent: object): string {
-  if (!("name" in agent)) return "";
-  const name: unknown = (agent as { name: unknown }).name;
-  return typeof name === "string" ? name.trim() : "";
-}
 
 const DEFAULT_AI_FEATURE_FLAGS: Record<AiFeatureKey, boolean> = {
   narratives: true,
@@ -504,7 +463,6 @@ function buildClaudeAvailabilityFromCliStatus(status: CliAuthStatus | null): AiC
 function toCliAvailability(auth: DetectedAuth[]): {
   claude: AiClaudeAvailability;
   codex: boolean;
-  cursor: boolean;
   droid: boolean;
 } {
   const bundledBinary = resolveBundledClaudeBinary();
@@ -532,17 +490,8 @@ function toCliAvailability(auth: DetectedAuth[]): {
       },
     },
     codex: auth.some((entry) => entry.type === "cli-subscription" && entry.cli === "codex"),
-    cursor: auth.some((entry) => entry.type === "api-key" && entry.provider === "cursor"),
     droid: auth.some((entry) => entry.type === "cli-subscription" && entry.cli === "droid"),
   };
-}
-
-function getCursorApiKeyFromAuth(auth: DetectedAuth[]): string | null {
-  const entry = auth.find(
-    (candidate): candidate is Extract<DetectedAuth, { type: "api-key" }> =>
-      candidate.type === "api-key" && candidate.provider === "cursor",
-  );
-  return entry?.key?.trim() || null;
 }
 
 function readString(value: unknown): string | null {
@@ -557,74 +506,6 @@ function readNumber(value: unknown): number | null {
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
-}
-
-function normalizeCursorCloudAgent(raw: unknown): CursorCloudAgentSummary {
-  const record = isRecord(raw) ? raw : {};
-  const target = isRecord(record.target) ? record.target : {};
-  const agentId = readString(record.agentId) ?? readString(record.id) ?? "";
-  const repos = Array.isArray(record.repos)
-    ? record.repos.flatMap((entry) => {
-        if (typeof entry === "string") return [entry.trim()];
-        if (isRecord(entry)) return [readString(entry.url) ?? ""];
-        return [];
-      }).filter(Boolean)
-    : [];
-  const rawStatus = readString(record.status)?.toLowerCase();
-  // The public Cursor API uses ACTIVE/IDLE/ARCHIVED while older SDK releases
-  // expose ADE's running/finished/error names. Keep one shared shape for every
-  // client, and let the latest run refine the coarse list status.
-  const status = rawStatus === "active"
-    ? "running"
-    : rawStatus === "idle"
-      ? "finished"
-      : rawStatus === "archived"
-        ? "finished"
-        : rawStatus;
-  const archived = typeof record.archived === "boolean"
-    ? record.archived
-    : rawStatus === "archived";
-  return {
-    agentId,
-    name: readString(record.name) ?? (agentId ? `Cursor agent ${agentId.slice(0, 8)}` : "Cursor cloud agent"),
-    summary: readString(record.summary) ?? readString(record.name) ?? "",
-    ...(status === "running" || status === "finished" || status === "error" ? { status } : {}),
-    ...(archived ? { archived: true } : { archived: false }),
-    lastModified: readNumber(record.lastModified) ?? readNumber(record.updatedAt),
-    createdAt: readNumber(record.createdAt),
-    repos,
-    webUrl: readString(record.webUrl)
-      ?? readString(record.url)
-      ?? readString(target.url)
-      ?? (agentId ? `https://cursor.com/agents?id=${encodeURIComponent(agentId)}` : null),
-  };
-}
-
-function readCursorCloudModelParams(value: unknown): CursorCloudModelParameter[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const params = value.flatMap((entry) => {
-    if (!isRecord(entry)) return [];
-    const id = readString(entry.id);
-    const parameterValue = readString(entry.value);
-    return id && parameterValue ? [{ id, value: parameterValue }] : [];
-  });
-  return params.length ? params : undefined;
-}
-
-function normalizeCursorCloudRun(raw: unknown, fallbackAgentId?: string | null, fallbackModelParams?: CursorCloudModelParameter[]): CursorCloudRunSummary {
-  const record = isRecord(raw) ? raw : {};
-  const model = isRecord(record.model) ? record.model : {};
-  const modelParams = readCursorCloudModelParams(model.params) ?? fallbackModelParams;
-  return {
-    runId: readString(record.id) ?? readString(record.runId) ?? "",
-    agentId: readString(record.agentId) ?? fallbackAgentId ?? "",
-    status: readString(record.status) ?? "unknown",
-    modelId: readString(model.id) ?? readString(record.modelId),
-    ...(modelParams?.length ? { modelParams } : {}),
-    durationMs: readNumber(record.durationMs),
-    result: record.result,
-    git: record.git,
-  };
 }
 
 function hasUsableDetectedAuth(auth: DetectedAuth[]): boolean {
@@ -762,7 +643,7 @@ function toCliRuntimeConnection(status: NonNullable<NonNullable<AiProviderConnec
     runtimeDetected: status.runtimeDetected,
     runtimeAvailable: status.runtimeAvailable,
     health: status.runtimeAvailable ? "ready" : status.runtimeDetected ? "reachable" : "not_configured",
-    ...(source ? { source: source === "cursor-env" || source === "factory-env" ? "env" : "store" as const } : {}),
+    ...(source ? { source: source === "factory-env" ? "env" : "store" as const } : {}),
     path: status.path,
     blocker: status.blocker,
     lastCheckedAt: status.lastCheckedAt,
@@ -939,7 +820,6 @@ async function buildRuntimeConnections(args: {
   const runtimeConnections: AiRuntimeConnections = {
     claude: toCliRuntimeConnection(args.providerConnections.claude),
     codex: toCliRuntimeConnection(args.providerConnections.codex),
-    cursor: toCliRuntimeConnection(args.providerConnections.cursor),
     ...(args.providerConnections.pi ? { pi: toCliRuntimeConnection(args.providerConnections.pi) } : {}),
   };
 
@@ -1017,6 +897,67 @@ let copilotModelsLogin: string | null | undefined;
 /** Monotonic sequence for async `copilotLoginKey` reads so a stale read cannot overwrite a newer login. */
 let copilotLoginReadSeq = 0;
 
+type CopilotDiscoveryDefect = typeof ISOLATED_FAILURES.desktop_failure.copilot_model_discovery[number];
+let previousCopilotDefect: CopilotDiscoveryDefect | null = null;
+let copilotDiscoveryAttempt: { managed: boolean } | null = null;
+const copilotDiscoveryLimiter = createEventLimiter({ perFingerprintPerHour: 1, totalPerHour: 4, perFingerprintPerDay: 1 });
+
+// The pool wraps failed worker replies as plain Errors. Recognize only the
+// SDK handshake, the two RPCs discovery uses and the pool's final retry exit.
+// Worker crashes have their own reporter. Provider replies stay warnings.
+function copilotDiscoveryDefect(message: string): CopilotDiscoveryDefect | null {
+  if (/^Copilot SDK init failed: SDK protocol version mismatch: SDK supports versions \d+-\d+, but server (?:reports version \d+|does not report a protocol version)\./.test(message)) {
+    return "protocol_mismatch";
+  }
+  if (/^Copilot SDK init failed: (?:Unhandled method |Method not found: )status\.get$/.test(message)
+    || message === "Copilot SDK init failed: Unsupported Copilot SDK worker request: init") return "init_rpc_missing";
+  if (/^Copilot SDK models failed: (?:Unhandled method |Method not found: )models\.list$/.test(message)
+    || message === "Copilot SDK models failed: Unsupported Copilot SDK worker request: models"
+    || message === "Copilot SDK models failed: client.rpc.models.list is not a function") return "models_rpc_missing";
+  if (message === "Copilot SDK worker initialization did not settle after retries.") return "init_retries_exhausted";
+  return null;
+}
+
+function noteCopilotDiscoveryFailure(logger: Logger, error: unknown, current: boolean, managed: boolean): void {
+  const message = error instanceof Error ? error.message : "";
+  const reason = copilotDiscoveryDefect(message);
+  const operation = message.startsWith("Copilot SDK models ") ? "models_list"
+    : reason || message.startsWith("Copilot SDK init ") ? "initialize" : "refresh";
+  const kind = current && managed && reason && !isExpectedOutcome(error) && !wasReportedToSentry(error) && isSentryActive()
+    ? reason : null;
+  const repeated = kind !== null && previousCopilotDefect === kind;
+  if (current) previousCopilotDefect = kind;
+  logger.warn("ai.copilot_sdk_model_discovery_failed", {
+    stage: "copilot_model_discovery", operation, reason: reason ?? copilotDiscoveryWarning(message),
+    outcome: !current ? "stale" : copilotModelsCache ? "retained_cache" : "failed",
+    retry: !current ? "none" : repeated ? "repeated_backoff" : "backoff",
+    runtime: managed ? "managed" : "override",
+  });
+  // A negotiated version mismatch is definitive. Other faults must recur
+  // across the existing 15-minute backoff, never just on another status poll.
+  if (!kind || (!repeated && kind !== "protocol_mismatch")) return;
+  try {
+    if (!copilotDiscoveryLimiter.admit(kind)) return;
+    const stage = "copilot_model_discovery";
+    captureProblem("DAEX operation failed", {
+      tags: { daex_isolated: "desktop_failure", area: "desktop", stage, failure_kind: kind },
+      fingerprint: ["desktop", stage, kind],
+    });
+  } catch {
+    // A reporting failure must not reject the detached discovery handler.
+  }
+}
+
+function copilotDiscoveryWarning(message: string) {
+  if (/timed? out|timeout|did not (?:answer|start) in/i.test(message)) return "timeout";
+  if (/sign[ -]?in|authenticat|unauthorized|forbidden|\b40[13]\b/i.test(message)) return "auth";
+  if (/ENOENT|not installed|CLI not found/i.test(message)) return "not_installed";
+  if (/network|fetch failed|ECONN|ENOTFOUND/i.test(message)) return "network";
+  if (/\b(?:429|5\d\d)\b|quota|rate limit/i.test(message)) return "provider";
+  if (/^Copilot SDK worker (?:exited|disposed|IPC channel is closed)/.test(message)) return "worker_closed";
+  return "other";
+}
+
 type AiStatusPhaseTiming = {
   name: string;
   durationMs: number;
@@ -1062,7 +1003,6 @@ function buildStatusModelLists(
   return {
     claude: availability.claude.auth.ready ? agentModelsFromAvailable(available, "anthropic") : [],
     codex: availability.codex ? agentModelsFromAvailable(available, "openai") : [],
-    cursor: availability.cursor ? agentModelsFromAvailable(available, "cursor") : [],
     droid: availability.droid ? agentModelsFromAvailable(available, "factory") : [],
     // Usable Muse models once Muse is ready (binary + sign-in). Signed out,
     // the settings page shows the registry's curated list with a sign-in note.
@@ -1131,7 +1071,6 @@ export function createAiIntegrationService(args: {
       args.providerConnections
       && (args.providerConnections.claude.authAvailable
         || args.providerConnections.codex.authAvailable
-        || args.providerConnections.cursor.authAvailable
         || args.providerConnections.droid.authAvailable
         || Boolean(args.providerConnections.pi?.authAvailable)
         || Boolean(args.providerConnections.muse?.authAvailable))
@@ -1156,16 +1095,9 @@ export function createAiIntegrationService(args: {
     const claude = statuses.find((entry) => entry.cli === "claude");
     const codex = statuses.find((entry) => entry.cli === "codex");
     const droid = statuses.find((entry) => entry.cli === "droid");
-    let cursorStoredAuth = false;
-    try {
-      cursorStoredAuth = Boolean(getAllApiKeys().cursor?.trim());
-    } catch {
-      // API key store may not be initialized yet
-    }
     return {
       claude: buildClaudeAvailabilityFromCliStatus(claude ?? null),
       codex: Boolean(codex?.installed && (codex.authenticated || !codex.verified)),
-      cursor: Boolean(process.env.CURSOR_API_KEY?.trim() || cursorStoredAuth),
       droid: Boolean(droid?.installed && (droid.authenticated || !droid.verified)),
     };
   };
@@ -1271,6 +1203,7 @@ export function createAiIntegrationService(args: {
     const loginGenChanged = copilotModelsLoginGeneration !== providerLoginGeneration("copilot");
     const terminalLoginChanged = isLatestLoginRead && copilotModelsLogin !== undefined && copilotModelsLogin !== observedCopilotLogin;
     if (loginGenChanged || terminalLoginChanged) {
+      previousCopilotDefect = null;
       copilotModelsLoginGeneration = providerLoginGeneration("copilot");
       copilotModelsFailedAt = 0;
       copilotModelsRequest = null;
@@ -1291,6 +1224,7 @@ export function createAiIntegrationService(args: {
       && isNewerCopilotModelCatalogCache(latestCopilotCache, copilotModelsCache)
     ) {
       copilotModelsCache = latestCopilotCache;
+      previousCopilotDefect = null;
     }
     // A list read under another login is that account's: never serve it, not
     // even while the new read runs or after it fails.
@@ -1303,11 +1237,20 @@ export function createAiIntegrationService(args: {
       replaceDynamicCopilotModelDescriptors([]);
     }
     let available = getAvailableModels(auth);
+    const discoverCopilot = copilotExecutable.source !== "fallback-command" && mayDiscover("copilot");
+    const managed = copilotExecutable.source === "bundled" || copilotExecutable.source === "tools-cache";
+    if (!discoverCopilot || copilotDiscoveryAttempt?.managed !== managed) {
+      previousCopilotDefect = null;
+      copilotDiscoveryAttempt = null;
+    }
     if (copilotExecutable.source !== "fallback-command") {
-      if (mayDiscover("copilot") && !isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
+      if (discoverCopilot && !isCopilotModelCatalogCacheFresh(copilotModelsCache, COPILOT_MODELS_TTL_MS)) {
         if (!copilotModelsRequest && Date.now() - copilotModelsFailedAt >= COPILOT_MODELS_FAILURE_BACKOFF_MS) {
           const genAtStart = copilotModelsLoginGeneration;
           const loginAtStart = copilotLogin;
+          const cacheAtStart = copilotModelsCache;
+          const attempt = { managed };
+          copilotDiscoveryAttempt = attempt;
           const request = (async () => {
             const baseEnv = { ...process.env };
             const refreshed = await refreshCopilotModelCatalog({
@@ -1323,6 +1266,7 @@ export function createAiIntegrationService(args: {
               && isCopilotModelCatalogCacheFresh(refreshed, COPILOT_MODELS_TTL_MS)
             ) {
               copilotModelsCache = refreshed;
+              previousCopilotDefect = null;
               replaceDynamicCopilotModelDescriptors(refreshed.descriptors);
             }
             return refreshed.descriptors;
@@ -1331,10 +1275,13 @@ export function createAiIntegrationService(args: {
           });
           copilotModelsRequest = request;
           void request.catch((error) => {
-            if (copilotModelsLoginGeneration === genAtStart && copilotModelsLogin === loginAtStart) {
+            const sameLogin = copilotModelsLoginGeneration === genAtStart && copilotModelsLogin === loginAtStart;
+            if (sameLogin) {
               copilotModelsFailedAt = Date.now();
             }
-            logger.warn("ai.copilot_sdk_model_discovery_failed", { error: error instanceof Error ? error.message : String(error) });
+            const current = sameLogin && providerLoginGeneration("copilot") === genAtStart
+              && copilotModelsCache === cacheAtStart && copilotDiscoveryAttempt === attempt;
+            noteCopilotDiscoveryFailure(logger, error, current, managed);
           });
         }
       }
@@ -1395,30 +1342,6 @@ export function createAiIntegrationService(args: {
       }));
     }
     const discoveryMode = options?.discoverCliModels === true ? "probe" : "cached-or-fallback";
-    // "cached-or-fallback" serves last-known-good rows and warms the cache in
-    // the background when cold, so a verified key surfaces models on passive
-    // status reads (availableModelIds, mobile) without an active probe.
-    const cursorDiscoveryMode = options?.discoverCliModels === true ? "probe" : "cached-or-fallback";
-
-    const cursorApiKey = getCursorApiKeyFromAuth(auth);
-    if (cursorApiKey && mayDiscover("cursor")) {
-      let cursorModels: Awaited<ReturnType<typeof discoverCursorSdkModelDescriptors>> = [];
-      try {
-        cursorModels = await discoverCursorSdkModelDescriptors(cursorApiKey, { mode: cursorDiscoveryMode });
-      } catch (error) {
-        logger.warn("ai.cursor_model_discovery_failed", {
-          mode: cursorDiscoveryMode,
-          error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
-        });
-        cursorModels = [];
-      }
-      if (cursorModels.length) {
-        available = [
-          ...available.filter((descriptor) => !(descriptor.family === "cursor" && descriptor.isCliWrapped)),
-          ...cursorModels,
-        ];
-      }
-    }
 
     const hasDroidCliAuth = auth.some(
       (entry) =>
@@ -1484,26 +1407,6 @@ export function createAiIntegrationService(args: {
 
       const providerName = apiEntry.type === "openrouter" ? "openrouter" : apiEntry.provider;
       const verification = await verifyProviderApiKey(providerName, apiEntry.key);
-      if (providerName === "cursor" && verification.ok) {
-        invalidateProviderReadinessCaches({ modelsMayHaveChanged: false });
-        invalidateInFinally = false;
-        try {
-          const discovery = await probeCursorSdkModelDiscovery(apiEntry.key, { timeoutMs: 3_000 });
-          if (discovery.failureKind === "auth") {
-            return {
-              ...verification,
-              ok: false,
-              message:
-                "Cursor account verification succeeded, but Cursor rejected this API key for agent/model access. Re-enter a key from the Cursor dashboard API page.",
-              source: apiEntry.source,
-            };
-          }
-        } catch (error) {
-          logger.warn("ai.cursor.discovery_probe_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
       return {
         ...verification,
         source: apiEntry.source,
@@ -1511,327 +1414,6 @@ export function createAiIntegrationService(args: {
     } finally {
       if (invalidateInFinally) {
         invalidateProviderReadinessCaches({ modelsMayHaveChanged: false });
-      }
-    }
-  };
-
-  const requireCursorCloudApiKey = async (): Promise<string> => {
-    const key = getCursorApiKeyFromAuth(await detectAuth());
-    if (!key) {
-      throw new AdeExpectedError("Add a Cursor API key before using Cursor Cloud agents.", "user");
-    }
-    return key;
-  };
-
-  // Cursor's repositories endpoint allows five requests a minute per account,
-  // and every draft composer in every window asks. One request per account is
-  // shared while in flight, and a success is kept for a few minutes. A failure
-  // is not kept, and `refresh` (the composer's Retry) skips the cache.
-  const CURSOR_REPOS_CACHE_MS = 5 * 60_000;
-  // A refusal that asking again cannot change soon: a plan without Cloud
-  // Agents, or Cursor's own rate limit. Kept for a minute, so composers that
-  // ask on every open do not spend the five requests a minute on the same
-  // answer and then hit the limit (ADE-DESKTOP-AG, ADE-DESKTOP-BG). Retry
-  // (`refresh`) still asks.
-  const CURSOR_REPOS_REFUSAL_CACHE_MS = 60_000;
-  const CURSOR_REPOS_RATE_LIMIT = /\bexceeded the rate limit\b/i;
-  let cursorReposCache: { apiKey: string; at: number; repos: CursorCloudRepository[] } | null = null;
-  let cursorReposRefusal: { apiKey: string; at: number; error: Error } | null = null;
-  let cursorReposInFlight: { apiKey: string; request: Promise<CursorCloudRepository[]> } | null = null;
-  const listCursorCloudRepositories = async (args?: { refresh?: boolean }): Promise<CursorCloudRepository[]> => {
-    const apiKey = await requireCursorCloudApiKey();
-    if (!args?.refresh && cursorReposCache?.apiKey === apiKey && Date.now() - cursorReposCache.at < CURSOR_REPOS_CACHE_MS) {
-      return cursorReposCache.repos;
-    }
-    if (!args?.refresh && cursorReposRefusal?.apiKey === apiKey && Date.now() - cursorReposRefusal.at < CURSOR_REPOS_REFUSAL_CACHE_MS) {
-      throw cursorReposRefusal.error;
-    }
-    if (cursorReposInFlight?.apiKey === apiKey) return cursorReposInFlight.request;
-    const request = (async () => {
-      try {
-        // REST, not the SDK: the Work prompt box asks for this at rest.
-        const repos = (await listCursorApiRepositories(apiKey))
-          .map((repo) => ({ url: String(repo.url ?? "").trim() }))
-          .filter((repo) => repo.url.length > 0);
-        cursorReposCache = { apiKey, at: Date.now(), repos };
-        cursorReposRefusal = null;
-        return repos;
-      } catch (error) {
-        const message = getErrorMessage(error);
-        const planRefusal = classifyProviderAccountRefusal(message) === "plan";
-        const rateLimited = CURSOR_REPOS_RATE_LIMIT.test(message);
-        // A key Cursor refuses (401) is refused again on every read until the
-        // person replaces it, which changes `apiKey` and skips this cache.
-        const keyRefused = error instanceof CursorCloudApiError && error.status === 401;
-        if (planRefusal || rateLimited || keyRefused) {
-          // The account's plan, its key, or Cursor's limit: an answer, not a defect.
-          const refusal = error instanceof Error ? error : new Error(message);
-          markExpected(refusal, planRefusal || keyRefused ? "user" : "network");
-          cursorReposRefusal = { apiKey, at: Date.now(), error: refusal };
-          throw refusal;
-        }
-        throw error;
-      }
-    })().finally(() => {
-      if (cursorReposInFlight?.request === request) cursorReposInFlight = null;
-    });
-    cursorReposInFlight = { apiKey, request };
-    return request;
-  };
-
-  const listCursorCloudAgents = async (args?: {
-    includeArchived?: boolean;
-    limit?: number;
-    cursor?: string | null;
-  }): Promise<CursorCloudListAgentsResult> => {
-    const apiKey = await requireCursorCloudApiKey();
-    const requestedLimit = typeof args?.limit === "number" && Number.isFinite(args.limit)
-      ? Math.floor(args.limit)
-      : 100;
-    // REST, not the SDK: the same GET and the same summaries as `Agent.list`.
-    const result = await listCursorApiCloudAgents(apiKey, {
-      includeArchived: args?.includeArchived,
-      // Cursor rejects values over 100 even though older SDK typings do not
-      // advertise the server-side cap.
-      limit: Math.min(Math.max(requestedLimit, 1), 100),
-      cursor: args?.cursor?.trim() || undefined,
-    });
-    return {
-      items: result.items.map(normalizeCursorCloudAgent),
-      ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
-    };
-  };
-
-  const listCursorCloudRuns = async (args: {
-    agentId: string;
-    limit?: number;
-    cursor?: string | null;
-  }): Promise<CursorCloudListRunsResult> => {
-    const agentId = args.agentId.trim();
-    if (!agentId) throw new Error("Cursor cloud agent id is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    const requestedLimit = typeof args.limit === "number" && Number.isFinite(args.limit)
-      ? Math.floor(args.limit)
-      : 100;
-    const result = await Agent.listRuns(agentId, {
-      runtime: "cloud",
-      apiKey,
-      // Cursor caps every collection page at 100.
-      limit: Math.min(Math.max(requestedLimit, 1), 100),
-      cursor: args.cursor?.trim() || undefined,
-    });
-    return {
-      items: result.items.map((run) => normalizeCursorCloudRun(run, agentId)),
-      ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
-    };
-  };
-
-  const createCursorCloudRun = async (
-    args: CursorCloudCreateRunRequest,
-  ): Promise<CursorCloudCreateRunResult> => {
-    const promptText = args.promptText.trim();
-    const repoUrl = args.repoUrl.trim();
-    if (!promptText) throw new Error("Prompt is required.");
-    if (!repoUrl) throw new Error("Cursor cloud repo is required.");
-    const idempotencyKey = args.idempotencyKey?.trim() || undefined;
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    const modelId = args.modelId?.trim() || "";
-    const choseExplicitControl = Boolean(args.reasoningEffort?.trim())
-      || args.fastMode != null
-      || args.serviceTier != null;
-    if (!modelId && choseExplicitControl) {
-      throw new Error(
-        "Cursor Cloud cannot apply reasoning or speed settings without a selected model. Pick a model and try again.",
-      );
-    }
-    // Before `resolveCursorCloudCreateCloudExtras`, which persists the lane's
-    // remembered secret names: a launch this check rejects must leave no trace.
-    // A launch that chose no controls sends no params and lets Cursor decide.
-    const modelParams: CursorCloudModelParameter[] | undefined = modelId
-      ? (await verifyExplicitCursorModelSelection(apiKey, {
-          modelSdkId: modelId,
-          reasoningEffort: args.reasoningEffort,
-          fastMode: args.fastMode,
-          serviceTier: args.serviceTier,
-        })) ?? undefined
-      : undefined;
-    const launch = resolveCursorCloudCreateCloudExtras({
-      projectRoot,
-      db,
-      projectConfigService,
-      sessionId: args.sessionId,
-      laneId: args.laneId,
-      projectId: args.projectId,
-      linearIssueId: args.linearIssueId,
-      secretNames: args.secretNames,
-      rememberSecretNames: args.rememberSecretNames === true,
-    });
-    const modelSelection = modelId
-      ? { id: modelId, ...(modelParams?.length ? { params: modelParams } : {}) }
-      : undefined;
-    const agent = await Agent.create({
-      apiKey,
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-      ...(modelSelection ? { model: modelSelection } : {}),
-      cloud: {
-        repos: [{
-          url: repoUrl,
-          ...(args.startingRef?.trim() ? { startingRef: args.startingRef.trim() } : {}),
-          ...(args.prUrl?.trim() ? { prUrl: args.prUrl.trim() } : {}),
-        }],
-        workOnCurrentBranch: args.workOnCurrentBranch === true,
-        autoCreatePR: args.autoCreatePR === true,
-        skipReviewerRequest: args.skipReviewerRequest !== false,
-        ...launch.extras,
-      },
-    });
-    const run = await agent.send(promptText, {
-      ...(idempotencyKey ? { idempotencyKey } : {}),
-      ...(modelSelection ? { model: modelSelection } : {}),
-    });
-    // Cursor names its own agents; use that name when the SDK hands one back so callers can
-    // adopt it (chat titles) instead of ADE's placeholder.
-    const sdkAgentName = readCursorSdkAgentName(agent);
-    const agentSummary: CursorCloudAgentSummary = {
-      agentId: agent.agentId,
-      name: sdkAgentName || "Cursor cloud agent",
-      summary: promptText.slice(0, 180),
-      status: "running",
-      archived: false,
-      repos: [repoUrl],
-      webUrl: `https://cursor.com/agents?id=${encodeURIComponent(agent.agentId)}`,
-    };
-    return {
-      agent: agentSummary,
-      run: normalizeCursorCloudRun(run, agent.agentId, modelParams),
-    };
-  };
-
-  const archiveCursorCloudAgent = async (agentId: string): Promise<void> => {
-    const id = agentId.trim();
-    if (!id) throw new Error("Cursor cloud agent id is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    await Agent.archive(id, { apiKey });
-  };
-
-  const unarchiveCursorCloudAgent = async (agentId: string): Promise<void> => {
-    const id = agentId.trim();
-    if (!id) throw new Error("Cursor cloud agent id is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    await Agent.unarchive(id, { apiKey });
-  };
-
-  const deleteCursorCloudAgent = async (agentId: string): Promise<void> => {
-    const id = agentId.trim();
-    if (!id) throw new Error("Cursor cloud agent id is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    await Agent.delete(id, { apiKey });
-  };
-
-  const getCursorCloudAgent = async (agentId: string): Promise<CursorCloudAgentSummary | null> => {
-    const id = agentId.trim();
-    if (!id) throw new Error("Cursor cloud agent id is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    try {
-      // A cloud id is one REST GET; any other id is the SDK's local store.
-      const raw = isCursorCloudAgentId(id)
-        ? await getCursorApiCloudAgent(apiKey, id)
-        : await (await loadCursorSdk()).Agent.get(id, { apiKey });
-      return normalizeCursorCloudAgent(raw);
-    } catch {
-      return null;
-    }
-  };
-
-  const getCursorAgentUsage = async (args: CursorAgentUsageRequest): Promise<CursorAgentUsage> => {
-    const agentId = args.agentId.trim();
-    if (!agentId) throw new Error("Cursor agent id is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    const raw = await Agent.getUsage(agentId, {
-      apiKey,
-      ...(args.runId?.trim() ? { runId: args.runId.trim() } : {}),
-    });
-    const snapshot = selectCursorAgentTurnUsage(raw, { agentId, runId: args.runId });
-    const billed = mapCursorAgentUsageToTokenEntry(snapshot, { projectPath: projectRoot });
-    if (billed) recordCursorBilledUsage(db, billed);
-    return {
-      agentId: snapshot.agentId,
-      runId: snapshot.runId,
-      inputTokens: snapshot.inputTokens,
-      outputTokens: snapshot.outputTokens,
-      cacheReadTokens: snapshot.cacheReadTokens,
-      cacheWriteTokens: snapshot.cacheWriteTokens,
-      totalTokens: snapshot.totalTokens,
-      reasoningTokens: snapshot.reasoningTokens,
-      cost: snapshot.cost
-        ? {
-            rawCostCents: snapshot.cost.rawCostCents,
-            chargedCents: snapshot.cost.chargedCents,
-            costUsd: cursorUsageCostUsd(snapshot),
-          }
-        : null,
-    };
-  };
-
-  const listCursorCloudArtifacts = async (
-    agentId: string,
-  ): Promise<Array<{ path: string; sizeBytes?: number; updatedAt?: string | null; mimeType?: string | null }>> => {
-    const id = agentId.trim();
-    if (!id) throw new Error("Cursor cloud agent id is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    const cloudAgent = await Agent.resume(id, { apiKey });
-    try {
-      const artifacts = await cloudAgent.listArtifacts();
-      return artifacts.map((entry) => ({
-        path: entry.path,
-        sizeBytes: entry.sizeBytes,
-        updatedAt: entry.updatedAt ?? null,
-      }));
-    } finally {
-      try {
-        await (cloudAgent as { [Symbol.asyncDispose]?: () => Promise<void> })[Symbol.asyncDispose]?.();
-      } catch {
-        try { (cloudAgent as { close?: () => void }).close?.(); } catch { /* ignore */ }
-      }
-    }
-  };
-
-  const downloadCursorCloudArtifact = async (args: {
-    agentId: string;
-    path: string;
-  }): Promise<{ path: string; contents: string; mimeType: string | null; sizeBytes: number }> => {
-    const id = args.agentId.trim();
-    const artifactPath = typeof args.path === "string" ? args.path : "";
-    if (!id) throw new Error("Cursor cloud agent id is required.");
-    if (!artifactPath.length) throw new Error("Cursor cloud artifact path is required.");
-    const apiKey = await requireCursorCloudApiKey();
-    const { Agent } = await loadCursorSdk();
-    const cloudAgent = await Agent.resume(id, { apiKey });
-    try {
-      const buffer = await cloudAgent.downloadArtifact(artifactPath);
-      if (buffer.byteLength > CURSOR_CLOUD_ARTIFACT_MAX_BYTES) {
-        throw new Error(
-          `Cursor Cloud artifact is too large to transfer (${buffer.byteLength} bytes; max ${CURSOR_CLOUD_ARTIFACT_MAX_BYTES} bytes).`,
-        );
-      }
-      return {
-        path: artifactPath,
-        contents: Buffer.from(buffer).toString("base64"),
-        mimeType: null,
-        sizeBytes: buffer.byteLength,
-      };
-    } finally {
-      try {
-        await (cloudAgent as { [Symbol.asyncDispose]?: () => Promise<void> })[Symbol.asyncDispose]?.();
-      } catch {
-        try { (cloudAgent as { close?: () => void }).close?.(); } catch { /* ignore */ }
       }
     }
   };
@@ -2233,8 +1815,6 @@ export function createAiIntegrationService(args: {
     let family: string;
     if (provider === "codex") {
       family = "openai";
-    } else if (provider === "cursor") {
-      family = "cursor";
     } else if (provider === "droid") {
       family = "factory";
     } else {
@@ -2375,13 +1955,6 @@ export function createAiIntegrationService(args: {
     modelListCache.clear();
     resetProviderRuntimeHealth();
     resetLocalProviderDetectionCache();
-    // Keep last-known-good cursor/droid model rows: generic readiness
-    // invalidation runs on every forced status refresh and on verifying ANY
-    // provider's key, and blanking the dynamic model lists here made cursor
-    // models vanish from every surface right after a successful verification.
-    // A cursor key change does a full clear at the storeApiKey/deleteApiKey
-    // call sites; droid auth is file-based, so it has no such call site.
-    markCursorModelCachesStale();
     markDroidModelCachesStale();
     clearOpenCodeBinaryCache();
     clearOpenCodeInventoryCache({ modelsMayHaveChanged: options?.modelsMayHaveChanged !== false });
@@ -2621,7 +2194,6 @@ export function createAiIntegrationService(args: {
               { disabled: !enabled("claude") },
             ),
             codex: listable("codex", providerConnections.codex),
-            cursor: listable("cursor", providerConnections.cursor),
             droid: listable("droid", providerConnections.droid),
             muse: listable("muse", providerConnections.muse),
             qwen: listable("qwen", providerConnections.qwen),
@@ -2654,7 +2226,6 @@ export function createAiIntegrationService(args: {
             if (!descriptor.isCliWrapped) return true;
             if (descriptor.family === "anthropic") return availability.claude.auth.ready;
             if (descriptor.family === "openai") return availability.codex;
-            if (descriptor.family === "cursor") return availability.cursor;
             if (descriptor.family === "factory") return availability.droid;
             if (descriptor.family === "muse") return availability.muse === true;
             if (descriptor.family === PROVIDER_STATUS_FAMILIES.qwen) return availability.qwen === true || keepsLastAcpList("qwen");
@@ -2871,9 +2442,7 @@ export function createAiIntegrationService(args: {
     loadProviderModels,
     storeApiKey(provider: string, key: string): void {
       storeStoredApiKey(provider, key);
-      if (provider.trim().toLowerCase() === "cursor") {
-        clearCursorCliModelsCache();
-      } else if (!requestSavedKeyAgentTool(provider) && !isProviderDisabled(projectConfigService.get().effective.ai, "opencode")) {
+      if (!requestSavedKeyAgentTool(provider) && !isProviderDisabled(projectConfigService.get().effective.ai, "opencode")) {
         // A key its provider's own agent reads (Muse, Devin, Antigravity)
         // starts that agent's download above. Any other saved key's models
         // run on OpenCode, and its model list needs OpenCode on this machine.
@@ -2884,31 +2453,12 @@ export function createAiIntegrationService(args: {
       invalidateProviderReadinessCaches();
     },
     deleteApiKey(provider: string): void {
-      deleteStoredApiKey(provider);
-      if (provider.trim().toLowerCase() === "cursor") clearCursorCliModelsCache();
+      deleteProviderApiKey(provider);
       invalidateProviderReadinessCaches();
     },
     listApiKeys(): string[] {
       return listStoredProviders();
     },
-    listCursorCloudRepositories,
-    listCursorCloudAgents,
-    listCursorCloudRuns,
-    createCursorCloudRun,
-    getCursorCloudLaneSecretNames(laneId: string): string[] {
-      try {
-        return readCursorCloudLaneSecretNames(openCursorCloudCredentialStore(projectRoot), laneId);
-      } catch {
-        return [];
-      }
-    },
-    archiveCursorCloudAgent,
-    unarchiveCursorCloudAgent,
-    deleteCursorCloudAgent,
-    getCursorCloudAgent,
-    getCursorAgentUsage,
-    listCursorCloudArtifacts,
-    downloadCursorCloudArtifact,
 
 
     getAvailabilityAsync,
@@ -2969,7 +2519,7 @@ export function createAiIntegrationService(args: {
     }): Promise<ExecuteAiTaskResult> {
       // Every caller hands over the text to read in the prompt, so these run
       // as background utility calls: no tools or plan-mode setup on Claude,
-      // standard speed on Codex and Cursor (see `ProviderTaskRunnerArgs.backgroundUtility`),
+      // standard speed on Codex (see `ProviderTaskRunnerArgs.backgroundUtility`),
       // and the model's lowest effort tier.
       return await executeReadOnlyOneShotTask({
         feature: "terminal_summaries",

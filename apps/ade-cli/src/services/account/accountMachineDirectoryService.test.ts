@@ -179,6 +179,25 @@ describe("AccountMachineDirectoryService", () => {
     await expect(service.deleteMachine("mk-studio")).rejects.toThrow(/Not signed in/);
   });
 
+  it("uses current local isolation for this machine and retains published isolation for peers", async () => {
+    const relay = await import("../sync/syncCloudRelayStore");
+    const scope = vi.spyOn(relay, "readRelayMachineScope").mockReturnValue({ machineKey: "mk-studio", keptSeparate: true });
+    try {
+      const service = new AccountMachineDirectoryService({
+        getStatus: () => ({ signedIn: true, userId: "owner", email: null, name: null, expiresAt: null, source: "env-token" }),
+        getAccessToken: async () => "account-token",
+      }, {
+        directoryBaseUrl: () => "https://directory.example",
+        fetchImpl: directoryFetch([machine({ keptSeparate: false }), machine({ machineKey: "mk-peer", deviceId: "peer", keptSeparate: false })]),
+      });
+      const result = await service.listMachines();
+      expect(result.machines.find(m => m.machineKey === "mk-studio")?.keptSeparate).toBe(true);
+      expect(result.machines.find(m => m.machineKey === "mk-peer")?.keptSeparate).toBe(false);
+    } finally {
+      scope.mockRestore();
+    }
+  });
+
   it("refreshes a provisioned account token before listing machines", async () => {
     const getAccessToken = vi.fn(async () => "refreshed-account-token");
     const fetchImpl = directoryFetch([machine()]);

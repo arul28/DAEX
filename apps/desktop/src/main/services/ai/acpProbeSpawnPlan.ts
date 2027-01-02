@@ -3,8 +3,12 @@ import type { AcpSpawnPlan } from "../chat/acpHost/acpHostTypes";
 
 /** ACP probes only run ACP providers. Copilot SDK discovery creates no session. */
 export async function prepareAcpProbeSpawnPlan(
-  _provider: AcpChatProvider,
+  provider: AcpChatProvider,
   plan: AcpSpawnPlan,
 ): Promise<AcpSpawnPlan> {
+  if (provider === "grok") {
+    const { withGrokFallbackKey } = await import("./grokKeyFallback");
+    return { ...plan, env: await withGrokFallbackKey(plan.env) };
+  }
   return plan;
 }

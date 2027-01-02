@@ -52,7 +52,7 @@ export function ComputerFace({ computer, size }: { computer: SignInComputer; siz
   );
 }
 
-function ComputerMenuItem({ computer, line, picked = false, disabled = false, role, onClick }: {
+export function ComputerMenuItem({ computer, line, picked = false, disabled = false, role, onClick }: {
   computer: SignInComputer;
   line: ComputerLine;
   picked?: boolean;

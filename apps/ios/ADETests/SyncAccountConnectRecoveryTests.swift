@@ -1070,19 +1070,22 @@ final class SyncAccountConnectRecoveryTests: XCTestCase {
         thrown = error
       }
 
+      // A timeout opening the socket precedes the identity check. Report
+      // which steps reached the loopback fixture without logging any headers.
+      let diagnostic = "\(testCase.name) (\(host.progress))"
       if testCase.passes {
-        XCTAssertNil(thrown, testCase.name)
+        XCTAssertNil(thrown, diagnostic)
       } else {
-        let error = try XCTUnwrap(thrown as NSError?, testCase.name)
-        XCTAssertEqual(error.code, 37, testCase.name)
+        let error = try XCTUnwrap(thrown as NSError?, diagnostic)
+        XCTAssertEqual(error.code, 37, diagnostic)
         // A refused candidate is not a pairing rejection: the pairing stays,
         // and the race goes on with the other candidates.
         XCTAssertTrue(syncSweepMayFollow(error), testCase.name)
       }
       // Whatever the answer: the probe carried no credential of the pairing.
       let hellos = host.hellos
-      XCTAssertEqual(hellos.count, 1, testCase.name)
-      let auth = try XCTUnwrap(hellos.first?["auth"] as? [String: Any], testCase.name)
+      XCTAssertEqual(hellos.count, 1, diagnostic)
+      let auth = try XCTUnwrap(hellos.first?["auth"] as? [String: Any], diagnostic)
       XCTAssertEqual(auth["kind"] as? String, "bootstrap", testCase.name)
       XCTAssertNil(auth["secret"], testCase.name)
       XCTAssertNil(auth["dpop"], testCase.name)
@@ -1250,6 +1253,7 @@ final class CandidateTestHost: @unchecked Sendable {
     let lock = NSLock()
     var hellos: [[String: Any]] = []
     var headerNames: Set<String> = []
+    var upgradeRequests = 0
     var connections = 0
   }
 
@@ -1265,6 +1269,7 @@ final class CandidateTestHost: @unchecked Sendable {
     webSocket.autoReplyPing = true
     webSocket.setClientRequestHandler(queue) { _, headers in
       record.lock.withLock {
+        record.upgradeRequests += 1
         for header in headers { record.headerNames.insert(header.name.lowercased()) }
       }
       return NWProtocolWebSocket.Response(status: .accept, subprotocol: nil)
@@ -1277,6 +1282,11 @@ final class CandidateTestHost: @unchecked Sendable {
   }
 
   var port: Int { Int(listener.port?.rawValue ?? 0) }
+  var progress: String {
+    record.lock.withLock {
+      "upgrades=\(record.upgradeRequests), accepted=\(record.connections), hellos=\(record.hellos.count)"
+    }
+  }
   var hellos: [[String: Any]] { record.lock.withLock { record.hellos } }
   var upgradeHeaderNames: Set<String> { record.lock.withLock { record.headerNames } }
 

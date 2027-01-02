@@ -184,7 +184,7 @@ export function scoutAskHandoff(
   }
   if (running && call.tool === "askBot") return { ...none, state: "sending" };
   const waitNote = call.tool === "bots_ask" && call.waitState === "timed_out"
-    ? "Stopped waiting after 10 minutes; its answer will be in its thread."
+    ? "Stopped waiting after 10 minutes; its answer will be in its chat."
     : null;
   if (live?.needsYou) return { ...none, state: "needs_you", reason: waitNote };
   if (live?.working) return { ...none, state: "working", reason: waitNote, activity: live.activity?.trim() || null };

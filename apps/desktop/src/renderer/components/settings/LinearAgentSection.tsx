@@ -1,14 +1,14 @@
 import { plainErrorText } from "../../lib/plainError";
 import { PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowSquareOut, CaretDown, Check, CircleNotch, Copy, Robot } from "@phosphor-icons/react";
 import type { AiPermissionSettings, LinearAgentOverview, ModelConfig, OpenProjectBinding } from "../../../shared/types";
-import { getAppDefaultModelDescriptor, getDefaultModelDescriptor, getModelById } from "../../../shared/modelRegistry";
+import { getModelById } from "../../../shared/modelRegistry";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
-import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
 import { RulePermissionPicker } from "../automations/RulePermissionPicker";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { confirmDialog } from "../ui/dialog";
@@ -90,16 +90,11 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
   const [busy, setBusy] = useState<string | null>(null);
   const registeredOnceRef = useRef(false);
 
-  const { recents } = useModelRecents();
-  const suggestedModelId = useMemo(
-    () => recents[0] ?? getAppDefaultModelDescriptor()?.id ?? getDefaultModelDescriptor("claude")?.id ?? "",
-    [recents],
-  );
-  const [modelId, setModelId] = useState<string>("");
+  const [effectiveModelId, setModelId] = useState(() => defaultBackgroundModelId());
+  const [route, setRoute] = useState<Pick<ModelConfig, "credentialId" | "presetId">>({});
   const [effort, setEffort] = useState<string | null>(null);
   const [permissionConfig, setPermissionConfig] = useState<AiPermissionSettings | undefined>(undefined);
   const [answerMentions, setAnswerMentions] = useState(true);
-  const effectiveModelId = modelId || suggestedModelId;
   const descriptor = effectiveModelId ? getModelById(effectiveModelId) : undefined;
   const hasReasoning = (descriptor?.reasoningTiers?.length ?? 0) > 0;
 
@@ -192,6 +187,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
     if (!rulePin) throw new Error("No computer with this project is online.");
     const modelConfig: ModelConfig = {
       modelId: effectiveModelId,
+      ...route,
       ...(hasReasoning && effort ? { thinkingLevel: effort as ModelConfig["thinkingLevel"] } : {}),
     };
     await automations.saveDraft({
@@ -208,7 +204,7 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
         throw new Error(`The delegations rule is on, but the mentions rule was not saved: ${plainErrorText(err, `${BRAND.NAME} couldn't save the rule.`)}. Add it in Automations.`);
       }
     }
-  }), [answerMentions, effectiveModelId, effort, hasReasoning, load, permissionConfig, rulePin, run]);
+  }), [answerMentions, effectiveModelId, effort, hasReasoning, load, permissionConfig, route, rulePin, run]);
 
   const handleRemove = useCallback(async () => {
     const orgName = overview?.status?.orgName ?? "this workspace";
@@ -400,7 +396,11 @@ export function LinearAgentSection({ connected, viewerIsAdmin = null, pin = null
                   }}
                 >
                   <Field label="Model" wide>
-                    <ModelPicker value={effectiveModelId} onChange={(next) => { setModelId(next); setEffort(null); }} hidePermissionRail triggerClassName="w-full justify-between" />
+                    <ModelPicker value={effectiveModelId} onChange={(next, selection) => {
+                      setModelId(next);
+                      setRoute({ credentialId: selection?.credentialId, presetId: selection?.presetId });
+                      setEffort(null);
+                    }} hidePermissionRail triggerClassName="w-full justify-between" />
                   </Field>
                   {hasReasoning ? (
                     <Field label="Reasoning">

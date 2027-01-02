@@ -25,6 +25,7 @@ import {
   type AgentLedgerStoredEntry,
 } from "../../../desktop/src/shared/agentLedger";
 import { authenticate, type CallerTokenEnv } from "../callerToken";
+import { accountBlocked, isCloudBlocked } from "../cloud/blocks";
 import { CLOUD_PATHS } from "../cloud/contract";
 import {
   ROW_ID,
@@ -270,6 +271,7 @@ async function handleReportEntries(
   userId: string,
   now: number,
 ): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   const access = await readAccountLedgerAccess(env.DB, userId);
   if (!access.enabled) {
     return fail("ledger_disabled", "Agent feedback ledger is not enabled for this account.", 403);
@@ -515,7 +517,7 @@ export async function handleAccountLedgerRequest(
   }
   const userId = auth.userId;
 
-  const signedOut = await refuseSignedOutMachine(request, userId, env);
+  const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs: auth.tokenIssuedAtMs });
   if (signedOut) return signedOut;
 
   if (path === STATUS_PATH) {

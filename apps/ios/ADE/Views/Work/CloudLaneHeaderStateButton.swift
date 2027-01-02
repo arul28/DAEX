@@ -14,6 +14,7 @@ struct CloudLaneHeaderStateButton: View {
   /// In a terminal's top bar: a message there doesn't wake the computer, and
   /// no state lines show a failed wake or a refusal, so the button does.
   var inTerminal = false
+  var trackedCli = false
   /// This chat's turn runs now, so Sleep asks first. Nil: the caller can't
   /// tell; the computer's status read decides, and with no answer it asks.
   var turnRunning: Bool? = nil
@@ -25,6 +26,10 @@ struct CloudLaneHeaderStateButton: View {
   /// Optional chat session id: when set, any live borrowed DAEX Cloud computers
   /// owned by this chat appear beside the lane's computer (or alone on a local chat).
   var chatId: String? = nil
+  /// The chat's lane for lane-owned shared runners; nil for personal chats and lane-less chats.
+  var chatLaneId: String? = nil
+  /// True for personal chats: they never see a lane-owned runner, only their own legacy chat runner.
+  var personalChat = false
   /// Only what the chat borrowed: another header shows its own computer already (a side chat's main chat).
   var borrowedOnly = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -138,7 +143,7 @@ struct CloudLaneHeaderStateButton: View {
   }
 
   var body: some View {
-    let live = syncService.cloudBorrowedInstances(forChatId: chatId)
+    let live = syncService.cloudBorrowedInstances(forChatId: chatId, laneId: personalChat ? nil : chatLaneId, personalChat: personalChat)
     let borrowed = live + [openBorrowed].compactMap { $0 }.filter { open in !live.contains { $0.id == open.id } }
     // The button holds its sheet, so it stays while the sheet is open, whatever the computer does meanwhile.
     let shown = self.shown ?? (open ? Shown(word: "Needs a look", symbol: "exclamationmark.icloud", dim: false, mac: false, trouble: true) : nil)
@@ -178,8 +183,19 @@ struct CloudLaneHeaderStateButton: View {
       if inToolbar {
         // The side rail's toolbar draws its own item.
         Button { ADEHaptics.light(); open = true } label: {
-          Label("\(Brand.cloudName): \(shown.word)", systemImage: shown.symbol)
-            .foregroundStyle(shown.trouble || due ? ADEColor.warning : (shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary))
+          Group {
+            if inTerminal {
+              HStack(spacing: 5) {
+                Image(systemName: shown.symbol)
+                Text(shown.waking ? shown.word + "…" : shown.word)
+                  .font(.caption.weight(.semibold))
+                  .lineLimit(1)
+              }
+            } else {
+              Label("\(Brand.cloudName): \(shown.word)", systemImage: shown.symbol)
+            }
+          }
+          .foregroundStyle(shown.trouble || due ? ADEColor.warning : (shown.dim ? ADEColor.textSecondary : ADEColor.textPrimary))
         }
         .accessibilityLabel(accessibilityStateLabel)
         .accessibilityHint("Shows this computer's state and actions.")
@@ -198,10 +214,18 @@ struct CloudLaneHeaderStateButton: View {
         .accessibilityIdentifier("Work.Chat.Header.CloudState")
       }
     }
+    .background {
+      if inTerminal && shown.waking {
+        TerminalWakePulse()
+          .padding(inToolbar ? -6 : -2)
+          .allowsHitTesting(false)
+      }
+    }
     .sheet(isPresented: $open) {
       CloudLaneStatusSheet(
         subject: .lane(fleetKey: fleetKey),
         inTerminal: inTerminal,
+        trackedCli: trackedCli,
         turnRunning: turnRunning,
         problem: shown.problem,
         problemRetry: shown.retry,
@@ -243,7 +267,9 @@ struct CloudLaneHeaderStateButton: View {
     .sheet(isPresented: Binding(get: { openBorrowed?.id == runner.id }, set: { if !$0, openBorrowed?.id == runner.id { openBorrowed = nil } })) {
       CloudLaneStatusSheet(
         subject: .borrowed(instanceId: runner.id, chatComputer: chatComputer),
+        requestingChatId: chatId,
         inTerminal: inTerminal,
+        trackedCli: trackedCli,
         turnRunning: turnRunning
       )
     }
@@ -332,5 +358,20 @@ struct CloudLaneHeaderStateButton: View {
         Circle().fill(ADEColor.warning).frame(width: 8, height: 8).offset(x: -6, y: 6).accessibilityHidden(true)
       }
     }
+  }
+}
+
+private struct TerminalWakePulse: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var bright = false
+
+  var body: some View {
+    Capsule()
+      .fill(ADEColor.accent.opacity(bright ? 0.32 : 0.12))
+      .overlay(Capsule().stroke(ADEColor.accent.opacity(bright ? 1 : 0.55), lineWidth: 1.5))
+      .shadow(color: ADEColor.accent.opacity(bright ? 0.85 : 0.25), radius: bright ? 7 : 2)
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: bright)
+      .onChange(of: reduceMotion, initial: true) { bright = !reduceMotion }
+      .accessibilityHidden(true)
   }
 }

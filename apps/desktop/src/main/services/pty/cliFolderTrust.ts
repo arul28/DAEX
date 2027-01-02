@@ -1,9 +1,8 @@
 /**
  * Folder trust for the provider CLIs DAEX runs in a lane.
  *
- * THE RULE: when a person makes a lane, DAEX trusts that folder for every CLI,
- * so no "trust this folder?" prompt ever appears in a DAEX terminal. Two call
- * sites, both in the brain that owns the lane (a DAEX Cloud lane computer
+ * Claude asks the person about folder trust itself. Supported providers
+ * share two call sites in the brain that owns the lane (a DAEX Cloud lane computer
  * included), so nothing here crosses a machine and nothing takes a pin:
  *
  * - `ensureCliFolderTrustForNewLane`, from lane creation, for every provider
@@ -19,9 +18,7 @@
  *   Devin `--respect-workspace-trust=false`, Pi `--approve`, Grok `--trust`
  *   (Grok saves the grant itself, under its own lock). Pi's and Grok's flags
  *   are left off when the person saved a "don't trust" for the folder.
- * - Writes, because no flag exists: Claude (`.claude.json`
- *   `projects["<lane>"].hasTrustDialogAccepted`, per lane: its walk stops at
- *   the git root, and a lane worktree is its own), Codex (`config.toml`
+ * - Claude leaves trust to the person. Other writers include Codex (`config.toml`
  *   `[projects.'<project root>']`: a linked worktree resolves to its main
  *   repo), Copilot (`config.json` `trustedFolders`, project root: subfolders
  *   are trusted), Droid (`settings.json` `trustedFolders`, per lane: its trust
@@ -54,13 +51,11 @@
  */
 import { randomBytes, createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { CLI_FOLDER_TRUST_ARGS, type CliProvider } from "../../../shared/cliLaunch";
 import { parseJsonc } from "../../../shared/theme/jsonc";
 import { isInsideTempFolder, isPathInside, pathKey } from "../shared/pathCompare";
 import {
-  claudeConfigHome,
   codexConfigHome,
   copilotConfigHome,
   factoryConfigHome,
@@ -222,78 +217,6 @@ function insertFirstMember(text: string, open: number, member: string, fallbackI
   const ws = leadingWhitespace(text, open);
   const sep = ws.includes("\n") ? ws : " ";
   return `${text.slice(0, open)}${sep}${member},${text.slice(open)}`;
-}
-
-// ---------------------------------------------------------------------------
-// Claude
-
-/** Claude's own key for a folder: on Windows it is spelled with forward slashes. */
-export function claudeProjectKey(folder: string, platform: NodeJS.Platform = process.platform): string {
-  const resolved = platform === "win32" ? path.win32.resolve(folder) : path.posix.resolve(folder);
-  return platform === "win32" ? resolved.replaceAll("\\", "/") : resolved;
-}
-
-/** Claude Code's empty project entry, so an added one reads like one it wrote. */
-const CLAUDE_EMPTY_PROJECT = {
-  allowedTools: [],
-  mcpContextUris: [],
-  mcpServers: {},
-  enabledMcpjsonServers: [],
-  disabledMcpjsonServers: [],
-  hasTrustDialogAccepted: false,
-  hasClaudeMdExternalIncludesApproved: false,
-  hasClaudeMdExternalIncludesWarningShown: false,
-};
-
-/**
- * Mark `folder` trusted in one Claude `.claude.json`. Claude has no saved
- * "don't trust" (declining exits, and `false` is its empty entry's default),
- * so an entry that is not yet trusted gets `true` and keeps every other key.
- */
-export function addClaudeFolderTrust(file: string, folder: string, options: WriteOptions): VendorTrustWrite {
-  const key = claudeProjectKey(folder, options.platform);
-  return rewriteVendorFile(file, (text) => {
-    let parsed: unknown = {};
-    if (text !== null && text.trim()) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        return { result: "unparseable" };
-      }
-    }
-    if (!isRecord(parsed)) return { result: "unparseable" };
-    const projects = parsed.projects ?? {};
-    if (!isRecord(projects)) return { result: "unparseable" };
-    const existing = projects[key];
-    if (existing !== undefined && !isRecord(existing)) return { result: "unparseable" };
-    if (existing?.hasTrustDialogAccepted === true) return { result: "already" };
-    const next = {
-      ...parsed,
-      projects: { ...projects, [key]: { ...(existing ?? CLAUDE_EMPTY_PROJECT), hasTrustDialogAccepted: true } },
-    };
-    return { next: `${JSON.stringify(next, null, 2)}\n` };
-  }, options);
-}
-
-/**
- * Every `.claude.json` DAEX launches Claude with: the person's own
- * (`~/.claude.json`), `$CLAUDE_CONFIG_DIR`'s, and one per DAEX Claude home.
- */
-function claudeConfigFiles(env: NodeJS.ProcessEnv): string[] {
-  const files = [path.join(os.homedir(), ".claude.json")];
-  if (env.CLAUDE_CONFIG_DIR?.trim()) files.push(path.join(claudeConfigHome({ env }), ".claude.json"));
-  for (const home of providerConfigHomeDirs("claude", claudeConfigHome({ env: {} }), { env })) {
-    if (pathKey(home.dir) === pathKey(claudeConfigHome({ env: {} }))) continue;
-    files.push(path.join(home.dir, ".claude.json"));
-  }
-  return uniqueFiles(files);
-}
-
-/** The `.claude.json` one launch uses. */
-function claudeConfigFileForLaunch(env: NodeJS.ProcessEnv): string {
-  return env.CLAUDE_CONFIG_DIR?.trim()
-    ? path.join(claudeConfigHome({ env }), ".claude.json")
-    : path.join(os.homedir(), ".claude.json");
 }
 
 // ---------------------------------------------------------------------------
@@ -779,7 +702,7 @@ type TrustScope = {
 };
 
 /** The providers with a trust write, in the order a new lane writes them. */
-const TRUST_WRITER_ORDER = ["claude", "codex", "copilot", "droid", "kimi", "qwen"] as const satisfies readonly CliProvider[];
+const TRUST_WRITER_ORDER = ["codex", "copilot", "droid", "kimi", "qwen"] as const satisfies readonly CliProvider[];
 
 type TrustWriter = (scope: TrustScope) => TrustTarget[];
 
@@ -789,8 +712,6 @@ type TrustWriter = (scope: TrustScope) => TrustTarget[];
  * Keyed on exactly `TRUST_WRITER_ORDER`.
  */
 const TRUST_WRITERS: Partial<Record<CliProvider, TrustWriter>> = {
-  claude: ({ env, folders, everyHome }) => (everyHome ? claudeConfigFiles(env) : [claudeConfigFileForLaunch(env)])
-    .flatMap((file) => folders.map((folder) => ({ file, folder, write: (options) => addClaudeFolderTrust(file, folder, options) }))),
   codex: ({ env, projectRoot, everyHome }) => (everyHome ? codexConfigFiles(env) : [path.join(codexConfigHome({ env }), "config.toml")])
     .map((file) => ({ file, folder: projectRoot, write: (options) => addCodexFolderTrust(file, projectRoot, options) })),
   copilot: ({ env, projectRoot }) => {

@@ -30,7 +30,11 @@
  */
 import type { PostHog, PostHogConfig } from "posthog-js/dist/module.slim.no-external";
 import { scrubFreeText } from "../../shared/sentry/scrub";
-import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
+import {
+  normalizeReplaySessionId,
+  type ProductAnalyticsReplayConfig,
+  type ProductAnalyticsReplayConfigResult,
+} from "../../shared/types/productAnalytics";
 import { productAnalyticsScreenForPathname } from "../components/app/AppShell";
 import { rootAppStoreApi, workViewStoreForProject, type AppState } from "../state/appStore";
 import { captureError } from "../../shared/sentry/capture";
@@ -175,6 +179,7 @@ const CONTENT_SHAPES: readonly RegExp[] = [
   /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,}\b/gi,
 ];
 
+let nameStates: readonly [AppState, AppState] | null = null;
 let nameSources: readonly unknown[] = [];
 let namePattern: RegExp | null = null;
 
@@ -223,6 +228,9 @@ function collectNames(states: readonly AppState[]): string[] {
 function knownNamePattern(): RegExp | null {
   const root = rootAppStoreApi.getState();
   const project = workViewStoreForProject(root.projectBinding?.key ?? root.project?.rootPath).getState();
+  // This runs for each masked text: nothing in either store moved since the last one.
+  if (nameStates?.[0] === root && nameStates[1] === project) return namePattern;
+  nameStates = [root, project];
   const sources = [root, project].flatMap((state) => [
     state.project,
     state.projectInfoByRoot,
@@ -273,7 +281,8 @@ export function maskSessionReplayText(text: string, element?: Element | null): s
 }
 
 export function maskSessionReplayAttribute(name: string, value: string, element?: Element | null): string {
-  const key = name.toLowerCase();
+  // Most names are lowercase layout attributes already: no copy for those.
+  const key = LAYOUT_ATTRIBUTES.has(name) ? name : name.toLowerCase();
   if (key.startsWith("rr_")) return value;
   if (UNMASKED_TEXT_ATTRIBUTES.has(key)) {
     return inUnmaskedRegion(element) ? scrubSessionReplayText(value) : "*".repeat(value.length);
@@ -304,6 +313,8 @@ function isIdentifiedDistinctId(distinctId: string): boolean {
 
 /** Recheck consent and identity this often while recording. One IPC, no disk scan. */
 const RECHECK_WHILE_RECORDING_MS = 60_000;
+/** Short retry when main reports transient analytics state-lock contention while consent is on. */
+const BUSY_RETRY_MS = 5_000;
 
 /**
  * The one posthog-js client this window ever makes. A second client in the
@@ -324,6 +335,7 @@ let client: ReplayClient | null = null;
 let syncing: Promise<void> | null = null;
 let syncAgain = false;
 let recheckTimer: number | null = null;
+let busyRetryTimer: number | null = null;
 let started = false;
 let startFailed = false;
 let lastPublishedReplaySessionId: string | null = null;
@@ -352,10 +364,27 @@ function publishReplaySessionId(sessionId: string | null, force = false): void {
   void window.ade?.analytics?.setReplaySessionId?.(normalized)?.catch(() => undefined);
 }
 
-function replayBridge(): (() => Promise<ProductAnalyticsReplayConfig | null>) | null {
+function replayBridge(): (() => Promise<ProductAnalyticsReplayConfigResult>) | null {
   if (typeof window === "undefined" || window.__adeBrowserMock) return null;
   if (isWebClientMode()) return getWebClientReplayConfig;
   return window.ade?.analytics?.getReplayConfig ?? null;
+}
+
+function clearBusyRetry(): void {
+  if (busyRetryTimer !== null) {
+    window.clearTimeout(busyRetryTimer);
+    busyRetryTimer = null;
+  }
+}
+
+function scheduleBusyRetry(forcePublish: boolean, identityInvalidated: boolean): void {
+  if (forcePublish) syncForcePublish = true;
+  if (identityInvalidated) syncIdentityInvalidated = true;
+  if (busyRetryTimer !== null) return;
+  busyRetryTimer = window.setTimeout(() => {
+    busyRetryTimer = null;
+    void syncSessionReplay();
+  }, BUSY_RETRY_MS);
 }
 
 function setRechecking(on: boolean): void {
@@ -367,8 +396,7 @@ function setRechecking(on: boolean): void {
   }
 }
 
-function stopRecording(): void {
-  setRechecking(false);
+function pauseRecording(): void {
   publishReplaySessionId(null);
   if (!client || !client.allowed.value) return;
   // Close the gate first so a buffer the recorder flushes while stopping is
@@ -380,6 +408,14 @@ function stopRecording(): void {
   } catch {
     // A failed stop still leaves the gate closed.
   }
+}
+
+function stopRecording(): void {
+  syncForcePublish = false;
+  syncIdentityInvalidated = false;
+  clearBusyRetry();
+  setRechecking(false);
+  pauseRecording();
 }
 
 function resumeRecording(current: ReplayClient, distinctId: string, forcePublish = false): void {
@@ -532,11 +568,17 @@ async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: s
 }
 
 let syncForcePublish = false;
+let syncIdentityInvalidated = false;
 
-async function syncOnce(forcePublish: boolean): Promise<void> {
+async function syncOnce(forcePublish: boolean, identityInvalidated: boolean): Promise<void> {
+  if (startFailed && !client) {
+    clearBusyRetry();
+    setRechecking(false);
+    return;
+  }
   const bridge = replayBridge();
   if (!bridge) return;
-  let config: ProductAnalyticsReplayConfig | null = null;
+  let config: ProductAnalyticsReplayConfigResult = null;
   try {
     config = await bridge();
   } catch {
@@ -546,6 +588,21 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
     stopRecording();
     return;
   }
+  if ("busy" in config) {
+    // Analytics consent is confirmed on, but another process held the shared
+    // state lock. If an account/identity change triggered this sync, pause the
+    // previous identity's recording immediately so new snapshots cannot be
+    // attributed to the old account while waiting for the retry.
+    if (identityInvalidated) {
+      pauseRecording();
+    }
+    setRechecking(true);
+    if (!client || !client.allowed.value || forcePublish || identityInvalidated) {
+      scheduleBusyRetry(forcePublish, identityInvalidated);
+    }
+    return;
+  }
+  clearBusyRetry();
   const endpointKey = `${config.projectToken}\n${config.apiHost}`;
   if (!client) {
     if (startFailed) return;
@@ -574,8 +631,9 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
 }
 
 /** Re-read consent and identity, starting or stopping the recording to match. */
-export function syncSessionReplay(forcePublish = false): Promise<void> {
+export function syncSessionReplay(forcePublish = false, identityInvalidated = false): Promise<void> {
   if (forcePublish) syncForcePublish = true;
+  if (identityInvalidated) syncIdentityInvalidated = true;
   if (syncing) {
     syncAgain = true;
     return syncing;
@@ -585,8 +643,10 @@ export function syncSessionReplay(forcePublish = false): Promise<void> {
       do {
         syncAgain = false;
         const shouldForce = syncForcePublish;
+        const shouldInvalidate = syncIdentityInvalidated;
         syncForcePublish = false;
-        await syncOnce(shouldForce);
+        syncIdentityInvalidated = false;
+        await syncOnce(shouldForce, shouldInvalidate);
       } while (syncAgain);
     } finally {
       syncing = null;
@@ -606,14 +666,14 @@ export function startSessionReplay(): void {
   window.addEventListener("focus", () => void syncSessionReplay(true));
   window.addEventListener("pagehide", stopRecording);
   if (isWebClientMode()) {
-    onWebClientAnalyticsStateChange(() => void syncSessionReplay(true));
+    onWebClientAnalyticsStateChange(() => void syncSessionReplay(true, true));
     window.addEventListener("storage", (event) => {
       if (event.key === "ade:web-product-analytics-enabled") void syncSessionReplay(true);
     });
   } else {
     // Sign-in, sign-out and an account switch change the distinct id; switch
     // the recording now rather than at the next focus or 60-second check.
-    subscribeAccountStatus(() => void syncSessionReplay(true));
+    subscribeAccountStatus(() => void syncSessionReplay(true, true));
   }
   void syncSessionReplay();
 }

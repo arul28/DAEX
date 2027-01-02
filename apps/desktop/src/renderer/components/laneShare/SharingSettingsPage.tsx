@@ -489,8 +489,8 @@ function LanesYouShared({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: 
     body = (
       <EmptyRow
         icon={<UsersThree size={15} weight="duotone" />}
-        title="No shared lanes yet"
-        hint="Click Share in any lane or chat header to invite someone."
+        title="Nothing shared yet"
+        hint="Invited people and their access appear here."
       />
     );
   } else if (groups.length > 0) {

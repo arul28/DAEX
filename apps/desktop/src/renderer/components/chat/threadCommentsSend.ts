@@ -33,6 +33,7 @@ import {
   threadCommentCreateArgs,
   threadCommentFailed,
   threadCommentWorkInFlight,
+  withInvalidatedBundledThreadComments,
   writeThreadCommentChange,
   type ThreadCommentReach,
   type ThreadCommentsApi,
@@ -278,7 +279,11 @@ export async function handOverHeldThreadComments(
           if (existing) return existing;
         }
         attemptedCreate = true;
-        return api.create(threadCommentCreateArgs(held), callPin);
+        return withInvalidatedBundledThreadComments(
+          sessionId,
+          callPin,
+          () => api.create(threadCommentCreateArgs(held), callPin),
+        );
       });
       // An edit made while a call was out, or an older copy, wins over nothing: the host copy follows this device's.
       for (let pass = 0; pass < 3 && saved; pass += 1) {
@@ -290,12 +295,16 @@ export async function handOverHeldThreadComments(
         }
         if (saved.body === latest.body && saved.includeInNextSend === latest.includeInNextSend) break;
         const hostId: string = saved.id;
-        saved = await reach((callPin): Promise<ChatThreadComment> => api.update({
+        saved = await reach((callPin): Promise<ChatThreadComment> => withInvalidatedBundledThreadComments(
           sessionId,
-          commentId: hostId,
-          body: latest.body,
-          includeInNextSend: latest.includeInNextSend,
-        }, callPin));
+          callPin,
+          () => api.update({
+            sessionId,
+            commentId: hostId,
+            body: latest.body,
+            includeInNextSend: latest.includeInNextSend,
+          }, callPin),
+        ));
       }
     } catch (error) {
       // A send already took this comment (its earlier hand-over landed): it left once, and never goes twice.

@@ -123,8 +123,6 @@ async function settleSteppingTimeouts<T>(work: () => Promise<T>): Promise<T> {
 const streamText = vi.fn();
 const claudeSdkCreateSessionCompat = vi.hoisted(() => vi.fn());
 const claudeSdkResumeSessionCompat = vi.hoisted(() => vi.fn());
-const cursorModelsListMock = vi.hoisted(() => vi.fn());
-const ORIGINAL_CURSOR_API_KEY = process.env.CURSOR_API_KEY;
 const ORIGINAL_CLAUDE_CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR;
 const ORIGINAL_CODEX_HOME = process.env.CODEX_HOME;
 const ORIGINAL_ADE_HOME = process.env.ADE_HOME;
@@ -137,26 +135,11 @@ vi.mock("@opencode-ai/sdk", () => ({
   createOpencodeClient: vi.fn(() => ({})),
 }));
 
-vi.mock("@cursor/sdk", () => ({
-  Cursor: {
-    models: {
-      list: (...args: unknown[]) => cursorModelsListMock(...args),
-    },
-  },
-}));
-
 // ---------------------------------------------------------------------------
 // vi.hoisted mock state
 // ---------------------------------------------------------------------------
 const mockState = vi.hoisted(() => ({
-  /**
-   * Bumped by `beforeEach`. A chat service outlives the test that built it when
-   * that test fails mid-turn, and its in-flight Cursor turn then records into
-   * the NEXT test's freshly-emptied `cursorSdkSendCalls` — which shifts every
-   * index the next test asserts on and turns one honest failure into three
-   * unreadable ones. Connections stamp the generation they were acquired in and
-   * stop recording once it has moved on.
-   */
+  // Late callbacks from an earlier test must not update the next test's state.
   generation: 0,
   sessions: new Map<string, any>(),
   sessionLinearLinks: new Map<string, any[]>(),
@@ -241,40 +224,12 @@ const mockState = vi.hoisted(() => ({
   pendingCodexResponses: [] as Array<() => void>,
   codexCollaborationModes: [{ mode: "default" }, { mode: "plan" }] as Array<Record<string, unknown> | string>,
   codexLineHandler: null as ((line: string) => void) | null,
-  cursorSdkAcquireCalls: [] as Array<Record<string, unknown>>,
-  cursorSdkSendCalls: [] as Array<Record<string, unknown>>,
-  /** Waiting on `cursorSendsReached`; settled as each send is recorded. */
-  cursorSendWaiters: [] as Array<{ count: number; resolve: () => void }>,
-  cursorSdkPolicyUpdates: [] as Array<Record<string, unknown>>,
-  cursorSdkPooled: null as any,
-  /** Text pushed through `Run.steer()`, in call order. */
-  cursorSdkSteerCalls: [] as string[],
-  /** What the mocked `Run.steer()` reports back. */
-  cursorSteerOutcome: "complete_delivered" as "complete_delivered" | "revert_to_followup" | "unsupported",
-  /** Set to make the mocked `Run.steer()` throw, standing in for a dead worker. */
-  cursorSteerError: null as Error | null,
-  /** Runs inside the mocked `Run.steer()`, before it answers. */
-  onCursorSteer: null as null | (() => void),
-  /** When set, the mocked `Run.steer()` waits on this before answering. */
-  cursorSteerGate: null as Promise<void> | null,
-  cursorSdkAgentIdForNextAcquire: null as string | null,
-  cursorSdkCloudRequests: [] as Array<{ type: string; payload: Record<string, unknown> }>,
-  cursorSdkCloudResponses: new Map<string, unknown>(),
   /** Every `scheduleTurnUsageFollowUps` call, recorded by the pass-through mock below. */
   turnUsageFollowUps: [] as Array<Record<string, unknown>>,
   /** When set, stands in for the Pi worker pool (`acquirePiSdkConnection`). */
   piAcquire: null as null | ((args: Record<string, unknown>) => Promise<{ generation: number; pooled: any }>),
   /** When set, stands in for `resolvePiInstallation`. */
   piInstallation: null as null | Record<string, unknown>,
-  cursorSendPromptGate: null as Promise<void> | null,
-  cursorSendPromptError: null as unknown,
-  /** How many sends have thrown `cursorSendPromptError`. */
-  cursorSendPromptErrorThrows: 0,
-  cursorSendPromptResult: null as unknown,
-  onCursorSendPrompt: null as ((pooled: any) => void) | null,
-  cursorAcquireErrorOnCall: null as number | null,
-  cursorSdkPoisonCalls: [] as string[],
-  onCursorCancel: null as (() => void) | null,
   droidAcquireCalls: [] as Array<Record<string, unknown>>,
   droidNewSessionCalls: [] as Array<Record<string, unknown>>,
   droidPromptCalls: [] as Array<Record<string, unknown>>,
@@ -301,45 +256,12 @@ const mockState = vi.hoisted(() => ({
       queueMicrotask(emitResponse);
     }
   },
-  releaseCursorSendPrompt: null as (() => void) | null,
-  releaseCursorSteer: null as (() => void) | null,
-  cursorSendParks: [] as Array<() => void>,
-  cursorSteerParks: [] as Array<() => void>,
 }));
 
 const turnDiffMockState = vi.hoisted(() => ({
   beforeTreeGates: [] as Array<Promise<Map<string, string> | null>>,
   collectSummary: null as ((args: any) => unknown) | null,
 }));
-
-/**
- * Park a Cursor `sendPrompt` on a promise whose resolver lives on
- * `mockState`, so `afterEach` can settle it. A never-resolving
- * `new Promise(() => {})` left a live turn hanging; later tests then
- * hit Vitest's 20s `testTimeout` instead of a `waitFor` assertion.
- *
- * Nested parks (a recycle that re-stalls send 3 while send 1 is still
- * open) must not settle the earlier one. `afterEach` drains the whole
- * stack.
- */
-function parkCursorSend(): () => void {
-  let resolveGate = () => {};
-  mockState.cursorSendPromptGate = new Promise<void>((resolve) => {
-    resolveGate = resolve;
-  });
-  const release = () => {
-    resolveGate();
-    if (mockState.cursorSendPromptGate) mockState.cursorSendPromptGate = null;
-    const idx = mockState.cursorSendParks.indexOf(release);
-    if (idx >= 0) mockState.cursorSendParks.splice(idx, 1);
-  };
-  mockState.cursorSendParks.push(release);
-  mockState.releaseCursorSendPrompt = () => {
-    const parks = mockState.cursorSendParks.splice(0);
-    for (const park of parks) park();
-  };
-  return release;
-}
 
 vi.mock("node:crypto", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -591,6 +513,7 @@ vi.mock("@opencode/client", () => ({
         nextId += 1;
         const info = {
           id: `opencode-v2-session-${mockState.generation}-${nextId}`,
+          ...(args.parentID ? { parentID: args.parentID } : {}),
           title: args.title ?? "",
           metadata: args.metadata ?? {},
           agent: "build",
@@ -646,9 +569,19 @@ vi.mock("@opencode/client", () => ({
           }),
         },
         mcp: { list: vi.fn(async () => ({ data: [] })) },
-        permission: { reply: vi.fn(async () => ({ data: {} })) },
+        permission: {
+          reply: vi.fn(async () => ({ data: {} })),
+          request: { list: vi.fn(async () => ({ data: [] })) },
+        },
         question: { reply: vi.fn(async () => ({ data: {} })), reject: vi.fn(async () => ({ data: {} })) },
         session: {
+          active: vi.fn(async () => ({})),
+          list: vi.fn(async ({ parentID }: { parentID?: string | null } = {}) => ({
+            data: [...sessions.values()].filter((session) =>
+              parentID === undefined ? true : parentID === null ? !session.parentID : session.parentID === parentID
+            ),
+            cursor: {},
+          })),
           create: vi.fn(async (args: any) => {
             if (mockState.openCodeSessionCreateBarrier) await mockState.openCodeSessionCreateBarrier;
             return createSession(args);
@@ -806,6 +739,8 @@ vi.mock("../ai/codexExecutable", () => ({
 // The converters read provider stores (and OpenCode shells out); import tests
 // script the page they return instead. Default: a session with no messages.
 vi.mock("../externalSessions/events", () => ({
+  discoverExternalSessionRecord: vi.fn(async () => null),
+  jsonlSourceFor: vi.fn(() => null),
   loadExternalSessionEvents: vi.fn(async () => ({
     events: [],
     hasOlder: false,
@@ -880,6 +815,7 @@ vi.mock("../ai/claudeModelUtils", () => ({
 }));
 
 vi.mock("../ai/providerRuntimeHealth", () => ({
+  resetProviderRuntimeHealth: vi.fn(),
   getProviderRuntimeHealth: vi.fn(() => null),
   reportProviderRuntimeAuthFailure: vi.fn(),
   reportProviderRuntimeFailure: vi.fn(),
@@ -917,7 +853,9 @@ vi.mock("./droidModelsDiscovery", () => ({
   }]),
 }));
 
-vi.mock("../ai/authDetector", () => ({
+vi.mock("../ai/authDetector", async () => ({
+  readAgentCliSavedLogin: (await vi.importActual<typeof import("../ai/authDetector")>("../ai/authDetector")).readAgentCliSavedLogin,
+  invalidateCliAuthStatusCache: vi.fn(),
   detectAllAuth: vi.fn(async () => []),
   readCopilotSavedLogins: vi.fn(async () => []),
   // The ACP adapter reads this to resolve a binary and to gate the catalog.
@@ -1023,149 +961,6 @@ vi.mock("./chatTranscriptFileRead", async (importOriginal) => {
   return { ...actual, readTranscriptFileSync, readTranscriptFile };
 });
 
-vi.mock("./cursorSdkPool", () => ({
-  sanitizeCursorSdkWorkerBaseEnv: vi.fn((baseEnv: NodeJS.ProcessEnv) => {
-    const env = { ...baseEnv };
-    delete env.CURSOR_API_KEY;
-    delete env.CURSOR_AUTH_TOKEN;
-    delete env.ADE_HOME;
-    delete env.ADE_PACKAGE_CHANNEL;
-    delete env.ADE_RUNTIME_SOCKET_PATH;
-    delete env.ADE_RPC_SOCKET_PATH;
-    delete env.ADE_DESKTOP_BRIDGE_SOCKET_PATH;
-    delete env.ADE_RUNTIME_BUILD_HASH;
-    delete env.ADE_RUNTIME_PARENT_PID;
-    delete env.ADE_RUNTIME_IDLE_EXIT_MS;
-    delete env.ADE_CLI_ENTRY_PATH;
-    delete env.ADE_CLI_JS;
-    delete env.ADE_CLI_INSTALL_NAME;
-    delete env.ADE_DEFAULT_ROLE;
-    delete env.ADE_DESKTOP_APP_NAME;
-    delete env.ADE_ALLOW_RUNTIME_SERVICE_SELF_MUTATION;
-    delete env.ADE_ALLOW_LOCAL_RELEASE_SERVICE_INSTALL;
-    delete env.ELECTRON_RUN_AS_NODE;
-    return env;
-  }),
-  isCursorSdkPooledAlive: vi.fn((pooled: any) =>
-    pooled?.process?.exitCode == null
-    && !pooled?.process?.killed
-    && pooled?.process?.connected !== false
-  ),
-  acquireCursorSdkConnection: vi.fn(async (args: Record<string, unknown>) => {
-    const acquiredGeneration = mockState.generation;
-    mockState.cursorSdkAcquireCalls.push(args);
-    if (mockState.cursorAcquireErrorOnCall === mockState.cursorSdkAcquireCalls.length) {
-      throw new Error("Cursor SDK worker failed to start.");
-    }
-    const agentId = mockState.cursorSdkAgentIdForNextAcquire ?? "cursor-sdk-agent-1";
-    mockState.cursorSdkAgentIdForNextAcquire = null;
-    const pooled: any = {
-      process: { exitCode: null, killed: false },
-      bridge: {
-        onEvent: null as any,
-        onRunStarted: null as any,
-        onRunResult: null as any,
-        onHookRequest: null as any,
-      },
-      agentId,
-      runId: null,
-      request: vi.fn(async (type: string, payload?: unknown) => {
-        if (type === "policy_update") {
-          mockState.cursorSdkPolicyUpdates.push(payload as Record<string, unknown>);
-        }
-        if (type === "cloud.send.stream") {
-          mockState.cursorSdkCloudRequests.push({ type, payload: (payload as Record<string, unknown>) ?? {} });
-          if (mockState.cursorSdkCloudResponses.has(type)) {
-            const response = mockState.cursorSdkCloudResponses.get(type);
-            if (response instanceof Error) throw response;
-            return response;
-          }
-          return {
-            agentId: "cloud-agent-1",
-            runId: "cloud-run-1",
-            status: "finished",
-            result: { status: "finished" },
-          };
-        }
-        if (type === "cloud.followup") {
-          mockState.cursorSdkCloudRequests.push({ type, payload: (payload as Record<string, unknown>) ?? {} });
-          if (mockState.cursorSdkCloudResponses.has(type)) {
-            const response = mockState.cursorSdkCloudResponses.get(type);
-            if (response instanceof Error) throw response;
-            return response;
-          }
-          return {
-            agentId: (payload as Record<string, unknown>)?.agentId ?? "cloud-agent-1",
-            runId: "cloud-run-2",
-            status: "finished",
-            result: { status: "finished" },
-          };
-        }
-        if (type === "cloud.run.cancel") {
-          mockState.cursorSdkCloudRequests.push({ type, payload: (payload as Record<string, unknown>) ?? {} });
-          return { ok: true };
-        }
-        return {};
-      }),
-      sendPrompt: vi.fn(async (payload: Record<string, unknown>) => {
-        // A service leaked by a failed earlier test must not write into this
-        // test's ledger; see `mockState.generation`.
-        if (acquiredGeneration === mockState.generation) {
-          mockState.cursorSdkSendCalls.push(payload);
-          const sent = mockState.cursorSdkSendCalls.length;
-          mockState.cursorSendWaiters = mockState.cursorSendWaiters.filter((waiter) => {
-            if (sent < waiter.count) return true;
-            waiter.resolve();
-            return false;
-          });
-        }
-        mockState.onCursorSendPrompt?.(pooled);
-        if (mockState.cursorSendPromptGate) await mockState.cursorSendPromptGate;
-        // Only this test's sends fail: a send leaked by an earlier test that
-        // read it would recycle too and take an acquire slot this test armed.
-        if (mockState.cursorSendPromptError && acquiredGeneration === mockState.generation) {
-          mockState.cursorSendPromptErrorThrows += 1;
-          throw mockState.cursorSendPromptError;
-        }
-        if (mockState.cursorSendPromptResult) return mockState.cursorSendPromptResult;
-        return { id: "cursor-sdk-run-1", status: "finished" };
-      }),
-      updatePolicy: vi.fn(async (policy: Record<string, unknown>) => {
-        mockState.cursorSdkPolicyUpdates.push(policy);
-      }),
-      cancel: vi.fn(async () => {
-        mockState.onCursorCancel?.();
-      }),
-      steer: vi.fn(async (text: string) => {
-        mockState.cursorSdkSteerCalls.push(text);
-        // Lets a test end the live turn from inside the steer call, which is the
-        // real shape of `revert_to_followup`: the turn refuses because it just
-        // finished.
-        mockState.onCursorSteer?.();
-        if (mockState.cursorSteerGate) await mockState.cursorSteerGate;
-        if (mockState.cursorSteerError) throw mockState.cursorSteerError;
-        return { outcome: mockState.cursorSteerOutcome };
-      }),
-      dispose: vi.fn(),
-    };
-    mockState.cursorSdkPooled = pooled;
-    return { generation: 1, pooled };
-  }),
-  releaseCursorSdkConnection: vi.fn(),
-  poisonCursorSdkConnection: vi.fn((poolKey: string) => {
-    mockState.cursorSdkPoisonCalls.push(poolKey);
-    return true;
-  }),
-  resolveCursorSdkUserHome: vi.fn(() => "/Users/admin"),
-  runCursorSdkCatalogRequest: vi.fn(async () => []),
-  runCursorSdkCloudRequest: vi.fn(async (args: { type: string; payload: Record<string, unknown> }) => {
-    mockState.cursorSdkCloudRequests.push({ type: args.type, payload: args.payload });
-    if (mockState.cursorSdkCloudResponses.has(args.type)) {
-      return mockState.cursorSdkCloudResponses.get(args.type);
-    }
-    return {};
-  }),
-}));
 
 vi.mock("./droidSdkPool", () => ({
   acquireDroidSdkConnection: vi.fn(async (args: Record<string, unknown>) => {
@@ -1344,8 +1139,6 @@ import {
   createAgentChatService,
   restartRecoveryStopAttribution,
   flushAllQueuedTranscriptWrites,
-  CURSOR_SDK_FIRST_EVENT_WATCHDOG_MS,
-  CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS,
 } from "./agentChatService";
 import { createChatRuntimeBudget } from "./chatRuntimeBudget";
 import { readThreadPointerLedger } from "./threadPointerLedger";
@@ -1363,14 +1156,13 @@ import { deriveScheduledWorkSnapshots } from "../../../shared/chatScheduledWork"
 import { parseAgentChatTranscript } from "../../../shared/chatTranscript";
 import type { ChatScheduledWorkRecord, ChatScheduledWorkState } from "./chatScheduledWorkScheduler";
 import { mapPermissionToClaude, mapPermissionToCodex } from "./permissionMapping";
-import { acquireCursorSdkConnection, releaseCursorSdkConnection } from "./cursorSdkPool";
 import {
   CODEX_REPLAY_MAX_CHARS,
   COMPACT_REPLAY_HEADER,
 } from "./crossProviderReplayFork";
 import { acquireDroidSdkConnection } from "./droidSdkPool";
-import { clearCursorCliModelsCache, probeCursorSdkModelDiscovery } from "./cursorModelsDiscovery";
-import type { AdeTurnUsageRecord, AgentChatCreateArgs, AgentChatCreateScheduledWorkArgs, AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope, ComputerUseBackendStatus, LaneLinearIssue, PendingInputRequest } from "../../../shared/types";
+import type { AdeTurnUsageRecord, AgentChatCreateArgs, AgentChatCreateScheduledWorkArgs, AgentChatCrossMachineHandoffCapsule, AgentChatEventEnvelope, ComputerUseBackendStatus, LaneLinearIssue, LaneGitHubIssue, PendingInputRequest } from "../../../shared/types";
+import type { LaneJiraIssue } from "../../../shared/types/jira";
 import { PTY_SEND_PRE_DELIVERY_ERROR_CODE } from "../../../shared/types";
 import { makeLinearIssueContextAttachment } from "../../../shared/chatContextAttachments";
 import { stableStringify } from "../shared/utils";
@@ -1721,6 +1513,20 @@ function createLogger() {
 }
 
 function createMockLaneService() {
+  const tracker = <T,>(saved = new Map<string, { issue: T; role: string }[]>()) => ({
+    list: vi.fn(({ chatSessionId }: { chatSessionId: string }) => saved.get(chatSessionId) ?? []),
+    attach: vi.fn(({ chatSessionId, issues, role = "worked", includeInPr = true, closeOnMerge = false }:
+      { chatSessionId: string; issues: T[]; role?: string; includeInPr?: boolean; closeOnMerge?: boolean }) => {
+      const links = issues.map((issue) => ({
+        issue, role, source: "chat_attach", includeInPr, closeOnMerge, evidence: { chatSessionId },
+      }));
+      saved.set(chatSessionId, [...(saved.get(chatSessionId) ?? []), ...links]);
+      return links;
+    }),
+  });
+  const linear = tracker<LaneLinearIssue>(mockState.sessionLinearLinks);
+  const github = tracker<LaneGitHubIssue>();
+  const jira = tracker<LaneJiraIssue>();
   const laneRoots: Record<string, string> = {
     "lane-1": tmpRoot,
     "lane-2": path.join(tmpRoot, "lane-2"),
@@ -1745,6 +1551,7 @@ function createMockLaneService() {
     },
   ];
   return {
+    projectId: "project-1",
     getPrimaryLane: () => ({ laneId: "lane-1", worktreePath: tmpRoot, branchRef: "main" }),
     getLaneBaseAndBranch: vi.fn((laneId: string) => {
       const lane = lanes.find((entry) => entry.id === laneId);
@@ -1797,25 +1604,13 @@ function createMockLaneService() {
       return lane;
     }),
     getLane: vi.fn((laneId: string) => lanes.find((lane) => lane.id === laneId) ?? null),
-    // Session-scoped Linear link store so tests can assert that a launched chat
-    // actually persists its attached issue (FIX 1) and that the directive
-    // injection (FIX 4) sees the attached issues.
-    attachLinearIssueToSession: vi.fn((args: { chatSessionId: string; issues: LaneLinearIssue[]; role?: string }) => {
-      const existing = mockState.sessionLinearLinks.get(args.chatSessionId) ?? [];
-      const links = args.issues.map((issue) => ({
-        issue,
-        role: args.role ?? "worked",
-        source: "chat_attach" as const,
-        includeInPr: true,
-        closeOnMerge: false,
-        evidence: { chatSessionId: args.chatSessionId },
-      }));
-      mockState.sessionLinearLinks.set(args.chatSessionId, [...existing, ...links]);
-      return links;
-    }),
+    attachLinearIssueToSession: linear.attach,
+    listLinearIssuesForSession: linear.list,
+    attachGitHubIssueToSession: github.attach,
+    listGitHubIssuesForSession: github.list,
+    attachJiraIssueToSession: jira.attach,
+    listJiraIssuesForSession: jira.list,
     linkLinearIssues: vi.fn(() => {}),
-    listLinearIssuesForSession: vi.fn((args: { chatSessionId: string }) =>
-      mockState.sessionLinearLinks.get(args.chatSessionId) ?? []),
   } as any;
 }
 
@@ -1970,6 +1765,14 @@ function createMockSessionService() {
         row.lastOutputPreview = preview;
         row.lastActivityAt = new Date().toISOString();
       }
+    }),
+    requestAttention: vi.fn((sessionId: string, message: string, source: string) => {
+      const row = sessions.get(sessionId);
+      if (!row) return false;
+      row.attentionRequestedAt = new Date().toISOString();
+      row.attentionMessage = message;
+      row.attentionSource = source;
+      return true;
     }),
     clearAttentionRequest: vi.fn((sessionId: string, expectedSource?: string, notAfter?: string) => {
       const row = sessions.get(sessionId);
@@ -2251,20 +2054,9 @@ function createService(overrides: Record<string, unknown> = {}) {
     ...overrides,
   });
 
-  return { service, logger, laneService, sessionService, projectConfigService, aiIntegrationService };
-}
+  const createSession = service.createSession.bind(service);
 
-/**
- * Resolves once this test has recorded `count` Cursor sends. It waits on the
- * send itself, not a poll against the wall clock: a recycle re-send can take
- * longer than a poll's budget on a loaded CI runner. Real timers only; a test
- * that must advance fake timers to reach the send keeps `vi.waitFor`.
- */
-function cursorSendsReached(count: number): Promise<void> {
-  if (mockState.cursorSdkSendCalls.length >= count) return Promise.resolve();
-  return new Promise((resolve) => {
-    mockState.cursorSendWaiters.push({ count, resolve });
-  });
+  return { service, createPublicSession: createSession, logger, laneService, sessionService, projectConfigService, aiIntegrationService };
 }
 
 async function waitFor(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
@@ -2586,34 +2378,9 @@ beforeEach(() => {
   mockState.pendingCodexResponses = [];
   mockState.codexCollaborationModes = [{ mode: "default" }, { mode: "plan" }];
   mockState.codexLineHandler = null;
-  mockState.cursorSdkAcquireCalls = [];
-  mockState.cursorSdkSendCalls = [];
-  mockState.cursorSendWaiters = [];
-  mockState.cursorSdkPolicyUpdates = [];
-  mockState.cursorSdkPooled = null;
-  mockState.cursorSdkSteerCalls = [];
-  mockState.cursorSteerOutcome = "complete_delivered";
-  mockState.cursorSteerError = null;
-  mockState.onCursorSteer = null;
-  mockState.releaseCursorSteer = null;
-  mockState.cursorSteerParks = [];
-  mockState.cursorSteerGate = null;
-  mockState.cursorSdkAgentIdForNextAcquire = null;
-  mockState.cursorSdkCloudRequests = [];
   mockState.turnUsageFollowUps = [];
   mockState.piAcquire = null;
   mockState.piInstallation = null;
-  mockState.cursorSdkCloudResponses = new Map<string, unknown>();
-  mockState.releaseCursorSendPrompt = null;
-  mockState.cursorSendParks = [];
-  mockState.cursorSendPromptGate = null;
-  mockState.cursorSendPromptError = null;
-  mockState.cursorSendPromptErrorThrows = 0;
-  mockState.cursorSendPromptResult = null;
-  mockState.onCursorSendPrompt = null;
-  mockState.cursorAcquireErrorOnCall = null;
-  mockState.cursorSdkPoisonCalls = [];
-  mockState.onCursorCancel = null;
   mockState.droidAcquireCalls = [];
   mockState.droidNewSessionCalls = [];
   mockState.droidPromptCalls = [];
@@ -2624,9 +2391,6 @@ beforeEach(() => {
   mockState.copilotSendEvents = [];
   mockState.droidPromptGate = null;
   mockState.droidPromptError = null;
-  cursorModelsListMock.mockReset();
-  vi.mocked(acquireCursorSdkConnection).mockClear();
-  vi.mocked(releaseCursorSdkConnection).mockClear();
   vi.mocked(acquireDroidSdkConnection).mockClear();
   vi.mocked(streamText).mockReset();
   vi.mocked(claudeSdkCreateSessionCompat).mockReset();
@@ -2644,27 +2408,6 @@ beforeEach(() => {
   vi.mocked(detectAllAuth).mockResolvedValue([]);
   vi.mocked(parseAgentChatTranscript).mockReturnValue([]);
   vi.mocked(clearOpenCodeInventoryCache).mockClear();
-  clearCursorCliModelsCache();
-  // No test reaches Cursor's API. A Cursor send loads the model catalog when
-  // the chat names an effort; the catalog comes from `GET /v1/models` now, so
-  // a test that stubs the SDK's `Cursor.models.list` answers that read too,
-  // and anything else at api.cursor.com still fails. `vi.restoreAllMocks()` in
-  // afterEach puts `fetch` back.
-  const passThroughFetch = globalThis.fetch;
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    if (/^https:\/\/api\.cursor\.com\/v1\/models(?:\?|$)/u.test(url)) {
-      // `cursorModelsListMock` rejects in the tests that model a catalog that
-      // cannot be listed; that rejection is the answer here as well.
-      const rows = (await cursorModelsListMock()) as unknown[] | undefined;
-      return new Response(JSON.stringify({ items: Array.isArray(rows) ? rows : [] }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    }
-    if (/^https:\/\/api\.cursor\.com\//u.test(url)) throw new Error("Tests do not reach Cursor's API.");
-    return passThroughFetch(input, init);
-  });
   vi.mocked(peekOpenCodeInventoryCache).mockReset();
   vi.mocked(peekOpenCodeInventoryCache).mockReturnValue(null);
   vi.mocked(probeOpenCodeProviderInventory).mockReset();
@@ -2678,27 +2421,11 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  // Never-resolving send/steer parks from a stalled Cursor turn must settle
-  // here. Nulling the gate ref does not unblock an in-flight `await` of the
-  // old promise, which left later tests (the durable-metadata compaction case
-  // in particular) hanging until Vitest's 20s `testTimeout`.
-  //
-  // Restore the real clock first so the drained send settles on the real
-  // event loop. Releasing a park while fake timers are still installed lets
-  // the turn's success/fail tail run on a warped clock and leak into the
-  // next test (the recycle-copy cancel notice becomes "turn failed").
+  // Restore the real clock before draining callbacks from the last turn.
   vi.useRealTimers();
-  mockState.cursorSendPromptError = null;
-  mockState.cursorSendPromptErrorThrows = 0;
-  mockState.cursorSteerError = null;
-  mockState.cursorSteerOutcome = "complete_delivered";
-  mockState.releaseCursorSendPrompt?.();
-  mockState.releaseCursorSteer?.();
   await new Promise<void>((resolve) => { realSetImmediate(resolve); });
   await new Promise<void>((resolve) => { realSetImmediate(resolve); });
   await Promise.resolve();
-  mockState.onCursorSendPrompt = null;
-  mockState.onCursorCancel = null;
   mockState.droidPromptError = null;
   vi.restoreAllMocks();
   // `vi.restoreAllMocks()` does not reset factory-created `vi.fn` mocks.
@@ -2707,11 +2434,6 @@ afterEach(async () => {
     approvalPolicy: "on-request",
     sandbox: "read-only",
   } as const));
-  if (ORIGINAL_CURSOR_API_KEY === undefined) {
-    delete process.env.CURSOR_API_KEY;
-  } else {
-    process.env.CURSOR_API_KEY = ORIGINAL_CURSOR_API_KEY;
-  }
   if (ORIGINAL_CLAUDE_CONFIG_DIR === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = ORIGINAL_CLAUDE_CONFIG_DIR;
   if (ORIGINAL_CODEX_HOME === undefined) delete process.env.CODEX_HOME;
@@ -2725,18 +2447,6 @@ afterEach(async () => {
 
 
 /** Just past the real watchdog budget, derived rather than mirrored. */
-const CURSOR_SILENCE_WATCHDOG_TRIP_MS = CURSOR_SDK_FIRST_EVENT_WATCHDOG_MS + 1;
-
-/**
- * Recycle races `cancel()` against a 3s timeout. Advancing only the 90s
- * watchdog schedules that timer; it does not flush it. Nested timers created
- * during the watchdog callback are not included in the same advance.
- */
-const flushCursorSdkSilenceRecycle = async (): Promise<void> => {
-  await Promise.resolve();
-  await vi.advanceTimersByTimeAsync(CURSOR_SDK_RECYCLE_CANCEL_TIMEOUT_MS);
-  await Promise.resolve();
-};
 
 type SpawnedProgram = { command: string; args: string[]; options: { env?: NodeJS.ProcessEnv } | undefined; callIndex: number };
 
@@ -2797,7 +2507,6 @@ export {
   CLAUDE_READ_ONLY_TOOLS,
   CODEX_REPLAY_MAX_CHARS,
   COMPACT_REPLAY_HEADER,
-  CURSOR_SILENCE_WATCHDOG_TRIP_MS,
   EventEmitter,
   HOST_TOOL_APPROVAL_NAMES,
   PTY_SEND_PRE_DELIVERY_ERROR_CODE,
@@ -2805,7 +2514,6 @@ export {
   SCHEDULE_TEST_START,
   SESSION_STALE_AFTER_MS,
   SessionTurnAbandonedError,
-  acquireCursorSdkConnection,
   bridgeClaudeSessionToQuery,
   buildCodingAgentSystemPrompt,
   buildComputerUseDirective,
@@ -2817,7 +2525,6 @@ export {
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   claudeSdkSession,
-  clearCursorCliModelsCache,
   clearOpenCodeInventoryCache,
   codexAppServerSpawns,
   codexComputerUseClientCandidates,
@@ -2843,14 +2550,12 @@ export {
   createService,
   createTurnUsageLedger,
   createTurnUsageLedgerStore,
-  cursorModelsListMock,
   deriveScheduledWorkSnapshots,
   detectAllAuth,
   detectCliAuthStatuses,
   enforceCrossMachineForkEncodedBudget,
   expectProcessTreeSignalled,
   flushAllQueuedTranscriptWrites,
-  flushCursorSdkSilenceRecycle,
   fs,
   getDefaultModelDescriptor,
   getDynamicAcpModelDescriptors,
@@ -2876,12 +2581,10 @@ export {
   mapPermissionToCodex,
   mockState,
   os,
-  parkCursorSend,
   parseAgentChatTranscript,
   parseCodexServerVersion,
   path,
   peekOpenCodeInventoryCache,
-  probeCursorSdkModelDiscovery,
   probeOpenCodeProviderInventory,
   query,
   readPendingInputRecord,
@@ -2889,7 +2592,6 @@ export {
   dedicatedTranscriptPath,
   readThreadPointerLedger,
   realSetImmediate,
-  releaseCursorSdkConnection,
   renameSession,
   replaceDynamicOpenCodeModelDescriptors,
   replaceDynamicPiModelDescriptors,
@@ -2907,7 +2609,6 @@ export {
   tmpHomeRoot,
   tmpRoot,
   turnDiffMockState,
-  cursorSendsReached,
   waitFor,
   waitForCondition,
   waitForEvent,

@@ -1,5 +1,5 @@
 import { timedWakesCancelledSentence, type CloudTimedWakesCancelled } from "./contract";
-import { sendCloudEmail } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, sendCloudEmail } from "./email";
 import type { AccountRow, CloudEnv } from "./store";
 
 /**
@@ -54,8 +54,15 @@ export async function cancelTimedWakes(env: CloudEnv, blocked: Map<string, { rea
     }
     await sendCloudEmail(env, {
       userId,
+      kind: "account_notice",
+      badge: { label: "DAEX CLOUD", tone: "amber" },
       subject: "Your DAEX Cloud timed wake-ups were cancelled",
+      rows: [
+        { title: "Cancelled wake-ups", detail: String(count) },
+        { title: "Reason", detail: reason === "out_of_hours" ? "Out of credits" : "Over plan disk limit" },
+      ],
       text: timedWakesCancelledSentence({ count, reason }),
+      action: { label: "Manage credits & plan", url: OPEN_CLOUD_SETTINGS_URL },
     });
   }
 }

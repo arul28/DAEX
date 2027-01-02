@@ -8,7 +8,7 @@ import SwiftUI
 func ctoHomeRowName(_ sync: SyncService) -> String {
   if sync.ctoHomeNeedsChoice { return "Not chosen yet" }
   if let name = nonEmptyTrimmed(sync.ctoHomeMachineName) { return name }
-  if sync.ctoHomeMachineKey == nil { return sync.focusedMachineDisplayName }
+  if sync.ctoHomeMachineKey == nil { return sync.workspaceMachineDisplayName }
   return "Another machine"
 }
 

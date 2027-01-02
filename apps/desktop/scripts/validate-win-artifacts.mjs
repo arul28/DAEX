@@ -524,10 +524,6 @@ async function validatePackageHygiene(resourcesPath) {
     nodeModulesPath: path.join(unpackedPath, "node_modules"),
     report: "first-offender",
   });
-  await assertPathMissing(path.join(unpackedPath, "node_modules", "@cursor", "sdk-darwin-arm64"), "Cursor macOS arm64 payload in Windows package");
-  await assertPathMissing(path.join(unpackedPath, "node_modules", "@cursor", "sdk-darwin-x64"), "Cursor macOS x64 payload in Windows package");
-  await assertPathExists(path.join(unpackedPath, "node_modules", "@cursor", "sdk-win32-x64", "bin", "rg.exe"), "Cursor Windows x64 ripgrep helper");
-  await assertPathExists(path.join(unpackedPath, "node_modules", "@cursor", "sdk-win32-x64", "bin", "cursorsandbox.exe"), "Cursor Windows x64 sandbox helper");
   await assertPathMissing(path.join(unpackedPath, "node_modules", "node-pty", "build", "Release", "conpty"), "duplicate node-pty build conpty payload in Windows package");
   await assertPathMissing(
     path.join(unpackedPath, "node_modules", "node-pty", "third_party", "conpty", "1.23.251008001", "win10-arm64"),
@@ -731,12 +727,6 @@ async function validatePackagedRuntime(appDir) {
   if (openCodePath) {
     await runCommand(openCodePath, ["--version"], { timeoutMs: 20_000 });
   }
-  if (payload?.cursorSdkCreateAgentPlatform !== "function") {
-    fail(`Packaged smoke expected Cursor SDK createAgentPlatform() to be available, got ${String(payload?.cursorSdkCreateAgentPlatform)}`);
-  }
-  await assertPathExists(payload.cursorNativeRgPath, "packaged Cursor ripgrep helper");
-  await assertPathExists(payload.cursorNativeSandboxPath, "packaged Cursor sandbox helper");
-  await runCommand(payload.cursorNativeRgPath, ["--version"], { timeoutMs: 20_000 });
   if (payload?.droidSdkCreateSession !== "function") {
     fail(`Packaged smoke expected Droid SDK createSession() to be available, got ${String(payload?.droidSdkCreateSession)}`);
   }

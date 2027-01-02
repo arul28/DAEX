@@ -106,6 +106,7 @@ func workUsageLimitResumeModel(
         : resume.providerDetail,
       turnId: resume.turnId,
       alternateAccountLabel: {
+        guard summary.provider != "codex", resume.provider != "codex" else { return nil }
         let label = resume.alternateAccount?.label.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return label.isEmpty ? nil : label
       }(),

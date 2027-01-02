@@ -453,10 +453,12 @@ struct CloudIphoneLiveViewer: View {
     } else if let status {
       if !status.isOn {
         stageCard(title: "Not available", message: cloudIphoneAccessFallback(status.access))
+      } else if status.isStarting || model.starting || status.isBuildingBeforePhone || (status.isReady && waitsForPage) {
+        // One branch, so its clock runs on from the boot into the video.
+        CloudIphoneBootView(status: status)
+          .padding(.vertical, 44)
       } else if status.isReady {
         readyPicture(size: size, status: status)
-      } else if status.isStarting || model.starting {
-        startingCard(status)
       } else {
         offCard(status)
       }
@@ -470,6 +472,14 @@ struct CloudIphoneLiveViewer: View {
           .foregroundStyle(.white.opacity(0.75))
       }
     }
+  }
+
+  /// Ready, and its page's link is still on the way.
+  private var waitsForPage: Bool {
+    #if DEBUG
+    if previewStatus != nil { return false }
+    #endif
+    return model.link == nil && (model.linkError == nil || model.linkLoading)
   }
 
   private func readyPicture(size: CGSize, status: CloudIphoneStatus) -> some View {
@@ -516,7 +526,7 @@ struct CloudIphoneLiveViewer: View {
     .accessibilityLabel("\(cloudIphoneDeviceName(status.phone?.device)) cloud screen")
     .accessibilityHint(controlling ? "" : (menuOpen ? "Double-tap to close stream controls." : "Double-tap to open stream controls."))
     .accessibilityAction { if !controlling { menuOpen.toggle() } }
-    .accessibilityAction(named: "Take over") { takeOver() }
+    .accessibilityAction(named: LiveStageDeviceOrbBuilder.controlTitle(deviceNoun: "iPhone", agentDriving: agentHasPhone)) { takeOver() }
     .accessibilityIdentifier("LiveStage.CloudIphone.Screen")
   }
 
@@ -612,24 +622,6 @@ struct CloudIphoneLiveViewer: View {
   }
 
   // MARK: - Non-ready cards (dark glass on LiveStage)
-
-  private func startingCard(_ status: CloudIphoneStatus) -> some View {
-    VStack(spacing: 12) {
-      ProgressView().tint(.white)
-      Text(cloudIphoneStartingLine(status))
-        .font(.subheadline.weight(.semibold))
-        .foregroundStyle(.white)
-        .multilineTextAlignment(.center)
-      Text("The chat's agents can use it as soon as it's ready.")
-        .font(.caption)
-        .foregroundStyle(.white.opacity(0.68))
-        .multilineTextAlignment(.center)
-    }
-    .padding(22)
-    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-    .padding(.horizontal, 28)
-  }
 
   private func offCard(_ status: CloudIphoneStatus) -> some View {
     ScrollView {
@@ -795,6 +787,7 @@ struct CloudIphoneLiveViewer: View {
       controlling: controlling,
       heldByAgent: hold.isHeld,
       agentWaiting: hold.isWaiting,
+      agentDriving: agentHasPhone,
       holdReason: hold.reason,
       controlBlocker: control.controlBlocker,
       onStart: {},
@@ -842,7 +835,7 @@ struct CloudIphoneLiveViewer: View {
   }
 
   private var menuPanel: some View {
-    let canStop = status?.isReady == true || status?.isStarting == true
+    let canStop = status?.isReady == true || status?.isStarting == true || status?.isBuildingBeforePhone == true
     let canReturn = !controlling && hold.isHeld
     return LiveStageOrbMenu(
       title: cloudIphoneDeviceName(status?.phone?.device),
@@ -903,12 +896,22 @@ struct CloudIphoneLiveViewer: View {
     return false
   }
 
+  /// Someone to take the phone from. A turn that never called the phone is not
+  /// using it, so the menu then says Control.
+  private var agentHasPhone: Bool {
+    hold.isWaiting || (isAgentDrivingPhone && status?.chatSessionId != nil)
+  }
+
   private var headerDetail: String {
     var parts: [String] = []
     if status?.isReady == true {
       parts.append(controlling ? "Controlling" : (hold.isWaiting ? "Agent waiting" : "Watching"))
+      // The boot screen is gone once the picture is up: a job still running is said here.
+      if let build = status?.build { parts.append(cloudIphoneJobLabel(build.tool)) }
     } else if status?.isStarting == true || model.starting {
       parts.append("Starting…")
+    } else if let build = status?.build {
+      parts.append(cloudIphoneJobLabel(build.tool))
     } else {
       parts.append("Off")
     }

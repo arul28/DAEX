@@ -1,9 +1,14 @@
 // @vitest-environment node
 
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import http, { type IncomingMessage } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resolveMcpRegistryForLaunch } from "../chat/mcpRegistryLaunch";
+import { mcpLaunchTarget } from "./mcpLaunchRecord";
 import {
   createMcpOAuthSignIns,
   isAllowedMcpAuthEndpoint,
@@ -380,6 +385,120 @@ describe("MCP launch authorization headers", () => {
   });
 });
 
+describe("MCP launch target identity", () => {
+  const URL_ = "https://docs.example/mcp";
+
+  function homeWith(servers: McpRegistryServer[]): string {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-mcp-launch-identity-"));
+    fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
+      accountUserId: "user_a",
+      settings: { "all\u0000mcp.servers": { value: servers } },
+    }));
+    return home;
+  }
+
+  function launchTargetOf(home: string, readSecret: (key: string) => string | null, name: string) {
+    const launch = resolveMcpRegistryForLaunch({ adeHome: home, projectRoot: home, provider: "claude", readSecret });
+    const server = launch.servers?.[name];
+    expect(server).toBeDefined();
+    return mcpLaunchTarget(server!, launch.bindings?.get(name));
+  }
+
+  it("keeps the target key across an OAuth token renewal, while a new sign-in changes it", () => {
+    const docs: McpRegistryServer = {
+      name: "docs", connectionId: "conn_docs", transport: "http", url: URL_, envNames: [], headerNames: [], enabled: true,
+    };
+    const home = homeWith([docs]);
+    try {
+      const vault = new Map<string, string>();
+      const readSecret = (key: string) => vault.get(key) ?? null;
+      const setToken = (patch: Partial<McpOAuthToken>) => {
+        vault.set(mcpOAuthVaultKey(docs), JSON.stringify(tokenFor(URL_, {
+          connectionId: "conn_docs", expiresAt: "2099-01-01T00:00:00.000Z", ...patch,
+        })));
+      };
+
+      setToken({ accessToken: "access-1", signedInAt: "2026-12-01T00:00:00.000Z" });
+      const first = launchTargetOf(home, readSecret, "docs");
+      expect(first.binding?.signInKey).toBe("2026-12-01T00:00:00.000Z");
+      expect(first.credential).not.toBeNull();
+      expect(first.key).not.toContain("access-1");
+
+      // A silent background renewal replaces only the volatile access token:
+      // `key` stays stable (no Refresh chip) while `credential` changes so
+      // idle runtimes refresh before the next turn and stale 401 hits clear.
+      setToken({ accessToken: "access-2", signedInAt: "2026-12-01T00:00:00.000Z" });
+      const renewed = launchTargetOf(home, readSecret, "docs");
+      expect(renewed.key).toBe(first.key);
+      expect(renewed.credential).not.toBe(first.credential);
+      expect(renewed.binding).toEqual(first.binding);
+
+      // A genuine new sign-in has a new signedInAt and changes the identity.
+      setToken({ accessToken: "access-3", signedInAt: "2026-12-02T00:00:00.000Z" });
+      expect(launchTargetOf(home, readSecret, "docs").key).not.toBe(first.key);
+
+      // Pre-ID sign-ins have no signedInAt: the OAuth client id is the sign-in identity.
+      setToken({ accessToken: "access-4", clientId: "client-1", signedInAt: undefined });
+      const clientKeyed = launchTargetOf(home, readSecret, "docs");
+      expect(clientKeyed.binding?.signInKey).toBe("client-1");
+      setToken({ accessToken: "access-5", clientId: "client-1", signedInAt: undefined });
+      expect(launchTargetOf(home, readSecret, "docs").key).toBe(clientKeyed.key);
+      setToken({ accessToken: "access-6", clientId: "client-2", signedInAt: undefined });
+      expect(launchTargetOf(home, readSecret, "docs").key).not.toBe(clientKeyed.key);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("still hashes hand-set credential headers, alone or beside an OAuth sign-in", () => {
+    const keyed: McpRegistryServer = {
+      name: "keyed", connectionId: "conn_keyed", transport: "http", url: URL_, envNames: [], headerNames: ["X-API-Key"], enabled: true,
+    };
+    const authHeader: McpRegistryServer = {
+      name: "auth", connectionId: "conn_auth", transport: "http", url: URL_, envNames: [], headerNames: ["Authorization"], enabled: true,
+    };
+    const home = homeWith([keyed, authHeader]);
+    try {
+      const vault = new Map<string, string>();
+      const readSecret = (key: string) => vault.get(key) ?? null;
+      const apiKeySecret = mcpSecretVaultKey(keyed, "header", "X-API-Key");
+      const authSecret = mcpSecretVaultKey(authHeader, "header", "Authorization");
+      vault.set(apiKeySecret, "api-key-1");
+      vault.set(authSecret, "Bearer user-1");
+      // A valid OAuth token sits beside the API key server's own header.
+      vault.set(mcpOAuthVaultKey(keyed), JSON.stringify(tokenFor(URL_, {
+        connectionId: "conn_keyed", accessToken: "access-1", signedInAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })));
+      // A hand-set Authorization header wins over the browser sign-in.
+      vault.set(mcpOAuthVaultKey(authHeader), JSON.stringify(tokenFor(URL_, {
+        connectionId: "conn_auth", accessToken: "access-ignored", signedInAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })));
+
+      const keyedFirst = launchTargetOf(home, readSecret, "keyed");
+      expect(keyedFirst.binding?.signInKey).toBe("2026-12-01T00:00:00.000Z");
+      expect(keyedFirst.credential).not.toBeNull();
+      const authFirst = launchTargetOf(home, readSecret, "auth");
+      expect(authFirst.binding?.signInKey).toBeUndefined();
+      expect(authFirst.credential).not.toBeNull();
+
+      // Renewing the OAuth token does not change the key; editing a hand-set header does.
+      vault.set(mcpOAuthVaultKey(keyed), JSON.stringify(tokenFor(URL_, {
+        connectionId: "conn_keyed", accessToken: "access-2", signedInAt: "2026-12-01T00:00:00.000Z",
+        expiresAt: "2099-01-01T00:00:00.000Z",
+      })));
+      expect(launchTargetOf(home, readSecret, "keyed").key).toBe(keyedFirst.key);
+      vault.set(apiKeySecret, "api-key-2");
+      expect(launchTargetOf(home, readSecret, "keyed").key).not.toBe(keyedFirst.key);
+      vault.set(authSecret, "Bearer user-2");
+      expect(launchTargetOf(home, readSecret, "auth").key).not.toBe(authFirst.key);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("MCP registry OAuth service", () => {
   it("stores sign-in privately, reports state without the token, and prunes it with the server", async () => {
     const fake = await fakeServer();
@@ -390,24 +509,30 @@ describe("MCP registry OAuth service", () => {
       commandExists: () => true,
       openUrl: async (url) => { await completeBrowserRedirect(url); },
     });
-    const docs = serverConfig("Docs", fake.mcpUrl);
+    const docs = serverConfig("Docs", fake.mcpUrl, { connectionId: "original" });
     const signedIn = await service.signIn(docs);
-    const key = mcpOAuthVaultKey("Docs");
+    const key = mcpOAuthVaultKey(docs);
     const check = await service.check([docs]);
     expect(signedIn.ok).toBe(true);
     expect(vault.values.has(key)).toBe(true);
     expect(check.ok && check.value.signIns).toMatchObject([{ server: "Docs", state: "valid" }]);
     expect(JSON.stringify(check)).not.toContain("access-secret");
+    const replacement = { ...docs, connectionId: "new-account" };
+    // A mismatched sign-in is rejected even if it arrives under the newer key.
+    vault.values.set(mcpOAuthVaultKey(replacement), vault.values.get(key)!);
+    const reused = await service.check([replacement]);
+    expect(reused.ok && reused.value.signIns).toMatchObject([{ server: "Docs", state: "needed" }]);
     const unsigned = await service.check([serverConfig("Unsigned", fake.mcpUrl)]);
     expect(unsigned.ok && unsigned.value.signIns).toMatchObject([{ server: "Unsigned", state: "needed" }]);
     const headerAuth = await service.check([serverConfig("HeaderAuth", fake.mcpUrl, { headerNames: ["Authorization"] })]);
     expect(headerAuth.ok && headerAuth.value.signIns).toEqual([]);
     expect((await service.pruneSecrets("Docs", docs)).ok).toBe(true);
     expect(vault.values.has(key)).toBe(true);
-    expect((await service.pruneSecrets("Docs", null)).ok).toBe(true);
+    expect((await service.pruneSecrets("Docs", null, docs.connectionId)).ok).toBe(true);
     expect(vault.values.has(key)).toBe(false);
+    expect(vault.values.has(mcpOAuthVaultKey(replacement))).toBe(true);
     await service.signIn(docs);
-    expect((await service.signOut("Docs")).ok).toBe(true);
+    expect((await service.signOut("Docs", docs.connectionId)).ok).toBe(true);
     expect(vault.values.has(key)).toBe(false);
     service.dispose();
   });
@@ -617,7 +742,7 @@ describe("MCP sign-in renewal across machines", () => {
     expect(server.state).toEqual({ exchanges: 1, revoked: false });
   });
 
-  it("picks the active, signed-in account when multiple accounts share the same vendor URL", async () => {
+  it("requires an exact account when several sign-ins share a URL", async () => {
     const fs = await import("node:fs");
     const os = await import("node:os");
     const path = await import("node:path");
@@ -683,7 +808,17 @@ describe("MCP sign-in renewal across machines", () => {
       fetch: (() => { throw new Error("no network"); }) as unknown as typeof fetch,
     });
 
-    const lookup = await resolve(URL_);
+    expect(await resolve(URL_)).toEqual({ registryConfigured: true, unmatched: true });
+    expect(await resolve(URL_, { serverName: "removed", projectRoot: alphaDir }))
+      .toEqual({ registryConfigured: true, unmatched: true });
+    expect(await resolve(URL_, { serverName: "sentry-personal", isPersonalChat: true }))
+      .toEqual({ registryConfigured: true, serverName: "sentry-personal", off: true });
+    const personalChat = { isPersonalChat: true, expected: { accountUserId: null } };
+    expect(await resolve(URL_, { ...personalChat, serverName: "sentry-personal" }))
+      .toMatchObject({ registryConfigured: true, accessToken: "at-personal" });
+    expect(await resolve(URL_, { ...personalChat, serverName: "sentry-alpha" }))
+      .toEqual({ registryConfigured: true, serverName: "sentry-alpha", off: true });
+    const lookup = await resolve(URL_, { serverName: "sentry-personal", projectRoot: betaDir });
     expect(lookup).toMatchObject({ registryConfigured: true, accessToken: "at-personal" });
     expect(lookup.off).toBeUndefined();
 
@@ -694,5 +829,32 @@ describe("MCP sign-in renewal across machines", () => {
 
     const betaLookup = await resolve(URL_, { serverName: "sentry-alpha", projectRoot: betaDir });
     expect(betaLookup).toEqual({ registryConfigured: true, serverName: "sentry-alpha", off: true });
+
+    // A provider can issue a challenge well after launch. Reusing the tool
+    // name and endpoint must not redirect that running chat to a new account.
+    const { resolveMcpRegistryForLaunch } = await import("../chat/mcpRegistryLaunch");
+    const { mcpLaunchRecord } = await import("./mcpLaunchRecord");
+    const launch = resolveMcpRegistryForLaunch({
+      adeHome: home, projectRoot: alphaDir, provider: "copilot",
+      readSecret: (key) => key === mcpOAuthVaultKey("sentry-alpha") ? alphaToken : null,
+    });
+    const record = mcpLaunchRecord(1, launch.servers ?? {}, ["sentry-alpha"], { bindings: launch.bindings });
+    const binding = record.targets.get("sentry-alpha")?.binding;
+    expect(binding).toBeDefined();
+    const challenge = { serverName: "sentry-alpha", projectRoot: alphaDir, expected: binding };
+    expect((await resolve(URL_, challenge)).accessToken).toBe("at-alpha");
+
+    const replacement = { ...servers[2]!, connectionId: "new-alpha" };
+    const replace = () => fs.writeFileSync(path.join(home, "account-settings.json"),
+      JSON.stringify({ settings: { "all\u0000mcp.servers": { value: [replacement] } } }));
+    const read = vi.fn(() => {
+      replace();
+      return alphaToken;
+    });
+    const duringSync = mod.createMcpRegistryAuthTokenResolver({ adeHome: home, readSecret: read, writeSecret: () => true });
+    expect(await duringSync(URL_, challenge)).toEqual({ registryConfigured: true, unmatched: true });
+    read.mockClear();
+    expect(await duringSync(URL_, challenge)).toEqual({ registryConfigured: true, unmatched: true });
+    expect(read).not.toHaveBeenCalled();
   });
 });

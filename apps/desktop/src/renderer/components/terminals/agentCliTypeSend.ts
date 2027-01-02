@@ -1,4 +1,4 @@
-import type { OpenProjectBinding } from "../../../shared/types";
+import type { AgentChatLocalFileRef, OpenProjectBinding } from "../../../shared/types";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { REMOTE_RUNTIME_MANUALLY_DISCONNECTED_MESSAGE } from "../../../shared/types/remoteRuntime";
 import { requireChatPin } from "../chat/chatMachinePin";
@@ -12,8 +12,8 @@ import { BRAND } from "../../../shared/brand";
  * The caller keeps one `clientMessageId` for a text until the machine has it,
  * and sends the same id again for a retry. The machine answers a repeated id
  * with the first answer and types the text once, and the desktop sends it
- * again by itself after a dropped link (`isDedupedSend`). So no retry here,
- * with any id, can type a text twice.
+ * again by itself after a dropped link (`isDedupedSend`). Inline steers use
+ * chat.steer and require manual confirmation on an ambiguous response.
  */
 export type AgentCliTypeSendResult =
   /** Typed (or held by the machine to type at a free prompt). */
@@ -53,16 +53,31 @@ export async function sendAgentCliText(args: {
   sessionId: string;
   text: string;
   clientMessageId: string;
+  steer?: boolean;
+  attachments?: AgentChatLocalFileRef[];
   /** The CLI's machine. No machine known: the send fails here, never on the tab's machine. */
   pin: OpenProjectBinding | null;
 }): Promise<AgentCliTypeSendResult> {
-  const api = typeof window !== "undefined" ? window.ade?.agentChat?.typeIntoCli : undefined;
-  if (typeof api !== "function") return { kind: "failed", error: `This ${BRAND.NAME} cannot type into a CLI session.` };
+  const api = typeof window !== "undefined" ? window.ade?.agentChat : undefined;
+  if (!api) return { kind: "failed", error: `This ${BRAND.NAME} cannot type into a CLI session.` };
   try {
-    const result = await api({
+    if (args.steer) {
+      await api.steer({
+        sessionId: args.sessionId,
+        text: args.text,
+        attachments: args.attachments,
+        clientSendId: args.clientMessageId,
+        dispatchMode: "inline",
+        sentByUser: true,
+      }, requireChatPin(args.pin));
+      return { kind: "typed" };
+    }
+    const result = await api.typeIntoCli({
       sessionId: args.sessionId,
       text: args.text,
       clientMessageId: args.clientMessageId,
+      holdUntilFree: false,
+      attachments: args.attachments,
     }, requireChatPin(args.pin));
     if (result.outcome === "delivered" || result.outcome === "held") return { kind: "typed" };
     if (result.outcome === "ended") return { kind: "ended" };
@@ -72,7 +87,7 @@ export async function sendAgentCliText(args: {
     if (isRemoteCallNotSentError(error)) return { kind: "offline" };
     if (isRemoteOutcomeUnknownError(error)) return { kind: "unconfirmed" };
     if (/Project is switching/i.test(errorText(error))) return { kind: "switching" };
-    if (isUnreachableError(error)) return { kind: "offline" };
+    if (isUnreachableError(error)) return { kind: args.steer ? "unconfirmed" : "offline" };
     return { kind: "failed", error: friendlyError(error) };
   }
 }

@@ -54,8 +54,9 @@ function resolveOneShotReasoningEffort(
     ...(args.lowestReasoningEffort ? REASONING_TIERS_LOW_TO_HIGH : []),
     ...(explicit ? [explicit] : []),
   ];
+  const config = configOptions.find((entry) => entry.id === option.configId);
   for (const tier of candidates) {
-    const wire = option.toAgentValue(tier);
+    const wire = option.toAgentValue(tier, config);
     if (!wire) continue;
     const resolved = resolveAcpConfigValue(configOptions, option.configId, wire);
     if (resolved.kind === "advertised") return { value: resolved.value, current: resolved.current };

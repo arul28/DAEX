@@ -73,7 +73,6 @@ export { poolLiveQuota };
  * models any harness that routes them may log under their own ids.
  */
 const HARNESS_OWN_MODEL_FAMILIES: ReadonlySet<ProviderFamily> = new Set<ProviderFamily>([
-  "cursor",
   "factory",
   "pi",
   "github-copilot",

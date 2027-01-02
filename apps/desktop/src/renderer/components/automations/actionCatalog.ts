@@ -41,7 +41,7 @@ export const STEP_DEFS: Record<StepKind, StepDef> = {
     label: "Run an agent",
     icon: Lightning,
     accent: "#B48EF0",
-    description: "Send a prompt to an agent and let it work in a chat thread.",
+    description: "Send a prompt to an agent and let it work in a chat.",
   },
   "ade-action": {
     kind: "ade-action",

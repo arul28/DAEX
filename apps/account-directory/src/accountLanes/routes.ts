@@ -8,6 +8,7 @@ import {
   type AccountLaneIndexPutResult,
   type AccountLaneIndexRow,
 } from "../cloud/contract";
+import { accountBlocked, isCloudBlocked } from "../cloud/blocks";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, tooManyRequests } from "../cloud/http";
 import { inList, projectKeysOf } from "../cloud/repositoryAddresses";
 import { logCloud, takeRequest } from "../cloud/store";
@@ -47,7 +48,8 @@ const MACHINE_KEY = /^[\x21-\x7e]{1,128}$/;
 const LANE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
 const HASH = /^[A-Za-z0-9+/=_:.-]{8,128}$/;
-const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id"]);
+// Older Web builds included the Cloud pricing header on account requests too.
+const ALLOWED_REQUEST_HEADERS = new Set(["authorization", "content-type", "x-ade-correlation-id", "x-ade-pricing"]);
 
 export function isAccountLanesRequest(url: URL): boolean {
   const path = url.pathname.replace(/\/+$/, "");
@@ -96,7 +98,7 @@ export async function handleAccountLanesRequest(request: Request, env: AccountLa
       status: 204,
       headers: {
         "access-control-allow-origin": corsOrigin,
-        "access-control-allow-headers": "authorization, content-type, x-ade-correlation-id",
+        "access-control-allow-headers": [...ALLOWED_REQUEST_HEADERS].join(", "),
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-max-age": "600",
         vary: "Origin",
@@ -125,6 +127,7 @@ export async function handleAccountLanesRequest(request: Request, env: AccountLa
 }
 
 async function handlePut(request: Request, env: AccountLaneEnv, userId: string, now: number): Promise<Response> {
+  if (await isCloudBlocked(env, userId)) return accountBlocked();
   if (!await takeRequest(env, userId, "settings", now)) return tooManyRequests();
   let read: Awaited<ReturnType<typeof readBoundedBody>>;
   try {
@@ -280,4 +283,5 @@ export async function dropAccountLanes(db: D1Database, userId: string, machineKe
   const keys = JSON.stringify(machineKeys);
   await db.prepare("delete from account_lane_index where user_id = ? and machine_key in (select value from json_each(?))").bind(userId, keys).run();
   await db.prepare("delete from account_lane_index_state where user_id = ? and machine_key in (select value from json_each(?))").bind(userId, keys).run();
+  await db.prepare("delete from cloud_runner_memberships where user_id = ? and lower(machine_key) in (select lower(value) from json_each(?))").bind(userId, keys).run();
 }

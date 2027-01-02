@@ -254,10 +254,41 @@ export async function resolveEffectiveAccountTrack(
     return { track: explicit.track, source: "account", updatedAt: explicit.updatedAt };
   }
   const fallback = options.fallbackTrack ? await options.fallbackTrack() : null;
-  if (fallback === "beta") {
-    return { track: "beta", source: "heartbeat_fallback", updatedAt: null };
+  return implicitAccountTrack(fallback);
+}
+
+function implicitAccountTrack(fallback: UpdateTrack | null): EffectiveAccountTrack {
+  return fallback === "beta"
+    ? { track: "beta", source: "heartbeat_fallback", updatedAt: null }
+    : { track: "stable", source: "default", updatedAt: null };
+}
+
+/** Resolve a tick's accounts together, asking the host only about missing preferences. */
+export async function resolveEffectiveAccountTracks(
+  db: D1Database,
+  userIds: readonly string[],
+  fallbackTracks: (missing: readonly string[]) => Promise<ReadonlyMap<string, UpdateTrack>>,
+): Promise<Map<string, EffectiveAccountTrack>> {
+  const tracks = new Map<string, EffectiveAccountTrack>();
+  const unique = [...new Set(userIds)];
+  // Bound both the JSON parameter and the number of rows returned by each read.
+  const batchSize = 100;
+  for (let start = 0; start < unique.length; start += batchSize) {
+    const batch = unique.slice(start, start + batchSize);
+    const rows = await db.prepare(`
+      select user_id, track, updated_at from account_update_tracks
+      where user_id in (select value from json_each(?))
+    `).bind(JSON.stringify(batch)).all<{ user_id: string; track: string; updated_at: number }>();
+    for (const row of rows.results ?? []) {
+      const track = normalizeTrack(row.track);
+      if (track) tracks.set(row.user_id, { track, source: "account", updatedAt: row.updated_at });
+    }
+    const missing = batch.filter((id) => !tracks.has(id));
+    if (missing.length === 0) continue;
+    const fallback = await fallbackTracks(missing);
+    for (const id of missing) tracks.set(id, implicitAccountTrack(fallback.get(id) ?? null));
   }
-  return { track: "stable", source: "default", updatedAt: null };
+  return tracks;
 }
 
 function serializeManifestJson(value: string | Record<string, unknown> | null | undefined): string | null {

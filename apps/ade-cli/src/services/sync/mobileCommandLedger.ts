@@ -1,4 +1,5 @@
 import type { SyncCommandResultPayload } from "../../../../desktop/src/shared/types";
+import { CLI_QUEUE_UNAVAILABLE, PTY_SEND_PRE_DELIVERY_ERROR_CODE } from "../../../../desktop/src/shared/types/sessions";
 
 /**
  * The command answers a machine keeps on disk (30 minutes), so a phone that
@@ -19,6 +20,7 @@ export const PERSISTED_MOBILE_COMMAND_ACTIONS = new Set<string>([
   "work.sendToSession",
   "work.stopRuntime",
   "chat.send",
+  "chat.typeIntoCli",
   "chat.interrupt",
   "chat.approve",
   "chat.respondToInput",
@@ -36,9 +38,38 @@ function safeObjectValue(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/**
+ * Whether a repeat of this command id must run again, also in the same process:
+ * an answer that proves no text reached the CLI. A CLI can stop taking input
+ * after part of a text was typed, so any other failure keeps its answer: a
+ * repeat would type that text twice.
+ */
+export function mobileCommandMayRunAgain(action: string, result: SyncCommandResultPayload): boolean {
+  if (action !== "chat.typeIntoCli") return false;
+  if (!result.ok) return result.error?.code === PTY_SEND_PRE_DELIVERY_ERROR_CODE || result.error?.code === CLI_QUEUE_UNAVAILABLE;
+  const outcome = safeObjectValue(result.result)?.outcome;
+  return outcome === "ended" || outcome === "deferred";
+}
+
 /** What a kept answer replays, or null when the action is not kept. */
 export function persistedMobileCommandResult(action: string, result: SyncCommandResultPayload): SyncCommandResultPayload | null {
   if (!PERSISTED_MOBILE_COMMAND_ACTIONS.has(action)) return null;
+  if (action === "chat.typeIntoCli") {
+    // Only a text that was typed or queued is final (`agentCliTyping.ts`). A
+    // busy or ended CLI or a failure may be sent again, so it is not kept: a
+    // phone drops a queued text at its first answer.
+    const raw = result.ok ? safeObjectValue(result.result) : null;
+    if (raw?.outcome !== "delivered" && raw?.outcome !== "held") return null;
+    return {
+      commandId: result.commandId,
+      ok: true,
+      result: {
+        ok: true,
+        outcome: raw.outcome,
+        ...(raw.outcome === "delivered" && raw.typedAtOnce === true ? { typedAtOnce: true } : {}),
+      },
+    };
+  }
   if (!result.ok) {
     return {
       commandId: result.commandId,

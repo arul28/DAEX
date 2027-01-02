@@ -12,7 +12,7 @@ private let machineUpdateLog = Logger(subsystem: "com.ade.ios", category: "Machi
 //
 // The computer does the work. The phone sends `machine.updateAndRestart`
 // (the same run the desktop's button starts) over the link it already has to
-// that machine: the focused machine's main connection, or the machine's
+// that machine: the workspace owner's main connection, or the machine's
 // roster connection. The phone only knows which build is newest on each track,
 // read from the account directory's `/releases/latest`, falling back to the
 // release manifests the desktop reads.
@@ -621,7 +621,7 @@ final class MachineUpdateStore: ObservableObject {
     if fixture != nil { return true }
     #endif
     guard let syncService else { return false }
-    if machineKey == syncService.focusedMachineKey {
+    if machineKey == syncService.workspaceMachineKey {
       return syncService.canAskForLiveRequests()
         && syncService.supportsRemoteAction(machineUpdateAndRestartRemoteAction)
     }
@@ -978,7 +978,7 @@ final class MachineUpdateStore: ObservableObject {
   /// answered error, a refused command (6), or a refusal before sending (15,
   /// 41).
   ///
-  /// Lost means only these: the focused link closed under the request (26),
+  /// Lost means only these: the project link closed under the request (26),
   /// a machine's own link closed under it (14; `send` checked it was live
   /// first), or the wait ran out (23). The update is runtime-scoped, so 26's
   /// "needs the lane's project" never applies.
@@ -1014,7 +1014,7 @@ final class MachineUpdateStore: ObservableObject {
 
   private func send(_ action: String, args: [String: Any], machineKey: String, timeoutNanoseconds: UInt64) async throws -> Any {
     guard let syncService else { throw Self.unreachable }
-    if machineKey == syncService.focusedMachineKey {
+    if machineKey == syncService.workspaceMachineKey {
       return try await syncService.sendCommand(
         action: action,
         args: args,
@@ -1086,7 +1086,7 @@ func syncMachineUpdatingVerdict(
   updates: MachineUpdateStore = .shared,
   now: Date = Date()
 ) -> SyncMachineUpdatingVerdict? {
-  let isFocused = machineKey != nil && machineKey == syncService.focusedMachineKey
+  let usesProjectLink = machineKey != nil && machineKey == syncService.workspaceMachineKey
   let hostLive = machineKey.flatMap { key in
     syncService.hostLiveUpdatingByMachineKey[key] ?? fleet?.machine(for: key)?.hostLiveUpdating
   }
@@ -1103,7 +1103,7 @@ func syncMachineUpdatingVerdict(
     thisComputerOffline: syncService.networkPathUnavailable,
     manuallyDisconnected: manuallyDisconnected,
     // A refused pairing is not a restart.
-    errorFailure: isFocused && syncService.lastPairingFailure != nil ? "auth" : nil,
+    errorFailure: usesProjectLink && syncService.lastPairingFailure != nil ? "auth" : nil,
     sleepState: account?.sleepState,
     sleepStateAt: machineLastSeenDate(epochMilliseconds: account?.sleepStateAt),
     hostLive: hostLive,

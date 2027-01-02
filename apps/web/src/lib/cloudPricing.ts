@@ -28,6 +28,7 @@ import {
   type CloudPlanId,
 } from "../../../account-directory/src/cloud/contract";
 import {
+  AD_DISCOUNT_PCT_DEFAULT,
   CLOUD_PLANS,
   CREDIT_SCALE,
   MAC_MILLI_PER_MINUTE,
@@ -42,11 +43,11 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 
 export { CLOUD_SMALL_FAIR_USE_SENTENCE };
 /** Pricing v3's scale, rates and ad rounding, from the server's `plans.ts` (`pricingView.ts` builds the page's numbers from them). */
-export { CREDIT_SCALE, MAC_MILLI_PER_MINUTE, PHONE_MILLI_PER_MINUTE_V3, SHOWN_CREDIT_MILLI, adRateMilli, v3FullRateMilli };
+export { AD_DISCOUNT_PCT_DEFAULT, CREDIT_SCALE, MAC_MILLI_PER_MINUTE, PHONE_MILLI_PER_MINUTE_V3, SHOWN_CREDIT_MILLI, adRateMilli, v3FullRateMilli };
 
 /** Which chats show ads, on the pricing page. The Terms and Privacy pages have the full rule. */
 export const ADS_FREE_PLAN_SENTENCE =
-  `With ads on, a chat that uses ${BRAND.CLOUD_NAME} may show a sponsored card under a finished reply. With ads off, only chats with Free Models show them, on any computer.`;
+  `With ads on, a chat or tracked interactive ${BRAND.NAME} CLI session that uses ${BRAND.CLOUD_NAME} may show a sponsored card. With ads off, only chats with Free Models show them, on any computer.`;
 
 /**
  * Credits an ADE Cloud iPhone minute uses: one, as `CLOUD_CREDIT_UNIT_SENTENCE`
@@ -242,7 +243,7 @@ export function hoursOnSizesLine(hours: number, separator = " · ", sizes: reado
 }
 
 export const FREE_RULES = {
-  /** Free starts without GitHub. A connected GitHub account must be this many days old, or a card with no charge skips the wait. */
+  /** Free starts without GitHub or a card. A GitHub account at least this many days old, or a card with no charge, raises smaller Free limits. */
   githubMinAgeDays: CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
 } as const;
 

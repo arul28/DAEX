@@ -1,22 +1,21 @@
 import { memo, useCallback, useMemo } from "react";
 import { FREE_MODEL_BADGE_LABELS, type FreeModelBadge as FreeModelBadgeKind } from "../../../../shared/freeModels";
-import { FreeModelBadge } from "./FreeModelBadge";
-import { adeFreeModelById } from "../../../../shared/adeFreeModels";
+import { FreeModelBadge, FreeModelUsageGauge, NoBarFreeModelBadge } from "./FreeModelBadge";
+import { ADE_FREE_MODEL_MAKER_LABELS, adeFreeModelById } from "../../../../shared/adeFreeModels";
 import * as ContextMenu from "@radix-ui/react-context-menu";
-import { Brain, Check, ImageSquare, Lightning, LockSimple, SignIn, Star } from "@phosphor-icons/react";
+import { At, Brain, Check, ImageSquare, Lightning, LockSimple, SignIn, Star } from "@phosphor-icons/react";
 import {
   modelSupportsFastMode,
-  modelSupportsServiceTier,
   modelSupportsUltrafast,
   type FastTier,
   type ModelDescriptor,
 } from "../../../../shared/modelRegistry";
-import type { CursorCloudServiceTier } from "../../../../shared/types/config";
 import { newerVersionOf } from "../../../../shared/modelSuccessors";
 import { ModelRowLogo } from "../ProviderLogos";
 import {
   capitalizeWord,
   copilotContextTierLabel,
+  formatTokenCount,
   toggledCopilotContextTier,
   isLocalModel,
   modelDetailLine,
@@ -24,6 +23,7 @@ import {
 } from "./modelFacts";
 import { cn } from "../../ui/cn";
 import { Z_LAYERS } from "../../ui/zLayers";
+import { OPENCODE_API_CONNECTION_PROVIDER_PREFIX } from "../../../../shared/apiConnections";
 import { usePrefersReducedMotion } from "../../../hooks/usePrefersReducedMotion";
 
 /**
@@ -62,8 +62,19 @@ export type ModelListRowProps = {
    * column of the same width and its capability and speed columns line up.
    */
   reservesSignInSlot?: boolean;
+  /**
+   * Whether any row in the visible list renders a speed/mode chip, so rows
+   * without one reserve its column for alignment. When omitted, defaults to
+   * whether the surface passed a speed/mode handler.
+   */
+  reservesSpeedSlot?: boolean;
   onSelect: (modelId: string) => void;
-  onToggleFavorite: (modelId: string) => void;
+  /** When set, exposes a hover `@` button (and Tag mode click behavior) to insert a `@model:` chip into the prompt. */
+  onTagModel?: (rowKey: string) => void;
+  /** True when the Model Picker is in `Tag @` mode (clicking the row inserts a `@` tag instead of switching models). */
+  tagMode?: boolean;
+  /** Omit it for a row whose model ID means nothing without its connection: it then has no star. */
+  onToggleFavorite?: (modelId: string) => void;
   /** The row's position in its list, handed back to `onFocus`. */
   index?: number;
   /** Takes the row's index, so one stable handler serves every row. */
@@ -103,10 +114,6 @@ export type ModelListRowProps = {
    * It can still turn Fast off.
    */
   fastUnavailableReason?: string | null;
-  /** Cursor Cloud's nullable fast/standard service-tier affordance. */
-  serviceTierMode?: boolean;
-  serviceTier?: CursorCloudServiceTier | null;
-  onServiceTierChange?: (modelId: string, next: CursorCloudServiceTier | null) => void;
   copilotContextTier?: "default" | "long_context";
   onCopilotContextTierChange?: (modelId: string, next: "default" | "long_context") => void;
   /** The list is scoped to this row's provider, so the detail line need not name it. */
@@ -120,12 +127,33 @@ export type ModelListRowProps = {
    * place of the details.
    */
   lockedLine?: string | null;
+  /** The notice above the list already explains this lock. Keep its accessible name. */
+  lockExplained?: boolean;
   /**
    * The locked row is not offered here (ADE Free Models in a chat that
    * reports to its parent): it looks unavailable and reads as unavailable to
    * assistive tech, and a press still goes to `onSelect`, which says why.
    */
   lockedDimmed?: boolean;
+  /** DAEX Free Model in `noBarModelIds`: shows the `Unlimited` badge and stays active at 0%. */
+  adeFreeNoBar?: boolean;
+  /** Metered DAEX Free Model when the daily bar is 0% (e.g. `"Resets 7:00 PM"`): dimmed and non-selectable. */
+  adeFreeExhaustedLine?: string | null;
+  /**
+   * An automation can't run this model until the person chooses an API key. The
+   * row is dimmed and says so to assistive tech; a press still goes to
+   * `onSelect`, which moves to the list's one key control.
+   */
+  needsKey?: boolean;
+  /**
+   * The row's identity when one model has more than one payer. The select and
+   * speed callbacks get it in place of the model ID.
+   */
+  rowKey?: string;
+  /** Who bills for this row. Leads the detail line where payers are mixed. */
+  routeLabel?: string | null;
+  /** The saved API connection behind the row, for the mark of the model's maker. */
+  apiConnectionId?: string | null;
 };
 
 export const ModelListRow = memo(function ModelListRow({
@@ -136,7 +164,10 @@ export const ModelListRow = memo(function ModelListRow({
   isAvailable,
   needsSignIn = false,
   reservesSignInSlot = false,
+  reservesSpeedSlot: reservesSpeedSlotProp,
   onSelect,
+  onTagModel,
+  tagMode = false,
   onToggleFavorite,
   index = 0,
   onFocus,
@@ -149,16 +180,21 @@ export const ModelListRow = memo(function ModelListRow({
   effectiveFastTier = null,
   ultrafastEnabled = false,
   fastUnavailableReason = null,
-  serviceTierMode = false,
-  serviceTier = null,
-  onServiceTierChange,
   copilotContextTier = "default",
   onCopilotContextTierChange,
   omitProviderInDetail = false,
   freeBadge = null,
   lockedLine = null,
+  lockExplained = false,
   lockedDimmed = false,
+  adeFreeNoBar = false,
+  adeFreeExhaustedLine = null,
+  needsKey = false,
+  rowKey: rowKeyProp,
+  routeLabel = null,
+  apiConnectionId = null,
 }: ModelListRowProps) {
+  const rowKey = rowKeyProp ?? model.id;
   const onSignIn = useMemo(
     () => (onSignInForModel ? () => onSignInForModel(model) : undefined),
     [model, onSignInForModel],
@@ -168,22 +204,26 @@ export const ModelListRow = memo(function ModelListRow({
   const showCopilotContextChip = Boolean(onCopilotContextTierChange)
     && model.family === "github-copilot"
     && model.supportedContextTiers?.includes("long_context") === true;
-  const details = modelDetailLine(model, { omitProvider: omitProviderInDetail, omitContext: showCopilotContextChip });
+  const adeFree = adeFreeModelById(model.id);
+  const meteredExhausted = Boolean(adeFreeExhaustedLine) && !adeFreeNoBar;
+  const facts = modelDetailLine(model, {
+    omitProvider: omitProviderInDetail || Boolean(routeLabel),
+    omitContext: showCopilotContextChip,
+    omitFreeUsageRate: adeFreeNoBar,
+  });
+  const details = [routeLabel, facts].filter(Boolean).join(" · ");
+  const adeFreeContext = adeFree && !showCopilotContextChip ? formatTokenCount(model.contextWindow) : null;
   const localBadge = isLocalModel(model);
-  const newBadge = adeFreeModelById(model.id)?.isNew === true;
-  const maxModeBadge = model.cursorMaxModeOnly === true;
+  const newBadge = adeFree?.isNew === true;
   // An older version of a model the provider has replaced (ADE-300).
   const newerVersion = useMemo(() => newerVersionOf(model.id), [model.id]);
-  const showFastChip = !serviceTierMode && Boolean(onFastModeChange) && modelSupportsFastMode(model);
+  const showFastChip = Boolean(onFastModeChange) && modelSupportsFastMode(model);
   const fastBlocked = showFastChip && Boolean(fastUnavailableReason);
-  const showServiceTierChip = serviceTierMode
-    && Boolean(onServiceTierChange)
-    && (modelSupportsServiceTier(model, "fast") || modelSupportsServiceTier(model, "standard"));
-  const showAnyModeChip = showFastChip || showServiceTierChip || showCopilotContextChip;
+  const showAnyModeChip = showFastChip || showCopilotContextChip;
   // A model whose catalog offers Ultrafast cycles Off → Fast → Ultrafast → Off.
   const offersUltrafast = ultrafastEnabled && showFastChip && modelSupportsUltrafast(model);
   const ultrafastOn = offersUltrafast && fastModeOn && fastTier === "ultrafast";
-  const activeTier = serviceTierMode ? serviceTier : (fastModeOn ? "fast" : null);
+  const activeTier = fastModeOn ? "fast" : null;
   // Fast is what ADE *asked* for; `effectiveFastTier` is what the server
   // reported. When they disagree the chip used to keep claiming the request,
   // so a tier the server declined or downgraded was invisible. The badge says
@@ -203,23 +243,46 @@ export const ModelListRow = memo(function ModelListRow({
   const seesImages = Boolean(model.capabilities?.vision);
   // The surface offers a speed control, so every row reserves its slot: the
   // capability column then lines up whether or not this model has the chip.
-  const reservesSpeedSlot = serviceTierMode
-    ? Boolean(onServiceTierChange)
-    : Boolean(onFastModeChange) || Boolean(onCopilotContextTierChange);
+  const reservesSpeedSlot = reservesSpeedSlotProp ?? (Boolean(onFastModeChange) || Boolean(onCopilotContextTierChange));
   const showSignInButton = (!isAvailable || needsSignIn) && Boolean(onSignIn);
 
   const handleSelect = useCallback(() => {
+    if (tagMode && onTagModel) {
+      onTagModel(rowKey);
+      return;
+    }
+    if (meteredExhausted) return;
     if (!isAvailable) {
       onSignIn?.();
       return;
     }
-    onSelect(model.id);
-  }, [isAvailable, model.id, onSelect, onSignIn]);
+    onSelect(rowKey);
+  }, [isAvailable, meteredExhausted, onSelect, onSignIn, onTagModel, rowKey, tagMode]);
+
+  const handleTagClick = useCallback(
+    (event: React.MouseEvent) => {
+      event.stopPropagation();
+      event.preventDefault();
+      onTagModel?.(rowKey);
+    },
+    [onTagModel, rowKey],
+  );
+
+  const handleTagKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        event.stopPropagation();
+        onTagModel?.(rowKey);
+      }
+    },
+    [onTagModel, rowKey],
+  );
 
   const handleToggleFavorite = useCallback(
     (event: React.MouseEvent | React.KeyboardEvent) => {
       event.stopPropagation();
-      onToggleFavorite(model.id);
+      onToggleFavorite?.(model.id);
     },
     [model.id, onToggleFavorite],
   );
@@ -229,7 +292,7 @@ export const ModelListRow = memo(function ModelListRow({
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         event.stopPropagation();
-        onToggleFavorite(model.id);
+        onToggleFavorite?.(model.id);
       }
     },
     [model.id, onToggleFavorite],
@@ -259,13 +322,13 @@ export const ModelListRow = memo(function ModelListRow({
   // `ModelPickerContent`), because only it knows which row is selected.
   const cycleFast = useCallback(() => {
     if (!fastModeOn) {
-      onFastModeChange?.(model.id, true, "fast");
+      onFastModeChange?.(rowKey, true, "fast");
     } else if (offersUltrafast && !ultrafastOn) {
-      onFastModeChange?.(model.id, true, "ultrafast");
+      onFastModeChange?.(rowKey, true, "ultrafast");
     } else {
-      onFastModeChange?.(model.id, false);
+      onFastModeChange?.(rowKey, false);
     }
-  }, [fastModeOn, model.id, offersUltrafast, onFastModeChange, ultrafastOn]);
+  }, [fastModeOn, offersUltrafast, onFastModeChange, rowKey, ultrafastOn]);
 
   const handleFastChipClick = useCallback(
     (event: React.MouseEvent) => {
@@ -287,48 +350,18 @@ export const ModelListRow = memo(function ModelListRow({
     [cycleFast],
   );
 
-  const handleServiceTierClick = useCallback(
-    (event: React.MouseEvent) => {
-      event.stopPropagation();
-      event.preventDefault();
-      const supported = [
-        ...(modelSupportsServiceTier(model, "fast") ? ["fast" as const] : []),
-        ...(modelSupportsServiceTier(model, "standard") ? ["standard" as const] : []),
-      ];
-      const currentIndex = activeTier ? supported.indexOf(activeTier) : -1;
-      const next = currentIndex < 0
-        ? (supported[0] ?? null)
-        : currentIndex + 1 < supported.length
-          ? supported[currentIndex + 1] ?? null
-          : null;
-      onServiceTierChange?.(model.id, next);
-    },
-    [activeTier, model, onServiceTierChange],
-  );
-
-  const handleServiceTierKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLButtonElement>) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        event.stopPropagation();
-        handleServiceTierClick(event as unknown as React.MouseEvent);
-      }
-    },
-    [handleServiceTierClick],
-  );
-
   const handleCopilotContextTierClick = useCallback((event: React.MouseEvent) => {
     event.stopPropagation();
     event.preventDefault();
-    onCopilotContextTierChange?.(model.id, toggledCopilotContextTier(copilotContextTier));
-  }, [copilotContextTier, model.id, onCopilotContextTierChange]);
+    onCopilotContextTierChange?.(rowKey, toggledCopilotContextTier(copilotContextTier));
+  }, [copilotContextTier, onCopilotContextTierChange, rowKey]);
 
   const handleCopilotContextTierKeyDown = useCallback((event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
     event.stopPropagation();
-    onCopilotContextTierChange?.(model.id, toggledCopilotContextTier(copilotContextTier));
-  }, [copilotContextTier, model.id, onCopilotContextTierChange]);
+    onCopilotContextTierChange?.(rowKey, toggledCopilotContextTier(copilotContextTier));
+  }, [copilotContextTier, onCopilotContextTierChange, rowKey]);
 
   const contextTierLabel = copilotContextTierLabel(copilotContextTier, model);
 
@@ -351,11 +384,11 @@ export const ModelListRow = memo(function ModelListRow({
         <div
           role="option"
           tabIndex={isFocused ? 0 : -1}
-          id={`model-picker-row-${encodeURIComponent(model.id)}`}
-          aria-disabled={!isAvailable || (Boolean(lockedLine) && lockedDimmed) || undefined}
+          id={`model-picker-row-${encodeURIComponent(rowKey)}`}
+          aria-disabled={!isAvailable || needsKey || meteredExhausted || (Boolean(lockedLine) && lockedDimmed) || undefined}
           aria-selected={isActive}
           aria-current={isFocused ? "true" : undefined}
-          aria-label={`${model.displayName}${sub ? `, ${sub}` : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
+          aria-label={`${model.displayName}${routeLabel ? `, ${routeLabel}` : ""}${sub ? `, ${sub}` : ""}${adeFreeNoBar ? ", unlimited" : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || meteredExhausted || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${needsKey ? ", needs an API key" : ""}${meteredExhausted && adeFreeExhaustedLine ? `. ${adeFreeExhaustedLine}` : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
             // This label replaces the descendants' accessible names, so the
             // badge beside the chip is otherwise invisible to a screen reader —
             // and "the server gave you a different tier" is exactly the kind of
@@ -364,6 +397,7 @@ export const ModelListRow = memo(function ModelListRow({
             showBadge ? `, running ${effectiveFastLabel}${fastTierDeclined ? ` instead of the ${fastTierLabel(requestedFastTier)} this chat asked for` : ""}` : ""
           }`}
           data-model-id={model.id}
+          data-model-row={rowKey}
           data-active={isActive ? "true" : undefined}
           onFocus={handleFocus}
           onClick={handleSelect}
@@ -373,7 +407,7 @@ export const ModelListRow = memo(function ModelListRow({
             // MODEL_ROW_HEIGHT instead of measuring each one as it opens.
             "group flex h-12 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150",
             // Fixed columns after the name: Sign in (56), capabilities (50),
-            // speed (58, or 78 for the service tier), star. Every row has the
+            // speed (58), star. Every row has the
             // same width, so a size query drops a column on every row at once
             // and the columns stay lined up. Below the width where the name
             // would get less than 120 px, the speed column goes first, then
@@ -383,24 +417,29 @@ export const ModelListRow = memo(function ModelListRow({
             "outline-none focus-visible:bg-fg/[0.05]",
             isActive
               ? "bg-fg/[0.065] text-fg"
-              : "text-fg/85 hover:bg-fg/[0.04] hover:text-fg",
-            (!isAvailable || (lockedLine && lockedDimmed)) && "opacity-55",
+              : meteredExhausted
+                ? "cursor-not-allowed text-fg/75"
+                : "text-fg/85 hover:bg-fg/[0.04] hover:text-fg",
+            (!isAvailable || needsKey || meteredExhausted || (lockedLine && lockedDimmed)) && "opacity-55",
+            needsKey && "cursor-default",
           )}
         >
           <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
             <ModelRowLogo
-              modelFamily={model.family}
+              modelFamily={apiConnectionId ? "opencode" : model.family}
               cliCommand={model.cliCommand}
               modelId={model.id}
               providerModelId={model.providerModelId}
-              {...(model.openCodeProviderId ? { openCodeProviderId: model.openCodeProviderId } : {})}
+              {...(apiConnectionId
+                ? { openCodeProviderId: OPENCODE_API_CONNECTION_PROVIDER_PREFIX + apiConnectionId }
+                : model.openCodeProviderId ? { openCodeProviderId: model.openCodeProviderId } : {})}
               size={15}
               className="shrink-0"
             />
           </span>
 
           <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-1.5">
+            <span className="flex min-w-0 items-center gap-1">
               <span className="truncate text-[13px] font-medium leading-snug tracking-tight">
                 {model.displayName}
               </span>
@@ -437,7 +476,8 @@ export const ModelListRow = memo(function ModelListRow({
                   New
                 </span>
               ) : null}
-              {freeBadge ? <FreeModelBadge badge={freeBadge} /> : null}
+              {adeFreeNoBar ? <NoBarFreeModelBadge /> : null}
+              {freeBadge && !(adeFreeNoBar && freeBadge === "ad-supported") ? <FreeModelBadge badge={freeBadge} /> : null}
               {lockedLine ? (
                 <LockSimple size={11} weight="bold" className="shrink-0 text-muted-fg/70" aria-hidden data-model-picker-locked="true" />
               ) : null}
@@ -450,18 +490,30 @@ export const ModelListRow = memo(function ModelListRow({
                   Retiring
                 </span>
               ) : null}
-              {maxModeBadge ? (
-                <span
-                  className="inline-flex shrink-0 items-center rounded-full bg-amber-500/[0.12] px-1.5 py-px text-[9.5px] font-medium leading-none text-amber-300/85"
-                  title="Only runs in Cursor's Max mode, which bills at higher rates"
-                >
-                  Max
-                </span>
-              ) : null}
             </span>
-            {lockedLine ? (
+            {lockedLine && !lockExplained ? (
               <span className="block truncate text-[11px] font-normal leading-snug text-fg/65" title={lockedLine}>
                 {lockedLine}
+              </span>
+            ) : meteredExhausted && adeFreeExhaustedLine ? (
+              <span
+                className="block truncate text-[11px] font-normal leading-snug text-muted-fg/75"
+                data-ade-free-exhausted="true"
+                title={adeFreeExhaustedLine}
+              >
+                {adeFreeExhaustedLine}
+              </span>
+            ) : adeFree && !adeFreeNoBar ? (
+              <span className="flex min-w-0 items-center gap-1 text-[11px] font-normal leading-snug text-muted-fg/65">
+                <span className="shrink-0">{ADE_FREE_MODEL_MAKER_LABELS[adeFree.maker]}</span>
+                <span aria-hidden className="shrink-0">·</span>
+                <FreeModelUsageGauge cost={adeFree.cost} className="shrink-0" />
+                {adeFreeContext ? (
+                  <>
+                    <span aria-hidden className="shrink-0">·</span>
+                    <span className="truncate">{adeFreeContext} context</span>
+                  </>
+                ) : null}
               </span>
             ) : details ? (
               <span
@@ -529,12 +581,9 @@ export const ModelListRow = memo(function ModelListRow({
               type="button"
               tabIndex={isFocused ? 0 : -1}
               data-model-picker-fast-toggle={showFastChip ? "true" : undefined}
-              data-model-picker-service-tier={showServiceTierChip ? "true" : undefined}
               data-model-picker-context-tier={showCopilotContextChip ? "true" : undefined}
               aria-label={showCopilotContextChip
                 ? `Context window for ${model.displayName}`
-                : showServiceTierChip
-                ? `Service tier for ${model.displayName}`
                 : `Fast mode for ${model.displayName}`}
               aria-pressed={showCopilotContextChip ? copilotContextTier === "long_context" : activeTier != null}
               data-fast-on={activeTier === "fast" ? "true" : undefined}
@@ -543,10 +592,6 @@ export const ModelListRow = memo(function ModelListRow({
               title={
                 showCopilotContextChip
                   ? `${contextTierLabel} context window; long context may cost more`
-                  : showServiceTierChip
-                  ? activeTier
-                    ? `${activeTier === "fast" ? "Fast" : "Standard"} tier selected — click to cycle`
-                    : "Leave service tier unset — click to choose a tier"
                   : fastBlocked
                   ? fastUnavailableReason ?? undefined
                   : ultrafastOn
@@ -559,11 +604,11 @@ export const ModelListRow = memo(function ModelListRow({
               }
               // Fast that cannot run must not turn on; one that is on can still turn off.
               disabled={fastBlocked && !fastModeOn}
-              onClick={showCopilotContextChip ? handleCopilotContextTierClick : showServiceTierChip ? handleServiceTierClick : handleFastChipClick}
-              onKeyDown={showCopilotContextChip ? handleCopilotContextTierKeyDown : showServiceTierChip ? handleServiceTierKeyDown : handleFastChipKeyDown}
+              onClick={showCopilotContextChip ? handleCopilotContextTierClick : handleFastChipClick}
+              onKeyDown={showCopilotContextChip ? handleCopilotContextTierKeyDown : handleFastChipKeyDown}
               className={cn(
                 "hidden h-6 shrink-0 items-center justify-center gap-1 self-center rounded-full border",
-                serviceTierMode ? "w-[78px] @[380px]/row:inline-flex" : "w-[58px] @[360px]/row:inline-flex",
+                "w-[58px] @[360px]/row:inline-flex",
                 "text-[9.5px] font-medium leading-none",
                 "disabled:cursor-not-allowed",
                 fastBlocked && "opacity-45",
@@ -579,10 +624,10 @@ export const ModelListRow = memo(function ModelListRow({
               {ultrafastOn && !showCopilotContextChip ? <Lightning size={10} weight="fill" className="-ml-1.5" aria-hidden /> : null}
               <span>{showCopilotContextChip
                 ? contextTierLabel
-                : showServiceTierChip ? (activeTier === "fast" ? "Fast" : activeTier === "standard" ? "Standard" : "Tier") : ultrafastOn ? "Ultra" : "Fast"}</span>
+                : ultrafastOn ? "Ultra" : "Fast"}</span>
             </button>
           ) : reservesSpeedSlot ? (
-            <span aria-hidden className={cn("hidden shrink-0", serviceTierMode ? "w-[78px] @[380px]/row:block" : "w-[58px] @[360px]/row:block")} />
+            <span aria-hidden className={cn("hidden shrink-0", "w-[58px] @[360px]/row:block")} />
           ) : null}
 
           {/* What the server reported for this chat's Fast, next to the chip
@@ -610,6 +655,27 @@ export const ModelListRow = memo(function ModelListRow({
             </span>
           ) : null}
 
+          {onTagModel ? (
+            <button
+              type="button"
+              tabIndex={isFocused ? 0 : -1}
+              data-model-picker-tag-button="true"
+              aria-label={`Tag ${model.displayName} in prompt`}
+              title={tagMode ? `Tag @${model.displayName} in prompt` : `Tag @${model.displayName} in prompt (⇧↵)`}
+              onClick={handleTagClick}
+              onKeyDown={handleTagKeyDown}
+              className={cn(
+                "inline-flex h-6 w-5 shrink-0 items-center justify-center rounded transition-opacity duration-150",
+                tagMode
+                  ? "text-violet-300/85 opacity-85 hover:bg-violet-500/20 hover:text-violet-200 hover:opacity-100"
+                  : "text-muted-fg/75 opacity-0 focus-visible:opacity-100 group-hover:opacity-70 hover:!opacity-100 hover:bg-violet-500/15 hover:text-violet-300",
+              )}
+            >
+              <At size={12} weight="bold" aria-hidden />
+            </button>
+          ) : null}
+
+          {onToggleFavorite ? (
           <button
             type="button"
             tabIndex={isFocused ? 0 : -1}
@@ -618,7 +684,7 @@ export const ModelListRow = memo(function ModelListRow({
             onClick={handleToggleFavorite}
             onKeyDown={handleFavoriteKeyDown}
             className={cn(
-              "-mr-1 inline-flex h-6 w-5 shrink-0 items-center justify-center rounded transition-opacity duration-150",
+              "-ml-1 -mr-1 inline-flex h-6 w-4 shrink-0 items-center justify-center rounded transition-opacity duration-150",
               isFavorite ? "opacity-100" : "opacity-0 focus-visible:opacity-100 group-hover:opacity-60 hover:!opacity-100",
             )}
           >
@@ -628,6 +694,7 @@ export const ModelListRow = memo(function ModelListRow({
               className={isFavorite ? "text-amber-400" : "text-muted-fg/80"}
             />
           </button>
+          ) : <span aria-hidden className="-ml-1 -mr-1 w-4 shrink-0" />}
         </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
@@ -639,7 +706,7 @@ export const ModelListRow = memo(function ModelListRow({
           )}
         >
           <ContextMenuItem
-            onSelect={() => onCopyId?.(model.id)}
+            onSelect={() => onCopyId?.(apiConnectionId ? model.providerModelId : model.id)}
             disabled={!onCopyId}
             label="Copy model id"
           />

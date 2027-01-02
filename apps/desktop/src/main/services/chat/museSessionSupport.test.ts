@@ -18,7 +18,9 @@ const CHOICES = [approveOnce, approveSession, denyOnce];
 
 describe("museChoiceForAnswer", () => {
   it.each([
-    ["an explicit choice id wins over the generic decision", { decision: "accept" as const, responseText: "approve-session" }, "approve-session"],
+    ["a note cannot select a session grant", { decision: "accept" as const, responseText: "approve-session" }, "approve-once"],
+    ["a typed refusal still wins", { decision: "accept" as const, responseText: "deny-once" }, "deny-once"],
+    ["an explicit choice id wins over the generic decision", { decision: "accept" as const, answers: { choice: ["approve-session"] }, responseText: "approve-once" }, "approve-session"],
     ["an accept with a deny pick stays a denial", { decision: "accept" as const, answers: { choice: ["deny-once"] } }, "deny-once"],
     ["a decline never takes an approve pick", { decision: "decline" as const, responseText: "approve-session" }, "deny-once"],
     ["a decline never takes an approve answer", { decision: "decline" as const, answers: { choice: ["approve-once"] } }, "deny-once"],
@@ -45,7 +47,7 @@ function questionRequest(): UserInputRequestParams {
     viewCursor: "cursor-1",
     questions: [
       { id: "q1", header: "Pick", question: "Which?", selection: { mode: "multiple" }, options: [{ label: "A", description: "ay" }, { label: "B", description: "" }] },
-      { id: "q2", header: "Color", question: "Hue?", selection: { mode: "single" }, options: [{ label: "Red" }] },
+      { id: "q2", header: "Color", question: "Hue?", selection: { mode: "single" }, options: [{ label: "Red" }, { label: "Blue" }] },
     ],
   };
 }
@@ -64,14 +66,39 @@ describe("museAnswersFor", () => {
   it("maps picked labels to selections and anything else to free text per question", () => {
     const answers = museAnswersFor(
       questionRequest(),
-      { q1: ["A", "custom note"], q2: ["Blue"] },
+      { q1: ["A", "custom note"], q2: ["Green"] },
       null,
     );
 
     expect(answers).toEqual([
       { questionId: "q1", selectedLabels: ["A"], note: "custom note" },
-      { questionId: "q2", freeText: "Blue" },
+      { questionId: "q2", freeText: "Green" },
     ]);
+    expect(museAnswersFor(questionRequest(), { q1: ["A"] }, "only locally")).toEqual([
+      { questionId: "q1", selectedLabels: ["A"], note: "only locally" },
+      { questionId: "q2", freeText: "" },
+    ]);
+    expect(museAnswersFor(questionRequest(), { q2: ["Red", "if available"] }, "if available")).toEqual([
+      { questionId: "q1", freeText: "" },
+      { questionId: "q2", selectedLabel: "Red", note: "if available" },
+    ]);
+  });
+
+  it.each(["Red", "Blue"])("keeps %s as a Muse single-select note in either input form", (note) => {
+    const answer = { questionId: "q2", selectedLabel: "Red", note };
+    expect(museAnswersFor(questionRequest(), { q2: ["Red", note] }, null)[1]).toEqual(answer);
+    expect(museAnswersFor(questionRequest(), { q2: ["Red"] }, note)[1]).toEqual(answer);
+  });
+
+  it("keeps distinct Muse picks without promoting a repeated label or a separate note", () => {
+    const request = questionRequest();
+    expect(museAnswersFor(request, { q1: ["A", "B", "A"] }, null)[0])
+      .toEqual({ questionId: "q1", selectedLabels: ["A", "B"], note: "A" });
+    expect(museAnswersFor(request, { q1: ["A"] }, "B")[0])
+      .toEqual({ questionId: "q1", selectedLabels: ["A"], note: "B" });
+    request.questions[0]!.selection.maxSelections = 1;
+    expect(museAnswersFor(request, { q1: ["A", "B"] }, null)[0])
+      .toEqual({ questionId: "q1", selectedLabels: ["A"], note: "B" });
   });
 });
 

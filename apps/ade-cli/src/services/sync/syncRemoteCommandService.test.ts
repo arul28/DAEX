@@ -39,7 +39,6 @@ function createService(options?: {
   chatLaunchService?: Record<string, unknown>;
   aiIntegrationService?: Record<string, unknown>;
   ctoStateService?: Record<string, unknown>;
-  cursorCloudFleetService?: Record<string, unknown>;
   conflictService?: Record<string, unknown>;
   diffService?: Record<string, unknown>;
   externalSessionsService?: Record<string, unknown>;
@@ -124,7 +123,6 @@ function createService(options?: {
     ...(options?.chatLaunchService ? { chatLaunchService: options.chatLaunchService } : {}),
     ...(options?.aiIntegrationService ? { aiIntegrationService: options.aiIntegrationService } : {}),
     ...(options?.ctoStateService ? { ctoStateService: options.ctoStateService } : {}),
-    ...(options?.cursorCloudFleetService ? { cursorCloudFleetService: options.cursorCloudFleetService } : {}),
     ...(options?.externalSessionsService ? { externalSessionsService: options.externalSessionsService } : {}),
     ...(options?.syncPinStore ? { syncPinStore: options.syncPinStore } : {}),
     ...(options?.getPairingConnectInfo ? { getPairingConnectInfo: options.getPairingConnectInfo } : {}),
@@ -173,6 +171,44 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("routes model and unpin edits to the tracked CLI before the chat updater", async () => {
+    const updateAgentCliSession = vi.fn(async () => ({ id: "cli" }));
+    const updateSession = vi.fn();
+    const { service } = createService({ agentChatService: { updateAgentCliSession, updateSession } });
+    const args = { sessionId: "cli", model: "openai/gpt-5.6-sol", pinned: false };
+    await service.execute(makePayload("chat.updateSession", args));
+    expect(updateAgentCliSession).toHaveBeenCalledWith(args);
+    expect(updateSession).not.toHaveBeenCalled();
+  });
+
+  it("attributes CLI typing to the paired phone or browser and ignores origin claims on the wire", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cli-origin-"));
+    const typeIntoAgentCliWhenFree = vi.fn(async () => ({ outcome: "delivered" }));
+    const { service, logger } = createService({ agentChatService: { typeIntoAgentCliWhenFree } });
+    const ingress = createBrainRoutedCommandHandler({
+      router: {
+        resolveProjectId: () => "project-1", listDescriptors: async () => [],
+        getDescriptor: async (_id, action) => service.getDescriptor(action),
+        execute: (payload, context) => service.execute(payload, context),
+      },
+      send: () => true, onRosterDirty: () => {}, ledgerPath: path.join(dir, "ledger.json"), logger,
+    });
+    try {
+      const args = { sessionId: "s", text: "review", cliOrigin: "desktop", inputOrigin: { clientId: "claimed" } };
+      for (const peerDeviceType of ["phone", "browser", "desktop"]) {
+        const peer = { ws: {} as never, metadata: { deviceId: peerDeviceType } as never, pairingRecord: { peerDeviceType } as never };
+        await ingress.handle(peer, peerDeviceType, {
+          commandId: peerDeviceType, projectId: "project-1", action: "chat.typeIntoCli", args,
+        }, null, () => true);
+      }
+      expect(typeIntoAgentCliWhenFree.mock.calls).toEqual(["mobile", "desktop", undefined].map((origin) => [
+        { sessionId: "s", text: "review", holdUntilFree: true }, origin ? { trustedOrigin: origin } : undefined,
+      ]));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("requires a live controller and the brain token for remote voice mutations", async () => {
     const stopGeminiVoice = vi.fn();
     const stopCodexRealtime = vi.fn();
@@ -204,6 +240,11 @@ describe("createSyncRemoteCommandService", () => {
     expect(stopCodexRealtime).toHaveBeenCalledWith(expect.objectContaining(stop));
     await expect(service.execute(makePayload("chat.stopCodexRealtime", { ...stop, endReason: "x" }), { controller: true }))
       .rejects.toThrow(/stop reason/);
+  });
+
+  it("excludes private sign-in terminal replies from replay and their arguments from remote-use notifications", () => {
+    expect(isLiveSessionCommand("pty.createAuthTerminal")).toBe(true);
+    expect(isLiveSessionCommand("pty.authTerminal")).toBe(true);
   });
 
   it("keeps every voice call command out of the replay ledger, a scout's included", () => {
@@ -343,43 +384,6 @@ describe("createSyncRemoteCommandService", () => {
     expect(launch).not.toHaveProperty("runtimeActor");
     expect(launch.chat.create).toMatchObject({ provider: "codex", model: "openai/gpt-5.5" });
     expect(launch.chat.create).not.toHaveProperty("runtimeActor");
-  });
-
-  it("advertises Cursor Cloud writes as controller-only and invalidates fleet reads", async () => {
-    const invalidateCache = vi.fn();
-    const createCursorCloudRun = vi.fn().mockResolvedValue({ agent: { agentId: "agent-1" }, run: { runId: "run-1" } });
-    const cursorCloudFollowUp = vi.fn().mockResolvedValue({ runId: "run-2", status: "running" });
-    const { service } = createService({
-      aiIntegrationService: { createCursorCloudRun },
-      agentChatService: { cursorCloudFollowUp },
-      cursorCloudFleetService: { invalidateCache },
-    });
-
-    for (const action of [
-      "ai.createCursorCloudRun",
-      "ai.archiveCursorCloudAgent",
-      "ai.unarchiveCursorCloudAgent",
-      "ai.deleteCursorCloudAgent",
-      "ai.cancelCursorCloudRun",
-      "ai.cursorCloudFollowUp",
-      "ai.cursorCloudResolveLane",
-      "ai.cursorCloudPullIntoLane",
-      "ai.cursorCloudStopRun",
-    ]) {
-      expect(service.getDescriptor(action)).toEqual(expect.objectContaining({
-        policy: expect.objectContaining({ viewerAllowed: false, controllerAllowed: true }),
-      }));
-    }
-
-    await service.execute(makePayload("ai.createCursorCloudRun", {
-      promptText: "launch",
-      repoUrl: "https://github.com/acme/project",
-    }));
-    await service.execute(makePayload("ai.cursorCloudFollowUp", {
-      agentId: "agent-1",
-      prompt: "continue",
-    }));
-    expect(invalidateCache).toHaveBeenCalledTimes(2);
   });
 
   it("stops waiting for transcript pulls when the execution signal aborts", async () => {
@@ -937,13 +941,13 @@ describe("createSyncRemoteCommandService", () => {
     const { service } = createService({ projectRoot });
 
     try {
-      const result = await service.execute(makePayload("chat.saveTempAttachment", {
+      const result = await service.execute(makePayload("chat.savePrivateTempAttachment", {
         dataUrl: `data:image/png;base64,${png.toString("base64")}`,
         filename: "pasted.png",
-      })) as { path: string; mimeType: string; previewDataUrl: string | null };
+      })) as { path: string };
 
-      expect(result.mimeType).toBe("image/png");
-      expect(result.previewDataUrl).toBeNull();
+      expect(result).toMatchObject({ mimeType: "image/png", byteLength: png.length, previewDataUrl: null });
+      if (process.platform !== "win32") expect((await fs.promises.stat(result.path)).mode & 0o777).toBe(0o600);
       expect(result.path.startsWith(path.join(projectRoot, ".daex", "attachments"))).toBe(true);
       await expect(fs.promises.readFile(result.path)).resolves.toEqual(png);
     } finally {
@@ -1251,7 +1255,76 @@ describe("lanes.getDetail", () => {
   });
 });
 
+describe("remote CLI moves", () => {
+  const cli = { id: "agent", laneId: "lane-1", toolType: "codex", status: "running", tracked: true };
+  const shell = { ...cli, id: "shell", toolType: "shell" };
+  const untracked = { ...cli, id: "untracked", tracked: false };
+
+  it("projects Scout parents and moves on tracked CLI rows in Work lists and detail", async () => {
+    const child = { ...cli, orchestrationParentSessionId: "parent", parentIdentityKey: "cto" };
+    const moves = new Map([[cli.id, { state: "sending" }]]);
+    const { service } = createService({
+      sessionService: { list: () => [child, shell, untracked], get: () => child },
+      agentChatService: {
+        getHiddenChatMarker: async (id: string) => id === "parent" ? { identityKey: "cto", botId: "release" } : null,
+        getCliCrossMachineMoves: (ids: string[]) => { expect(ids).toEqual([cli.id]); return moves; },
+      },
+    });
+    for (const openOnly of [false, true]) {
+      const list = await service.execute(makePayload("work.listSessions", { laneId: cli.laneId, openOnly }));
+      expect(list).toMatchObject([{ ...child, parentBotId: "release", crossMachineHandoff: { state: "sending" } }, shell, untracked]);
+    }
+    moves.set(cli.id, { state: "failed" });
+    const detail = await service.execute(makePayload("work.getSession", { sessionId: cli.id }));
+    expect(detail).toMatchObject({ ...child, parentBotId: "release", crossMachineHandoff: { state: "failed" } });
+  });
+
+  it.each(["start", "prepare", "preview"])("allows only a tracked CLI to %s a move without a target model", async (verb) => {
+    const method = `${verb}CrossMachineHandoff`;
+    const rows = [cli, shell, untracked, { ...cli, id: "chat", toolType: "codex-chat" }];
+    const { service } = createService({
+      sessionService: { get: (id: string) => rows.find((row) => row.id === id) },
+      agentChatService: { [method]: async () => ({ ok: true }) },
+    });
+    const move = (sourceSessionId: string, targetModelId?: string) => service.execute(makePayload(`chat.${method}`, {
+      sourceSessionId, targetModelId, machine: "Laptop", handoffId: "move-1",
+    }));
+    await expect(move(cli.id)).resolves.toEqual({ ok: true });
+    for (const id of ["chat", shell.id, untracked.id, "missing"]) await expect(move(id)).rejects.toThrow(/targetModelId/);
+    await expect(move("chat", "openai/gpt-5.4")).resolves.toEqual({ ok: true });
+  });
+});
+
 describe("work.getSession", () => {
+  it.each(["running", "detached", "completed"])("keeps Work list and detail aligned on a %s PR watch", async (status) => {
+    const row = { id: "watch", laneId: "lane-1", toolType: "codex-chat", status };
+    const activePrWatch = { startedAt: "2026-12-09T11:55:00.000Z", githubPrNumber: 88, count: 3, shipCount: 1 };
+    const work = {
+      activeBackgroundTaskCount: 1, backgroundWork: { workingCount: 1, monitoringCount: 0 },
+      backgroundWorkSince: "2026-12-09T11:56:00.000Z",
+    };
+    const chat = { sessionId: row.id, laneId: row.laneId, provider: "codex", status: "idle", activePrWatch, ...work };
+    const { service } = createService({
+      sessionService: { list: () => [row], get: () => row },
+      agentChatService: { listSessions: async () => [chat], getSessionSummary: async () => chat },
+    });
+    const list = await service.execute(makePayload("work.listSessions", { laneId: row.laneId })) as unknown[];
+    const detail = await service.execute(makePayload("work.getSession", { sessionId: row.id }));
+    for (const reply of [list[0], detail]) {
+      expect(reply).toMatchObject(row);
+      if (status === "completed") {
+        expect(reply).not.toHaveProperty("activePrWatch");
+        expect(reply).not.toHaveProperty("backgroundWork");
+      } else expect(reply).toMatchObject({ activePrWatch, ...work });
+    }
+    if (status !== "completed") {
+      Object.assign(chat, { activePrWatch: null });
+      const stopped = await service.execute(makePayload("work.getSession", { sessionId: row.id }));
+      expect(stopped).not.toHaveProperty("activePrWatch");
+      expect(stopped).toMatchObject(work);
+    }
+  });
+
   // DAEX Web lists Work from these replies, and no list returns these chats.
   it.each([
     { chat: "running", status: "running", summary: true },
@@ -1302,16 +1375,16 @@ describe("web-reachable settings and lane-risk commands", () => {
     try {
       const { service } = createService();
       const descriptor = (action: string) => service.getDescriptors().find((entry) => entry.action === action);
-      // Reads open to any paired viewer; changes and a running sign-in's
-      // status (its link and device code) only to a controller. All are
-      // machine-wide, so none needs a project.
+      // Viewers can inspect accounts. Only controllers can manage keys or
+      // access sign-in links and device codes. Neither role needs a project.
       for (const action of ["providerAccounts.list", "providerAccounts.getSettings"]) {
         expect(descriptor(action)).toMatchObject({ scope: "runtime", policy: { viewerAllowed: true } });
       }
       for (const action of [
         "providerAccounts.setDefault", "providerAccounts.loginStart", "providerAccounts.loginStatus",
-        // An agent CLI's or Antigravity's sign-in from the phone: its status
-        // carries the link and device code too.
+        "ai.getMachineStatus", "ai.getProviderMachineSettings", "ai.setProviderMachineSettings",
+        "ai.listAccountProviderApiKeys", "ai.saveAccountProviderApiKey", "ai.setProviderApiKeyWhere", "ai.testProviderApiKey",
+        "ai.listClaudeApiKeys", "ai.listProviderApiKeys", "ai.addProviderApiKey", "ai.removeProviderApiKey", "ai.verifyProviderSignIn",
         "ai.cliLoginStart", "ai.cliLoginStatus", "ai.cliLoginSubmitCode", "ai.cliLoginCancel",
         "ai.antigravitySignInStart", "ai.antigravitySignInStatus", "ai.antigravitySignInComplete", "ai.antigravitySignInCancel",
       ]) {
@@ -1321,21 +1394,40 @@ describe("web-reachable settings and lane-risk commands", () => {
         });
       }
       expect(descriptor("providerAccounts.setAccent")).toBeUndefined();
+      expect(descriptor("ai.getProviderContextInventory")).toMatchObject({
+        scope: "project", policy: { viewerAllowed: false, controllerAllowed: true },
+      });
+      await service.execute(makePayload("ai.setProviderMachineSettings", { patch: { claudeAllowOwnWorktrees: true } }));
+      await expect(service.execute(makePayload("ai.getProviderMachineSettings", {})))
+        .resolves.toMatchObject({ settings: { claudeAllowOwnWorktrees: true } });
+      await expect(service.execute(makePayload("ai.setProviderMachineSettings", {
+        patch: { claudeAllowOwnWorktrees: false, piCacheWarmBetweenMessages: true },
+      }))).rejects.toThrow("Claude history or worktree");
 
       const run = (action: string, args: Record<string, unknown>) =>
         service.execute(makePayload(`providerAccounts.${action}`, args)) as Promise<any>;
       const created = await run("create", { provider: "claude", label: "Work" });
       await run("setDefault", { id: created.instance.id });
-      await run("setSettings", { provider: "claude", settings: { smartBalance: true } });
+      await run("setSettings", { provider: "claude", settings: { smartBalance: true, preferApiKey: true } });
 
       const listed = await run("list", { provider: "claude" });
       expect(listed.instances.find((instance: any) => instance.isDefault)?.id).toBe("work");
-      await expect(run("getSettings", { provider: "claude" })).resolves.toMatchObject({ settings: { smartBalance: true } });
+      await expect(run("getSettings", { provider: "claude" })).resolves.toMatchObject({ settings: { smartBalance: true, preferApiKey: true } });
 
       // The default cannot be removed; the base login takes the default back first.
       await run("setDefault", { id: "claude" });
       await expect(run("remove", { id: created.instance.id })).resolves.toMatchObject({ removed: true });
       expect((await run("list", { provider: "claude" })).instances.map((instance: any) => instance.id)).toEqual(["claude"]);
+      await expect(service.execute(makePayload("ai.listProviderApiKeys", { provider: "openai" }))).rejects.toThrow("API key store not initialized");
+      for (const provider of ["codex", "antigravity", "pi", "muse", "opencode", "droid", "qwen", "kimi", "copilot", "grok", "devin"]) {
+        await expect(service.execute(makePayload("ai.verifyProviderSignIn", { provider }))).rejects.toThrow("AI integration service not available.");
+        await expect(service.execute(makePayload("ai.getProviderContextInventory", { provider }))).rejects.toThrow("project root");
+      }
+      const login = await import("../../../../desktop/src/main/services/ai/antigravitySignIn");
+      const start = vi.spyOn(login, "startAntigravitySignIn").mockRejectedValue(new Error("intercepted"));
+      await expect(service.execute(makePayload("ai.antigravitySignInStart", { method: "oauth-personal", transport: "browser-loopback" }))).rejects.toThrow("intercepted");
+      expect(start).toHaveBeenCalledWith({ method: "oauth-personal", transport: "paste" });
+      start.mockRestore();
       await expect(run("loginStatus", { loginId: "no-such-login" })).rejects.toThrow();
     } finally {
       for (const [key, value] of Object.entries(previous)) {

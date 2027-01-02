@@ -20,6 +20,8 @@ import {
   takeDbWriteCounts,
 } from "../../../../desktop/src/main/services/state/dbActivity";
 import { writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
+import { captureProblem, isSentryActive } from "../../../../desktop/src/shared/sentry/capture";
+import { forwardSignalToSentry } from "../../../../desktop/src/shared/sentry/logBridge";
 import type { ProductAnalyticsCapture } from "../../../../desktop/src/shared/types/productAnalytics";
 import type { BrainStartFacts } from "../../../../desktop/src/main/services/runtime/brainRestartCause";
 import type { SimulatorReclaimEpisodeNote, SimulatorReclaimSample } from "./simulatorMemoryReclaimer";
@@ -47,6 +49,7 @@ export const RESOURCE_PRESSURE_EPISODES_KEPT = 5;
 /** Healthy this long closes an episode, so the next breach is a new one. */
 export const RESOURCE_PRESSURE_REARM_MS = 30 * 60_000;
 export const RESOURCE_PRESSURE_ANALYTICS_DEDUPE_MS = 6 * 60 * 60_000;
+const PRESSURE_ISSUE_COOLDOWN_MS = 24 * 60 * 60_000;
 
 /** Available memory below this share of RAM is a breach. */
 const MEMORY_AVAILABLE_SHARE = 0.10;
@@ -130,6 +133,9 @@ export type ResourcePressureEpisode = {
 
 export type ResourcePressureRecord = {
   version: 1;
+  lastIssueAtMs?: number;
+  /** Capped at the highest reporting bucket. A restart always breaks the current run. */
+  openPeakCriticalTicks?: number;
   state: Pick<ResourcePressureState, "open" | "lastBreachAtMs" | "lastBreachKinds">;
   lastSample: ResourcePressureSample | null;
   episodes: ResourcePressureEpisode[];
@@ -197,6 +203,23 @@ export function resourcePressureBreach(
   return { kinds: KIND_PRIORITY.filter((kind) => kinds.has(kind)), severity: critical ? "critical" : "warn" };
 }
 
+/** Attribute the opening severity, not a lower-level signal present at the same time. */
+function openingPressureSignal(
+  { platform, memory }: ResourcePressureSample,
+  { kinds, severity }: { kinds: ResourcePressureKind[]; severity: ResourcePressureSeverity },
+) {
+  const primary = kinds[0];
+  if (primary !== "memory" || !memory) return primary;
+  // Prefer the OS verdict on a tie. Linux derives that verdict solely from PSI.
+  if (memory.pressure === severity) return platform === "linux" ? "psi" : "os";
+  const limit = severity === "critical" ? MEMORY_AVAILABLE_CRITICAL_SHARE : MEMORY_AVAILABLE_SHARE;
+  if (memory.availableMb !== null && memory.totalMb > 0 && memory.availableMb / memory.totalMb < limit) {
+    return "available";
+  }
+  // On macOS swap can make a memory warning critical.
+  return kinds.includes("swap") ? "swap" : "unknown";
+}
+
 /**
  * One tick of the episode state machine. Pure. `opened` is true exactly once
  * per episode: on the first breach after at least {@link RESOURCE_PRESSURE_REARM_MS}
@@ -247,6 +270,8 @@ export function readResourcePressureRecord(runtimeDir: string): ResourcePressure
     if (!parsed || parsed.version !== 1) return null;
     return {
       version: 1,
+      lastIssueAtMs: Number.isFinite(parsed.lastIssueAtMs) ? parsed.lastIssueAtMs : undefined,
+      openPeakCriticalTicks: Number.isInteger(parsed.openPeakCriticalTicks) ? parsed.openPeakCriticalTicks : undefined,
       state: {
         open: parsed.state?.open && typeof parsed.state.open.id === "string" && Number.isFinite(parsed.state.open.openedAtMs)
           ? parsed.state.open
@@ -357,6 +382,24 @@ export type ResourcePressureMonitor = {
   tick: () => Promise<void>;
 };
 
+function onSampleCadence(gap: number): boolean {
+  return gap >= 4 * 60_000 && gap <= 6 * 60_000;
+}
+
+function incompleteMemoryReading({ memory, platform }: ResourcePressureSample): boolean {
+  if (!memory || memory.totalMb <= 0 || memory.availableMb === null) return true;
+  // The healthy Windows fast path deliberately skips the commit read.
+  if (platform === "win32" && memory.availableMb / memory.totalMb >= WINDOWS_FULL_READ_SHARE) return false;
+  return memory.pressure === null || (platform === "darwin" && memory.swapUsedMb === null);
+}
+
+function criticalRunBucket(ticks: number): string {
+  if (ticks === 1) return "1_tick";
+  if (ticks === 2) return "2_ticks";
+  if (ticks < 6) return "3_5_ticks";
+  return ticks < 12 ? "6_11_ticks" : "12_plus_ticks";
+}
+
 export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps): ResourcePressureMonitor {
   const platform = deps.platform ?? process.platform;
   const now = deps.now ?? Date.now;
@@ -375,13 +418,25 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
     lastBreachKinds: stored?.state.lastBreachKinds ?? null,
   };
   let episodes: ResourcePressureEpisode[] = stored?.episodes ?? [];
+  let lastIssueAtMs = stored?.lastIssueAtMs;
+  let criticalTicks = 0;
+  let lastCriticalAtMs = 0;
+  let lastSampleAtMs = 0;
+  let observationIncomplete = Boolean(state.open);
+  const lastEpisode = episodes.at(-1);
+  const savedPeak = stored?.openPeakCriticalTicks ?? 0;
+  const sameEpisode = state.open && lastEpisode?.id === state.open.id && lastEpisode.closedAt === null
+    && typeof lastEpisode.openedAt === "string" && Date.parse(lastEpisode.openedAt) === state.open.openedAtMs;
+  let peakCriticalTicks = sameEpisode && savedPeak > 0 && savedPeak <= 12 && isSentryActive() ? savedPeak : 0;
   let lastCpu = cpuUsage();
   let lastCpuAtMs = now();
   let running = false;
 
-  const persist = (sample: ResourcePressureSample): void => {
+  const persist = (sample: ResourcePressureSample): boolean => {
     const record: ResourcePressureRecord = {
       version: 1,
+      lastIssueAtMs,
+      openPeakCriticalTicks: state.open && peakCriticalTicks > 0 ? peakCriticalTicks : undefined,
       state: { open: state.open, lastBreachAtMs: state.lastBreachAtMs, lastBreachKinds: state.lastBreachKinds ?? null },
       lastSample: sample,
       episodes: episodes.slice(-RESOURCE_PRESSURE_EPISODES_KEPT),
@@ -389,8 +444,10 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
     try {
       fs.mkdirSync(deps.runtimeDir, { recursive: true });
       writeTextAtomic(resourcePressureFilePath(deps.runtimeDir), `${JSON.stringify(record)}\n`, { mode: 0o600 });
+      return true;
     } catch {
       // The local record is for reports; a full disk must not fail the sample.
+      return false;
     }
   };
 
@@ -436,6 +493,9 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
       episodeId: id,
       kinds: breach.kinds.join(","),
       severity: breach.severity,
+      // Sentry Logs reserves severity for the log level (always warn here).
+      pressureSeverity: breach.severity,
+      pressureSignal: openingPressureSignal(sample, breach),
       totalMb: sample.memory?.totalMb ?? null,
       availableMb: sample.memory?.availableMb ?? null,
       pressure: sample.memory?.pressure ?? null,
@@ -472,6 +532,33 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
       // Analytics never changes what the sample does.
     }
     return processes;
+  };
+
+  // An episode may start with a warning and turn critical later. Require three
+  // consecutive five-minute readings. A restart or a long pause breaks the run,
+  // but the one-per-episode and daily limits survive a brain restart.
+  const reportCriticalPressure = (sample: ResourcePressureSample, critical: boolean): void => {
+    const { atMs, memory } = sample;
+    if (!critical || !memory || !state.open || !isSentryActive()) {
+      criticalTicks = 0;
+      return;
+    }
+    criticalTicks = onSampleCadence(atMs - lastCriticalAtMs) ? criticalTicks + 1 : 1;
+    lastCriticalAtMs = atMs;
+    peakCriticalTicks = Math.min(12, Math.max(peakCriticalTicks, criticalTicks));
+    if (criticalTicks < 3) return;
+    if (lastIssueAtMs !== undefined
+      && (lastIssueAtMs >= state.open.openedAtMs || atMs - lastIssueAtMs < PRESSURE_ISSUE_COOLDOWN_MS)) return;
+    lastIssueAtMs = atMs;
+    captureProblem("Repeated critical memory pressure", {
+      level: "warning",
+      fingerprint: ["machine", "resource_pressure", platform],
+      tags: {
+        "pressure.signal": memory.pressure === "critical" ? "os" :
+          memory.availableMb !== null && memory.availableMb < memory.totalMb * MEMORY_AVAILABLE_CRITICAL_SHARE ? "available" : "swap",
+        "pressure.ram_gb": ramGbBucket(memory.totalMb),
+      },
+    });
   };
 
   const tick = async (): Promise<void> => {
@@ -524,7 +611,28 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
         const last = episodes[episodes.length - 1];
         if (reclaim && last?.id === episodeId) episodes = [...episodes.slice(0, -1), { ...last, simulatorReclaim: reclaim }];
       }
-      persist(sample);
+      // Observe every interval, including noncritical samples and the closing
+      // tick. A missing observation cannot establish that pressure cleared.
+      const active = isSentryActive();
+      if (result.opened || !active) peakCriticalTicks = 0;
+      if (result.opened) observationIncomplete = false;
+      if (!active || (!result.opened && !onSampleCadence(atMs - lastSampleAtMs)) || incompleteMemoryReading(sample)) {
+        observationIncomplete = true;
+      }
+      lastSampleAtMs = atMs;
+      try {
+        reportCriticalPressure(sample, result.breach?.severity === "critical");
+      } catch {
+        // Reporting must never prevent the local record from being saved.
+      }
+      // Commit the close before reporting so a restart cannot replay it. The
+      // quiet period says nothing about continuous pressure or recovery.
+      if (persist(sample) && result.closed && peakCriticalTicks > 0) {
+        forwardSignalToSentry("machine.resource_pressure_ended", {
+          criticalRunBucket: criticalRunBucket(peakCriticalTicks),
+          observationIncomplete,
+        }, undefined, "info");
+      }
     } catch {
       // A sample that failed is a sample skipped; the next tick tries again.
     } finally {

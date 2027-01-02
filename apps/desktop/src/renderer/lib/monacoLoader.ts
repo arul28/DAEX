@@ -2,13 +2,21 @@ import type * as Monaco from "monaco-editor";
 import { captureError } from "../../shared/sentry/capture";
 import { isInParkedSurface, observeSurfaceUnparked } from "./parkedSurface";
 import { retryableLoad } from "./retryableLoad";
-import { attachWorkerErrorHandlers } from "./workerErrors";
+import { isExpectedWebChunkNoise } from "./staleChunkReload";
+import { isWebClientMode } from "./webClientMode";
+import { attachWorkerErrorHandlers, isOpaqueWorkerLoadError } from "./workerErrors";
 
 const reportedMonacoWorkerErrors = new Set<string>();
 
 function attachMonacoWorkerErrorHandlers(worker: Worker, label: string): Worker {
   return attachWorkerErrorHandlers(worker, `Monaco ${label} worker`, (error) => {
-    if (reportedMonacoWorkerErrors.has(label)) return;
+    if (
+      reportedMonacoWorkerErrors.has(label)
+      || isExpectedWebChunkNoise(error)
+      || (isWebClientMode() && isOpaqueWorkerLoadError(error))
+    ) {
+      return;
+    }
     reportedMonacoWorkerErrors.add(label);
     captureError(error, {
       fingerprint: ["monaco", "worker_error", label],

@@ -7,11 +7,15 @@
 // `deviceAuthorization.ts`; this route only starts one from an app.
 
 import type { CallerAuthenticationResult } from "./callerToken";
+import { BlockLookupUnavailable, isCloudBlockedForRequest } from "./cloud/blocks";
+import { reportCloudFailure, type CloudEnv } from "./cloud/store";
+import { reportOperationalFailure } from "./operationalFailures";
 import { refuseSignedOutMachine } from "./machineGrants";
 import {
   DEVICE_RATE_LIMIT_WINDOW_MS,
   OTHER_ACCOUNTS_COMPUTER,
   admitApprovalAttempt,
+  admitDeviceInIsolateByKey,
   approvalOfAccount,
   claimForClerkSignIn,
   clerkOAuthConfig,
@@ -120,6 +124,17 @@ export async function handleDeviceAppApprovalRequest(
   }
   const signedOut = await refuseSignedOutMachine(request, caller.userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
   if (signedOut) return signedOut;
+  try {
+    if (await isCloudBlockedForRequest(env as DeviceAuthorizationEnv & CloudEnv, caller.userId, request)) {
+      return json({ error: "account_blocked" }, { status: 403 });
+    }
+  } catch (error) {
+    if (error instanceof BlockLookupUnavailable) {
+      reportCloudFailure("device_app_approval.block_lookup_unavailable", { surface: "worker", component: "device-app-approval" });
+      return json({ error: "unavailable" }, { status: 503 });
+    }
+    throw error;
+  }
   const resolved = resolveDeviceRequestOptions(options);
   return request.method === "GET"
     ? readAppApproval(request, caller.userId, env, resolved)
@@ -129,9 +144,12 @@ export async function handleDeviceAppApprovalRequest(
 /**
  * `GET /device/approve?user_code=`: names the computer, so the app can ask
  * before anything changes, and reports the state, so the app can tell when the
- * sign-in it opened has finished. Not rate limited, like the browser page: it
- * changes nothing, and the app repeats it while its sign-in sheet is open.
+ * sign-in it opened has finished. Bounded in-isolate per authenticated user
+ * (120/min, zero D1 writes) to stop user-code oracle / D1-amplification loops
+ * without ever slowing a legitimate phone polling the sheet.
  */
+const APP_APPROVAL_READ_RATE_LIMIT = 120;
+
 async function readAppApproval(
   request: Request,
   callerUserId: string,
@@ -140,7 +158,14 @@ async function readAppApproval(
 ): Promise<Response> {
   const userCode = normalizeUserCode(new URL(request.url).searchParams.get("user_code") ?? "");
   if (!userCode) return userCodeRequired();
-  const found = await lookUpForApp(env, userCode, options.now());
+  const now = options.now();
+  if (!admitDeviceInIsolateByKey("app_preview", callerUserId, APP_APPROVAL_READ_RATE_LIMIT, now)) {
+    return json(
+      { error: "rate_limited" },
+      { status: 429, headers: { "retry-after": String(DEVICE_RATE_LIMIT_WINDOW_MS / 1000) } },
+    );
+  }
+  const found = await lookUpForApp(env, userCode, now);
   if (!found.row) return appLookupRefusal(found.state);
   const refusal = await refuseOtherAccount(env, userCode, callerUserId);
   if (refusal) return refusal;
@@ -176,6 +201,7 @@ async function approveFromApp(
     );
   }
   const refusal = await refuseOtherAccount(env, userCode, callerUserId);
+  if (refusal?.status === 503) reportOperationalFailure("device.approval_check_failed");
   if (refusal) return refusal;
   const link = await mintDeviceApprovalLink(env, {
     userId: callerUserId,
@@ -246,8 +272,11 @@ async function mintSignInTicketUrl(
     const body: unknown = await response.json().catch(() => ({}));
     const rawUrl = response.ok && isRecord(body) ? nonEmptyString(body.url) : null;
     const url = rawUrl ? new URL(rawUrl) : null;
+    // Shared by the app and cloud joins. A refused or expired account is not a service failure.
+    if (response.status >= 500 || (response.ok && url?.protocol !== "https:")) reportOperationalFailure("device.ticket_failed");
     return url?.protocol === "https:" ? url : null;
   } catch {
+    reportOperationalFailure("device.ticket_failed");
     return null;
   }
 }

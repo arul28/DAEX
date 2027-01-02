@@ -17,13 +17,8 @@
   --adecu-free: color-mix(in srgb, var(--color-fg) 22%, transparent);
 }
 
-.adecu-sum { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 14px 16px 0; }
-.adecu-sum p { margin: 0; }
-.adecu-count { font-size: 13px; color: var(--kit-text-2); }
-.adecu-count b { font-size: 17px; font-weight: 600; color: var(--color-fg); font-variant-numeric: tabular-nums; }
-.adecu-now { margin-left: auto !important; font-size: 12.5px; color: var(--color-fg); font-variant-numeric: tabular-nums; }
-.adecu-now span { color: var(--kit-text-2); }
-.adecu-now span::before { content: "·"; margin: 0 6px; color: var(--kit-text-3); }
+.adecu-sum { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 6px 16px 14px; }
+.adecu-now { margin: 0 0 0 auto; font-size: 12.5px; color: var(--kit-text-2); font-variant-numeric: tabular-nums; }
 .adecu-due {
   padding: 1px 8px;
   border: 1px solid color-mix(in srgb, var(--kit-warn) 45%, transparent);
@@ -35,13 +30,13 @@
 }
 .adecu-due:hover { background: color-mix(in srgb, var(--kit-warn) 20%, transparent); }
 
-.adecu-strip { display: flex; flex-direction: column; gap: 8px; padding: 10px 16px 14px; }
+.adecu-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .adecu-places { display: flex; flex-wrap: wrap; gap: 4px; }
 /* One width for every block: few places stay blocks instead of growing into bars; many share the line, then wrap. */
 .adecu-places i {
   flex: none;
-  width: clamp(14px, calc((100% - (var(--adecu-n) - 1) * 4px) / var(--adecu-n) - 0.1px), 64px);
-  height: 18px;
+  width: clamp(12px, calc(190px / var(--adecu-n)), 32px);
+  height: 12px;
   border-radius: 4px;
   background: var(--adecu-asleep);
   transition: transform 120ms ease-out, box-shadow 120ms ease-out;
@@ -85,26 +80,35 @@
 .adecu-link:hover > span:last-child { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--kit-text-3); }
 .adecu-link:focus-visible, .adecu-due:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 2px; }
 
-.adecu-row { scroll-margin: 60px; }
+.adecu-group > ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 10px; padding: 6px 14px 12px; }
+.adecu-row {
+  min-width: 0;
+  scroll-margin: 60px;
+  border-radius: 12px;
+  border: 1px solid var(--kit-rule);
+  background: radial-gradient(ellipse at 0 0, #7c64ed22, transparent 72%), var(--kit-card);
+}
+.adecu-row[data-hot] { border-color: var(--adec-400); }
+.adecu-row:has(.adecu-below) { grid-column: 1 / -1; }
+.adecu-spec { color: var(--kit-text-2); font-size: 12px; }
 .adecu-line {
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr) minmax(120px, auto) 64px 28px;
-  grid-template-areas: "mark main state do more";
+  grid-template-columns: 76px minmax(0, 1fr) auto 28px;
+  grid-template-areas: "mark main main more" "state state do do";
   align-items: center;
-  gap: 0 12px;
-  min-height: 50px;
-  padding: 5px 16px;
+  gap: 12px;
+  padding: 14px;
 }
-.adecu-row[data-hot] > .adecu-line { background: var(--kit-hover); }
 .adecu-mark { grid-area: mark; display: inline-flex; justify-content: center; }
 .adecu-main { grid-area: main; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; min-width: 0; }
-.adecu-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; line-height: 1.4; }
+.adecu-name, .adecu-name > span { overflow-wrap: anywhere; white-space: normal; }
+.adecu-name { max-width: 100%; font-size: 14px; font-weight: 500; line-height: 1.4; }
 .adecu-what { max-width: 100%; font-size: 11.5px; line-height: 1.4; color: var(--kit-text-2); overflow-wrap: anywhere; }
 .adecu-what [data-tone="ok"] { color: var(--kit-ok); }
 .adecu-what [data-tone="warn"] { color: var(--kit-warn); }
 [data-theme="light"] .adecu-what [data-tone] { color: color-mix(in srgb, var(--kit-ok) 65%, var(--color-fg)); }
 [data-theme="light"] .adecu-what [data-tone="warn"] { color: color-mix(in srgb, var(--kit-warn) 65%, var(--color-fg)); }
-.adecu-state { grid-area: state; display: flex; flex-direction: column; align-items: flex-end; gap: 1px; min-width: 0; text-align: right; font-size: 12.5px; line-height: 1.4; color: var(--kit-text-2); }
+.adecu-state { grid-area: state; display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 10px; min-width: 0; font-size: 12.5px; line-height: 1.4; color: var(--kit-text-2); }
 .adecu-state > span { display: inline-flex; align-items: center; gap: 6px; }
 .adecu-state i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--adecu-asleep); }
 .adecu-state small { font-size: 11.5px; color: var(--kit-text-2); font-variant-numeric: tabular-nums; }
@@ -115,7 +119,7 @@
 .adecu-state[data-state="failed"] i { background: var(--kit-crit); }
 .adecu-state[data-state="none"] i { background: none; box-shadow: inset 0 0 0 1px var(--adecu-free); }
 .adecu-do { grid-area: do; display: flex; justify-content: flex-end; }
-.adecu-do .kit-btn { width: 100%; justify-content: center; }
+.adecu-do .kit-btn { min-width: 76px; justify-content: center; }
 .adecu-more { grid-area: more; display: flex; justify-content: center; }
 .adecu-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0; padding: 0 16px 10px 48px; font-size: 11.5px; line-height: 1.45; color: var(--kit-text-2); }
 .adecu-note[data-tone="warn"] { color: color-mix(in srgb, var(--kit-crit) 80%, var(--color-fg)); }
@@ -124,10 +128,7 @@
 .adecu-empty { margin: 0; padding: 14px 16px 18px; border-top: 1px solid var(--kit-rule); font-size: 12.5px; color: var(--kit-text-2); }
 
 @container adecd (max-width: 620px) {
-  /* The state goes under the name; the button and the menu keep their column. */
-  .adecu-line { grid-template-columns: 20px minmax(0, 1fr) auto 28px; grid-template-areas: "mark main do more" "mark state do more"; row-gap: 2px; padding-block: 9px; }
-  .adecu-mark { align-self: start; padding-top: 2px; }
-  .adecu-state { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 0 8px; text-align: left; font-size: 11.5px; }
+  .adecu-line { grid-template-columns: 64px minmax(0, 1fr) auto 28px; gap: 8px; padding: 10px; }
   .adecu-note, .adecu-below, .adecu-row .adecd-row-note { padding-left: 16px; }
   .adecu-now { margin-left: 0 !important; width: 100%; }
 }

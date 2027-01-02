@@ -494,31 +494,37 @@ function writeState(filePath: string, state: ProductAnalyticsState): void {
 function tryAcquireStateLock(filePath: string): (() => void) | null {
   const lockPath = `${filePath}.lock`;
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  while (true) {
+  try {
+    fs.mkdirSync(lockPath, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const isFreshLock = () => {
+      const lock = fs.lstatSync(lockPath);
+      if (!lock.isDirectory()) throw error;
+      return Date.now() - lock.mtimeMs <= STATE_LOCK_STALE_MS;
+    };
+    try {
+      if (isFreshLock()) return null;
+      fs.rmdirSync(lockPath);
+    } catch (inspectionError) {
+      if ((inspectionError as NodeJS.ErrnoException).code !== "ENOENT") throw inspectionError;
+    }
+    // Retry once after the lock disappeared or we removed a stale, empty directory.
     try {
       fs.mkdirSync(lockPath, { mode: 0o700 });
-      return () => {
-        try {
-          fs.rmdirSync(lockPath);
-        } catch {
-          // A stale-lock cleanup racing this release is harmless.
-        }
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      try {
-        if (Date.now() - fs.statSync(lockPath).mtimeMs > STATE_LOCK_STALE_MS) {
-          fs.rmSync(lockPath, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      // Analytics must never stall Electron's main thread. Contended callers
-      // fail closed and let the next capture/status refresh observe disk state.
-      return null;
+    } catch (retryError) {
+      // Another writer may have won the retry. Inspect once without further cleanup.
+      if ((retryError as NodeJS.ErrnoException).code === "EEXIST" && isFreshLock()) return null;
+      throw retryError;
     }
   }
+  return () => {
+    try {
+      fs.rmdirSync(lockPath);
+    } catch {
+      // A stale-lock cleanup racing this release is harmless.
+    }
+  };
 }
 
 function incrementDrop(quota: ProductAnalyticsQuotaState, reason: string): void {
@@ -1333,7 +1339,11 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   const captureInternal = (input: ProductAnalyticsCapture): ProductAnalyticsCaptureResult =>
     captureImpl(input, true);
 
-  const getStatus = (): ProductAnalyticsStatus => {
+  const readStatus = (
+    mode: "preference" | "locked",
+    onBusy?: (saved: ProductAnalyticsState) => void,
+    onFirstWrite?: () => void,
+  ): ProductAnalyticsStatus => {
     if (isLocallyOptedOut()) cancelClientForOptOut();
     if (!token || !host) {
       // Preserve the durable preference across unconfigured builds without
@@ -1354,12 +1364,23 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
       };
     }
     let release: (() => void) | null = null;
+    let observed: ProductAnalyticsState | null = null;
     try {
       release = tryAcquireStateLock(args.stateFilePath);
       if (release) {
         const nextState = loadLockedState();
         if (nextState.quota.day !== state.quota.day) writeState(args.stateFilePath, nextState);
         state = nextState;
+        observed = state;
+      } else if (mode === "preference" || onBusy) {
+        // A busy writer need not suppress eligible usage. Verify consent and
+        // existing bindings only. Never adopt identity or roll quotas without a lock.
+        const saved = readExistingState(args.stateFilePath, now());
+        if (mode === "preference") observed = saved;
+        else if (saved && effective(saved)) onBusy?.(saved);
+        // A writer may still be creating the first file. Only defer the
+        // bounded export window. Missing state cannot confirm an identity.
+        else if (!saved && onFirstWrite && effective()) onFirstWrite();
       }
     } catch (error) {
       args.logger.debug("product_analytics.status_state_failed", {
@@ -1370,8 +1391,8 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
     }
     return {
       configured: Boolean(token && host),
-      enabled: state.enabled && !isLocallyOptedOut(),
-      effective: effective(),
+      enabled: observed?.enabled === true && !isLocallyOptedOut(),
+      effective: observed !== null && effective(observed),
       host: host ?? "invalid",
       dailyBudget,
       acceptedToday: state.quota.accepted,
@@ -1379,6 +1400,8 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
       day: state.quota.day,
     };
   };
+
+  const getStatus = () => readStatus("preference");
 
   const setEnabled = (enabled: boolean): ProductAnalyticsStatus => {
     const enablingAfterWithdrawal = enabled
@@ -1504,10 +1527,38 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
     setEnabled,
     setReplaySessionId,
     shutdown,
-    getExportConsentSince: (): string | null => {
-      const status = getStatus();
+    getExportConsentSince: (onBusy?: () => void): string | null => {
+      const status = readStatus("locked", onBusy ? () => onBusy() : undefined, onBusy);
       if (!status.effective || state.enabledSinceMs == null) return null;
       return new Date(state.enabledSinceMs).toISOString();
+    },
+    // Bind a reward to the locked identity before the asynchronous claim.
+    // A busy writer may confirm that binding for local queueing only.
+    getSurveyRewardIdentity: (onBusy?: () => void) => {
+      const status = readStatus("locked", onBusy ? () => onBusy() : undefined);
+      if (!status.effective || state.enabledSinceMs == null) return null;
+      const { installationId, anonymousId, identifiedUserHash, machineId, enabledSinceMs } = state;
+      const distinctId = identifiedUserHash ?? anonymousId;
+      const matches = (saved: ProductAnalyticsState, owner: string | null) =>
+        saved.installationId === installationId && saved.anonymousId === anonymousId
+        && (saved.identifiedUserHash === identifiedUserHash || (identifiedUserHash === null && saved.identifiedUserHash === owner))
+        && saved.enabledSinceMs === enabledSinceMs
+        && saved.machineId === machineId && (currentMachineId() ?? machineId) === machineId;
+      return {
+        distinctId,
+        enabledSinceMs,
+        canQueue(owner: string | null) {
+          let confirmed = false;
+          const status = readStatus("locked", (saved) => { confirmed = matches(saved, owner); });
+          return confirmed || (status.effective && matches(state, owner));
+        },
+        // A pending claim keeps its original ID. Identification links it to
+        // the same account only while this installation retains that ID.
+        canRetry(originalId: string, owner: string | null) {
+          return originalId === distinctId
+            || (owner !== null && identifiedUserHash === owner && originalId === anonymousId);
+        },
+      };
     },
     hashProjectId: (value: string) => opaqueId("project", value),
     /**
@@ -1515,7 +1566,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
      * analytics is off. Read by the survey service for "days since first open".
      */
     getInstalledAtMs: (): number | null => {
-      const status = getStatus();
+      const status = readStatus("locked");
       return status.effective ? state.installedAtMs : null;
     },
     /**
@@ -1530,11 +1581,10 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
      * that correlates to nothing), and when the user has analytics off there
      * is nothing to correlate against — putting the identifier in a report
      * they are about to paste into a public issue is the opposite of the
-     * choice they made. `getStatus()` is the reader that loads durable state
-     * on both the configured and unconfigured paths.
+     * choice they made. Only expose an identity after a locked refresh.
      */
-    getDistinctId: (): string | null => {
-      const status = getStatus();
+    getDistinctId: (onBusy?: () => void): string | null => {
+      const status = readStatus("locked", onBusy ? () => onBusy() : undefined, onBusy);
       if (!status.effective) return null;
       return state.identifiedUserHash ?? state.anonymousId;
     },

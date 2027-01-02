@@ -67,18 +67,16 @@ test("a package the runtime needs but npm did not install fails the build", asyn
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const target = currentTarget();
   const [platform, arch] = target.split("-");
-  const cursor = `@cursor/sdk-${target}`;
   const install = (at, manifest) => {
     fs.mkdirSync(path.join(root, at), { recursive: true });
     fs.writeFileSync(path.join(root, at, "package.json"), JSON.stringify(manifest));
   };
   const nested = "node_modules/parent/node_modules/nested";
   const lockWith = (packages) => fs.writeFileSync(path.join(root, "package-lock.json"), JSON.stringify({
-    packages: { [`node_modules/${cursor}`]: {}, "node_modules/parent": {}, "node_modules/nested": { dev: true }, [nested]: {}, "node_modules/leaf": {}, ...packages },
+    packages: { "node_modules/parent": {}, "node_modules/nested": { dev: true }, [nested]: {}, "node_modules/leaf": {}, ...packages },
   }));
 
   install("", { dependencies: { parent: "1" } });
-  install(`node_modules/${cursor}`, {});
   install("node_modules/parent", { dependencies: { nested: "1" }, optionalDependencies: { addon: "1" } });
   // npm nests a package whose top-level place another version holds.
   install("node_modules/nested", { version: "0.1.0" });
@@ -87,7 +85,7 @@ test("a package the runtime needs but npm did not install fails the build", asyn
 
   const otherOs = { optional: true, os: [platform === "linux" ? "darwin" : "linux"], cpu: [arch] };
   lockWith({ "node_modules/addon": otherOs });
-  assert.deepEqual(await collectRuntimePackages(target, root), [cursor, "leaf", "parent"].sort((a, b) => a.localeCompare(b)));
+  assert.deepEqual(await collectRuntimePackages(target, root), ["leaf", "parent"].sort((a, b) => a.localeCompare(b)));
 
   // This target's own build of an optional package, and one with no limits.
   for (const entry of [{ optional: true, os: [platform], cpu: [arch] }, { optional: true }, { ...otherOs, optional: false }]) {

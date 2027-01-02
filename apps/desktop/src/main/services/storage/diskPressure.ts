@@ -170,22 +170,25 @@ export function createDiskPressureMonitor(options: {
     }
 
     const sampledAtValue = now();
-    const minFreeRoot = perRoot.reduce<(typeof perRoot)[number] | null>(
-      (lowest, entry) => !lowest || entry.freeBytes < lowest.freeBytes ? entry : lowest,
-      null,
-    );
-    const freeBytes = minFreeRoot?.freeBytes ?? 0;
-    const totalBytes = minFreeRoot?.totalBytes ?? 0;
-    const freeFraction = perRoot.length > 0
-      ? Math.min(...perRoot.map((entry) => entry.totalBytes > 0 ? entry.freeBytes / entry.totalBytes : 1))
-      : 1;
-    const allRootsUnknown = perRoot.length === 0;
-    const rawState = allRootsUnknown
-      ? "normal"
-      : classifyDiskPressure(
-        { freeBytes, freeFraction },
-        options.thresholdsForSize ? options.thresholdsForSize(totalBytes) : thresholds,
+    // Compare complete samples. A large drive can be critically low by
+    // percentage even when a smaller, healthy drive has fewer bytes free.
+    let limiting: (typeof perRoot)[number] | undefined;
+    let freeFraction = 1;
+    let rawState: DiskPressureState = "normal";
+    for (const entry of perRoot) {
+      const fraction = entry.totalBytes > 0 ? entry.freeBytes / entry.totalBytes : 1;
+      const severity = classifyDiskPressure(
+        { freeBytes: entry.freeBytes, freeFraction: fraction },
+        options.thresholdsForSize?.(entry.totalBytes) ?? thresholds,
       );
+      if (!limiting || STATE_SEVERITY[severity] > STATE_SEVERITY[rawState]
+        || (severity === rawState && entry.freeBytes < limiting.freeBytes)) {
+        limiting = entry;
+        freeFraction = fraction;
+        rawState = severity;
+      }
+    }
+    const allRootsUnknown = !limiting;
     const previousState = snapshot?.state ?? null;
     let state = rawState;
 
@@ -205,9 +208,10 @@ export function createDiskPressureMonitor(options: {
 
     const next: DiskPressureSnapshot = {
       state,
-      freeBytes,
-      totalBytes,
+      freeBytes: limiting?.freeBytes ?? 0,
+      totalBytes: limiting?.totalBytes ?? 0,
       freeFraction,
+      limitingRoot: limiting?.root,
       perRoot,
       sampledAt: new Date(sampledAtValue).toISOString(),
     };

@@ -9,6 +9,8 @@ import type {
 import { inlineMediaMime } from "../../components/chat/chatInlineMediaUtils";
 import { base64ToBytes } from "../../lib/base64";
 import { playableVideoMime } from "../../lib/playableMedia";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { requestArtifactRange, requestDataUrl } from "./infra/fileBlob";
 import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 import type { AdapterInfra, AdeNamespace } from "./types";
@@ -85,12 +87,19 @@ export function createComputerUseNamespace(infra: AdapterInfra): AdeNamespace<"c
         // Two tiles (or a tile and the drawer) asking at once share one pull.
         const pending = largeMediaLoads.get(cacheKey);
         if (pending) return pending;
+        const stamp = accountReadStamp();
         const load = readLargeArtifact(args.uri)
           .then((url) => {
+            if (!isAccountReadCurrent(stamp)) {
+              URL.revokeObjectURL(url);
+              throw new Error("Another account signed in during this download.");
+            }
             rememberLargeMediaUrl(cacheKey, url);
             return url;
           })
-          .finally(() => largeMediaLoads.delete(cacheKey));
+          .finally(() => {
+            if (largeMediaLoads.get(cacheKey) === load) largeMediaLoads.delete(cacheKey);
+          });
         largeMediaLoads.set(cacheKey, load);
         return load;
       }
@@ -130,6 +139,13 @@ const largeMediaLoads = new Map<string, Promise<string>>();
 
 /** Evicted URLs a page element still showed, revoked once nothing shows them. */
 const retiredLargeMediaUrls = new Set<string>();
+
+registerAccountOwnedCache("large proof media", () => {
+  for (const url of [...largeMediaUrls.values(), ...retiredLargeMediaUrls]) URL.revokeObjectURL(url);
+  largeMediaUrls.clear();
+  largeMediaLoads.clear();
+  retiredLargeMediaUrls.clear();
+});
 
 function shownOnPage(url: string): boolean {
   if (typeof document === "undefined") return false;

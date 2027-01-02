@@ -34,8 +34,9 @@ export function isCloudPhoneProviderChoice(value: unknown): value is CloudPhoneP
 }
 
 /**
- * The actions that run the phone, so spend the account's credits: each starts the
- * phone when it isn't running. The RPC server stamps who is asking on them and
+ * The actions that spend the account's credits: each starts the phone when it
+ * isn't running, and `build` (a compile check with no phone) runs a build at the
+ * phone's price. The RPC server stamps who is asking on them and
  * the phone asks the person before an agent starts one (`cloudPhoneAgentGuard`).
  */
 export const CLOUD_PHONE_SPEND_ACTIONS = [
@@ -56,16 +57,16 @@ export const CLOUD_PHONE_SPEND_ACTIONS = [
   "deviceState",
   "tunnelStart",
   "expoPreview",
+  "build",
 ] as const;
 
 /**
- * Builds with no phone (`build`, a compile check; `release`, a signed App
- * Store build sent to App Store Connect) and their logs (`buildLog`): no
- * credits are spent (the runner's time is ADE's), so agents use them without
- * the spending guard; `build` refuses where builds need the phone, and
- * `release` on the Free plan.
+ * Builds for a real iPhone (`release`, a signed App Store build sent to App
+ * Store Connect; `buildUnsignedIpa`, an install link's app) and any build's log
+ * (`buildLog`): no credits are spent, so agents use them without the spending
+ * guard. Signed releases and install links share a monthly allowance.
  */
-export const CLOUD_PHONE_BUILD_ACTIONS = ["build", "release", "buildUnsignedIpa", "buildLog"] as const;
+export const CLOUD_PHONE_BUILD_ACTIONS = ["release", "buildUnsignedIpa", "buildLog"] as const;
 
 /** What an agent may call on a cloud iPhone; `getStatus().capabilities` reports it. */
 export const CLOUD_PHONE_AGENT_ACTIONS = ["getStatus", "stop", "extend", "tunnelStatus", "tunnelStop", "expoStatus", "expoStop", ...CLOUD_PHONE_SPEND_ACTIONS, ...CLOUD_PHONE_BUILD_ACTIONS] as const;
@@ -205,11 +206,13 @@ export type CloudPhoneStatusView = Omit<CloudPhoneState, "phone"> & {
    */
   lastActivityAt?: number | null;
   /**
-   * The build or test job this brain runs on the live phone now: how long it
-   * has run, its newest progress line and its full log's link (2 hours), or
-   * null with none. An older brain leaves it out.
+   * The build or test job this brain runs now, on the live phone or on a build
+   * runner before any phone is up: how long it has run, its newest progress
+   * line and its full log's link (2 hours), or null with none. `id`
+   * (`build:<id>`): a runner build's own, which its chat's ad card names while
+   * no phone is up. An older brain leaves it out.
    */
-  build?: { tool: string; seconds: number; line: string | null; logLink: string | null } | null;
+  build?: { tool: string; seconds: number; line: string | null; logLink: string | null; id?: string } | null;
   /**
    * Pricing v3: the chat that holds the live phone (the chat of this brain's
    * latest call to it), or null when none did or another brain drives it. An

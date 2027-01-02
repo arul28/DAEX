@@ -7,7 +7,8 @@ import {
   emptyAppliedState,
   writeAppliedState,
 } from "../../../../desktop/src/main/services/providerLogins/providerLoginApply";
-import { shortHash } from "../../../../desktop/src/main/services/providerLogins/providerLoginPayload";
+import { emptyState, writeProviderLoginState } from "../../../../desktop/src/main/services/providerLogins/providerLoginState";
+import { loginContentHash, shortHash } from "../../../../desktop/src/main/services/providerLogins/providerLoginPayload";
 import { RemoteTargetRegistry } from "../../../../desktop/src/main/services/remoteRuntime/remoteTargetRegistry";
 import { DesktopPairedMachineStore } from "../../../../desktop/src/main/services/remoteRuntime/syncPairedMachineStore";
 import { createAccountLaneIndexPublisher } from "./accountLaneIndexPublisher";
@@ -23,6 +24,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
@@ -55,10 +57,29 @@ describe("clearRemovedAccountData", () => {
 
     // 2. Copied provider login (hash matches applied.json -> MUST be removed),
     //    overwritten provider login (hash differs -> MUST stay), and purely local logins (MUST stay).
+    vi.spyOn(os, "homedir").mockReturnValue(root);
+    const agyToken = path.join(root, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    fs.mkdirSync(path.dirname(agyToken), { recursive: true });
+    fs.writeFileSync(agyToken, "copied");
+    fs.writeFileSync(agyToken + "-unified", "native");
     const copiedLoginPath = path.join(root, ".codex-copied", "auth.json");
     const copiedLoginContent = JSON.stringify({ token: "copied-from-account" });
     fs.mkdirSync(path.dirname(copiedLoginPath), { recursive: true });
     fs.writeFileSync(copiedLoginPath, copiedLoginContent, "utf8");
+
+    const extra = (id: string) => path.join(adeDir, "provider-homes", "codex", id, "auth.json");
+    const state = emptyState("user_removed");
+    state.codexAccounts = {};
+    const localContent = loginContentHash({ files: [{ root: "codexHome", rel: "auth.json", enc: "utf8", data: copiedLoginContent }] });
+    for (const id of ["copied", "replaced", "native", "locked"]) {
+      fs.mkdirSync(path.dirname(extra(id)), { recursive: true });
+      fs.writeFileSync(extra(id), id === "replaced" ? "new local login" : copiedLoginContent);
+      state.codexAccounts[id] = { copy: id !== "native", localContent };
+    }
+    // A directory in place of the file produces a retryable read failure.
+    fs.unlinkSync(extra("locked"));
+    fs.mkdirSync(extra("locked"));
+    writeProviderLoginState(adeDir, state);
 
     const overwrittenLoginPath = path.join(root, ".claude-overwritten", "credentials.json");
     fs.mkdirSync(path.dirname(overwrittenLoginPath), { recursive: true });
@@ -85,6 +106,12 @@ describe("clearRemovedAccountData", () => {
       files: [{ abs: copiedLoginPath, hash: shortHash(copiedLoginContent) }],
       loginHashes: [],
       appliedAt: Date.now(),
+    };
+    applied.applied.antigravity = {
+      ...applied.applied.codex,
+      provider: "antigravity",
+      source: "antigravity/0123456789ab.personal",
+      files: [{ abs: agyToken, hash: shortHash("copied") }],
     };
     applied.applied.claude = {
       provider: "claude",
@@ -207,6 +234,20 @@ describe("clearRemovedAccountData", () => {
 
     // Copied login & carried env var removed; overwritten & purely local logins untouched.
     expect(fs.existsSync(copiedLoginPath)).toBe(false);
+    expect(fs.existsSync(agyToken)).toBe(false);
+    expect(fs.readFileSync(agyToken + "-unified", "utf8")).toBe("native");
+    expect(fs.existsSync(extra("copied"))).toBe(false);
+    const marksPath = path.join(adeDir, "provider-logins", "state.json");
+    expect(JSON.parse(fs.readFileSync(marksPath, "utf8"))).toEqual({
+      v: 1, codexAccounts: { locked: { copy: true, localContent } },
+    });
+    fs.rmdirSync(extra("locked"));
+    fs.writeFileSync(extra("locked"), copiedLoginContent);
+    await clearRemovedAccountData({ adeDir, secretsDir, env });
+    expect(fs.existsSync(extra("locked"))).toBe(false);
+    expect(fs.existsSync(marksPath)).toBe(false);
+    expect(fs.readFileSync(extra("replaced"), "utf8")).toBe("new local login");
+    expect(fs.readFileSync(extra("native"), "utf8")).toBe(copiedLoginContent);
     expect(env.COPIED_API_KEY).toBeUndefined();
     expect(fs.readFileSync(overwrittenLoginPath, "utf8")).toContain("users-own-replacement");
     expect(env.LOCAL_USER_API_KEY).toBe("sk-local-user-key");

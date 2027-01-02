@@ -1,3 +1,4 @@
+import { decodeDeleteLaneRequest } from "../../../shared/laneDeleteFollow";
 import { createProjectCopyService } from "../projects/projectCopyService";
 import { COPY_ACTIONS, hostedCreateInput, projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
@@ -148,7 +149,7 @@ import {
 import type { AcpChatProvider, ConvertImageToJpegResult, VoiceHangUpReason } from "../../../shared/types/chat";
 import { appendEvent as perfAppend, isRunActive as isPerfRunActive } from "../perf/perfLog";
 import { isAdeUsageRangePreset, isAdeUsageScope, isCtoNotesFile } from "../../../shared/types";
-import { isProviderLoginAction, type ProviderLoginStatus as AccountSignInsStatus } from "../../../shared/types/providerLogins";
+import { isProviderLoginAction } from "../../../shared/types/providerLogins";
 import type { MachineInventoryDetail } from "../../../shared/types/machineInventory";
 import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
 import { isDatabaseClosedError } from "../ai/aiSettingsStatus";
@@ -156,7 +157,7 @@ import { detectCliAuthStatuses } from "../ai/authDetector";
 import { noteProviderLoginChanged } from "../ai/providerLoginChanged";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
 import type { ProviderMachineSettingsSnapshot, ProviderMachineSettingsUpdate, ProviderMachineSettingsUpdateResult } from "../../../shared/providerMachineSettings";
-import { requestAgentToolForCatalogRead, requestAgentToolForModels, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
+import { requestAgentToolForCatalogRead, requestAgentToolForStatusRead, requestSavedKeyAgentTool } from "../tools/agentToolSignInFetch";
 import { buildClaudeAvailabilityFromConnection, connectionListable } from "../ai/claudeAvailability";
 import { buildProviderConnections } from "../ai/providerConnectionStatus";
 import { resolveCopilotSdkRuntime } from "../ai/acpExecutables";
@@ -195,7 +196,6 @@ import {
   resolveProjectIconPath,
   setProjectIconOverrideFromSelection,
 } from "../projects/projectIconResolver";
-import { assertCursorCloudRenameAllowed } from "../../../shared/cursorCloudNaming";
 import { launchAgentChatCli } from "../chat/agentChatCliLaunch";
 import { isAgentChatSubagentControlAction } from "../chat/museSessionSupport";
 import { getTurnFileDiffFromGit } from "../chat/turnFileDiff";
@@ -236,7 +236,6 @@ import { isUsageSnapshot, type AccountLiveQuotaFetcher, type AccountRollupFetche
 import { getMachineProviderLoginRunner } from "../providerAccounts/machineProviderLoginRunner";
 import { refreshProviderAccounts } from "../providerAccounts/refreshProviderAccounts";
 import { removeProviderAccount, signOutProviderAccount } from "../providerAccounts/signOutProviderAccount";
-import { installSharedSignOut } from "../providerLogins/providerLoginHooks";
 import { bootedUsageScopeRoot } from "../usage/bootedUsageScope";
 import { readGithubContributionCalendar } from "../usage/githubActivityStats";
 import {
@@ -247,6 +246,8 @@ import type { ProductAnalyticsService } from "../analytics/productAnalyticsServi
 import { createAccountSignInAnalytics } from "../analytics/accountSignInAnalytics";
 import { NO_NOTE_FEEDBACK_MESSAGE, sendSentryUserFeedback } from "../../sentry/userFeedback";
 import { IpcHandlerTimeoutError } from "../../sentry/ipcHandlerTimeout";
+import { markSyncReadPhase } from "../../sentry/ipcCallScope";
+import { reportDesktopFailure } from "../../sentry/desktopFailure";
 import { armDeadline } from "../../../shared/deadlineTimer";
 import { noteRendererMemory } from "../../rendererMemoryLedger";
 import {
@@ -374,7 +375,8 @@ import type {
   RestoreLaneResult,
   ResolveLaneBranchDriftArgs,
   ResolveLaneBranchDriftResult,
-  DeleteLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteLaneRequest,
   RestoreDeletedLaneArgs,
   DockLayout,
   FileChangeEvent,
@@ -615,6 +617,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
   AgentCliTypeArgs,
   AgentCliTypeResult,
@@ -767,6 +770,7 @@ import type {
   AiProviderConnections,
   AcpProviderDiagnostics,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -792,9 +796,6 @@ import type {
   PiAuthStatusEvent,
   PiLoginMethod,
   PiLoginProvider,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
-  CursorSdkLoginResult,
   SyncDesktopConnectionDraft,
   SyncCloudRelayStatus,
   SyncDeviceRecord,
@@ -885,31 +886,12 @@ import type {
   GenerateRedirectUrisArgs,
   EncodeOAuthStateArgs,
   DecodeOAuthStateArgs,
-  CursorCloudAgentSummary,
-  CursorCloudArtifactDownload,
-  CursorCloudArtifactSummary,
-  CursorCloudCreateRunRequest,
-  CursorCloudCreateRunResult,
-  CursorCloudFollowUpRequest,
-  CursorCloudFollowUpResult,
-  CursorCloudListAgentsResult,
-  CursorCloudListRunsResult,
-  CursorCloudRepository,
-  CursorCloudOpenChatRequest,
-  CursorCloudOpenChatResult,
-  CursorCloudWatchMirrorRequest,
-  CursorCloudStreamRunResult,
-  CursorCloudFleetResult,
-  CursorCloudFleetEvent,
-  CursorCloudPullIntoLaneResult,
   CloudAgentArchiveArgs,
   CloudAgentLaunchArgs,
   CloudAgentList,
   CloudAgentListArgs,
   CloudAgentOpenResult,
   CloudAgentRef,
-  CursorAgentUsage,
-  CursorAgentUsageRequest,
   AgentToolsCacheSnapshot,
   AutoUpdatePreferences,
   UpdateInstallImpact,
@@ -972,6 +954,7 @@ import type { createRuntimeDiagnosticsService } from "../lanes/runtimeDiagnostic
 import type { LaneWorktreeLockService } from "../lanes/laneWorktreeLockService";
 import type { createSessionService } from "../sessions/sessionService";
 import type { SessionDeltaService } from "../sessions/sessionDeltaService";
+import { createAuthTerminal } from "./ptyIpc";
 import type { createPtyService } from "../pty/ptyService";
 import {
   computeAppResourceUsageSnapshot,
@@ -1000,6 +983,7 @@ import {
   startOAuth as startOpenCodeOAuth,
   type OpenCodeAuthDeps,
 } from "../opencode/openCodeAuthService";
+import { openCodeProjectSessions } from "../opencode/openCodeAccountGuard";
 import {
   activateOpenCodeAccount,
   connectOpenCodeCloudLogin,
@@ -1015,15 +999,8 @@ import {
   submitPiLoginPrompt,
   type PiLoginResult,
 } from "../ai/piAuthService";
-import {
-  addCursorSdkAuthStatusListener,
-  cancelCursorSdkLogin,
-  getCursorSdkAuthStatus,
-  loginCursorSdk,
-  logoutCursorSdk,
-} from "../ai/cursorSdkAuth";
 import { getLastFetchedAt as getModelsDevLastFetchedAt, refreshNow as refreshModelsDevNow } from "../ai/modelsDevService";
-import { listHarnessRouteCatalog, probeOpenCodeKeyModelsInBackground } from "../chat/harnessRouteCatalog";
+import { listHarnessRouteCatalog } from "../chat/harnessRouteCatalog";
 import { testHarnessRoute } from "../chat/harnessRouteTest";
 import type { HarnessRouteCatalog, HarnessRouteTestResult } from "../../../shared/harnessRoutes";
 import type { createTestService } from "../tests/testService";
@@ -1063,7 +1040,7 @@ import { registerCloudPhoneViewIpc } from "../adeCloud/registerCloudPhoneViewIpc
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { startStartupLoopStallWatch, takeStartupLoopStalls } from "../logging/startupLoopStalls";
 import { registerCloudSavedChatsIpc } from "../cloudChats/registerCloudSavedChatsIpc";
-import { createMcpRegistryService } from "../mcp/mcpRegistryService";
+import { createMcpRegistryService, mcpSettingsDecision } from "../mcp/mcpRegistryService";
 import { createComposioAccountClient } from "../../../shared/composioAccountClient";
 import { clearComposioActiveCache, writeComposioActiveCache } from "../composio/composioAppsCache";
 import { createMacAppsService } from "../macApps/macAppsService";
@@ -1094,16 +1071,14 @@ import {
   getOpenAccountContexts,
 } from "../account/accountMigrationRunner";
 import { ACCOUNT_SETTINGS_UNAVAILABLE_MESSAGE, createAccountSettingsSyncService } from "../account/accountSettingsSync";
-import { BOT_SETTING_SCOPE, parseBotRows } from "../../../shared/botRegistry";
+import { BOT_SETTING_SCOPE, parseBotRows, type BotRegistryRowInput } from "../../../shared/botRegistry";
 import type { BotEvent, BotRegistryParse } from "../../../shared/types/bots";
 import type { ScreenControlEvent } from "../../../shared/types/screenControl";
 import {
   assertProjectCtoScout,
   botRegistryRowsOf,
   BOTS_LIMIT_SENTENCE,
-  botRegistryChangeNeedsRegistry,
-  planBotRegistryChange,
-  readBotRegistryChange,
+  prepareBotRegistryRequest,
 } from "../bots/botRegistryWrites";
 import { startBotEventStream, type BotEventStream } from "../bots/botEventStream";
 import { accountProjectStatePath, createAccountProjectMetadata } from "../projects/accountProjectMetadata";
@@ -1114,7 +1089,7 @@ import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer, withMa
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
-import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
+import { captureAutomationTestAnalytics, captureFeatureUsedAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
 import type {
   AccountSettingRow,
   AccountSettingsPullState,
@@ -1195,7 +1170,7 @@ import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/
 import { chatLocateSaysMissing, readChatLocateScope, unwrapChatLocateAnswer } from "../../../shared/chatLocateAnswer";
 import type { ChatLocateAnswer } from "../deeplinks/ownerAwareNavigation";
 import { readMachinesForgottenAt, recordMachinesForgotten } from "../remoteRuntime/machinesForgottenMarker";
-import { setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
+import { createCloudApiClient, setCloudApiMachineIdentity } from "../../../shared/cloudApiClient";
 import { enrollSignedInAccountScreens } from "../shared/machineDesktopPhysicalConsent";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { getMachineProviderInstanceStore, type ProviderConnectionSignals } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
@@ -1205,8 +1180,6 @@ import type { createAutomationService } from "../automations/automationService";
 import type { createAutomationPlannerService } from "../automations/automationPlannerService";
 import type { createAutomationIngressService } from "../automations/automationIngressService";
 import type { LinearIngressService, LinearIngressStatus } from "../automations/linearIngressService";
-import type { CursorCloudIngressService } from "../automations/cursorCloudIngressService";
-import type { CursorCloudFleetService } from "../chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../chat/cloudAgentsService";
 import type { createGithubPollingService } from "../automations/githubPollingService";
 // Matches main.ts: in packaged/non-in-process builds, project action registries
@@ -1614,8 +1587,6 @@ export type AppContext = {
   automationPlannerService: ReturnType<typeof createAutomationPlannerService> | null;
   automationIngressService?: ReturnType<typeof createAutomationIngressService> | null;
   linearIngressService?: LinearIngressService | null;
-  cursorCloudIngressService?: CursorCloudIngressService | null;
-  cursorCloudFleetService?: CursorCloudFleetService | null;
   cloudAgentsService?: CloudAgentsService | null;
   githubPollingService?: ReturnType<typeof createGithubPollingService> | null;
   projectConfigService: ReturnType<typeof createProjectConfigService> | null;
@@ -1707,13 +1678,11 @@ function getUnavailableAiStatus(): AiSettingsStatus {
         },
       },
       codex: false,
-      cursor: false,
       droid: false,
     },
     models: {
       claude: [],
       codex: [],
-      cursor: [],
       droid: [],
     },
     detectedAuth: [],
@@ -1731,17 +1700,6 @@ function getUnavailableAiStatus(): AiSettingsStatus {
       },
       codex: {
         provider: "codex",
-        authAvailable: false,
-        runtimeDetected: false,
-        runtimeAvailable: false,
-        usageAvailable: false,
-        path: null,
-        blocker: "AI integration service unavailable.",
-        lastCheckedAt: new Date(0).toISOString(),
-        sources: [],
-      },
-      cursor: {
-        provider: "cursor",
         authAvailable: false,
         runtimeDetected: false,
         runtimeAvailable: false,
@@ -1823,7 +1781,6 @@ async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: s
   const hasConfirmedSubscriptionProvider =
     providerConnections.claude.authAvailable ||
     providerConnections.codex.authAvailable ||
-    providerConnections.cursor.authAvailable ||
     providerConnections.droid.authAvailable ||
     cliStatuses.some((entry) => entry.installed && entry.authenticated);
 
@@ -1834,13 +1791,11 @@ async function buildGlobalAiStatus(args?: { force?: boolean; onPhase?: (phase: s
     availableProviders: {
       claude: buildClaudeAvailabilityFromConnection(providerConnections.claude),
       codex: connectionListable(providerConnections.codex),
-      cursor: connectionListable(providerConnections.cursor),
       droid: connectionListable(providerConnections.droid),
     },
     models: {
       claude: [],
       codex: [],
-      cursor: [],
       droid: [],
     },
     detectedAuth: redactedCliAuthFromStatuses(cliStatuses),
@@ -2276,6 +2231,7 @@ export function registerIpc({
     params: Record<string, unknown>,
     viaService: (service: ReturnType<typeof createSyncService>) => Promise<T> | T,
   ): Promise<T> => {
+    markSyncReadPhase(method, "service");
     const service = await resolveOptionalSyncService();
     if (service) return await viaService(service);
     const pool = localRuntimeConnectionPool ?? projectRecoveryConnectionPool;
@@ -6387,8 +6343,8 @@ export function registerIpc({
   // The unpinned route: ADE's pinned copy of a provider's tool on this
   // machine. A pinned call goes to the owning machine's `ai.pinnedToolStatus`
   // / `ai.pinnedToolDownload`.
-  handle(IPC.aiPinnedToolStatus, async (_event, arg: { provider: string; open?: boolean }): Promise<PinnedProviderToolStatus> => {
-    if (arg.open === true) requestAgentToolForModels(arg.provider, { kind: arg.provider === "cursor" ? "cli" : "chat" });
+  handle(IPC.aiPinnedToolStatus, async (_event, arg: PinnedToolStatusArgs): Promise<PinnedProviderToolStatus> => {
+    requestAgentToolForStatusRead(arg);
     const { getPinnedProviderToolStatus } = await import("../ai/pinnedProviderTools");
     return getPinnedProviderToolStatus(arg.provider);
   });
@@ -6442,7 +6398,7 @@ export function registerIpc({
   handle(IPC.aiAntigravitySignInStart, async (_event, arg: AntigravitySignInStartArgs): Promise<AntigravitySignInState> => {
     const { startAntigravitySignIn, setAntigravitySignInLogger } = await import("../ai/antigravitySignIn");
     setAntigravitySignInLogger(getCtx().logger);
-    return startAntigravitySignIn(arg);
+    return startAntigravitySignIn({ ...arg, transport: arg?.transport ?? "browser-loopback" });
   });
   handle(IPC.aiAntigravitySignInComplete, async (_event, arg: AntigravitySignInCompleteArgs): Promise<AntigravitySignInState> => {
     const { completeAntigravitySignIn } = await import("../ai/antigravitySignIn");
@@ -6451,6 +6407,47 @@ export function registerIpc({
   handle(IPC.aiAntigravitySignInCancel, async (_event, arg: AntigravitySignInCancelArgs): Promise<AntigravitySignInState> => {
     const { cancelAntigravitySignIn } = await import("../ai/antigravitySignIn");
     return cancelAntigravitySignIn(arg);
+  });
+
+  // GitHub Copilot multi-account OAuth on this machine (delegates account
+  // calls to `account-directory` without waking any other computer).
+  handle(IPC.aiCopilotAccountsList, async (_event, arg?: { force?: boolean }) => {
+    const { getCopilotMachineAccountsSnapshot } = await import("../ai/copilotAccountAuth");
+    return getCopilotMachineAccountsSnapshot({ force: arg?.force === true });
+  });
+  handle(IPC.aiCopilotAccountsReuseGithub, async () => {
+    const { reuseConnectedGithubForCopilot } = await import("../ai/copilotAccountAuth");
+    const result = await reuseConnectedGithubForCopilot();
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsSignInStart, async (_event, arg?: { client?: "desktop" | "web" | "ios" | "cli"; returnTo?: string }) => {
+    const { startCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+    return startCopilotGithubSignIn(arg?.client ?? "desktop", arg?.returnTo);
+  });
+  handle(IPC.aiCopilotAccountsSignInRead, async (_event, arg: { signInId: string }) => {
+    const { readCopilotGithubSignIn } = await import("../ai/copilotAccountAuth");
+    const result = await readCopilotGithubSignIn(arg.signInId);
+    if (result.status === "done") getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsSetWhere, async (_event, arg: unknown) => {
+    const { setCopilotGithubAccountWhere } = await import("../ai/copilotAccountAuth");
+    const result = await setCopilotGithubAccountWhere(arg);
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsRemove, async (_event, arg: { githubUserId: number }) => {
+    const { removeCopilotGithubAccount } = await import("../ai/copilotAccountAuth");
+    const result = await removeCopilotGithubAccount(arg.githubUserId);
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
+  });
+  handle(IPC.aiCopilotAccountsSetDefault, async (_event, arg: import("../../../shared/types/copilotAccounts").CopilotAccountsSetDefaultArgs) => {
+    const { setCopilotAccountsDefault } = await import("../ai/copilotAccountAuth");
+    const result = await setCopilotAccountsDefault(arg);
+    getCtx().aiIntegrationService?.invalidateProviderReadinessCaches();
+    return result;
   });
 
   // The unpinned route for an agent CLI's sign-in (Grok, Devin, Muse,
@@ -6531,8 +6528,8 @@ export function registerIpc({
 
   handle(IPC.aiDeleteApiKey, async (_event, arg: { provider: string }): Promise<void> => {
     const ctx = getCtx();
-    const { deleteApiKey } = await import("../ai/apiKeyStore");
-    deleteApiKey(arg.provider);
+    const { deleteProviderApiKey } = await import("../opencode/openCodeAccountGuard");
+    deleteProviderApiKey(arg.provider);
     try {
       // The key store mutation already succeeded; invalidation is a freshness
       // step so settings save/delete should not fail if a runtime cache is gone.
@@ -6559,6 +6556,17 @@ export function registerIpc({
    * Nothing here returns a secret: `get` answers with the same non-secret
    * summary `list` does, so the renderer never has a way to read a key back.
    */
+  handle(IPC.apiCredentialsListAccount, async () =>
+    (await import("../ai/accountProviderKeys")).listAccountProviderApiKeys());
+
+  handle(IPC.apiCredentialsSaveAccount, async (_event, args: unknown) =>
+    (await import("../ai/accountProviderKeys")).saveAccountProviderApiKey(args));
+
+  handle(IPC.apiCredentialsTestConnection, async (_event, args: unknown) =>
+    (await import("../ai/testProviderApiKey")).testProviderApiKey(args));
+  handle(IPC.apiCredentialsSetWhere, async (_event, args: unknown) =>
+    (await import("../ai/accountProviderKeys")).setProviderApiKeyWhere(args));
+
   handle(
     IPC.apiCredentialsList,
     async (_event, arg: ApiCredentialListArgs = {}): Promise<ApiCredentialSummary[]> => {
@@ -6598,10 +6606,10 @@ export function registerIpc({
 
   handle(
     IPC.apiCredentialsRemove,
-    async (_event, arg: ApiCredentialRemoveArgs): Promise<void> => {
+    async (_event, arg: ApiCredentialRemoveArgs) => {
       const ctx = getCtx();
-      const { removeApiCredential } = await import("../ai/apiKeyStore");
-      removeApiCredential(arg.provider, arg.credentialId);
+      const { removeProviderApiKey } = await import("../ai/accountProviderKeys");
+      const result = await removeProviderApiKey(arg.provider, arg.credentialId, arg.accountOnly);
       try {
         ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
       } catch (error) {
@@ -6610,6 +6618,7 @@ export function registerIpc({
           error: error instanceof Error ? error.message : String(error),
         });
       }
+      return result;
     },
   );
 
@@ -6719,6 +6728,7 @@ export function registerIpc({
       projectRoot,
       projectConfig: ctx.projectConfigService.getEffective(),
       logger: ctx.logger,
+      readAccountSessions: () => (getResourceUsageContexts?.() ?? [ctx]).flatMap(openCodeProjectSessions),
     };
   };
 
@@ -6743,7 +6753,7 @@ export function registerIpc({
   handle(
     IPC.aiOpencodeOAuthCancel,
     async (_event, arg: { providerId: string }): Promise<void> => {
-      cancelOpenCodeOAuth(arg);
+      await cancelOpenCodeOAuth(arg);
     },
   );
 
@@ -6752,7 +6762,7 @@ export function registerIpc({
     async (
       _event,
       arg: { providerId: string; key: string },
-    ): Promise<{ ok: boolean; error?: string }> => {
+    ): Promise<OpenCodeAccountActionResult> => {
       const ctx = getCtx();
       const result = await setOpenCodeProviderKey(buildOpenCodeAuthDeps(), arg);
       if (result.ok) {
@@ -6774,7 +6784,7 @@ export function registerIpc({
     async (
       _event,
       arg: { providerId: string },
-    ): Promise<{ ok: boolean; error?: string }> => {
+    ): Promise<OpenCodeAccountActionResult> => {
       const ctx = getCtx();
       const result = await clearOpenCodeProviderKey(buildOpenCodeAuthDeps(), arg);
       if (result.ok) {
@@ -6791,8 +6801,7 @@ export function registerIpc({
     },
   );
 
-  // OpenCode accounts. This path runs only without a brain, so there is no
-  // account store and cloud logins stay on this computer.
+  // OpenCode accounts stay local to the machine handling the action.
   const captureOpenCodeAccount = providerAccountAnalyticsCapture(productAnalyticsService, "desktop");
   const captureOpenCodeAccountOutcome = <T extends { ok: boolean }>(
     action: "account_created" | "account_signed_out" | "default_selected",
@@ -6868,65 +6877,7 @@ export function registerIpc({
     cancelPiLogin(arg);
   });
 
-  addCursorSdkAuthStatusListener((event: CursorSdkAuthEvent) => {
-    for (const win of BrowserWindow.getAllWindows()) {
-      try {
-        win.webContents.send(IPC.aiCursorAuthEvent, event);
-      } catch {
-        // ignore broadcast failures
-      }
-    }
-  });
-
-  handle(IPC.aiCursorAuthStatus, async (): Promise<CursorSdkAuthStatus> => {
-    return await getCursorSdkAuthStatus();
-  });
-
-  handle(IPC.aiCursorAuthLogin, async (): Promise<CursorSdkLoginResult> => {
-    const ctx = getCtx();
-    const result = await loginCursorSdk();
-    if (result.ok) {
-      noteProviderLoginChanged("cursor");
-      try {
-        ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
-      } catch (error) {
-        ctx.logger.warn("ai.cursor_auth_cache_invalidation_failed", {
-          error: getErrorMessage(error),
-        });
-      }
-    }
-    return result;
-  });
-
-  handle(IPC.aiCursorAuthLogout, async (): Promise<{ ok: boolean; error?: string }> => {
-    const ctx = getCtx();
-    const result = await logoutCursorSdk();
-    if (result.ok) noteProviderLoginChanged("cursor");
-    try {
-      ctx.aiIntegrationService?.invalidateProviderReadinessCaches();
-    } catch (error) {
-      ctx.logger.warn("ai.cursor_auth_cache_invalidation_failed", {
-        error: getErrorMessage(error),
-      });
-    }
-    return result;
-  });
-
-  handle(IPC.aiCursorAuthCancel, async (): Promise<void> => {
-    cancelCursorSdkLogin();
-  });
-
-  handle(IPC.aiListHarnessRoutes, async (): Promise<HarnessRouteCatalog> => {
-    const catalog = listHarnessRouteCatalog();
-    // A key for OpenCode Go or Zen that came through the account has no models here yet.
-    try {
-      const deps = buildOpenCodeAuthDeps();
-      probeOpenCodeKeyModelsInBackground({ projectRoot: deps.projectRoot, projectConfig: deps.projectConfig, logger: deps.logger });
-    } catch {
-      // No project open: the next read with one tries again.
-    }
-    return catalog;
-  });
+  handle(IPC.aiListHarnessRoutes, async (): Promise<HarnessRouteCatalog> => listHarnessRouteCatalog());
 
   handle(
     IPC.aiTestHarnessRoute,
@@ -6977,220 +6928,6 @@ export function registerIpc({
       entries: parseProjectSecretEnv(await fs.promises.readFile(selectedPath, "utf8")),
     };
   });
-
-  handle(
-    IPC.aiCursorCloudListRepositories,
-    async (_event, arg?: { refresh?: boolean }): Promise<CursorCloudRepository[]> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.listCursorCloudRepositories({ refresh: arg?.refresh === true });
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudListAgents,
-    async (_event, arg: { includeArchived?: boolean; limit?: number; cursor?: string | null }): Promise<CursorCloudListAgentsResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.listCursorCloudAgents(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudListRuns,
-    async (_event, arg: { agentId: string; limit?: number; cursor?: string | null }): Promise<CursorCloudListRunsResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.listCursorCloudRuns(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudCreateRun,
-    async (_event, arg: CursorCloudCreateRunRequest): Promise<CursorCloudCreateRunResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      const result = await ctx.aiIntegrationService.createCursorCloudRun(arg);
-      ctx.cursorCloudFleetService?.invalidateCache();
-      return result;
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudGetLaneSecretNames,
-    async (_event, arg: { laneId: string }): Promise<string[]> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return ctx.aiIntegrationService.getCursorCloudLaneSecretNames(arg.laneId);
-    },
-  );
-
-  handle(IPC.aiCursorCloudArchiveAgent, async (_event, arg: { agentId: string }): Promise<void> => {
-    const ctx = getCtx();
-    requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-    await ctx.aiIntegrationService.archiveCursorCloudAgent(arg.agentId);
-    ctx.cursorCloudFleetService?.invalidateCache();
-  });
-
-  handle(IPC.aiCursorCloudUnarchiveAgent, async (_event, arg: { agentId: string }): Promise<void> => {
-    const ctx = getCtx();
-    requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-    await ctx.aiIntegrationService.unarchiveCursorCloudAgent(arg.agentId);
-    ctx.cursorCloudFleetService?.invalidateCache();
-  });
-
-  handle(IPC.aiCursorCloudDeleteAgent, async (_event, arg: { agentId: string }): Promise<void> => {
-    const ctx = getCtx();
-    requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-    await ctx.aiIntegrationService.deleteCursorCloudAgent(arg.agentId);
-    ctx.cursorCloudFleetService?.invalidateCache();
-  });
-
-  handle(
-    IPC.aiCursorCloudGetAgent,
-    async (_event, arg: { agentId: string }): Promise<CursorCloudAgentSummary | null> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return await ctx.aiIntegrationService.getCursorCloudAgent(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudGetUsage,
-    async (_event, arg: CursorAgentUsageRequest): Promise<CursorAgentUsage> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return await ctx.aiIntegrationService.getCursorAgentUsage(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudListArtifacts,
-    async (_event, arg: { agentId: string }): Promise<CursorCloudArtifactSummary[]> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      const items = await ctx.aiIntegrationService.listCursorCloudArtifacts(arg.agentId);
-      return items.map((entry) => ({
-        path: entry.path,
-        ...(typeof entry.sizeBytes === "number" ? { sizeBytes: entry.sizeBytes } : {}),
-        ...(entry.updatedAt !== undefined ? { updatedAt: entry.updatedAt } : {}),
-        ...(entry.mimeType !== undefined ? { mimeType: entry.mimeType } : {}),
-      }));
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudDownloadArtifact,
-    async (_event, arg: { agentId: string; path: string }): Promise<CursorCloudArtifactDownload> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["aiIntegrationService"] as const);
-      return await ctx.aiIntegrationService.downloadCursorCloudArtifact(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudCancelRun,
-    async (_event, arg: { agentId: string; runId: string }): Promise<void> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      await ctx.agentChatService.cancelCursorCloudRun(arg);
-      ctx.cursorCloudFleetService?.invalidateCache();
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudFollowUp,
-    async (_event, arg: CursorCloudFollowUpRequest): Promise<CursorCloudFollowUpResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      const result = await ctx.agentChatService.cursorCloudFollowUp(arg);
-      ctx.cursorCloudFleetService?.invalidateCache();
-      return result;
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudOpenChat,
-    async (_event, arg: CursorCloudOpenChatRequest): Promise<CursorCloudOpenChatResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      return await ctx.agentChatService.openCursorCloudChat({
-        cloudAgentId: arg.cloudAgentId,
-        laneId: arg.laneId,
-        ...(arg.sessionId ? { sessionId: arg.sessionId } : {}),
-        ...(arg.modelId ? { modelId: arg.modelId } : {}),
-        ...(arg.reasoningEffort !== undefined ? { reasoningEffort: arg.reasoningEffort } : {}),
-        ...(arg.fastMode !== undefined ? { fastMode: arg.fastMode } : {}),
-        ...(arg.serviceTier !== undefined ? { serviceTier: arg.serviceTier } : {}),
-      });
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudWatchMirror,
-    async (_event, arg: CursorCloudWatchMirrorRequest): Promise<void> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["agentChatService"] as const);
-      ctx.agentChatService.watchCursorCloudMirror({
-        sessionId: arg.sessionId,
-        watching: arg.watching,
-      });
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudFleet,
-    async (_event, arg?: { includeArchived?: boolean; limit?: number }): Promise<CursorCloudFleetResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.getFleet(arg);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudPullIntoLane,
-    async (_event, arg: { agentId: string }): Promise<CursorCloudPullIntoLaneResult> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.pullIntoLane(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudResolveLane,
-    async (_event, arg: { agentId: string }): Promise<{ laneId: string; laneName: string; created: boolean }> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.resolveLaneForAgent(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudStopRun,
-    async (_event, arg: { agentId: string }): Promise<{ stopped: boolean }> => {
-      const ctx = getCtx();
-      requireAppContextServices(ctx, ["cursorCloudFleetService"] as const);
-      return await ctx.cursorCloudFleetService.stopAgentRun(arg.agentId);
-    },
-  );
-
-  handle(
-    IPC.aiCursorCloudStreamRun,
-    async (_event, arg: unknown): Promise<CursorCloudStreamRunResult> => {
-      // Subscription is opportunistic: events flow through the existing session
-      // IPC channel as soon as the worker bridge is alive. The returned
-      // subscriptionId is an opaque correlation token only — it carries no
-      // routing semantics and the renderer cannot demultiplex concurrent runs
-      // by it.
-      const record = (arg ?? {}) as Record<string, unknown>;
-      const agentId = typeof record.agentId === "string" ? record.agentId.trim() : "";
-      const runId = typeof record.runId === "string" ? record.runId.trim() : "";
-      if (!agentId || !runId) {
-        throw new Error("Cursor Cloud stream request requires agentId and runId.");
-      }
-      return { subscriptionId: `cursor-cloud-stream-${agentId}-${runId}` };
-    },
-  );
 
   handle(IPC.cloudAgentsList, async (_event, arg: CloudAgentListArgs): Promise<CloudAgentList> => {
     const ctx = getCtx();
@@ -8571,11 +8308,16 @@ export function registerIpc({
     }
   });
 
-  handle(IPC.lanesDelete, async (_event, arg: DeleteLaneArgs): Promise<void> => {
+  handle(IPC.lanesDelete, async (_event, request: DeleteLaneRequest) => {
+    const arg = decodeDeleteLaneRequest(request);
     const ctx = ensureLaneContext();
-    const teardownEnv = await buildLaneEnvTeardown(ctx, arg.laneId, { includeArchived: true });
-    await ctx.laneService.delete(arg, { teardownEnv });
+    const teardownEnv = await buildLaneEnvTeardown(ctx, arg.laneId, {
+      includeArchived: true,
+      skipReconciliation: arg.expectedSessionIds !== undefined,
+    });
+    const result = await ctx.laneService.delete(arg, { teardownEnv });
     releaseLaneRuntimeResources(ctx, arg.laneId);
+    return result;
   });
 
   handle(IPC.lanesDeleteCancel, async (_event, arg: { laneId: string }) => {
@@ -8597,6 +8339,9 @@ export function registerIpc({
 
   handle(IPC.lanesRestoreDeleted, async (_event, arg: RestoreDeletedLaneArgs) =>
     ensureLaneContext().laneService.restoreDeletedLane(arg));
+
+  handle(IPC.lanesDeleteGithubBranch, async (_event, arg: DeleteGithubBranchArgs) =>
+    ensureLaneContext().laneService.deleteGithubBranch(arg));
 
   handle(IPC.lanesRemoveDeleted, async (_event, arg: { id: string }) =>
     ensureLaneContext().laneService.removeDeletedLane(arg));
@@ -9572,12 +9317,6 @@ export function registerIpc({
 
   handle(IPC.sessionsUpdateMeta, async (_event, arg: UpdateSessionMetaArgs): Promise<TerminalSessionSummary | null> => {
     const ctx = ensureSessionContext();
-    await assertCursorCloudRenameAllowed(
-      ctx.agentChatService
-        ? (sessionId) => ctx.agentChatService!.getSessionSummary(sessionId)
-        : null,
-      arg,
-    );
     return ctx.sessionService.updateMeta(arg);
   });
 
@@ -10077,6 +9816,9 @@ export function registerIpc({
     }
     const agentChatService = ctx.agentChatService;
     return launchAgentChatCli(withoutRendererRuntimeActor(arg), {
+      resolveNativeChat: agentChatService?.resolveNativeCliChat,
+      resolveChatHistory: agentChatService?.resolveCliChatHistory,
+      openingSubmit: { origin: "desktop" },
       laneService: ctx.laneService,
       ptyService: ctx.ptyService,
       logger: ctx.logger,
@@ -10150,14 +9892,18 @@ export function registerIpc({
     _event,
     arg: DraftClaimArgs,
   ): Promise<DraftEntry | null> => {
-    return claimDraft(ensureDbContext().db, arg?.id ?? "");
+    return claimDraft(ensureDbContext().db, arg?.id ?? "", arg?.expectedUpdatedAt);
   });
 
   handle(IPC.agentChatDraftsSendNow, async (
     _event,
-    arg: DraftDeleteArgs,
+    arg: DraftSendNowArgs,
   ): Promise<{ ok: boolean; error?: string }> => {
-    return await ensureAgentChatContext().agentChatService.sendDraftNow(arg?.id ?? "");
+    return await ensureAgentChatContext().agentChatService.sendDraftNow({
+      id: arg?.id ?? "",
+      ...(arg?.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: arg.expectedUpdatedAt } : {}),
+      ...(arg?.expectedStatus !== undefined ? { expectedStatus: arg.expectedStatus } : {}),
+    });
   });
 
   handle(IPC.agentChatTypeIntoCli, async (
@@ -10167,9 +9913,10 @@ export function registerIpc({
     return await ensureAgentChatContext().agentChatService.typeIntoAgentCliWhenFree({
       sessionId: arg?.sessionId ?? "",
       text: arg?.text ?? "",
+      attachments: arg?.attachments,
       holdUntilFree: arg?.holdUntilFree === true,
       ...(typeof arg?.clientMessageId === "string" ? { clientMessageId: arg.clientMessageId } : {}),
-    });
+    }, { trustedOrigin: "desktop" });
   });
 
   handle(IPC.agentChatHandoff, async (_event, arg: AgentChatHandoffArgs): Promise<AgentChatHandoffResult> => {
@@ -10673,9 +10420,11 @@ export function registerIpc({
     return ensureAgentChatContext().agentChatService.deleteThreadComment(arg);
   });
 
-  handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs): Promise<AgentChatSession> => {
-    const ctx = ensureAgentChatContext();
-    return await ctx.agentChatService.updateSession(withoutRendererRuntimeActor(arg));
+  handle(IPC.agentChatUpdateSession, async (_event, arg: AgentChatUpdateSessionArgs) => {
+    const { agentChatService } = ensureAgentChatContext();
+    const args = withoutRendererRuntimeActor(arg);
+    if (args.openCodeReconnect !== undefined) return await agentChatService.updateSession(args);
+    return await agentChatService.updateAgentCliSession(args) ?? await agentChatService.updateSession(args);
   });
 
   handle(
@@ -11453,6 +11202,7 @@ export function registerIpc({
         }
       } catch (error) {
         logSceneFailure("scene.attach_proof_failed", error);
+        reportDesktopFailure("scene_save", "attach_proof", error, { outcome: "unknown" });
         return false;
       }
     },
@@ -11570,10 +11320,12 @@ export function registerIpc({
           }
         } catch (error) {
           logSceneNote("scene.still_not_filed", { path: artifactPath, error: String(error) });
+          reportDesktopFailure("scene_save", "file_still", error, { outcome: "unknown" });
         }
         return record;
       } catch (error) {
         logSceneFailure("scene.store_still_failed", error);
+        reportDesktopFailure("scene_save", "store_still", error, { outcome: "not_filed" });
         return null;
       }
     },
@@ -12565,8 +12317,10 @@ export function registerIpc({
     return service;
   };
 
+  handle(IPC.ptyCreateAuthTerminal, (_event, args) => createAuthTerminal(requirePtyService(), args));
+  handle(IPC.ptyAuthTerminal, (_event, args) => requirePtyService().authTerminal(args));
   handle(IPC.ptyCreate, async (_event, arg: PtyCreateArgs): Promise<PtyCreateResult> => {
-    return await requirePtyService().create(arg);
+    return await requirePtyService().create(arg, arg.runtimeCliLaunch?.initialPrompt ? { openingSubmit: { origin: "desktop" } } : undefined);
   });
 
   handle(IPC.ptyResumeSession, async (_event, arg: PtyResumeSessionArgs): Promise<PtyResumeSessionResult> => {
@@ -12587,7 +12341,14 @@ export function registerIpc({
 
   handle(IPC.ptySendToSession, async (_event, arg: PtySendToSessionArgs): Promise<PtySendToSessionResult> => {
     const ctx = getCtx();
-    const result = await requirePtyService().sendToSession(arg);
+    if (arg.attachments?.length && !ctx.agentChatService) throw new Error("Agent chat service not available.");
+    const text = (arg.expandMentions || arg.attachments?.length) && ctx.agentChatService
+      ? await ctx.agentChatService.expandCliContinuation(arg)
+      : arg.text;
+    const result = await requirePtyService().sendToSession({ ...arg, text }, undefined, "desktop");
+    if ((arg.expandMentions || arg.attachments?.length) && arg.text.includes("@cloud:")) {
+      ctx.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: arg.sessionId, text: arg.text });
+    }
     if (result.resumed) {
       try {
         ctx.agentChatService?.notifyParentOfCliChildSpawn?.(result.sessionId, { resumed: true });
@@ -13870,8 +13631,14 @@ export function registerIpc({
         args.scope,
         args.key,
         args.value,
-        { expectedAccountUserId: args.expectedAccountUserId },
+        { expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue },
       );
+      if (result.ok && args.key.startsWith("mcp.")) {
+        const action = mcpSettingsDecision(args.key, args.expectedValue, args.value);
+        if (action) captureFeatureUsedAnalytics({
+          analytics: productAnalyticsService, surface: "desktop", feature: "mcp_servers", action, outcome: "completed",
+        });
+      }
       // The chat service reads the same cache file on its next action; this is
       // the immediate pass so a live chat does not send one more Fast turn.
       if (result.ok && args.scope === FAST_MODE_SETTING_SCOPE && args.key === FAST_MODE_SETTING_KEY) {
@@ -13889,7 +13656,9 @@ export function registerIpc({
       _event,
       args: { scope: string; key: string } & AccountSettingsWriteOptions,
     ): Promise<AccountSettingsResult<null>> =>
-      await accountSettingsSyncService.remove(args.scope, args.key, { expectedAccountUserId: args.expectedAccountUserId }),
+      await accountSettingsSyncService.remove(args.scope, args.key, {
+        expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue,
+      }),
   );
 
   handle(
@@ -13902,15 +13671,19 @@ export function registerIpc({
   // written through this computer's brain with no pin and no computer woken
   // (`shared/botRegistry.ts`). A list never throws: no brain is an ordinary
   // `unavailable` answer, like every account setting.
-  const readBotRegistry = async (): Promise<AccountSettingsResult<BotRegistryParse>> => {
+  // The raw rows (what the batch planner checks, no proxy or empty snapshot); `readBotRegistry` parses them.
+  const readBotRegistryRows = async (): Promise<AccountSettingsResult<readonly BotRegistryRowInput[]>> => {
     try {
-      const rows = await accountSettingsSyncService.list(BOT_SETTING_SCOPE);
-      if (!rows.ok) return rows;
-      return { ok: true, value: parseBotRows(botRegistryRowsOf(rows.value)) };
+      return await accountSettingsSyncService.list(BOT_SETTING_SCOPE);
     } catch (error) {
       getCtx().logger.warn("bots.registry_read_failed", { error: getErrorMessage(error) });
       return { ok: false, unavailable: true, message: ACCOUNT_SETTINGS_UNAVAILABLE_MESSAGE };
     }
+  };
+  const readBotRegistry = async (): Promise<AccountSettingsResult<BotRegistryParse>> => {
+    const rows = await readBotRegistryRows();
+    if (!rows.ok) return rows;
+    return { ok: true, value: parseBotRows(botRegistryRowsOf(rows.value)) };
   };
   // This computer's brain's scout events (`botEventStream.ts`): one
   // machine-level subscription, set up again on each new brain connection.
@@ -13944,29 +13717,27 @@ export function registerIpc({
   handle(
     IPC.botsRegistryWrite,
     async (_event, raw: unknown): Promise<AccountSettingsResult<true>> => {
-      const write = readBotRegistryChange(raw);
-      let registry: BotRegistryParse | null = null;
-      if (botRegistryChangeNeedsRegistry(write)) {
-        const current = await readBotRegistry();
-        if (!current.ok) return current;
-        registry = current.value;
-      }
-      // In order: a delete's tombstone lands before its record, so a failure
-      // between the two still leaves the scout deleted.
-      for (const row of planBotRegistryChange(write, registry)) {
-        const result = await accountSettingsSyncService.set(row.scope, row.key, row.value);
+      const expectedAccountUserId = signedInAccountUserId() ?? undefined;
+      const plan = await prepareBotRegistryRequest(raw, readBotRegistryRows, async () => {
+        const baseUrl = getSharedAccountDirectoryBaseUrl();
+        if (!baseUrl || !expectedAccountUserId) return null;
+        return await createCloudApiClient({ baseUrl, accessToken: () => accountBridge.getAccessToken() }).accountSignIns();
+      });
+      if (!plan.ok) return plan;
+      // A deletion's tombstone lands first. A creation publishes its record last.
+      for (const row of plan.value.rows) {
+        const result = await accountSettingsSyncService.set(row.scope, row.key, row.value, { expectedAccountUserId });
         if (!result.ok) return result;
       }
       // A new scout: the account holds the cap in its own write (another
       // device may have made one meanwhile). Send it now; a refused one is
       // gone from this computer's registry after the sync, and says why.
-      const isNewScout = write.part === "bot" && registry !== null
-        && !registry.bots.some((bot) => bot.id === write.botId) && !write.value.deletedAt;
-      if (isNewScout) {
+      const { createdId } = plan.value;
+      if (createdId) {
         const synced = await accountSettingsSyncService.syncStatus().catch(() => null);
         if (synced?.ok && synced.value === "ready") {
           const after = await readBotRegistry();
-          if (after.ok && !after.value.bots.some((bot) => bot.id === write.botId) && !after.value.deleted.some((entry) => entry.id === write.botId)) {
+          if (after.ok && !after.value.bots.some((bot) => bot.id === createdId) && !after.value.deleted.some((entry) => entry.id === createdId)) {
             broadcastBotEvent({ kind: "registry" });
             return { ok: false, rejected: true, message: BOTS_LIMIT_SENTENCE };
           }
@@ -14038,23 +13809,6 @@ export function registerIpc({
       throw carryExpected(error, new Error(stripErrorTransportWrapper(error.message)));
     }
   };
-  // "Sign out" of a Codex account with no project open runs here: the brain knows
-  // whether other computers have a copy, and removes only this computer's.
-  installSharedSignOut(localRuntimeConnectionPool ? async (instanceId) => {
-    const status = await callLocalMachineDomain("providerLogins.call", "provider_logins", "status", { provider: "codex" }) as AccountSignInsStatus;
-    const key = instanceId === "codex"
-      ? status.providers.find((row) => row.provider === "codex")?.local.key
-      : status.codexAccounts?.find((account) => account.instanceId === instanceId)?.key;
-    const { reason, message } = status.thisComputer;
-    if (reason === "ade_cloud_unknown" || reason === "vault_unavailable") throw new AdeExpectedError(message ?? "Try again in a moment.", "environment");
-    // With the copies off, the provider's own logout ends this login.
-    if (reason || !key) return false;
-    const { change } = await callLocalMachineDomain("providerLogins.call", "provider_logins", "setOnComputer", {
-      provider: "codex", key, on: false, evenIfInUse: true,
-    }) as AccountSignInsStatus;
-    if (change?.result === "failed") throw new Error(change.message);
-    return true;
-  } : null);
   const readActionRequest = (arg: unknown): { action: string; args: unknown } => {
     const request = arg && typeof arg === "object" ? arg as { action?: unknown; args?: unknown } : {};
     return { action: typeof request.action === "string" ? request.action : "", args: request.args };
@@ -14189,6 +13943,7 @@ export function registerIpc({
     // Its items in this computer's brain, also with no project here: then the
     // brain opens only those (`accountVault.call`).
     vaultBridge: createAccountVaultBridge({ ...vaultBridgeOptions, machineFallback: true }),
+    gitVaultBridge: accountVaultBridge,
     // ADE Cloud's sign-in setting: the end warning names only keys that are on for ADE Cloud.
     readCloudSignInSetting: async () => {
       const result = await accountSettingsSyncService.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGINS_CLOUD_SETTING);
@@ -14402,13 +14157,13 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySyncWhere,
-    async (_event, args: { server: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null),
+    async (_event, args: { server: string; connectionId?: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryPruneSecrets,
-    async (_event, args: { server: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null),
+    async (_event, args: { server: string; connectionId?: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryScan,
@@ -14419,12 +14174,12 @@ export function registerIpc({
     IPC.mcpRegistryImport,
     async (
       _event,
-      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null },
+      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string },
     ): Promise<McpRegistryImportResult> =>
       await mcpRegistryService.importServer(
         String(args?.name ?? ""),
         args?.projectRoot ?? null,
-        { where: args?.where, projects: args?.projects },
+        { where: args?.where, projects: args?.projects, expected: args?.expected, provider: args?.provider },
       ),
   );
   // The sign-in opens a browser and listens for its redirect on this
@@ -14448,8 +14203,8 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySignOut,
-    async (_event, args: { server?: string }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.signOut(String(args?.server ?? "")),
+    async (_event, args: { server?: string; connectionId?: string }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.signOut(String(args?.server ?? ""), args?.connectionId),
   );
 
   // All 7 "This Mac" native apps (Messages delegated to MessagesIntegrationService + Contacts, Notes, Reminders, Calendar, Mail, Location).
@@ -14834,9 +14589,13 @@ export function registerIpc({
 
   // The person deletes their own account (Settings › Account). Account level:
   // no pin. The token stays in main; the account server removes the rest.
-  handle(IPC.accountDelete, async (): Promise<AdeAccountStatus> => {
+  handle(IPC.accountDelete, async (_event, expectedUserId?: string | null): Promise<AdeAccountStatus> => {
+    // Older windows sent no argument. Pin their current account before any await.
+    const owner = expectedUserId === undefined ? accountBridge.status().userId : expectedUserId;
     await endVoiceCallsBeforeSignOut();
-    const status = await accountBridge.deleteAccount();
+    const status = await accountBridge.deleteAccount(owner);
+    // Another account signed in before the directory confirmed deletion.
+    if (status.signedIn) return status;
     clearAllRemoteArtifactImageCaches();
     setActiveAccountSettingsCacheOwner(null, harnessPresetsAdeDir);
     clearComposioActiveCache(harnessPresetsAdeDir);
@@ -14855,8 +14614,8 @@ export function registerIpc({
     metadata.update({ id: arg.id }, arg.patch));
   handle(IPC.projectAccountAdd, async (_event, arg: { origin?: unknown } = {}): Promise<AccountProjectChangeResult> =>
     accountBridge.addAccountProject(typeof arg?.origin === "string" ? arg.origin.trim().slice(0, 2048) : ""));
-  handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown } = {}): Promise<AccountProjectChangeResult> =>
-    accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : ""));
+  handle(IPC.projectAccountRemove, async (_event, arg: { projectId?: unknown; confirmHostedDeletion?: unknown } = {}): Promise<AccountProjectChangeResult> =>
+    accountBridge.removeAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.confirmHostedDeletion === true));
   handle(IPC.projectAccountPublish, async (_event, arg: { projectId?: unknown; input?: unknown } = {}): Promise<AccountProjectPublishAnswer> =>
     accountBridge.publishAccountProject(typeof arg?.projectId === "string" ? arg.projectId.trim() : "", arg?.input));
 

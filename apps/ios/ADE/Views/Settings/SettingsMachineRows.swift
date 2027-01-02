@@ -734,8 +734,6 @@ struct SettingsMachineRowControl: View {
     if updateOrigin != nil, updates.isBusy(machine) { return false }
     if updateOrigin != nil, updates.target(for: machine) != nil { return true }
     switch machine.link {
-    case .primary(let live, let connecting):
-      return !live && !connecting
     case .connected(let state, let gaveUp):
       switch state {
       case .live, .connecting: return false
@@ -757,9 +755,6 @@ struct SettingsMachineRowControl: View {
       SettingsMachineUpdateControl(machine: machine, origin: updateOrigin)
     } else {
       switch machine.link {
-      case .primary(let live, let connecting):
-        if connecting && !live { ProgressView().controlSize(.small) }
-        else if !live { retryButton }
       case .connected(let state, let gaveUp):
         switch state {
         case .connecting: ProgressView().controlSize(.small)

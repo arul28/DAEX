@@ -1,3 +1,4 @@
+import { ACCOUNT_BLOCKED_MESSAGE, isCloudBlocked } from "./blocks";
 import type { CloudUpdateChannel } from "./contract";
 import {
   registerJobKind,
@@ -69,6 +70,7 @@ export type SnapshotJobParams = {
   diskGb: number;
   hadPriorReady: boolean;
   priorRevision: number;
+  verifiedDeps?: boolean;
 };
 
 type SnapshotJobFacts = {
@@ -113,6 +115,7 @@ function paramsOf(job: JobRow): SnapshotJobParams | null {
       diskGb: typeof raw.diskGb === "number" && Number.isFinite(raw.diskGb) && raw.diskGb > 0 ? Math.round(raw.diskGb) : 4,
       hadPriorReady: raw.hadPriorReady === true,
       priorRevision: typeof raw.priorRevision === "number" && Number.isFinite(raw.priorRevision) && raw.priorRevision >= 0 ? Math.round(raw.priorRevision) : 0,
+      verifiedDeps: raw.verifiedDeps === true,
     };
   } catch {
     return null;
@@ -305,6 +308,9 @@ async function stepFork(env: CloudEnv, job: JobRow, ctx: JobContext, params: Sna
   }
 
   if (!fork) {
+    if (await isCloudBlocked(env, job.user_id)) {
+      return { kind: "fail", error: ACCOUNT_BLOCKED_MESSAGE, code: "account_blocked", refused: true };
+    }
     const forkName = `snap-${params.snapshotId.slice(0, 8)}`;
     try {
       fork = await ctx.provider.forkInstance(params.sourceInstanceId, {
@@ -393,7 +399,10 @@ async function stepScrub(job: JobRow, ctx: JobContext, params: SnapshotJobParams
 
   const origin = launchOriginOf(params.repoKey);
   if (!origin) return failSnapshotStep(params.snapshotId, "scrub", "invalid_origin", "Missing snapshot repository identity.");
-  const script = buildSnapshotScrubScript({ expectedOrigin: "https://" + origin + ".git" });
+  const script = buildSnapshotScrubScript({
+    expectedOrigin: "https://" + origin + ".git",
+    verifiedDeps: params.verifiedDeps === true,
+  });
   let execResult;
   try {
     execResult = await ctx.provider.exec(forkId, script, SCRUB_EXEC_TIMEOUT_MS);

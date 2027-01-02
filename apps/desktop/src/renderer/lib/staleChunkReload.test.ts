@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRouteChunkLoader } from "./routePreload";
 import {
   cancelPendingStaleChunkReload,
+  chunkFailureKey,
+  getRecordedCssPreloadFailure,
   installStaleChunkReload,
+  isChunkLoadFailure,
+  isExpectedChunkReloadError,
+  isExpectedWebChunkNoise,
   isStaleChunkReloading,
   reloadForStaleChunk,
   resetStaleChunkReloadForTest,
@@ -11,8 +17,10 @@ import {
   withOptionalChunkImport,
 } from "./staleChunkReload";
 
+let webClientMode = true;
+
 vi.mock("./webClientMode", () => ({
-  isWebClientMode: () => true,
+  isWebClientMode: () => webClientMode,
 }));
 
 function makeMemoryStorage(): Storage {
@@ -43,6 +51,7 @@ describe("staleChunkReload", () => {
   };
 
   beforeEach(() => {
+    webClientMode = true;
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-25T12:00:00.000Z"));
     resetStaleChunkReloadForTest();
@@ -114,7 +123,7 @@ describe("staleChunkReload", () => {
     expect(reloadMock).toHaveBeenCalledTimes(2);
   });
 
-  it("suppresses vite:preloadError reload during optional chunk imports even without a URL in the message", async () => {
+  it("does not auto-reload on global vite:preloadError so background, hover, and fallback imports never reset an active workspace", async () => {
     installStaleChunkReload();
     const safariNoUrlErr = new TypeError("Importing a module script failed.");
     await expect(withOptionalChunkImport(async () => {
@@ -123,10 +132,59 @@ describe("staleChunkReload", () => {
     })).rejects.toThrow("Importing a module script failed.");
     expect(reloadMock).not.toHaveBeenCalled();
 
-    // Outside optional import, vite:preloadError reloads normally on first miss.
+    // Outside optional import, vite:preloadError still does not reload directly:
+    // foreground boundaries (`PageErrorBoundary`, `RendererErrorBoundary`, boot) own recovery.
     dispatchWindowEvent("vite:preloadError", { payload: safariNoUrlErr });
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(getRecordedCssPreloadFailure()).toBeNull();
+
+    // CSS preload failures are recorded without reloading so boot (`loadAppRoot`)
+    // can refuse to mount an unstyled workspace even after Vite marks the URL seen.
+    const cssErr = new Error("Unable to preload CSS for /assets/index-oldhash.css");
+    dispatchWindowEvent("vite:preloadError", { payload: cssErr });
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(getRecordedCssPreloadFailure()).toBe(cssErr);
+
+    // Explicit foreground boundary recovery still reloads once immediately.
+    expect(reloadForStaleChunk(safariNoUrlErr, { allowDelayed: true })).toBe(true);
     expect(reloadMock).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["transient", "persistent", "joined", "css"])(
+    "protects drafts during route warmup and lets explicit route open retry or delegate to boundary recovery (%s)",
+    async (failure) => {
+      installStaleChunkReload();
+      const error = failure === "css"
+        ? new Error("Unable to preload CSS for /assets/route.css")
+        : new TypeError("Importing a module script failed.");
+      let attempts = 0;
+      const route = createRouteChunkLoader(async () => {
+        attempts++;
+        if (attempts === 2 && failure === "transient") return "ready";
+        dispatchWindowEvent("vite:preloadError", { payload: error });
+        throw error;
+      }, withOptionalChunkImport);
+
+      const warmup = route.preload();
+      if (failure === "joined") expect(route.load()).toBe(warmup);
+      await expect(warmup).rejects.toBe(error);
+      expect(route.preload()).toBe(warmup);
+      expect(reloadMock).not.toHaveBeenCalled();
+
+      const opened = route.load();
+      if (failure === "transient") {
+        await expect(opened).resolves.toBe("ready");
+      } else {
+        await expect(opened).rejects.toBe(error);
+        // On persistent foreground route failure, PageErrorBoundary catches the rejected lazy import and triggers recovery.
+        expect(reloadForStaleChunk(error, { allowDelayed: true })).toBe(true);
+      }
+      expect(route.load()).toBe(opened);
+      expect(route.preload()).toBe(opened);
+      expect(attempts).toBe(failure === "joined" || failure === "css" ? 1 : 2);
+      expect(reloadMock).toHaveBeenCalledTimes(failure === "transient" ? 0 : 1);
+    },
+  );
 
   it("notifies boundaries on offline abort, resumes on reconnect, and cancels pending timer on manual reload", () => {
     const chunkErr = new TypeError("Failed to fetch dynamically imported module: https://app.ade-app.dev/assets/Lanes-xyz.js");
@@ -167,5 +225,41 @@ describe("staleChunkReload", () => {
     expect(reloadMock).toHaveBeenCalledTimes(4);
     cancelPendingStaleChunkReload();
     expect(isStaleChunkReloading()).toBe(false);
+  });
+
+  it("classifies extended chunk patterns, wrapped cause chains, and web-only chunk noise", () => {
+    const failedScript = new TypeError("Failed to load module script: Expected a JavaScript module script");
+    const cssChunk = new Error("Loading CSS chunk 42 failed.");
+    const wrapped = new Error("Module load failed", {
+      cause: new TypeError("Failed to fetch dynamically imported module: https://app.ade-app.dev/assets/Banner-abc.js"),
+    });
+    const circular: Error & { cause?: unknown } = new Error("Not a chunk error");
+    circular.cause = circular;
+
+    expect(isChunkLoadFailure(failedScript)).toBe(true);
+    expect(isChunkLoadFailure(cssChunk)).toBe(true);
+    expect(isChunkLoadFailure(wrapped)).toBe(true);
+    expect(chunkFailureKey(wrapped)).toBe("https://app.ade-app.dev/assets/Banner-abc.js");
+    expect(isChunkLoadFailure(circular)).toBe(false);
+
+    // Web optional/degradable chunks suppress stale-deploy noise even when not reloading;
+    // desktop mode keeps reporting because app.asar chunks are never swapped live.
+    expect(isExpectedWebChunkNoise(wrapped)).toBe(true);
+    expect(isExpectedWebChunkNoise(circular)).toBe(false);
+
+    // Foreground Sentry beforeSend (`isExpectedChunkReloadError`) only drops chunk errors
+    // while a reload is underway or the browser is offline, so post-guard exhausted errors still report.
+    expect(isExpectedChunkReloadError(wrapped)).toBe(false);
+    onLine = false;
+    expect(isExpectedChunkReloadError(wrapped)).toBe(true);
+    onLine = true;
+    expect(reloadForStaleChunk(wrapped)).toBe(true);
+    expect(isExpectedChunkReloadError(wrapped)).toBe(true);
+    cancelPendingStaleChunkReload();
+    expect(isExpectedChunkReloadError(wrapped)).toBe(false);
+
+    webClientMode = false;
+    expect(isExpectedWebChunkNoise(wrapped)).toBe(false);
+    expect(isExpectedChunkReloadError(wrapped)).toBe(false);
   });
 });

@@ -221,7 +221,7 @@ export function createBrowserMockRecoveryBridges(): Record<string, unknown> {
   // notice. Only while a scenario is up: the preview has no other diagnostics
   // bridge, so this one carries the whole group (the app shell and the crash
   // boundary read the rest of it).
-  const diagnostics = scenario || BRAIN_DOWN || REPORT_SCENARIO
+  const diagnostics = scenario || BRAIN_DOWN || REPORT_SCENARIO || urlParam("mockWhere") === "claude"
     ? { diagnostics: createBrowserMockReportBridge() }
     : {};
 
@@ -388,7 +388,7 @@ type MockUpdateScenario = {
 };
 
 function mockChat(sessionId: string, title: string, projectName = "ADE") {
-  return { sessionId, title, projectName, projectRoot: `/Users/arul/Projects/${projectName}` };
+  return { sessionId, title, projectName, projectRoot: `/Users/demo/Projects/${projectName}` };
 }
 
 /**
@@ -574,7 +574,7 @@ function applyBrowserMockUpdateScenario(ade: MockUpdateAde): void {
             runtimeName: machine.name,
             transport: "paired" as const,
             projectId: `${machine.id}-project`,
-            rootPath: "/Users/arul/Projects/ADE",
+            rootPath: "/Users/demo/Projects/ADE",
             displayName: "ADE",
           },
           online: true,

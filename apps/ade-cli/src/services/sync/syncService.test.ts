@@ -18,6 +18,7 @@ import {
 import { createSyncAccountDirectoryHealth } from "../../../../desktop/src/shared/types";
 import type { AttachmentUploadTicket } from "./attachmentUploadService";
 import { createSharedSyncListener } from "./sharedSyncListener";
+import { withScopeSnapshot } from "../projects/scopeSnapshot";
 import { removeTestTree } from "../../test/filesystem";
 
 vi.mock("../../../../desktop/src/main/services/state/crsqliteExtension", async (importOriginal) => {
@@ -84,6 +85,7 @@ function createService(
     } as any,
     agentChatService: {
       listSessions: vi.fn(async () => []),
+      subscribeToEvents: vi.fn(() => () => {}),
     } as any,
     ...overrides,
   });
@@ -253,6 +255,74 @@ describe("createSyncService", () => {
         project.db.close();
       }
     });
+  });
+
+  it("replies to a slow status read while keeping the project open until chat enumeration finishes", async () => {
+    const projectRoot = makeTempRoot("ade-sync-readiness-");
+    cleanupRoots.push(projectRoot);
+    const db = await openKvDb(path.join(projectRoot, ".ade", "kv.sqlite"), createLogger() as any);
+    let finish!: (sessions: never[]) => void;
+    const sessions = new Promise<never[]>((resolve) => { finish = resolve; });
+    const service = createService(db, projectRoot, {
+      agentChatService: { listSessions: () => sessions, subscribeToEvents: () => () => {} } as never,
+    });
+    try {
+      vi.useFakeTimers();
+      let scope!: AbortSignal;
+      const reply = withScopeSnapshot((until, holdUntil) => {
+        scope = until;
+        return service.getStatus({ includeTransferReadiness: false, awaitTransferReadiness: true }, holdUntil);
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect((await reply).transferReadiness.ready).toBe(false);
+      expect(scope.aborted).toBe(false);
+      finish([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(scope.aborted).toBe(true);
+      expect((await service.getStatus({ includeTransferReadiness: false })).transferReadiness.ready).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      await service.dispose();
+      db.close();
+    }
+  });
+
+  it("keeps fresh device rows unchanged on host refresh but repairs a stale listener port", async () => {
+    const projectRoot = makeTempRoot("ade-sync-refresh-");
+    cleanupRoots.push(projectRoot);
+    const db = await openKvDb(path.join(projectRoot, ".ade", "kv.sqlite"), createLogger() as any);
+    db.sync.isAvailable = () => true;
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    vi.stubEnv("ADE_SYNC_HOST_LOCK_PATH", path.join(projectRoot, "sync-host.lock"));
+    const service = createService(db, projectRoot, { sharedSyncListener: listener, hostDiscoveryEnabled: false });
+    const registry = service.getDeviceRegistryService();
+    const readDevice = () => registry.getDevice(registry.getLocalDeviceId());
+    try {
+      const port = await listener.ensureListening([0]);
+      await service.initialize();
+      const disabled = readDevice();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.reevaluateHostRole();
+      expect(readDevice()).toEqual(disabled);
+
+      await service.setHostStartupEnabled(true);
+      expect(service.getHostService()?.getPort()).toBe(port);
+      const running = readDevice();
+      expect(running?.lastPort).toBe(port);
+      vi.setSystemTime(Date.now() + 1_000);
+      await service.reevaluateHostRole();
+      expect(readDevice()).toEqual(running);
+      registry.touchLocalDevice({ lastPort: port === 9999 ? 9998 : 9999 });
+      await service.reevaluateHostRole();
+      expect(readDevice()?.lastPort).toBe(port);
+    } finally {
+      vi.useRealTimers();
+      await service.dispose();
+      await listener.close();
+      vi.unstubAllEnvs();
+      db.close();
+    }
   });
 
   it("takes an attachment upload for a project this machine does not host", async () => {

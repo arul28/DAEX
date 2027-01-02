@@ -16,7 +16,7 @@ struct PrsRootInputs: Equatable {
   var isConnected = false
   /// Nothing has answered or failed yet, so the computer may be online.
   var isDialing = false
-  /// `SyncService.isReachingFocusedComputer`.
+  /// `SyncService.isReachingWorkspaceOwner`.
   var isReachingComputer = false
   var prsStatus = SyncDomainStatus.disconnected
   var projectHostIsLive = false
@@ -27,13 +27,13 @@ struct PrsRootInputs: Equatable {
   var supportsLink = false
   var supportsAutoMap = false
   var githubPrSnapshotCacheRevision = 0
-  var focusedMachineKey: String?
-  var focusedMachineName = ""
-  var focusedRunningCount = 0
+  var workspaceMachineKey: String?
+  var workspaceMachineName = ""
+  var workspaceRunningCount = 0
   var liveMachineKeys: [String] = []
   /// The other computers that are off (`showsOffline`), sorted.
   var offlineMachineKeys: [String] = []
-  var focusedMachineIsOffline = false
+  var workspaceOwnerIsOffline = false
   /// The project's GitHub repository, read straight from GitHub, when its
   /// computer is not reachable and the account can read GitHub (spec 3.10).
   var directRepoOwner: String?
@@ -57,7 +57,7 @@ struct PrsRootInputs: Equatable {
     isConnected = sync.connectionState == .connected
     isDialing = connectionState == .connecting && sync.lastConnectAttemptFailure == nil
     hasHostProfile = sync.activeHostProfile != nil
-    isReachingComputer = sync.isReachingFocusedComputer
+    isReachingComputer = sync.isReachingWorkspaceOwner
     prsStatus = sync.status(for: .prs)
     projectHostIsLive = sync.projectHostIsLive
     projectIconDataUrl = sync.projects.first { $0.id == sync.activeProjectId }?.iconDataUrl
@@ -66,14 +66,14 @@ struct PrsRootInputs: Equatable {
     supportsLink = sync.supportsRemoteAction("prs.linkToLane")
     supportsAutoMap = sync.supportsRemoteAction("prs.createLaneFromPrBranch")
     githubPrSnapshotCacheRevision = sync.githubPrSnapshotCacheRevision
-    focusedMachineKey = sync.focusedMachineKey
-    focusedMachineName = sync.focusedMachineDisplayName
-    focusedRunningCount = sync.activeProject.flatMap { sync.rosterProject(for: $0) }?.runningCount ?? 0
+    workspaceMachineKey = sync.workspaceMachineKey
+    workspaceMachineName = sync.workspaceMachineDisplayName
+    workspaceRunningCount = sync.activeProject.flatMap { sync.rosterProject(for: $0) }?.runningCount ?? 0
     liveMachineKeys = fleet.liveMachineKeys
     // The open computer's other folders of the repository are read with them.
-    if isConnected { liveMachineKeys += sync.focusedMachineOtherCheckouts().map(\.id) }
+    if isConnected { liveMachineKeys += sync.workspaceMachineOtherCheckouts().map(\.id) }
     offlineMachineKeys = fleet.machines.filter(\.showsOffline).map(\.machineKey).sorted()
-    focusedMachineIsOffline = sync.focusedMachineShowsOffline
+    workspaceOwnerIsOffline = sync.workspaceMachineShowsOffline
     // Not connected covers a computer the phone is still trying to reach: an
     // offline computer stays "connecting" while the phone retries. A link that
     // is only coming back after a pause in the background is not offline.
@@ -106,14 +106,14 @@ struct PrsRootInputs: Equatable {
 extension SyncService {
   /// Not reached yet, and too soon to say that it is off. A dial that fails
   /// and starts again inside that time does not change it.
-  var isReachingFocusedComputer: Bool {
-    guard presentedConnectionState != .connected, focusedRowState == .holding else { return false }
+  var isReachingWorkspaceOwner: Bool {
+    guard presentedConnectionState != .connected, workspaceRowState == .holding else { return false }
     if connectionState == .connecting { return true }
     return activeHostProfile != nil && relayAuthorizationRequirement == nil && lastPairingFailure == nil
   }
 }
 
-/// The account project with a copy at `folder`'s path: on the focused
+/// The account project with a copy at `folder`'s path: on the open
 /// computer first, else the only project with a copy at that path. A folder
 /// cached from an offline computer can carry neither its repository nor its
 /// account id.
@@ -121,7 +121,7 @@ extension SyncService {
 private func prsAccountProject(forFolder folder: MobileProjectSummary, sync: SyncService) -> AccountProject? {
   guard let rootPath = folder.rootPath, !rootPath.isEmpty else { return nil }
   let live = AccountProjectStore.shared.liveProjects
-  if let machineKey = AccountService.shared.machine(forFleetKey: sync.focusedMachineKey)?.machineKey,
+  if let machineKey = AccountService.shared.machine(forFleetKey: sync.workspaceMachineKey)?.machineKey,
      let match = live.first(where: { $0.copies.contains { $0.machineKey == machineKey && $0.rootPath == rootPath } }) {
     return match
   }

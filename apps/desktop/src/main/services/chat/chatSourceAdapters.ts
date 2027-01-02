@@ -160,52 +160,32 @@ export function claudeWebToolSourceRefs(toolName: string, toolUseResult: unknown
   return [];
 }
 
-// ── Cursor ───────────────────────────────────────────────────────────────
-
-/**
- * Cursor `webSearch` / `webFetch` (`ToolName` in `@cursor/sdk` agent/options).
- * The SDK publishes no JSON types for them; the agent protobuf defines
- * `WebSearchArgs { searchTerm }`, `WebSearchResult.success.references
- * { title, url, chunk }[]`, `WebFetchArgs { url }`, and
- * `WebFetchResult.success { url, markdown }`. The SDK wraps results as
- * `{ status, value }`, so the walker looks through any wrapper.
- */
-export function cursorWebToolSourceRefs(toolName: string, args: unknown, result: unknown): ChatSourceRef[] {
-  const input = readRecord(args);
-  if (isWebSearchToolName(toolName)) {
-    const query = readString(input?.searchTerm) ?? readString(input?.search_term) ?? readString(input?.query);
-    return webSourceRefsFromValue(result, "web_search_result", { query });
-  }
-  if (isWebFetchToolName(toolName)) {
-    const fromResult = webSourceRefsFromValue(result, "fetched_url");
-    if (fromResult.length) return fromResult;
-    const url = readString(input?.url);
-    const outcome = readRecord(result);
-    const value = readRecord(outcome?.value);
-    const failed = Boolean(
-      outcome?.status === "error"
-      || outcome?.error || outcome?.rejected
-      || value?.error || value?.rejected,
-    );
-    return url && !failed ? boundChatSourceRefs([{ kind: "fetched_url", url }]) : [];
-  }
-  return [];
-}
-
 // ── OpenCode ─────────────────────────────────────────────────────────────
 
 /**
- * OpenCode `webfetch` / `websearch` tool parts. `ToolStateCompleted` is
- * `{ input: Record<string, unknown>, output: string, title, metadata }`; the
- * SDK does not type the input, so only `url` / `query` are read, and the output
- * is scanned only when it is JSON.
+ * OpenCode 2.7 records fetches inside Code Mode's execute metadata.
+ * Older transcripts still have standalone webfetch tool parts.
  */
 export function openCodeWebToolSourceRefs(
   toolName: string,
   input: unknown,
   output: unknown,
   title?: string | null,
+  metadata?: unknown,
 ): ChatSourceRef[] {
+  if (toolName === "execute") {
+    const calls = readRecord(metadata)?.toolCalls;
+    if (!Array.isArray(calls)) return [];
+    const refs: ChatSourceRef[] = [];
+    for (const entry of calls) {
+      const call = readRecord(entry);
+      if (call?.tool !== "fetch" || call.status !== "completed") continue;
+      const url = readString(readRecord(call.input)?.url);
+      // Code Mode shortens long inputs once a script exhausts its display budget.
+      if (url && !/… \[\d+ more chars\]$/.test(url)) refs.push({ kind: "fetched_url", url });
+    }
+    return boundChatSourceRefs(refs);
+  }
   const record = readRecord(input);
   if (isWebFetchToolName(toolName)) {
     const url = readString(record?.url);

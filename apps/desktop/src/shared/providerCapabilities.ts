@@ -16,7 +16,7 @@ export * from "./providerCapabilityTables";
  * modes, CTO live redirect, stop matrix, goals, subagents, compaction, rewind,
  * caller MCP) is now a view of a row here, so:
  *
- * - The table is keyed on all 13 providers (`ProviderId`). A provider added
+ * - The table is keyed on all 12 providers (`ProviderId`). A provider added
  *   to `CHAT_PROVIDER_IDS` without a row here is a compile error, and so is a
  *   row with a field left out. There are no optional fields and no defaults.
  * - Every field states how it is delivered: `native` (the vendor's mechanism,
@@ -42,8 +42,7 @@ export * from "./providerCapabilityTables";
  *
  * Static facts only: the same on every machine running this app version, so
  * the renderer reads it without IPC. Facts that depend on the lane's machine
- * (a CLI version, a cloud run) stay with the session (`cursorSessionRunsInCloud`,
- * the Codex version gates).
+ * (such as Codex version gates) stay with the session.
  *
  * Imports here are types only, or from the table modules, which import no
  * values back, so `shared/types/chat.ts` and the other table modules can
@@ -122,14 +121,6 @@ export type GoalControls = {
    * not, so DAEX records what it sent and the card says status isn't reported.
    */
   status: "reported" | "sent";
-  /**
-   * The provider has no goal call or `/goal` command: its model owns the goal
-   * through its own goal tools (Cursor's `create_goal` / `update_goal`), so
-   * every change is a prompt asking the model to make it
-   * (`goalRequestPrompt`). Until the provider reports a goal back, the record
-   * is what DAEX sent.
-   */
-  askModel?: boolean;
 };
 
 export type ProviderCliProfile = {
@@ -230,19 +221,15 @@ const cliSignInScreenOnly = (screen: string, why: string) => ({
 
 /** The `cli.signIn` row of each provider (`ProviderCliProfile.signIn`). */
 const CLI_SIGN_IN: Readonly<Record<ProviderId, Support>> = {
-  claude: cliSignIn("credentials file or Keychain item, `ANTHROPIC_*` env, a Claude pass", "\"Select login method\", or a refused message with \"Please run /login\""),
+  claude: cliSignIn("Claude Code login file or Keychain item attributes, `ANTHROPIC_*` env", "\"Select login method\", or a refused message with \"Please run /login\""),
   codex: cliSignIn("`auth.json` in the launch's `CODEX_HOME`", "its sign-in onboarding, or \"access token could not be refreshed\""),
-  cursor: {
-    level: "daex",
-    via: "`cursor-agent status --format json` before launch (one spawn of DAEX's pinned copy, a sign-in kept ten minutes; `CURSOR_API_KEY`, `GROK_BUILD_API_KEY` or `CURSOR_API_KEY_FILE` counts), then its signed-out screen (\"Press any key to log in\")",
-  },
   droid: cliSignIn("Factory's `auth.v2.*` files or `FACTORY_API_KEY`", "\"Authentication failed. Please log in using /login\""),
   opencode: none("Opens on OpenCode's free models when signed out, so there is nothing to hold; `/connect` adds a provider in the TUI."),
   pi: cliSignInScreenOnly("\"No models available\"", "Any provider key, local model or models.json makes Pi usable, so a disk read cannot say it is signed out."),
   muse: cliSignIn("`auth.json`, `META_API_KEY` or a saved key (on macOS the Keychain is not read)", "\"Not logged in … run /login\""),
   qwen: cliSignIn("`oauth_creds.json`, `.env`, settings or a key in the env", "the \"Connect a Provider\" dialog"),
   kimi: cliSignIn("the token file Kimi reads (a keyring login is not read)", "\"Model: not set\", or \"Model … is not configured\""),
-  grok: cliSignIn("`auth.json` in `GROK_HOME` or `XAI_API_KEY`", "\"Sign in with grok.com\""),
+  grok: cliSignIn("`auth.json` in `GROK_HOME`, `XAI_API_KEY`, or a saved xAI key", "\"Sign in with Grok\", \"Sign in with Grok Build\", or \"Not logged in. Run grok login\""),
   copilot: cliSignIn("`copilot login` in `config.json`, a token in the env, or `gh` hosts", "\"not logged in\" on its composer"),
   devin: cliSignIn("`credentials.toml`, `WINDSURF_API_KEY` or a saved key", "\"How would you like to log in?\""),
   antigravity: cliSignIn("Antigravity's saved Google sign-in", "\"Select login method\""),
@@ -276,11 +263,6 @@ const DROID_NO_SKILL_ROOT ="Droid 1.23 reads `.factory/skills` and its plugins; 
 const CHAT_SKILLS: Readonly<Record<ProviderId, Support>> = {
   claude: { level: "native", via: "the bundled root as the Claude plugin `daex` (Agent SDK `plugins`); `/daex-*` runs as `/daex:daex-*` once the SDK lists it" },
   codex: { level: "native", via: "app-server `skills/extraRoots/set` with the bundled roots" },
-  cursor: {
-    level: "partial",
-    via: "the lane's skill shim as an extra workspace root (SDK `dirs`), scanned as `.agents/skills`",
-    gap: "A `/daex-*` command is still sent as the skill's text: the SDK has no skill command DAEX calls.",
-  },
   droid: daexSkills(DROID_NO_SKILL_ROOT),
   opencode: {
     level: "partial",
@@ -313,7 +295,6 @@ const CHAT_SKILLS: Readonly<Record<ProviderId, Support>> = {
 const CLI_SKILLS: Readonly<Record<ProviderId, Support>> = {
   claude: { level: "native", via: "`--plugin-dir` with the bundled root, added at the PTY boundary" },
   codex: daexSkills("Codex 0.172 has no flag or `-c` key that adds a skill folder (`skills.config` only switches found skills). `--remote` attaches the TUI only to a long-lived app-server (`app-server daemon`, a ws or unix socket): `skills/extraRoots/set` there is global to that daemon, which the person's own Codex clients share, and the terminal would die with it."),
-  cursor: { level: "native", via: "`--add-dir` with the lane's skill shim (`.agents/skills`), the folder its chats get" },
   droid: daexSkills(DROID_NO_SKILL_ROOT),
   opencode: { level: "native", via: "the `skills` key of DAEX's OpenCode server, which the terminal attaches to" },
   pi: { level: "native", via: "`--skill <root>` per bundled root, beside Pi's own discovery" },
@@ -478,105 +459,6 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
       // pty/cliTurnSignals.ts); the person's own hooks and `notify` stay.
       turnState: { level: "native", via: "Codex OSC 7501 state; the reply's line from a Stop hook DAEX adds (`last_assistant_message`)" },
       mcpAtLaunch: TRACKED_CLI_MCP,
-      goals: TUI_GOALS,
-    },
-  },
-  cursor: {
-    chat: {
-      skills: CHAT_SKILLS.cursor,
-      steer: {
-        // `Run.steer()` takes text only. Since SDK 1.5.2 it steers a Cursor
-        // Cloud run too (`client.steerRun`, by the run's id); the account
-        // decides whether cloud steering is on.
-        inline: {
-          level: "partial",
-          via: "@cursor/sdk `Run.steer()` into the live run, local or Cursor Cloud (`steerRun`)",
-          gap:
-            "On Cursor Cloud an account without cloud steering (`FeatureUnavailableError`) refuses, and the message "
-            + "is sent after the turn with a notice; a steer the server turns into a follow-up run is cancelled and "
-            + "sent after the turn the same way. The cloud path is not yet checked against a live cloud run.",
-          attachments: false,
-        },
-        interrupt: { level: "daex", via: "cancel the run, resend on the same agent thread", continuesTurn: true },
-        queueReorder: DAEX_QUEUE,
-        liveRedirect: { level: "native", via: "interrupt-and-resend, which works on cloud runs too (checked as the CTO 2026-11-14)" },
-      },
-      stop: {
-        background: NO_BACKGROUND_STOP,
-        keepQueue: { level: "daex", via: "DAEX holds the staged queue" },
-        perTask: NO_PER_TASK_STOP,
-      },
-      // @cursor/sdk 1.5.2 carries Cursor's own goals: the model's
-      // `create_goal` / `update_goal` tools, a `GoalState` with its status, and
-      // a local continuation once a turn ends, all behind Cursor's server gate
-      // `agent_goal_continuation`. No client call sets one, and the stream
-      // drops the goal tool calls, so DAEX asks the model in a prompt and reads
-      // `goalState` from the agent's latest checkpoint after each local run
-      // (`cursorSdkGoalFromCheckpoint`).
-      goals: {
-        level: "partial",
-        via: "a prompt asking Cursor's model to call its `create_goal` / `update_goal` tools; status read from the local agent's checkpoint (`goalState`) after each run",
-        gap:
-          "Cursor offers the goal tools and keeps a goal going after a turn only when its server gate "
-          + "`agent_goal_continuation` is on for the account; with it off the goal is only sent, and the chat says so. "
-          + "Cursor Cloud runs report no goal status. Edit is a clear-and-create prompt (`update_goal` changes only the status). "
-          + "Read from @cursor/sdk 1.5.2's bundle, not yet checked with a live goal.",
-        edit: true,
-        pauseResume: true,
-        clear: true,
-        markOutcome: false,
-        betweenTurns: true,
-        status: "reported",
-        askModel: true,
-      },
-      // The SDK surfaces only a delegation lifecycle: the subagent's interior
-      // is one parent `Agent` tool call, so there is no child transcript.
-      subagents: {
-        level: "partial",
-        via: "the SDK's delegation lifecycle",
-        gap: "No child transcript: the subagent runs inside one parent tool call.",
-        canList: true,
-        canViewFullTranscript: false,
-        statsFields: ["durationMs", "model"],
-        kinds: ["subagent"],
-        hasRichMetadata: false,
-      },
-      compaction: { level: "native", via: "`/compact` on a local chat (not Cursor Cloud)", dependsOnChat: true },
-      // The SDK's checkpoints hold the conversation (each run's start is on
-      // the run record), but 1.5.2 has no call to resume or fork an agent at
-      // an earlier one: `Agent.resume` takes an agent id only.
-      rewind: filesOnlyRewind(
-        "Cursor SDK 1.5.2 cannot resume or fork an agent at an earlier run",
-        "Cursor Cloud chats have none: they work on Cursor's computer, not in the worktree.",
-      ),
-      mcp: {
-        level: "best-effort",
-        mechanism: "local.settingSources with the project and plugin layers dropped",
-        residual:
-          "The Cursor SDK derives includeProjectMcp/includePluginMcp from settingSources, so dropping "
-          + "those layers drops their servers. The `user` layer must stay — DAEX's own preToolUse "
-          + "tool-gate hook is a user-layer artifact (~/.cursor/hooks.json) — so user-level MCP servers "
-          + "still load.",
-        delivery: "Cursor SDK inline mcpServers keyed by name",
-      },
-    },
-    // Turn state stays on the screen: cursor-agent 2026.11.22's plugin hooks
-    // (`beforeSubmitPrompt` / `stop`) are command hooks only, run through its
-    // shell (PowerShell on Windows) and awaited, about 0.55 s per prompt and per
-    // turn end on Windows, and none says "waiting on you"
-    // (docs/features/terminals-and-sessions/pty-and-sessions.md).
-    cli: {
-      signIn: CLI_SIGN_IN.cursor,
-      skills: CLI_SKILLS.cursor,
-      turnState: HEURISTIC_TURN_STATE,
-      // cursor-agent 2026.11.22 registers a `--plugin-dir` folder as a local
-      // plugin when the signed-in profile allows user plugins (the default),
-      // and starts its `.mcp.json` servers with no approval prompt.
-      mcpAtLaunch: {
-        level: "partial",
-        via: "registry servers in a private per-terminal plugin (`--plugin-dir`, `.mcp.json`; `writeCursorMcpPlugin`), each value as `${env:…}` with the value in the terminal's env, which Cursor expands; an allow list rides as `enabledTools`",
-        gap: "Read from the 2026.11.22 bundle, not yet checked in a live TUI. A server with a deny list is left to Cursor's own config (its file has no deny list), and an account whose Cursor profile turns off local plugins gets none.",
-      },
       goals: TUI_GOALS,
     },
   },
@@ -900,7 +782,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
           continuesTurn: true,
         },
         queueReorder: DAEX_QUEUE,
-        liveRedirect: none("The inline steer has not passed a live check, let alone one as the CTO."),
+        liveRedirect: none("Inline steering worked in a live chat. CTO redirection remains unverified."),
       },
       stop: {
         background: {
@@ -1027,52 +909,51 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
           level: "partial",
           via: "Grok's undocumented `_x.ai/interject { sessionId, text }`, delivered at the turn's next safe point",
           gap:
-            "Undocumented and not advertised; the shape is read from Grok 1.0.92's own answers, not checked in a live "
-            + "turn. Any error sends the message after the turn instead (\"method not found\" stops the tries for the "
+            "Grok Build 2.0.31 delivered a live interjection, but the extension is undocumented. "
+            + "Any error sends the message after the turn instead (\"method not found\" stops the tries for the "
             + "chat). Grok turns an interjection that arrives as the turn ends into its own queued turn, which DAEX "
             + "does not follow.",
           attachments: false,
         },
         interrupt: ACP_INTERRUPT_UNCHECKED,
         queueReorder: DAEX_QUEUE,
-        liveRedirect: none("The inline steer has not passed a live check, let alone one as the CTO."),
+        liveRedirect: none("Inline steering worked in a live chat. CTO redirection remains unverified."),
       },
       stop: {
         background: {
           level: "partial",
           via: "`_x.ai/task/kill` for each command Grok reported moving to the background (`task_backgrounded`) and not yet finished (`grokStopAllBackground`)",
-          gap: "Grok has no call that lists or stops all its tasks over ACP, so a task from before this chat's agent process started is not reached. Undocumented; read from Grok 1.0.92, not yet checked on a live task.",
+          gap: "Grok has no call that lists or stops all its tasks over ACP, so a task from before this chat's agent process started is not reached. Grok Build 2.0.31 confirmed a live stop with a killed receipt.",
         },
         keepQueue: DAEX_KEEPS_QUEUE_ON_STOP,
         perTask: {
           level: "partial",
           via: "Grok's undocumented `_x.ai/subagent/cancel { sessionId, subagentId }` for a subagent (`grok.ts` `subagentStop`), and `_x.ai/task/kill { sessionId, taskId }` for a command it moved to the background (`grokBackgroundTaskStop`)",
-          gap:
-            "Undocumented; both answer shapes are read from Grok 1.0.92 with an unknown id, not checked against a live "
-            + "subagent or task. The background-task row comes from `task_backgrounded`, whose fields are read from the "
-            + "binary, not a capture; an answer in another shape is reported as not stopped.",
+          gap: "Grok Build 2.0.31 confirmed cancellation of a running subagent and a background command. Both extensions are undocumented and require the live task ID.",
         },
       },
       goals: {
         level: "partial",
-        via: "Grok's ACP `goal` command (`<objective>|pause|resume|clear`)",
-        gap: "Only when goal mode is on for the session; Grok reports no goal status over ACP, so the card shows what DAEX sent.",
+        via: "Grok Build’s /goal command and _x.ai/agent_host/goal status notifications",
+        gap: "Grok Build 2.0.31 supports pausing a live goal and resuming it. It refuses to clear an active goal.",
         edit: true,
         pauseResume: true,
-        clear: true,
-        ...SENT_GOAL,
+        clear: false,
+        markOutcome: false,
+        betweenTurns: true,
+        status: "reported",
       },
       subagents: {
         level: "partial",
         via: "Grok's ACP `subagent_spawned` / `subagent_finished` updates, and `task_backgrounded` / `task_completed` for a command it moved to the background (`grokTelemetry.ts`); Stop is `_x.ai/subagent/cancel` or `_x.ai/task/kill`",
-        gap: "No child transcript, and no message from DAEX: Grok has no client call to message a subagent (`_x.ai/subagent/message` is \"method not found\"). The background-task fields are read from the 1.0.92 binary, not a live task.",
+        gap: "No child transcript, and no message from DAEX: Grok has no client call to message a subagent (`_x.ai/subagent/message` is \"method not found\"). Background commands are visible only after Grok reports them to this session.",
         canList: true,
         canViewFullTranscript: false,
         statsFields: ["tokens", "durationMs", "model"],
         kinds: ["subagent", "background"],
         hasRichMetadata: false,
       },
-      compaction: acpSlashCompaction("Grok 1.0.92 lists `compact` and reports the compaction over its xAI telemetry"),
+      compaction: acpSlashCompaction("Grok Build 2.0.31 lists `compact`. DAEX reads compaction events from xAI telemetry."),
       // Grok's own rewind is the conversation engine; it leaves files as they
       // are (1.0.92 `mode: "conversation_only"`), so DAEX's Git file rewind
       // fills that part, as for Codex.
@@ -1201,7 +1082,7 @@ export const PROVIDER_PROFILES: Readonly<Record<ProviderId, ProviderSurfaceProfi
         },
         interrupt: ACP_INTERRUPT_UNCHECKED,
         queueReorder: DAEX_QUEUE,
-        liveRedirect: none("The inline steer has not passed a live check, let alone one as the CTO."),
+        liveRedirect: none("Inline steering worked in a live chat. CTO redirection remains unverified."),
       },
       stop: { background: NO_BACKGROUND_STOP, keepQueue: DAEX_KEEPS_QUEUE_ON_STOP, perTask: NO_PER_TASK_STOP },
       goals: {

@@ -124,6 +124,8 @@ export type MachineUpdateAnnouncementState = "installing";
 /** One machine in the account directory (#814 Worker `GET /account/machines`). */
 export type AdeAccountMachine = {
   machineKey: string;
+  /** Excluded from implicit account-wide scopes. Absent on older directories. */
+  keptSeparate?: boolean;
   deviceId: string | null;
   name: string | null;
   /** User-authored account-wide display name. Wins over the reported hostname. */

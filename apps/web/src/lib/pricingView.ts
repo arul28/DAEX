@@ -255,7 +255,7 @@ export function usePricingView(): PricingView {
 
 /** The control's one sentence (`Words` in the plan: never "earn", "reward" or "watch"). */
 export function adsSentence(ads: SiteAds): string {
-  return `A chat that uses ${BRAND.CLOUD_NAME} shows an ad under each reply. With ads on, ${BRAND.CLOUD_NAME} costs ${ads.discountPct}% less.`;
+  return `A chat or tracked interactive ${BRAND.NAME} CLI session that uses ${BRAND.CLOUD_NAME} shows a sponsored card. With ads on, ${BRAND.CLOUD_NAME} costs ${ads.discountPct}% less.`;
 }
 
 /**
@@ -275,8 +275,8 @@ function windowWords(minutes: number): string | null {
 /** When the ad price counts, as two short sentences for the small print under the machine rates. */
 export function adPriceRuleLines(ads: SiteAds): [string, string] {
   return [
-    `Ad prices apply in a cloud chat, and for ${windowWords(ads.windowMinutes) ?? "a while"} after.`,
-    "Automations, CLI and outside agents pay no-ads rates.",
+    `Ad prices, including free Small on Free, apply in eligible Cloud chats and interactive ${BRAND.NAME} CLI sessions for ${windowWords(ads.windowMinutes) ?? "a while"} after each qualifying turn.`,
+    "CLI ads appear above the terminal. They never read or send terminal contents to ad providers. An automation, an agent in a plain shell or an outside agent puts the whole computer at full price while it runs.",
   ];
 }
 

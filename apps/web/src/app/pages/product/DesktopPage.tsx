@@ -192,7 +192,7 @@ const TABS: StageTab[] = [
     icon: Zap,
     title: "Work that starts itself.",
     line: "On a schedule, or when a PR or issue changes.",
-    media: shot(`${R4}/automations.webp`, "The automation builder in DAEX: a PR follow-up thread runs an agent when a pull request updates, and merged lanes are cleaned up", crop("automations", 680, 600)),
+    media: shot(`${R4}/automations.webp`, "The automation builder in DAEX: a PR follow-up chat runs an agent when a pull request updates, and merged lanes are cleaned up", crop("automations", 680, 600)),
   },
   {
     id: "usage",

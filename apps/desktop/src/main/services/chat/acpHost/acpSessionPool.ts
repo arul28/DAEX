@@ -1,9 +1,8 @@
 /**
  * Connection pool for ACP agent processes.
  *
- * The pool key is `{providerId, cwd, envHash}`. Two chats in the same lane with
- * the same environment share one agent process, because a session is a
- * protocol object inside that process and `session/new` is cheap.
+ * Only launches without chat-scoped environment or leases can share a
+ * process across sessions. Private launches also key on the session token.
  *
  * Three rules come from `droidSdkPool.ts` and `piSdkPool.ts` and are kept:
  *
@@ -15,9 +14,8 @@
  * Two rules are new here:
  *
  * - **Idle time to live.** The last release starts a timer instead of an
- *   immediate kill. A user who closes a chat and opens another in the same lane
- *   reuses the warm process. A re-acquisition inside the window cancels the
- *   timer.
+ *   immediate kill for reusable processes. Reacquiring the same key inside
+ *   that window cancels the timer.
  * - **One process per session.** A dialect whose close style is `kill_process`
  *   ends a chat by ending its process. Sharing
  *   would make one chat's close kill another chat's session. Such a dialect
@@ -32,6 +30,7 @@ import {
   initializeAcpConnection,
   type AcpConnection,
 } from "./acpConnection";
+import { trackAntigravityExit } from "../antigravityChatHome";
 import type { AcpDialect, AcpSpawnPlan } from "./acpHostTypes";
 
 /** How long an unused connection stays warm before the pool ends it. */
@@ -51,7 +50,7 @@ export type AcpPoolKeyParts = {
    * first chat's model.
    */
   invocationHash: string;
-  /** Set for a `kill_process` dialect. Makes the key private to one session. */
+  /** Makes the key private to one DAEX chat, including warm reconnects. */
   privateToken?: string | null;
   /**
    * The provider's login generation (`providerLoginGeneration`). A sign-in
@@ -91,13 +90,7 @@ export function hashSpawnInvocation(plan: Pick<AcpSpawnPlan, "command" | "args">
   return hash.digest("hex").slice(0, 16);
 }
 
-/**
- * Per-chat identity/lineage environment variables that must never be shared
- * across pooled ACP processes (Scout chats and Scout-spawned child chats on
- * pooled dialects such as Kimi, Grok, and Devin). When any of these is set,
- * the pool isolates the chat into its own private process so `ADE_CHAT_SESSION_ID`
- * and lineage env vars stay bound to the owning chat.
- */
+/** Scout and child environments are torn down on last release. */
 const SCOUT_OR_CHILD_PRIVATE_ENV_KEYS = [
   "ADE_PARENT_CHAT_SESSION_ID",
   "DAEX_PARENT_CHAT_SESSION_ID",
@@ -113,6 +106,15 @@ export function envRequiresPrivateAcpProcess(env: NodeJS.ProcessEnv | undefined)
     const value = env[key];
     return typeof value === "string" && value.trim().length > 0;
   });
+}
+
+export function requiresPrivateAcpProcess(
+  args: Pick<AcquireAcpConnectionArgs, "dialect" | "privateProcess" | "spawnPlan">,
+): boolean {
+  return args.dialect.oneProcessPerSession
+    || (args.dialect.providerId === "antigravity" && Boolean(args.spawnPlan.cliDir))
+    || args.privateProcess === true
+    || envRequiresPrivateAcpProcess(args.spawnPlan.env);
 }
 
 export function buildAcpPoolKey(parts: AcpPoolKeyParts): string {
@@ -140,6 +142,7 @@ type PoolEntry = {
   cwd: string;
   connection: AcpConnection;
   generation: number;
+  loginGeneration: number;
   refCount: number;
   idleTimer: NodeJS.Timeout | null;
   idleTtlMs: number;
@@ -158,13 +161,8 @@ export type AcpSessionPool = {
    * `workspacePath` (lane delete or archive/reclaim). Returns how many ended.
    */
   evictForWorkspace(workspacePath: string, reason?: string, options?: { immediate?: boolean }): number;
-  /**
-   * End this provider's unused connections now instead of after the idle
-   * window: its login changed, so a warm process holds the old one. A
-   * connection a chat still holds is left alone. `null` ends the unused
-   * connections of every provider (the brain with nobody connected).
-   */
-  disposeIdle(providerId: string | null, reason: string): number;
+  /** Login changes retire leased processes on release. Routine idle cleanup leaves them alone. */
+  disposeIdle(providerId: string | null, reason: string, options?: { expireLeased?: boolean; beforeGeneration?: number }): number;
 };
 
 export type AcquireAcpConnectionArgs = {
@@ -176,9 +174,8 @@ export type AcquireAcpConnectionArgs = {
    */
   poolEnvKeys: readonly string[];
   /**
-   * Unique per ADE chat session. Used when the dialect demands one process per
-   * session or when `privateProcess` is true (e.g. a session with per-session
-   * DAEX MCP leases like `daex-cto`).
+   * Unique per DAEX chat. Scopes launches with chat environment, private
+   * leases or a dialect that requires one process per session.
    */
   sessionToken: string;
   /** Keep this process private to `sessionToken` even on a pooled dialect. */
@@ -260,6 +257,9 @@ export function createAcpSessionPool(): AcpSessionPool {
       logger: args.logger,
       spawnOverride: args.spawnOverride,
     });
+    if (args.dialect.providerId === "antigravity" && args.spawnPlan.cliDir) {
+      trackAntigravityExit(args.spawnPlan.cliDir, connection.waitForExit());
+    }
     try {
       await initializeAcpConnection({
         connection,
@@ -272,9 +272,7 @@ export function createAcpSessionPool(): AcpSessionPool {
       connection.dispose("handshake failed", { intentional: false });
       throw error;
     }
-    const isPrivate = args.dialect.oneProcessPerSession
-      || args.privateProcess === true
-      || envRequiresPrivateAcpProcess(args.spawnPlan.env);
+    const isPrivate = requiresPrivateAcpProcess(args);
     generationCounter += 1;
     const entry: PoolEntry = {
       poolKey,
@@ -282,6 +280,7 @@ export function createAcpSessionPool(): AcpSessionPool {
       cwd: args.spawnPlan.cwd,
       connection,
       generation: generationCounter,
+      loginGeneration: args.loginGeneration ?? 0,
       refCount: 0,
       idleTimer: null,
       idleTtlMs: isPrivate ? 0 : args.idleTtlMs ?? ACP_IDLE_TTL_MS,
@@ -295,15 +294,19 @@ export function createAcpSessionPool(): AcpSessionPool {
 
   return {
     acquire: async (args: AcquireAcpConnectionArgs) => {
-      const isPrivate = args.dialect.oneProcessPerSession
-        || args.privateProcess === true
-        || envRequiresPrivateAcpProcess(args.spawnPlan.env);
+      // ACP has no per-session shell environment. Keep the ID for CLI
+      // lineage, and allow warm reconnects only for the same DAEX chat.
+      const { env } = args.spawnPlan;
+      // A warm chat can gain a parent. Its old shell lacks the new lineage.
+      const privateToken = requiresPrivateAcpProcess(args)
+        ? `private:${args.sessionToken}`
+        : env.ADE_CHAT_SESSION_ID || env.DAEX_CHAT_SESSION_ID ? `session:${args.sessionToken}` : null;
       const poolKey = buildAcpPoolKey({
         providerId: args.dialect.providerId,
         cwd: args.spawnPlan.cwd,
         envHash: hashPoolEnv(args.spawnPlan.env, args.poolEnvKeys),
         invocationHash: hashSpawnInvocation(args.spawnPlan),
-        privateToken: isPrivate ? args.sessionToken : null,
+        privateToken,
         loginGeneration: args.loginGeneration ?? 0,
       });
 
@@ -346,10 +349,15 @@ export function createAcpSessionPool(): AcpSessionPool {
       }
       return ended;
     },
-    disposeIdle: (providerId: string | null, reason: string) => {
+    disposeIdle: (providerId, reason, options) => {
       let ended = 0;
       for (const entry of [...entries.values()]) {
-        if ((providerId !== null && entry.providerId !== providerId) || entry.refCount > 0) continue;
+        if (providerId !== null && entry.providerId !== providerId) continue;
+        if (options?.beforeGeneration !== undefined && entry.loginGeneration >= options.beforeGeneration) continue;
+        if (entry.refCount > 0) {
+          if (options?.expireLeased) retireEntry(entry);
+          continue;
+        }
         dropEntry(entry, reason);
         ended += 1;
       }

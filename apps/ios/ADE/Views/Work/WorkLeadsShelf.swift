@@ -159,9 +159,8 @@ private struct WorkLeadShelfTile: View {
   }
 
   var body: some View {
-    Button {
-      ADEHaptics.light()
-      onOpen()
+    ADEMenu {
+      WorkSessionActionsMenuContent(row: menuRow(), includesSelect: false)
     } label: {
       VStack(spacing: 4) {
         LeadAvatarView(
@@ -193,12 +192,12 @@ private struct WorkLeadShelfTile: View {
       .frame(width: 92)
       .padding(.vertical, 4)
       .contentShape(Rectangle())
+    } primaryAction: {
+      ADEHaptics.light()
+      onOpen()
     }
+    .menuStyle(.button)
     .buttonStyle(.plain)
-    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .adeContextMenu {
-      WorkSessionActionsMenuContent(row: menuRow(), includesSelect: false)
-    }
     .accessibilityElement(children: .combine)
     .accessibilityLabel(accessibilityLabel)
     .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -210,7 +209,7 @@ private struct WorkLeadShelfTile: View {
     let status: String
     switch appearance.state {
     case .blocked: status = urgency == .failed ? "Failed" : "Needs you"
-    case .working: status = "Working"
+    case .working: status = leadStatus.hasUnresolvedFailure ? "Working, unresolved failure" : "Working"
     case .waiting: status = "Waiting"
     case .idle: status = appearance.mood == .happy ? "Done" : "Idle"
     }
@@ -218,6 +217,7 @@ private struct WorkLeadShelfTile: View {
     if let mark = subagentMark, mark.count > 0 {
       parts.append(mark.accessibilityLabel)
     }
+    if let line = workLeadRowLine(session: session, summary: chatSummary) { parts.append(line) }
     return parts.joined(separator: ", ")
   }
 }
@@ -245,7 +245,7 @@ private struct WorkLeadShelfBadge: View {
     case .working where crewCount > 0:
       crewRing
     case .working:
-      symbol("circle.dashed", tint: ADEColor.workingText)
+      symbol("circle.dashed", tint: status.hasUnresolvedFailure ? ADEColor.danger : ADEColor.workingText)
     case .waiting:
       symbol("alarm", tint: ADEColor.textMuted)
     case .idle where status.appearance.mood == .happy:
@@ -272,16 +272,17 @@ private struct WorkLeadShelfBadge: View {
     let text = crewCount > 99 ? "99+" : "\(crewCount)"
     let diameter: CGFloat = 18
     let dash = diameter * .pi / 8
+    let workingTint = status.hasUnresolvedFailure ? ADEColor.danger : ADEColor.workingText
     return Circle()
       .stroke(
-        ADEColor.workingText,
+        workingTint,
         style: StrokeStyle(lineWidth: 1.7, lineCap: .round, dash: [dash * 0.44, dash * 0.56], dashPhase: dash * 0.22)
       )
       .frame(width: diameter, height: diameter)
       .overlay {
         Text(text)
           .font(.system(size: text.count == 1 ? 11 : text.count == 2 ? 9 : 7, weight: .bold).monospacedDigit())
-          .foregroundStyle(ADEColor.workingText)
+          .foregroundStyle(workingTint)
           .fixedSize()
       }
       .padding(Self.cutout + 0.85)
@@ -572,7 +573,7 @@ struct WorkLeadEditorFields: View {
             .disabled(isGenerating || !canRegenerate)
 
             if isGenerating {
-              Text("Drawing in background… You can close this.")
+              Text("Drawing in the background…")
                 .font(.caption)
                 .foregroundStyle(ADEColor.textSecondary)
                 .frame(maxWidth: .infinity)
@@ -782,7 +783,9 @@ struct WorkLeadCustomizeSheet: View {
   @Environment(\.dismiss) private var dismiss
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  let session: TerminalSessionSummary
+  /// The Lead, and where it was as the sheet opened: every change goes there or nowhere.
+  let target: WorkSessionTarget
+  private var session: TerminalSessionSummary { target.session }
   /// Something about the Lead changed: the caller's list reads it again.
   let onChanged: @MainActor () async -> Void
 
@@ -800,9 +803,10 @@ struct WorkLeadCustomizeSheet: View {
   @State private var requesting = false
   @State private var errorMessage: String?
 
-  init(session: TerminalSessionSummary, onChanged: @escaping @MainActor () async -> Void) {
-    self.session = session
+  init(target: WorkSessionTarget, onChanged: @escaping @MainActor () async -> Void) {
+    self.target = target
     self.onChanged = onChanged
+    let session = target.session
     let service = SyncService.shared
     let initial: SessionLeadConfig?
     if let service {
@@ -864,7 +868,7 @@ struct WorkLeadCustomizeSheet: View {
         let edits = draft
         let config = edits.config()
         do {
-          let saved = try await syncService.setSessionLead(sessionId: session.id, lead: config) ?? config
+          let saved = try await syncService.setSessionLead(sessionId: session.id, lead: config, at: target.place) ?? config
           lastSyncedLead = saved
           draft.markSaved(edits, saved: saved)
           if clearingError {
@@ -898,35 +902,49 @@ struct WorkLeadCustomizeSheet: View {
     requesting = true
     errorMessage = nil
     let requested = draft
-    // Not tied to the view: closing the sheet leaves the machine drawing.
-    Task {
-      var didSucceed = false
-      do {
-        let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest)
-        guard liveLead != nil else {
-          requesting = false
-          if isConfirmedDemoted && !demoting { dismiss() }
-          await onChanged()
+    let pendingPicks = requested.hasPicks
+    let sessionId = session.id
+    let place = target.place
+    let service = syncService
+    let refresh = onChanged
+    // Close the sheet as the drawing starts: the machine keeps drawing, the
+    // Lead's avatar carries the ring, and the person gets their chat back.
+    dismiss()
+    // Not tied to the view: the Task owns only captured values and services so
+    // the closed sheet's @State is never touched again.
+    Task { @MainActor in
+      if pendingPicks {
+        do {
+          _ = try await service.setSessionLead(sessionId: sessionId, lead: requested.config(), at: place)
+        } catch {
+          ADEHaptics.error()
+          CloudLaneActions.shared.toast = ADEToastMessage(
+            text: "Couldn’t save the Lead avatar choices",
+            kind: .failure,
+            detail: error.localizedDescription
+          )
+          await refresh()
           return
         }
-        lastSyncedLead = made
-        draft.adoptGenerated(made, for: requested)
-        didSucceed = true
+      }
+      do {
+        _ = try await service.generateLeadAvatar(
+          sessionId: sessionId,
+          request: requested.generationRequest,
+          at: place
+        )
         ADEHaptics.success()
       } catch {
         ADEHaptics.error()
-        errorMessage = error.localizedDescription
+        // The sheet closed as the drawing started; tell the person on the
+        // surface they returned to when the host cannot draw the avatar.
+        CloudLaneActions.shared.toast = ADEToastMessage(
+          text: "Couldn’t draw the Lead avatar",
+          kind: .failure,
+          detail: error.localizedDescription
+        )
       }
-      requesting = false
-      if draft.hasPicks && !demoting && liveLead != nil {
-        // Flush any color/finish picks tapped while the host was drawing,
-        // even if generation failed, so user edits are never stranded.
-        // Preserve a generation failure banner when flushing picks succeeds.
-        save(clearingError: didSucceed)
-      } else {
-        if isConfirmedDemoted && !demoting { dismiss() }
-        await onChanged()
-      }
+      await refresh()
     }
   }
 
@@ -937,7 +955,7 @@ struct WorkLeadCustomizeSheet: View {
     errorMessage = nil
     Task {
       do {
-        try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true)
+        try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true, at: target.place)
         ADEHaptics.success()
         dismiss()
         await onChanged()

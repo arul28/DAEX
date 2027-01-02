@@ -687,7 +687,7 @@ describe("check-repo-invariants", () => {
       };
       const entries = Array.from({ length: 100 }, (_, i) => [
         "  {",
-        `    id: "setting-${i}",`,
+        `    id: "general.setting-${i}",`,
         '    tab: "general",',
         `    anchor: "${i === 99 ? "missing-anchor" : i === 98 ? "other-component-anchor" : `card-${i}`}",`,
         '    scope: "app",',
@@ -791,7 +791,7 @@ describe("check-repo-invariants", () => {
       // checkSettingsMap must also preserve exact recursive enumeration (e.g. non-.test. files under __tests__/) and observe mutations.
       const entries = Array.from({ length: 100 }, (_, i) => [
         "  {",
-        `    id: "setting-${i}",`,
+        `    id: "general.setting-${i}",`,
         '    tab: "general",',
         `    anchor: "card-${i}",`,
         '    scope: "app",',

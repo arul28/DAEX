@@ -39,7 +39,6 @@ const AGENT_CLI_INTERRUPT_KEYS: Readonly<Record<TerminalResumeProvider, AgentCli
   antigravity: ESC_ONCE,
   opencode: ESC_TWICE,
   devin: ESC_TWICE,
-  cursor: CTRL_C_ONCE,
   copilot: CTRL_C_ONCE,
   grok: CTRL_C_ONCE,
 };

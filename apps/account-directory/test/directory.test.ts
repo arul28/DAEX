@@ -1384,31 +1384,25 @@ describe("machine update state", () => {
  * could remove the wrong one. The host now says which install it is.
  */
 describe("machine install", () => {
-  it("stores the channel and ADE home, lists them, and keeps them across a heartbeat without them", async () => {
+  it("preserves install details and isolation across older heartbeats until explicitly changed", async () => {
     const env = makeEnv();
     const token = await mintToken({ sub: "user_1" });
-
-    const first = await handleRequest(
-      request("POST", "/account/machines/register", token, {
-        ...registerBody("alpha-install"),
-        channel: "alpha",
-        adeHome: "~/.ade-alpha\n",
-      }),
-      env,
-    );
+    const beat = (fields: Record<string, unknown>) => handleRequest(request("POST", "/account/machines/register", token, {
+      ...registerBody("alpha-install"), ...fields,
+    }), env);
+    const listed = async () => {
+      const response = await handleRequest(request("GET", "/account/machines", token), env);
+      const body = await response.json() as { machines: Array<Record<string, unknown>> };
+      return body.machines.find(machine => machine.machineKey === "alpha-install");
+    };
+    const install = { channel: "alpha", adeHome: "~/.ade-alpha", keptSeparate: true };
+    const first = await beat({ ...install, adeHome: "~/.ade-alpha\n" });
     expect(first.status).toBe(200);
-    await expect(first.json()).resolves.toEqual(expect.objectContaining({
-      channel: "alpha",
-      adeHome: "~/.ade-alpha",
-    }));
-
-    // An older host, or one heartbeat that dropped the fields.
-    expect((await register(env, token, "alpha-install")).status).toBe(200);
-    const listed = await handleRequest(request("GET", "/account/machines", token), env);
-    const body = await listed.json() as { machines: Array<Record<string, unknown>> };
-    expect(body.machines.find((machine) => machine.machineKey === "alpha-install")).toEqual(
-      expect.objectContaining({ channel: "alpha", adeHome: "~/.ade-alpha" }),
-    );
+    await expect(first.json()).resolves.toMatchObject(install);
+    expect((await beat({})).status).toBe(200);
+    await expect(listed()).resolves.toMatchObject(install);
+    expect((await beat({ keptSeparate: false })).status).toBe(200);
+    await expect(listed()).resolves.toMatchObject({ ...install, keptSeparate: false });
   });
 
   // The getting-started emails read it to never tell an active desktop person

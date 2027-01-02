@@ -34,6 +34,13 @@
  * provider's sign-in or key lands within `ASK_ANSWERED_ON_SIGN_MS` (the
  * person opened the page, then signed in from it), under every policy.
  *
+ * A fifth is the person's own choice: they picked a model in a composer, or
+ * mentioned one with `@` (`ai.pinnedToolStatus` with `picked`, or a chat moved
+ * to another provider). The tool that model runs on starts at once, so it is
+ * usually ready when they press Send. The choice is the sign, so no other is
+ * needed: a carried sign-in can still be on its way to a fresh ADE Cloud
+ * computer.
+ *
  * A check fetches only a tool that is missing here and that the machine shows
  * signs of using (`selectDemandedAgentTools`, the launch rule), or whose key
  * was just saved. It honours `ADE_DISABLE_TOOLS_FETCH`, the process's own
@@ -61,6 +68,7 @@ import { listStoredProviders } from "../ai/apiKeyStore";
 import { noteProviderModelsChanged, onProviderLoginChanged } from "../ai/providerLoginChanged";
 import { prefetchPolicy, selectDemandedAgentTools, type AgentToolDemand } from "./agentToolDemand";
 import { MODEL_CATALOG_REFRESH_PROVIDERS } from "../../../shared/types/chat";
+import type { PinnedToolStatusArgs } from "../../../shared/types/config";
 
 type SignInFetchReason = "status-read" | "login-changed" | "saved-key";
 
@@ -75,8 +83,7 @@ const SCAN_INTERVAL_MS = 30_000;
 
 /**
  * Keys saved in DAEX's store that a provider's own agent reads, by the store's
- * provider name. Every other key runs on OpenCode (`storeApiKey`), and a
- * Cursor key runs on the Cursor SDK that ships with DAEX.
+ * provider name. Other keys use OpenCode (`storeApiKey`).
  */
 const SAVED_KEY_AGENT_PROVIDERS: Readonly<Record<string, string>> = {
   [MUSE_CREDENTIAL_PROVIDER]: "muse",
@@ -123,10 +130,11 @@ export type AgentToolSignInFetch = {
    * A client asked this machine for `provider`'s models (a refresh provider
    * id: `ollama` and `lmstudio` run on OpenCode). Starts that provider's
    * missing tool now, when the machine shows a sign of using it; `kind: "cli"`
-   * for a terminal's picker (Cursor's CLI). Returns the tools it started.
+   * for a terminal's picker (Cursor's CLI). `picked`: the person chose one of
+   * its models, which needs no other sign. Returns the tools it started.
    * Synchronous, so a status read right after it sees the download.
    */
-  askForModels(provider: string, options?: { kind?: "chat" | "cli" }): string[];
+  askForModels(provider: string, options?: { kind?: "chat" | "cli"; picked?: boolean }): string[];
 };
 
 /** Model-list providers whose models run on another provider's tool. */
@@ -145,14 +153,16 @@ function defaultNeedsFetch(tool: string, retryFailed: boolean): boolean {
   if (pinnedToolFetchInFlight(tool)) return false;
   if (!pinnedToolNeedsFetch(tool)) return false;
   if (!retryFailed && pinnedToolLastFailure(tool)) return false;
-  // Muse keeps its own tracker; a failed Muse download waits for a Retry.
-  return tool !== MUSE_TOOL_NAME || getMuseBinaryStatus().state === "missing";
+  if (tool !== MUSE_TOOL_NAME) return true;
+  // Muse keeps its own tracker, with no backoff: a failed Muse download waits
+  // for a Retry or a new pick.
+  const { state } = getMuseBinaryStatus();
+  return state === "missing" || (retryFailed && state === "failed");
 }
 
 /** The provider whose model list a pinned tool's landing can change, where its name is not the provider's. */
 const TOOL_MODELS_PROVIDER: Readonly<Record<string, string>> = {
   "claude-code": "claude",
-  "cursor-cli": "cursor",
   "copilot-cli": "copilot",
   node: "pi",
 };
@@ -288,8 +298,9 @@ export function createAgentToolSignInFetch(deps: AgentToolSignInFetchDeps = {}):
     }
   }
 
-  function askForModels(provider: string, options?: { kind?: "chat" | "cli" }): string[] {
+  function askForModels(provider: string, options?: { kind?: "chat" | "cli"; picked?: boolean }): string[] {
     const env = deps.env ?? process.env;
+    const picked = options?.picked === true;
     if (env.ADE_DISABLE_TOOLS_FETCH === "1") return [];
     const id = provider.trim().toLowerCase();
     if (!id) return [];
@@ -298,18 +309,19 @@ export function createAgentToolSignInFetch(deps: AgentToolSignInFetchDeps = {}):
       const now = Date.now();
       const candidates = pinnedToolsForLaunch(options?.kind ?? "chat", MODELS_TOOL_PROVIDER[id] ?? id).filter((tool) => {
         if (!pinnedSet.has(tool)) return false;
-        const quietSince = noSignAt.get(tool)?.at;
+        const quietSince = picked ? undefined : noSignAt.get(tool)?.at;
         if (quietSince !== undefined && now - quietSince < NO_SIGN_RECHECK_MS) return false;
-        // `false`: a failed download is the page's to show and the person's to retry.
-        return needsFetch(tool, false);
+        // A failed download is the page's to show and the person's to retry; a
+        // new pick tries it again (after the backoff in onDemand.ts).
+        return needsFetch(tool, picked);
       });
       if (candidates.length === 0) return [];
       // Only the asked provider's tools: OpenCode alone reads as wanted
       // (its free models need no sign-in), the rest by their own signs.
-      const demanded = new Set(selectDemand(candidates, env, { signals: true }).fetch);
+      const demanded = new Set(picked ? candidates : selectDemand(candidates, env, { signals: true }).fetch);
       // A key saved in DAEX is a sign the disk and PATH scan cannot see: the
       // agent reads it from DAEX when it starts (a Devin key with no Devin login).
-      const keyed = hasSavedAgentKey(MODELS_TOOL_PROVIDER[id] ?? id);
+      const keyed = !picked && hasSavedAgentKey(MODELS_TOOL_PROVIDER[id] ?? id);
       const started: string[] = [];
       for (const tool of candidates) {
         if (!keyed && !demanded.has(tool)) {
@@ -317,7 +329,7 @@ export function createAgentToolSignInFetch(deps: AgentToolSignInFetchDeps = {}):
           continue;
         }
         noSignAt.delete(tool);
-        infoTools("tools.sign_in_fetch_started", { tool, reason: "models-asked" });
+        infoTools("tools.sign_in_fetch_started", { tool, reason: picked ? "model-picked" : "models-asked" });
         start(tool);
         started.push(tool);
       }
@@ -341,8 +353,21 @@ function sharedFetch(): AgentToolSignInFetch {
  * A client asked this machine for `provider`'s models: start its missing tool
  * now (see the module doc). Cheap when the tool is there; never throws.
  */
-export function requestAgentToolForModels(provider: string, options?: { kind?: "chat" | "cli" }): string[] {
+export function requestAgentToolForModels(provider: string, options?: { kind?: "chat" | "cli"; picked?: boolean }): string[] {
   return sharedFetch().askForModels(provider, options);
+}
+
+/**
+ * What an `ai.pinnedToolStatus` read asks for beside the status: `open` (a
+ * model surface opened this provider's page) or `picked` (the person chose one
+ * of its models and may send soon). A plain read asks for nothing.
+ */
+export function requestAgentToolForStatusRead(args: PinnedToolStatusArgs): void {
+  if (args.open !== true && args.picked !== true) return;
+  // Only Cursor's CLI is a download, so its page always means the CLI. A
+  // picked Cursor model means it only for a terminal.
+  const cli = args.cli === true;
+  requestAgentToolForModels(args.provider, { kind: cli ? "cli" : "chat", picked: args.picked === true });
 }
 
 /**
@@ -351,10 +376,10 @@ export function requestAgentToolForModels(provider: string, options?: { kind?: "
  */
 export function requestAgentToolForCatalogRead(args: unknown): void {
   if (!args || typeof args !== "object") return;
-  const { mode, refreshProvider, cursorSource } = args as { mode?: unknown; refreshProvider?: unknown; cursorSource?: unknown };
+  const { mode, refreshProvider, } = args as { mode?: unknown; refreshProvider?: unknown; };
   if (mode === "cached" || typeof refreshProvider !== "string") return;
   if (!(MODEL_CATALOG_REFRESH_PROVIDERS as readonly string[]).includes(refreshProvider)) return;
-  requestAgentToolForModels(refreshProvider, { kind: refreshProvider === "cursor" && cursorSource === "cli" ? "cli" : "chat" });
+  requestAgentToolForModels(refreshProvider, { kind: ("chat") });
 }
 
 /** Ask this process for a sign-in check (see the module doc). Cheap; never blocks. */

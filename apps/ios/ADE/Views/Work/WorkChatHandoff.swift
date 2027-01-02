@@ -269,7 +269,7 @@ struct WorkProvenanceMessageRow: View {
         Image(systemName: "arrow.up.right.square").foregroundStyle(ADEColor.textMuted)
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Open \(name)'s thread")
+      .accessibilityLabel("Open \(name)'s chat")
     } else if provenance.source == .chat || provenance.source == .agent,
               let sessionId = provenance.sessionId, !remote, senderIsLocal,
               let url = URL(string: LaneDeeplinkHelpers.sessionLink(sessionId: sessionId, laneId: nil, form: .ade)) {
@@ -277,7 +277,7 @@ struct WorkProvenanceMessageRow: View {
         Image(systemName: "arrow.up.right.square").foregroundStyle(ADEColor.textMuted)
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Open \(name)'s thread")
+      .accessibilityLabel("Open \(name)'s chat")
     }
   }
 }
@@ -435,7 +435,7 @@ func workScoutAskHandoff(_ item: WorkScoutAskItem, status: BotStatus?) -> WorkSc
     return WorkScoutHandoff(state: .replied, answer: reply.text)
   }
   if item.running, !call.isBotsAsk { return WorkScoutHandoff(state: .sending) }
-  let note = call.isBotsAsk && call.waitState == "timed_out" ? "Stopped waiting after 10 minutes; its answer will be in its thread." : nil
+  let note = call.isBotsAsk && call.waitState == "timed_out" ? "Stopped waiting after 10 minutes; its answer will be in its chat." : nil
   if status?.needsYou == true { return WorkScoutHandoff(state: .needsYou, reason: note) }
   if status?.working == true { return WorkScoutHandoff(state: .working, reason: note, activity: nonEmptyTrimmed(status?.activity)) }
   // It stopped waiting and the scout is not on it now: nothing more comes back here.
@@ -521,7 +521,7 @@ struct WorkScoutAskCard: View {
             }
           }
           .buttonStyle(.plain)
-          .accessibilityLabel(needsYou ? "\(name) needs you: answer it in its thread" : "Open \(name)'s thread")
+          .accessibilityLabel(needsYou ? "\(name) needs you: answer it in its chat" : "Open \(name)'s chat")
         }
         Image(systemName: "chevron.right")
           .font(.caption2.weight(.semibold))
@@ -549,7 +549,7 @@ struct WorkScoutAskCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(ADEColor.surfaceBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
           }
-          if let note = gone ? "This \(Brand.botNoun) is no longer on your account." : stale ? "No answer after a day. Its thread has where it stands." : footnote(handoff, name: name) {
+          if let note = gone ? "This \(Brand.botNoun) is no longer on your account." : stale ? "No answer after a day. Its chat has where it stands." : footnote(handoff, name: name) {
             Text(note).font(.caption2).foregroundStyle(ADEColor.textMuted)
           }
         }
@@ -580,7 +580,7 @@ struct WorkScoutAskCard: View {
       let parts = [now, handoff.reason].compactMap { $0 }
       return parts.isEmpty ? "The answer comes back into this chat." : parts.joined(separator: " ")
     case .needsYou:
-      let waiting = "\(name) is waiting on you; it answers once you reply in its thread."
+      let waiting = "\(name) is waiting on you; it answers once you reply in its chat."
       return handoff.reason.map { "\(waiting) \($0)" } ?? waiting
     case .noReply: return handoff.reason ?? "It finished its turn without a reply."
     case .failed, .notSent: return handoff.reason

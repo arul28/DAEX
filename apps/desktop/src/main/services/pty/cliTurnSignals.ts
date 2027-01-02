@@ -29,6 +29,7 @@
  */
 
 export * from "./turnSignals/turnState";
+export * from "./turnSignals/turnInput";
 export { AGENT_CLI_SUBTITLE_MAX_CHARS, agentCliSubtitleLine } from "./turnSignals/text";
 export * from "./turnSignals/claudeHooks";
 export * from "./turnSignals/copilotHooks";

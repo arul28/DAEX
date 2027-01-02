@@ -9,8 +9,12 @@ import {
 import { cn } from "../ui/cn";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import type { GitHubPrListItem, OpenProjectBinding, PrCheck, PrReview, PrStatus, PrSummary, StackLinkOffer } from "../../../shared/types";
+import { syntheticGithubPrId } from "../../../shared/types/prs";
 import { PrDetailPane, type PrDetailRuntime } from "../prs/detail/PrDetailPane";
+import { DirectPrDetailPane } from "../prs/DirectPrDetailPane";
 import { PrsProvider } from "../prs/state/PrsContext";
+import { usePrsReader } from "../prs/state/prsReader";
+import { buildSyntheticUnmappedPr } from "../prs/tabs/githubTabModel";
 import { PrSwitcherMenu, PrSwitcherStepper, type PrSwitcher } from "../prs/shared/PrSwitcher";
 import { subscribeChatPrSelections, takeChatPrSelection } from "./chatPrPaneRequests";
 import { ChatPrInlineCreator, inputBase } from "./ChatPrInlineCreator";
@@ -256,7 +260,9 @@ function SavedPrLink({ pr, chatPin, savedAtMs, onScreen }: { pr: PrSummary; chat
   return <RestingPrLink pr={shown} note={unconfirmed && savedAtMs != null ? `Saved ${formatClockTime(savedAtMs)}` : null} />;
 }
 
-function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin = null, visitingPrId = null }: ChatPrPaneProps) {
+function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin = null, variant = "pane", visitingPrId = null, onPrChange }: ChatPrPaneProps) {
+  const navigate = useNavigate();
+  const reader = usePrsReader();
   const pinMachine = useMachineEntryForBinding(runtimePin);
   const scope = useChatRuntimeScopeForPin(runtimePin, laneId);
   // A parked project or tab keeps this pane mounted: it asks GitHub nothing until it shows again.
@@ -289,6 +295,100 @@ function ChatPrPaneAsleep({ laneId, branchName, sessionId = null, runtimePin = n
   const found = saved.length === 0 && github
     ? selectGithubLanePrTags(lane, github).filter((item) => !notThisChats.some((pr) => samePullRequest(pr, item)))
     : [];
+
+  // In the Work tools PR tab, show the full interactive PR detail view (backed
+  // by an online repository reader machine, or directly via GitHub when no
+  // machine is online) without waking the sleeping Cloud computer.
+  const allCandidates = useMemo<PrSummary[]>(() => {
+    if (saved.length > 0) return saved;
+    return found.map((item) => buildSyntheticUnmappedPr(listedPr(item), "sleeping-cloud-lane"));
+  }, [found, saved]);
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  useEffect(() => { setSelectedIndex(0); }, [laneId, sessionId, visitingPrId]);
+  const activePr = allCandidates[selectedIndex] ?? allCandidates[0] ?? null;
+
+  const onPrChangeRef = useRef(onPrChange);
+  onPrChangeRef.current = onPrChange;
+  useEffect(() => { onPrChangeRef.current?.(activePr); }, [activePr]);
+
+  const asleepSwitcher = useMemo<PrSwitcher | null>(
+    () => (allCandidates.length > 1 && activePr && !visitingPrId
+      ? {
+          prs: allCandidates,
+          selectedId: activePr.id,
+          onSelect: (prId) => {
+            const idx = allCandidates.findIndex((c) => c.id === prId);
+            if (idx >= 0) setSelectedIndex(idx);
+          },
+        }
+      : null),
+    [activePr, allCandidates, visitingPrId],
+  );
+  const activeCoords = useMemo(
+    () => (activePr ? { repoOwner: activePr.repoOwner, repoName: activePr.repoName, githubPrNumber: activePr.githubPrNumber } : null),
+    [activePr],
+  );
+
+  if (variant === "tools" && activePr && activeCoords) {
+    if (reader.kind === "machine") {
+      // Address the PR by synthetic GitHub coordinates on the online reader
+      // machine — the sleeping machine's local DB row UUID doesn't exist there.
+      const syntheticId = syntheticGithubPrId(activeCoords);
+      return (
+        <div ref={setPaneElement} className="flex h-full min-h-0 min-w-0 flex-col">
+          <div className="min-h-0 min-w-0 flex-1">
+            <PrsProvider active={false} pin={reader.pin}>
+              <PrDetailPane
+                key={`asleep:${syntheticId}`}
+                pr={{ ...activePr, id: syntheticId, laneId: "", unmapped: true, conflictAnalysis: null }}
+                lanes={[]}
+                mergeMethod="squash"
+                unmapped
+                githubCoords={activeCoords}
+                prSwitcher={asleepSwitcher}
+                autoOpenMergeCard={false}
+                onRefresh={async () => {
+                  const freshStatus = await window.ade.prs.getStatusByGithub?.(activeCoords, reader.pin).catch(() => null);
+                  if (freshStatus) {
+                    onPrChangeRef.current?.({
+                      ...activePr,
+                      state: freshStatus.state,
+                      checksStatus: freshStatus.checksStatus,
+                      reviewStatus: freshStatus.reviewStatus,
+                    });
+                  }
+                }}
+                onNavigate={(path) => navigate(path)}
+              />
+            </PrsProvider>
+          </div>
+        </div>
+      );
+    }
+    if (reader.kind === "direct") {
+      return (
+        <div ref={setPaneElement} className="flex h-full min-h-0 min-w-0 flex-col">
+          <div className="min-h-0 min-w-0 flex-1">
+            <DirectPrDetailPane
+              key={`${activeCoords.repoOwner}/${activeCoords.repoName}#${activeCoords.githubPrNumber}`}
+              repo={{ owner: activeCoords.repoOwner, name: activeCoords.repoName }}
+              number={activeCoords.githubPrNumber}
+              prSwitcher={asleepSwitcher}
+              onPullChange={(updated) => {
+                onPrChangeRef.current?.({
+                  ...activePr,
+                  title: updated.title || activePr.title,
+                  state: updated.merged ? "merged" : updated.draft ? "draft" : updated.state,
+                  updatedAt: updated.updatedAt ?? activePr.updatedAt,
+                });
+              }}
+            />
+          </div>
+        </div>
+      );
+    }
+  }
+
   const hasRows = saved.length > 0 || found.length > 0;
   return (
     <div ref={setPaneElement} className="flex h-full min-h-0 flex-col gap-2 px-3 py-3 text-[13px]">
@@ -587,15 +687,9 @@ const ChatPrPaneLive = React.memo(function ChatPrPaneLive({
   // three GitHub reads took.
   const enrichedPrIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!pr) {
-      enrichedKeyRef.current = null;
-      enrichedPrIdRef.current = null;
-      setChecks(null);
-      setReviews(null);
-      setStatus(null);
-      return;
-    }
-    if (pr.unmapped) {
+    // In `tools` variant, `PrDetailPane` owns all live status/checks/reviews/
+    // comments reads itself — skip this duplicate fetch on foreign pins.
+    if (!pr || pr.unmapped || (variant === "tools" && Boolean(foreignPin))) {
       enrichedKeyRef.current = null;
       enrichedPrIdRef.current = null;
       setChecks(null);
@@ -625,7 +719,7 @@ const ChatPrPaneLive = React.memo(function ChatPrPaneLive({
       if (s.status === "fulfilled") setStatus(s.value);
     });
     return () => { cancelled = true; };
-  }, [pr, runtimePinKey]);
+  }, [foreignPin, pr, runtimePinKey, variant]);
 
   // GitHub stack siblings this chat could add: offer to link the whole stack.
   // Only read when the selected PR is stacked and the chat has an identity.

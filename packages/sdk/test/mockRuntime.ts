@@ -663,7 +663,7 @@ function instructionsCapabilityFor(args: Record<string, unknown>): Record<string
   const instructions = args.instructions as { mode?: string } | undefined;
   if (!instructions) return null;
   const provider = String(args.provider ?? "");
-  const bestEffort = provider === "cursor" || provider === "droid";
+  const bestEffort = provider === "droid";
   return {
     level: bestEffort ? "best-effort" : "applied",
     mode: instructions.mode === "replace" ? "replace" : "append",

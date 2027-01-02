@@ -7,7 +7,7 @@
 // highlight that slides to the active option in its tone. It stays small
 // because it opens over the text being typed.
 
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { cn } from "../ui/cn";
@@ -27,6 +27,7 @@ const PERMISSION_ROW_HEIGHT = 26;
 
 export function ModelChipSegmentMenu({
   anchor,
+  notice,
   segment,
   options,
   activeIndex,
@@ -35,28 +36,35 @@ export function ModelChipSegmentMenu({
 }: {
   /** The segment element inside the chip. */
   anchor: HTMLElement;
+  /** The composer's full-width notice slot immediately above the prompt. */
+  notice?: HTMLElement | null;
   segment: ModelChipSegment;
   options: ModelChipOption[];
   activeIndex: number;
   onPick: (index: number) => void;
   onClose: () => void;
 }) {
-  const anchorRef = useMemo(() => ({ current: anchor }), [anchor]);
+  const isPerm = segment === "perm";
+  const narrow = typeof window !== "undefined" && window.innerWidth < 500;
+  const strip = narrow && notice?.querySelector(".ade-psi-strip") ? notice : null;
+  const anchorRef = useMemo(() => ({ current: strip ?? anchor }), [strip, anchor]);
+  const edgeRef = useRef<HTMLSpanElement>(null);
+  const alignEnd = narrow && isPerm;
   const tiers = useMemo(() => options.map((option) => option.value), [options]);
   if (!options.length) return null;
-  const isPerm = segment === "perm";
   const index = Math.min(Math.max(0, activeIndex), options.length - 1);
   const active = options[index]!;
   const rgb = isPerm
     ? permissionModeToneRgb(active.tone ?? "green")
     : reasoningEffortToneRgb(active.value, tiers);
-  return (
+  return <>
+    {alignEnd && !strip ? <span ref={edgeRef} aria-hidden className="pointer-events-none absolute right-0 top-0" /> : null}
     <AnchoredMenu
       open
-      anchorRef={anchorRef}
+      anchorRef={alignEnd && !strip ? edgeRef : anchorRef}
       onClose={onClose}
       // The composer sits at the bottom of the window, so the list opens upward.
-      placement="top-start"
+      placement={alignEnd ? "top-end" : "top-start"}
       offset={6}
       zIndex={Z_LAYERS.popover}
       remeasureKey={`${segment}:${options.length}`}
@@ -74,7 +82,7 @@ export function ModelChipSegmentMenu({
         {isPerm ? null : <EffortMeter tiers={tiers} activeIndex={index} color={`rgb(${rgb})`} compact />}
         <span>{isPerm ? "Permissions" : "Thinking"}</span>
         <span className="truncate font-semibold" style={{ color: toneText(`rgb(${rgb})`) }}>{active.label}</span>
-        <span className="ml-auto shrink-0 text-muted-fg/40">Tab · Esc</span>
+        <span className="ml-auto shrink-0 text-muted-fg/40 max-[500px]:hidden [@media(pointer:coarse)]:hidden">Tab · Esc</span>
       </div>
       {isPerm ? (
         <div className="relative rounded-lg bg-black/25 p-[2px] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]">
@@ -149,5 +157,5 @@ export function ModelChipSegmentMenu({
         </div>
       )}
     </AnchoredMenu>
-  );
+  </>;
 }

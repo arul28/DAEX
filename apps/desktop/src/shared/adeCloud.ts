@@ -120,6 +120,7 @@ export type {
   CloudFreeModelsSeenRequest,
   CloudFreeModelsState,
   CloudFreeModelsThrottle,
+  CloudFreeModelsThrottleReason,
   CloudFreeModelsUsage,
 } from "../../../account-directory/src/cloud/contract";
 export { CLOUD_SPONSORED_MESSAGE_MAX_CHARS, CLOUD_SPONSORED_NEED_MAX_CHARS, isGravityUrl } from "../../../account-directory/src/cloud/contract";
@@ -221,7 +222,7 @@ export const CLOUD_APPROVED_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 const CLOUD_PHONE_SPEND_ACTION_SET: ReadonlySet<string> = new Set(CLOUD_PHONE_SPEND_ACTIONS);
-const MACHINE_LOCAL_CLOUD_PHONE_ACTIONS: ReadonlySet<string> = new Set(["installApp", "launch", "runTests", "tunnelStart", "expoPreview"]);
+const MACHINE_LOCAL_CLOUD_PHONE_ACTIONS: ReadonlySet<string> = new Set(["installApp", "launch", "build", "runTests", "tunnelStart", "expoPreview"]);
 
 /** True when a `cloud` or `cloud_phone` action runs its own cloud approval gate. */
 export function isCloudSelfApprovedAction(domain: string, action: string): boolean {
@@ -251,7 +252,11 @@ export function isMachineLocalCloudSelfApprovedAction(domain: string, action: st
  * The sign-ins for cloud machines live in cloudSignIns.ts.
  */
 
-/** The own-provider card in Settings: layout only until a provider is wired to it. */
+/**
+ * The own-provider card in Settings: layout only until a provider is wired to
+ * it. Settings search and links leave it out: with this on, add its entry
+ * (`ade-cloud.own-provider`) to `settingsManifest.ts`.
+ */
 export const BRING_YOUR_OWN_CLOUD_ENABLED = false;
 
 /** What the person picks: a sandboxed box, or a full VM. */
@@ -517,7 +522,7 @@ export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: Cloud
  */
 export function cloudAndroidNeedsVmMessage(boxShape: CloudShape | null): string {
   return `${cloudAndroidNeedsVmCost(boxShape)} `
-    + `${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
+    + `One of your own computers may run it too. If none can, ${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
     + "This computer stays, and you can delete it later.";
 }
 
@@ -646,6 +651,11 @@ export function cloudStatusCharged(status: string): boolean {
   return status === "running" || status === "restarting" || status === "updating";
 }
 
+/** A refused Sleep can return HTTP 200 with the computer's previous status. */
+export function cloudSleepAccepted(status: string): boolean {
+  return status === "sleeping" || status === "stopping" || status === "stopped";
+}
+
 /**
  * Asleep or stopped, or on its way to or from that: the box can't answer by
  * design, and wakes when it is used.
@@ -737,6 +747,11 @@ export type CloudMachine = {
   botId?: string;
   /** The local chat borrowing this computer as a runner, or null. */
   runnerChatId?: string | null;
+  /** Present instead of runnerChatId when sessions in a lane share this runner. */
+  runnerLaneId?: string | null;
+  runnerGeneration?: number;
+  /** The account is restarting this runner or moving its workspace. Both ends are unavailable. */
+  runnerBusy?: boolean;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
   /** The cloud computers the borrowing chat itself lives on (`CloudInstance.runnerChatInstanceIds`); absent when the server didn't say. */
@@ -817,12 +832,12 @@ export const CLOUD_BACKSTOP_SLEEP_MINUTES = 5;
 /** The chat whose agent made a machine (create, copy, move): only that chat's unattended agent may delete it. */
 export const CLOUD_MADE_BY_CHAT_METADATA = "ade_made_by_chat";
 /**
- * Which kind of agent made a machine (`chat`, `automation`, `mcp`), also with
+ * Which kind of agent made a machine (`chat`, `cli`, `automation`, `mcp`), also with
  * no chat: the agents' daily limit counts it from the account's list, so it
  * holds across restarts and brains. A person's own make carries neither key.
  */
 export const CLOUD_MADE_BY_AGENT_METADATA = "ade_made_by_agent";
-export type CloudAgentMaker = "chat" | "automation" | "mcp";
+export type CloudAgentMaker = "chat" | "cli" | "automation" | "mcp";
 
 /** The made-by keys for a new machine's metadata; empty for a person's own make. */
 export function cloudMadeByMetadata(made: { madeByChat?: string | null; madeByAgent?: CloudAgentMaker | null }): Record<string, string> {
@@ -1308,7 +1323,7 @@ const FREE_GITHUB_STATES = new Set<string>(["ok", "no_github", "too_new", "used"
 export function cloudFreePlanGithubOf(value: unknown): CloudFreePlanGithub {
   const raw = value && typeof value === "object" ? value as Record<string, unknown> : null;
   const state = typeof raw?.state === "string" && FREE_GITHUB_STATES.has(raw.state) ? raw.state as CloudFreePlanGithubState : "ok";
-  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null };
+  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: raw?.canUnlockWithCard === true, githubLogin: null, sentence: null };
   return {
     state,
     oldEnoughAt: typeof raw?.oldEnoughAt === "number" && Number.isFinite(raw.oldEnoughAt) ? raw.oldEnoughAt : null,
@@ -1584,6 +1599,8 @@ export type CloudMachineActionArgs = {
   disk?: number;
   /** For `wake` and `resize`: `mcp` when an outside agent (ADE MCP) asked; the server refuses it on the free plan (`outside_agent_free_plan`). */
   origin?: "mcp";
+  /** For `wake`: true when an interactive human invoked `daex cloud wake` in a terminal (`canStampViaCli`). */
+  viaCli?: boolean;
   /**
    * For a `resize` that grows the disk: the person confirmed the restart it
    * takes. The server refuses a grow on a running computer without it.
@@ -1603,6 +1620,10 @@ export type CloudMachineActionArgs = {
   keepChats?: boolean;
   /** For `delete`: go only while the computer still rests from this rest (`CloudLaneDeleteOptions.onlyIfRestedAt`). */
   onlyIfRestedAt?: number;
+  /** For `delete`: with no new copy of the lane's work (`CloudLaneDeleteOptions.withoutCopy`). */
+  withoutCopy?: boolean;
+  /** For `delete`: the end of a size change this app ran. The new computer has everything; the server checks that it is there. */
+  moved?: boolean;
 };
 
 export type CloudMachineActionResult = {
@@ -1617,6 +1638,8 @@ export type CloudMachineActionResult = {
   blocker: "rate_limited" | "out_of_hours" | "computer_limit" | "over_plan_limits" | null;
   /** With `computer_limit`: what the limit card shows (the server's `CloudComputerLimitDetail`). */
   computerLimit?: CloudComputerLimitDetail | null;
+  /** For `delete`: nothing was deleted, because the lane's work couldn't be saved. */
+  notSaved?: boolean;
   /** For `delete`: the box is gone but its account row could not be removed. */
   accountRowLeft?: boolean;
   /**

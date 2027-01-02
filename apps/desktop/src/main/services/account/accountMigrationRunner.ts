@@ -5,6 +5,7 @@ import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/pro
 import type { AccountVaultBridge } from "./accountVaultBridge";
 import type { AccountBridge } from "./accountBridge";
 import type { AccountStoreResult, AccountStoreWriteOptions } from "../../../shared/types/accountStore";
+import { ACCOUNT_VAULT_NO_REVISION, type AccountVaultWriteOptions } from "../../../shared/types/accountVault";
 import {
   runAccountMigration,
   type AccountMigrationSourceResult,
@@ -158,10 +159,12 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     kind: string,
     key: string,
     value: string,
+    writeOptions?: Pick<AccountVaultWriteOptions, "where" | "expectedRevision">,
   ) => {
     if (!isCurrent()) return null;
     const saved = await options.accountVaultBridge.set(scope, kind, key, value, {
       expectedAccountUserId,
+      ...writeOptions,
     });
     return isCurrent() ? saved : null;
   };
@@ -192,6 +195,12 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     let moved = 0;
     let skipped = 0;
     for (const [provider, value] of Object.entries(keys)) {
+      // A device-owned Copilot PAT predates the account sharing choice. Only
+      // an explicit save can opt it into the vault, even on first sign-in.
+      if (provider === "copilot") {
+        skipped += 1;
+        continue;
+      }
       const existing = await options.accountVaultBridge.get("all", "provider_api_key", provider);
       if (!existing.ok) return { moved, skipped, complete: false };
       if (existing.value !== null || present.has(provider)) {
@@ -215,7 +224,8 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
   /**
    * ADE Cloud's saved keys (`integration/cloud-key-<id>`) into the one API
    * key store (`provider_api_key`), once per machine and safe to run again on
-   * any machine: a provider row that is empty takes the key; one that holds
+   * any machine. Dedicated keys always use the Cloud row. For other keys,
+   * a provider row that is empty takes the key; one that holds
    * it already is left; one with a different key (or a key someone removed
    * there) is left as it is, and ADE Cloud's key goes beside it as
    * `<provider>#ade-cloud`, which cloud computers read first. Nothing is
@@ -226,7 +236,7 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     isCurrent: () => boolean,
     expectedAccountUserId: string,
   ): Promise<AccountMigrationSourceResult> => {
-    const [{ savedKeyTokenOf }, { CLOUD_KEY_API_PROVIDER }] = await Promise.all([
+    const [{ savedKeyTokenOf }, { CLOUD_KEY_API_PROVIDER, cloudKeyUsesDedicatedRow, copilotCloudKeyScope }] = await Promise.all([
       import("../providerLogins/providerLoginSyncShared"),
       import("../../../shared/cloudSignIns"),
     ]);
@@ -246,17 +256,26 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
     let skipped = 0;
     for (const item of listed) {
       if (item.scope !== "all" || item.kind !== "integration" || item.deleted || !item.key.startsWith("cloud-key-")) continue;
-      const provider = CLOUD_KEY_API_PROVIDER[item.key.slice("cloud-key-".length)];
+      const id = item.key.slice("cloud-key-".length);
+      const provider = CLOUD_KEY_API_PROVIDER[id];
       if (!provider) continue;
+      const cloudKey = `${provider}#ade-cloud`;
+      const cloudRow = rows.get(cloudKey);
+      const restricted = copilotCloudKeyScope(item.kind, item.key, item.where);
+      // Never revive a removed Cloud PAT or replace a newer, withheld or
+      // more tightly scoped copy with the legacy integration's value.
+      if (restricted && (cloudRow || item.withheld || !restricted.machines.length)) {
+        skipped += 1;
+        continue;
+      }
       const raw = await read("integration", item.key, item.value);
       if (raw === undefined) return { moved, skipped, complete: false };
       const token = savedKeyTokenOf(raw);
       if (!token) continue;
-      const own = rows.get(provider);
+      const dedicated = cloudKeyUsesDedicatedRow(id);
+      const own = dedicated ? undefined : rows.get(provider);
       const ownValue = own && !own.deleted ? await read("provider_api_key", provider, own.value) : null;
       if (ownValue === undefined) return { moved, skipped, complete: false };
-      const cloudKey = `${provider}#ade-cloud`;
-      const cloudRow = rows.get(cloudKey);
       const cloudValue = cloudRow && !cloudRow.deleted ? await read("provider_api_key", cloudKey, cloudRow.value) : null;
       if (cloudValue === undefined) return { moved, skipped, complete: false };
       if (ownValue?.trim() === token || cloudValue?.trim() === token) {
@@ -264,8 +283,9 @@ export function createAccountMigrationRunner(options: AccountMigrationRunnerOpti
         continue;
       }
       // An empty provider row takes the key, never one a person removed (its tombstone stays theirs).
-      const target = !own ? provider : cloudKey;
-      const saved = await setVaultItem(isCurrent, expectedAccountUserId, "all", "provider_api_key", target, token);
+      const target = !dedicated && !own ? provider : cloudKey;
+      const saved = await setVaultItem(isCurrent, expectedAccountUserId, "all", "provider_api_key", target, token,
+        restricted ? { where: restricted, expectedRevision: ACCOUNT_VAULT_NO_REVISION } : undefined);
       if (!saved?.ok) return { moved, skipped, complete: false };
       moved += 1;
     }

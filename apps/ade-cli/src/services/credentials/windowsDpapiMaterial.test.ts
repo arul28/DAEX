@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
+import { offThreadSpawnEnabled, spawnOffThread } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
 import {
   invalidateWindowsDpapiMaterial,
   readExistingWindowsDpapiMaterialAsync,
@@ -17,6 +18,10 @@ import {
 vi.mock("node:child_process", () => ({
   spawn: vi.fn(),
   spawnSync: vi.fn(),
+}));
+vi.mock("../../../../desktop/src/main/services/shared/offThreadSpawn", () => ({
+  offThreadSpawnEnabled: vi.fn(),
+  spawnOffThread: vi.fn(),
 }));
 
 const POWERSHELL_PATH = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
@@ -53,19 +58,36 @@ beforeEach(() => {
   // host it only has to answer consistently for the fake spawn below.
   vi.spyOn(fs.realpathSync, "native").mockReturnValue(POWERSHELL_PATH);
   vi.spyOn(fs, "statSync").mockReturnValue({ isFile: () => true } as fs.Stats);
-  vi.mocked(spawn).mockImplementation((() => {
+  const fakeSpawn = () => {
     const child = new FakeDpapiChild();
     pendingChildren.push(child);
     return child;
-  }) as unknown as typeof spawn);
+  };
+  vi.mocked(offThreadSpawnEnabled).mockReturnValue(true);
+  vi.mocked(spawnOffThread).mockImplementation(fakeSpawn as unknown as typeof spawnOffThread);
+  vi.mocked(spawn).mockImplementation(fakeSpawn as unknown as typeof spawn);
 });
 
 afterEach(() => {
+  vi.clearAllMocks();
   vi.restoreAllMocks();
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
 describe("readOrCreateWindowsDpapiMaterialAsync", () => {
+  it("never persists or caches a failed worker protect even if output arrives after a pipe error", async () => {
+    const keyDir = path.join(tempDir, "dpapi-input-failure");
+    const read = readOrCreateWindowsDpapiMaterialAsync(keyDir);
+    await vi.waitFor(() => expect(pendingChildren).toHaveLength(1));
+    const child = pendingChildren[0]!;
+    child.stdin.emit("error", new Error("private pipe details"));
+    child.succeedWith(Buffer.alloc(48, 1));
+    await expect(read).rejects.toMatchObject({ message: expect.not.stringContaining("private pipe details") });
+    expect(fs.existsSync(path.join(keyDir, ".credential-key.dpapi"))).toBe(false);
+    expect(await readExistingWindowsDpapiMaterialAsync(keyDir)).toBeNull();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
   it("does not let a read that started before an invalidation repopulate the cache", async () => {
     // Self-heal drops the cached material and retries. If a read already in
     // flight when that happened were allowed to write its result back, the
@@ -96,6 +118,7 @@ describe("readOrCreateWindowsDpapiMaterialAsync", () => {
   });
 
   it("coalesces concurrent reads of one key directory into a single helper spawn", async () => {
+    vi.mocked(offThreadSpawnEnabled).mockReturnValue(false);
     const keyDir = path.join(tempDir, "dpapi-dedup");
     writeProtectedKeyFile(keyDir);
     const material = Buffer.alloc(32, 3);
@@ -108,6 +131,7 @@ describe("readOrCreateWindowsDpapiMaterialAsync", () => {
     expect(await first).toEqual(material);
     expect(await second).toEqual(material);
     expect(pendingChildren).toHaveLength(1);
+    expect(spawnOffThread).not.toHaveBeenCalled();
   });
 
   it("coalesces concurrent readExistingWindowsDpapiMaterialAsync warmups into a single helper spawn", async () => {
@@ -123,5 +147,6 @@ describe("readOrCreateWindowsDpapiMaterialAsync", () => {
     expect(await first).toEqual(material);
     expect(await second).toEqual(material);
     expect(pendingChildren).toHaveLength(1);
+    expect(spawn).not.toHaveBeenCalled();
   });
 });

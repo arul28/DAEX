@@ -14,24 +14,27 @@ import { cn } from "../ui/cn";
 import { WORK_TOOL_CHROME_CHIP, WORK_TOOL_CHROME_ROW } from "./workToolChrome";
 
 /**
- * The row above a tool that is, or could be, in a person's hands.
+ * The one chrome row above a tool: whose it is on the left (`leading`, the
+ * machine menu), who has it on the right.
  *
- * - The agent drives it (`agentActivity`): what it is doing, and Take over.
+ * - The agent drives it (`agentActivity`): what it is doing, and Take over
+ *   where there is something to take (`onTakeOver`).
  * - The agent handed it over (`waiting`): why, how long it has waited, Take over.
  * - The person has it (`held`): "You're in control", the time, a one-line note
  *   for the agent, and Done — hand back. Enter in the note hands back too.
+ * - Nobody does: `leading` alone. The person can just use the tool, so the row
+ *   says nothing and offers nothing.
  *
- * Nothing else: who may press what is the brain's (`shared/types/toolHolds.ts`).
+ * Who may press what is the brain's (`shared/types/toolHolds.ts`).
  */
 export function ToolHoldBar({
   noun,
   color,
   hold,
   agentActivity,
-  agentIdle = false,
+  leading = null,
   onTakeOver,
   onHandBack,
-  compact = false,
   testIdPrefix = "work-tool",
 }: {
   noun: string;
@@ -39,12 +42,11 @@ export function ToolHoldBar({
   hold: ToolHold | null;
   /** What the agent is doing with the tool now; null when it is not using it. */
   agentActivity: string | null;
-  /** The agent is not using the tool now: a still dot, not the live one. */
-  agentIdle?: boolean;
+  /** The machine menu. Not shown while the person holds the tool: it stays where it is. */
+  leading?: ReactNode;
+  /** Null when there is nothing to take over (no live device). */
   onTakeOver: (() => void) | null;
   onHandBack: HandBackHandler;
-  /** One row at any width: a held tool's line shows only when it says something new. */
-  compact?: boolean;
   testIdPrefix?: string;
 }) {
   const phase = hold?.phase ?? null;
@@ -55,7 +57,7 @@ export function ToolHoldBar({
     // A touch's hold on a device (`useToolHandoff.touch`) goes back on its
     // own. A quiet screen hold is the copilot's brake, which does not.
     const touchHold = hold?.quiet && (hold.kind === "ios" || hold.kind === "android");
-    let reasonLine: string | null = compact ? null : `The agent can't touch the ${noun} until you hand it back.`;
+    let reasonLine: string | null = null;
     if (hold?.reason) reasonLine = hold.reason;
     else if (touchHold) reasonLine = `The agent waits while you use the ${noun}. It goes back a minute after your last touch.`;
     return (
@@ -86,7 +88,7 @@ export function ToolHoldBar({
           </span>
         ) : null}
         {/* Wraps under the status in a narrow pane; the button never leaves the row. */}
-        <div className={cn("flex min-w-0 items-center gap-1.5", compact ? "flex-[1_1_14rem]" : "flex-[1_1_17rem]")}>
+        <div className="flex min-w-0 flex-[1_1_14rem] items-center gap-1.5">
           <HandBackNote
             onHandBack={onHandBack}
             size="bar"
@@ -102,49 +104,56 @@ export function ToolHoldBar({
   if (phase === "waiting") {
     return (
       <div
-        className={cn(WORK_TOOL_CHROME_ROW, "gap-2 px-3")}
+        className={cn(WORK_TOOL_CHROME_ROW, "h-auto min-h-10 flex-wrap gap-x-2 gap-y-1 py-1.5", leading ? "pl-2 pr-3" : "px-3")}
         style={{ ...style, background: holdTint(color, 9) }}
         data-testid={`${testIdPrefix}-waiting-bar`}
-        role="status"
       >
-        <HandWaving size={15} weight="fill" className="shrink-0" style={{ color }} aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate font-sans text-[12.5px] text-fg/85" title={hold?.reason ?? undefined}>
-          <span className="font-semibold text-fg">The agent needs you</span>
-          {hold?.reason ? <span className="text-fg/70">: {hold.reason}</span> : null}
-        </span>
-        <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-fg/55" title="How long it has waited">
-          {holdElapsedText(hold?.startedAt, nowMs)}
-        </span>
-        {onTakeOver ? (
-          <button
-            type="button"
-            onClick={onTakeOver}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 font-sans text-[12px] font-semibold text-white transition-[filter] duration-[120ms] hover:brightness-110"
-            style={{ background: color }}
-            data-testid={`${testIdPrefix}-take-over`}
-          >
-            <HandGrabbing size={13} weight="fill" aria-hidden="true" />
-            Take over
-          </button>
-        ) : null}
+        {leading}
+        {/* What it asks for matters more than one line: this half wraps under the menu in a narrow pane. */}
+        <div className="flex min-w-0 flex-[1_1_16rem] items-center gap-2">
+          <span role="status" className="inline-flex min-w-0 flex-1 items-center gap-2 font-sans text-[12.5px] text-fg/85" title={hold?.reason ?? undefined}>
+            <HandWaving size={15} weight="fill" className="shrink-0" style={{ color }} aria-hidden="true" />
+            <span className="min-w-0 truncate">
+              <span className="font-semibold text-fg">The agent needs you</span>
+              {hold?.reason ? <span className="text-fg/70">: {hold.reason}</span> : null}
+            </span>
+          </span>
+          <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-fg/55" title="How long it has waited">
+            {holdElapsedText(hold?.startedAt, nowMs)}
+          </span>
+          {onTakeOver ? (
+            <button
+              type="button"
+              onClick={onTakeOver}
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 font-sans text-[12px] font-semibold text-white transition-[filter] duration-[120ms] hover:brightness-110"
+              style={{ background: color }}
+              data-testid={`${testIdPrefix}-take-over`}
+            >
+              <HandGrabbing size={13} weight="fill" aria-hidden="true" />
+              Take over
+            </button>
+          ) : null}
+        </div>
       </div>
     );
   }
 
-  if (!agentActivity) return null;
+  if (!agentActivity) {
+    return leading ? <div className={WORK_TOOL_CHROME_ROW} style={style} data-testid={`${testIdPrefix}-machine-bar`}>{leading}</div> : null;
+  }
+  // A narrow row belongs to the tool: "an element on the simulator" says nothing more there.
+  const said = agentActivity.replace(/(?: an element)?(?: (?:on|in) the (?:simulator|emulator|browser|screen))?…?$/i, "");
+  const activity = `${said.charAt(0).toLowerCase()}${said.slice(1)}`;
   return (
-    <div className={cn(WORK_TOOL_CHROME_ROW, "gap-2 px-3")} style={style} data-testid={`${testIdPrefix}-agent-bar`}>
-      <span
-        aria-hidden="true"
-        className={agentIdle ? "ade-tool-tile-dot opacity-40" : "ade-tool-tile-dot ade-tool-agent-dot"}
-        style={{ background: "var(--tool-color)" }}
-      />
-      <span className="min-w-0 flex-1 truncate font-sans text-[12.5px] text-fg/85" title={agentActivity}>
-        <span className="font-medium text-fg">Agent</span>
-        <span className="text-muted-fg">: </span>
-        {agentActivity}
-      </span>
-      {onTakeOver ? <TakeOverChip noun={noun} agentIdle={agentIdle} onTakeOver={onTakeOver} testIdPrefix={testIdPrefix} /> : null}
+    <div className={cn(WORK_TOOL_CHROME_ROW, "gap-2", leading ? "px-2" : "pl-3 pr-2")} style={style} data-testid={`${testIdPrefix}-agent-bar`}>
+      {leading}
+      <div className={cn("flex min-w-0 flex-1 items-center gap-2", leading && "justify-end")}>
+        <span aria-hidden="true" className="ade-tool-tile-dot ade-tool-agent-dot" style={{ background: "var(--tool-color)" }} />
+        <span className={cn("min-w-0 truncate font-sans text-[12px] text-muted-fg", !leading && "flex-1")} title={`Agent: ${agentActivity}`}>
+          <span className="font-medium text-fg/85">Agent</span>: {activity}
+        </span>
+        {onTakeOver ? <TakeOverChip noun={noun} agentIdle={false} onTakeOver={onTakeOver} testIdPrefix={testIdPrefix} /> : null}
+      </div>
     </div>
   );
 }
@@ -210,7 +219,7 @@ export function ChatToolHoldStrip({
   /** The brain that runs the chat; null for this window's own. */
   pin: OpenProjectBinding | null;
   laneId: string | null;
-  /** What the agent does with the tool now; a default line offers Take over whenever the tool is open. */
+  /** What the agent does with the tool now; null shows no row, since the person can just use it. */
   agentActivity?: string | null;
   /**
    * The host's own row takes the Take over button here (null until it is on
@@ -269,14 +278,12 @@ export function ChatToolHoldStrip({
         noun={noun}
         color={color}
         hold={hold}
-        agentActivity={signInWaiting || slotted ? null : agentActivity ?? `It can use the ${noun}. Take over to use it yourself.`}
-        agentIdle={!agentActivity}
+        agentActivity={signInWaiting || slotted ? null : agentActivity ?? null}
         onTakeOver={takeOver}
         onHandBack={(note) => {
           takenHere.current = null;
           return handBackChatTool({ chatSessionId: holdChat, kind, note, pin });
         }}
-        compact={slotted}
         testIdPrefix={testIdPrefix}
       />
       <div className="min-h-0 flex-1" style={hold?.phase === "held" ? heldFrameStyle(color) : undefined} data-tool-held={hold?.phase === "held" ? "" : undefined}>

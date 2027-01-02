@@ -17,6 +17,7 @@ import {
   kimiDialect,
   qwenDialect,
 } from "./acpDialects";
+import { hashPoolEnv } from "./acpSessionPool";
 import { KIMI_CODE_GLOBAL_BASE_URL, kimiCodeOAuthKey } from "../../shared/kimiCodeLogin";
 import { readGrokAccount, readKimiAccount, readQwenAccount } from "./acpDialects/acpAccounts";
 import {
@@ -179,7 +180,7 @@ describe("grok telemetry (live capture, CLI 1.0.40)", () => {
     const grokHome = tempDir("grok-home");
     // Shape of a `grok login` entry. Only `auth_mode` is ever read.
     writeFileSync(path.join(grokHome, "auth.json"), JSON.stringify({
-      "https://auth.x.ai::client": { key: "not-a-real-token", auth_mode: "oidc", refresh_token: "not-real" },
+      "cursor::session": { key: "not-a-real-token", auth_mode: "oidc", refresh_token: "not-real" },
     }));
     const harness = openHarness({ dialect: grokDialect, sessionId: GROK_CAPTURE_SESSION, configHome: grokHome });
     replayPromptTurn(harness.agent, loadCapture("grok.live-turn.jsonl"), 3);
@@ -801,7 +802,7 @@ describe("requested model", () => {
     };
     const first = await turn("turn-1", swappedSession);
     expect(first.notices).toEqual([
-      expect.objectContaining({ message: "Grok answered with grok-4.7-build, not grok-4.6.", turnId: "turn-1" }),
+      expect.objectContaining({ message: "Grok Build answered with grok-4.7-build, not grok-4.6.", turnId: "turn-1" }),
     ]);
     // The chat service logs the one mismatch warning from `done.servedModel`.
     expect(first.done.servedModel).toBe("grok-4.7-build");
@@ -849,6 +850,13 @@ describe("telemetry readers", () => {
       sessionId: "s",
       update: { sessionUpdate: "subagent_spawned", subagent_id: " sub-1 ", model: " grok-4 ", description: "  " },
     }).signals).toEqual([{ kind: "subagent_started", agentId: "sub-1", model: "grok-4" }]);
+    expect(hashPoolEnv({ GROK_CONFIG: '{"features":{"image_gen":false}}' }, grokDialect.poolEnvKeys))
+      .not.toBe(hashPoolEnv({}, grokDialect.poolEnvKeys));
+    expect(grokDialect.goalNotification?.read({
+      sessionId: "s",
+      goal: { objective: "Ship fix", status: "active", updated_at: "2026-12-01T00:00:00Z", last_reason: "progress" },
+    })).toEqual({ objective: "Ship fix", status: "active", updatedAtMs: Date.parse("2026-12-01T00:00:00Z"), lastReason: "progress" });
+    expect(grokDialect.goalNotification?.read({ sessionId: "s", goal: null, notCreated: true })).toBeNull();
   });
 });
 
@@ -857,15 +865,21 @@ describe("telemetry readers", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("accounts from local config", () => {
+
   it("grok: a login beats the API key, the key alone is api_key, neither is unknown", () => {
     const loggedIn = tempDir("grok-login");
-    writeFileSync(path.join(loggedIn, "auth.json"), JSON.stringify({ "https://auth.x.ai::c": { key: "secret", auth_mode: "oidc" } }));
+    writeFileSync(path.join(loggedIn, "auth.json"), JSON.stringify({ "cursor::session": { key: "secret", auth_mode: "oidc" } }));
     const account = readGrokAccount({ env: { GROK_HOME: loggedIn, XAI_API_KEY: "xai-secret" } });
     expect(account).toEqual({ provider: "grok", kind: "subscription" });
     expect(JSON.stringify(account)).not.toMatch(/secret/);
     const empty = tempDir("grok-none");
     expect(readGrokAccount({ env: { GROK_HOME: empty, XAI_API_KEY: "xai-secret" } })).toEqual({ provider: "grok", kind: "api_key" });
+    expect(readGrokAccount({ env: { GROK_HOME: empty, GROK_CODE_XAI_API_KEY: "xai-secret" } })).toEqual({ provider: "grok", kind: "api_key" });
     expect(readGrokAccount({ env: { GROK_HOME: empty } })).toEqual({ provider: "grok", kind: "unknown" });
+    expect(readGrokAccount({ env: { grok_home: loggedIn }, platform: "win32" })).toEqual({ provider: "grok", kind: "subscription" });
+    expect(readGrokAccount({ env: { grok_home: empty, xai_api_key: "xai-secret" }, platform: "win32" })).toEqual({ provider: "grok", kind: "api_key" });
+    expect(readGrokAccount({ env: { grok_home: empty, grok_code_xai_api_key: "xai-secret" }, platform: "win32" })).toEqual({ provider: "grok", kind: "api_key" });
+    expect(readGrokAccount({ env: { GROK_HOME: empty, xai_api_key: "xai-secret" }, platform: "linux" })).toEqual({ provider: "grok", kind: "unknown" });
   });
 
   it("kimi: the login credentials file means the Kimi Code plan", () => {

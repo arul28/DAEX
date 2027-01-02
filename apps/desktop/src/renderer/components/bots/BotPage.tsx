@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
+import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
+import { getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
 import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import { isExpectedOutcome } from "../../../shared/sentry/expectedFailure";
 import type { BotAvatarState, BotId, BotSummary } from "../../../shared/types/bots";
@@ -25,7 +26,7 @@ import { BotAvatar } from "./avatar/BotAvatar";
 import { createBotAgentChatApi, createBotCtoBridge } from "./botAgentChatApi";
 import { createBotProofReader } from "./botProofReader";
 import { useBotHomeProjectPin, useBotsScopePin } from "./useBotHomeProjectPin";
-import { awakeHomeMachine, useBotHome, useBotSignedOutComputer, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
+import { awakeHomeMachine, useBotHome, useBotSignedOutComputer, useBotTextWakeBlocked, useJoinBusyCloudHome, useSlowWaitHint, type BotHomeView } from "./botHome";
 import { BotMoveSheet } from "./BotComputerPanel";
 import { BotSidePanel, type BotPanelTab } from "./BotSidePanel";
 import { ScoutTextingAskContext, useScoutTextingAsk } from "./scoutTexts";
@@ -132,12 +133,14 @@ function summaryOf(value: unknown, bot: BotSummary): AgentChatSessionSummary | n
   const raw = value as Record<string, unknown>;
   const sessionId = typeof raw.sessionId === "string" ? raw.sessionId : typeof raw.id === "string" ? raw.id : null;
   if (!sessionId) return null;
+  const modelId = typeof raw.modelId === "string" ? raw.modelId : bot.brain?.modelId;
+  const descriptor = modelId ? getModelById(modelId) : null;
   return {
     ...(raw as Partial<AgentChatSessionSummary>),
     sessionId,
     identityKey: typeof raw.identityKey === "string" && raw.identityKey ? raw.identityKey : "cto",
     laneId: typeof raw.laneId === "string" ? raw.laneId : "",
-    provider: (raw.provider as AgentChatSessionSummary["provider"]) ?? "claude",
+    provider: (raw.provider as AgentChatSessionSummary["provider"]) ?? (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "grok"),
     model: typeof raw.model === "string" ? raw.model : bot.brain?.modelId ?? "",
     status: (raw.status as AgentChatSessionSummary["status"]) ?? "idle",
     startedAt: typeof raw.startedAt === "string" ? raw.startedAt : typeof raw.createdAt === "string" ? raw.createdAt : bot.createdAt,
@@ -152,10 +155,10 @@ function summaryOf(value: unknown, bot: BotSummary): AgentChatSessionSummary | n
  * the home applies its own brain when the send lands.
  */
 function registrySummary(bot: BotSummary): AgentChatSessionSummary {
-  const modelId = bot.brain?.modelId || getAppDefaultModelDescriptor()?.id || "";
-  // The model's own agent (Codex, Grok, ...); Claude only for an id this build does not know.
+  const modelId = bot.brain?.modelId || defaultBackgroundModelId(bot.home?.kind === "cloud");
+  // The model's own agent (Grok, Kimi, ...); Grok when the id is unknown.
   const descriptor = modelId ? getModelById(modelId) : null;
-  const provider = (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "claude") as AgentChatSessionSummary["provider"];
+  const provider = (descriptor ? resolveChatProviderForDescriptor(descriptor).provider : "grok") as AgentChatSessionSummary["provider"];
   return {
     sessionId: bot.status?.sessionId ?? `bot-pending:${bot.id}`,
     identityKey: "cto",
@@ -193,7 +196,7 @@ export function BotPage({
   // A scout page opened: read the registry again (on the hosted web client
   // the main way a status raised elsewhere shows up).
   useEffect(() => {
-    void refreshBots();
+    void refreshBots({ joinPending: true });
   }, [botId]);
 
   // A call link (`?call=1`). It leaves the address at once, so no reload or
@@ -282,6 +285,7 @@ function BotPageBody({
   const botId = bot.id;
   const home = useBotHome(bot);
   const signedOutId = useBotSignedOutComputer(home);
+  const textWakeBlocked = useBotTextWakeBlocked(bot, home);
   const statusSessionId = bot.status?.sessionId ?? null;
 
   // Opening the scout reads its replies, and so does every reply while it is open.
@@ -358,7 +362,7 @@ function BotPageBody({
         ? { kind: "route", route: `/settings${adeCloudSettingsSearch({ provider })}` }
         : { kind: "settings", entryId: providerSettingsEntryId(provider), machineId: home.target?.machineId ?? null });
     },
-    openModelSettings: () => navigate(botPath(botId, "brain")),
+    openModelSettings: () => navigate(botPath(botId, "general")),
     // A resting cloud home is not asked: that would wake it, and its saved pictures show.
     proof: home.live && home.target ? createBotProofReader(botId, home.target) : null,
   // Keyed on the home's key (its target and liveness), not the object.
@@ -477,6 +481,7 @@ function BotPageBody({
     chat: home.live ? liveSummary : null,
     chatFailed: error !== null,
     signedOut: Boolean(signedOutId),
+    wakeBlocked: textWakeBlocked,
     turnActive: live.turnActive,
   });
   const textWaking = textWake !== null && !home.live;

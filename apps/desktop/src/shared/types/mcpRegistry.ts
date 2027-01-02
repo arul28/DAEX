@@ -1,4 +1,5 @@
 import type { McpRegistryServer, McpRegistryTransport, McpSecretField } from "../mcpRegistry";
+import type { McpProjectAccess } from "../mcpProjectAccess";
 import type { AccountStoreResult } from "./accountStore";
 
 /**
@@ -22,6 +23,10 @@ export type McpRegistryContext = {
   repoScope: string | null;
   /** Every canonical repository key (current origin + rename aliases) for this project. */
   projectKeys?: string[];
+  /** Older addresses may carry restrictions, never positive selections. */
+  unprovenProjectKeys?: string[];
+  /** Account selections for this project, independent of credentials. */
+  projectAccess?: McpProjectAccess;
   /**
    * The registry as this computer last saved it, read straight off its settings
    * cache: the same copy a chat launch reads. For showing the list when the
@@ -91,8 +96,7 @@ export type McpRegistryConnections = { connections: McpServerConnection[]; repai
 
 /** A provider CLI whose own config the scan reads: every chat provider. */
 export type McpConfigProvider =
-  | "claude" | "codex" | "copilot" | "cursor" | "opencode" | "droid" | "pi"
-  | "muse" | "qwen" | "kimi" | "grok" | "devin" | "antigravity";
+  "claude" | "codex" | "copilot" | "opencode" | "droid" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "devin" | "antigravity";
 
 /** A server found in a provider's own config. Names only: no values. */
 export type McpFoundServer = {
@@ -103,7 +107,7 @@ export type McpFoundServer = {
   url?: string;
   envNames: string[];
   headerNames: string[];
-  /** Every provider that has a server under this name, first one is the definition shown. */
+  /** Source of this definition. Older clients may coalesce matching names. */
   providers: McpConfigProvider[];
 };
 
@@ -113,7 +117,7 @@ export type McpRegistryScan = {
   skipped: string[];
 };
 
-export type McpRegistrySecretRef = { server: string; field: McpSecretField; name: string };
+export type McpRegistrySecretRef = { server: string; connectionId?: string; field: McpSecretField; name: string };
 
 export type McpRegistryResult<T> = AccountStoreResult<T>;
 

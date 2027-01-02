@@ -5,7 +5,7 @@ description: "Chart, status across many items, changed number, comparison, timel
 
 # DAEX scenes
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 Emit a fenced code block with language `scene` containing plain HTML. DAEX renders
 it in a sandboxed frame with its own origin and its own Content-Security-Policy,

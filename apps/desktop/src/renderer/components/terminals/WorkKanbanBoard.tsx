@@ -671,7 +671,7 @@ export function WorkKanbanBoard({
                 <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-2">
                   {col.sessions.length === 0 ? (
                     <p className="px-1.5 py-2 text-[11.5px] text-muted-fg/45">
-                      Drop a thread here
+                      Drop a chat here
                     </p>
                   ) : (
                     <div className="flex flex-col gap-2">

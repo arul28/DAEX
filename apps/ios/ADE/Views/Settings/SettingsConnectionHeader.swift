@@ -425,9 +425,9 @@ struct SettingsConnectionHeader: View {
     // The machine by name: "this machine" on the phone reads as the phone.
     let machine = syncTrimmedMachineName(snapshot.attachedMachineName ?? snapshot.hostDisplayName)
     if snapshot.hostCompatibilityMissingActions.contains("commandRouting") {
-      return "\(machine ?? "Your primary machine") runs an older \(Brand.name) brain. Update \(Brand.name) there to enable mobile actions."
+      return "\(machine ?? "That computer") runs an older \(Brand.name) brain. Update \(Brand.name) there to enable mobile actions."
     }
-    let onMachine = machine.map { "on \($0)" } ?? "on your primary machine"
+    let onMachine = machine.map { "on \($0)" } ?? "on that computer"
     if missingCount > 0 {
       if missingCount == 1 {
         return "1 mobile action needs a newer \(Brand.name) brain \(onMachine)."

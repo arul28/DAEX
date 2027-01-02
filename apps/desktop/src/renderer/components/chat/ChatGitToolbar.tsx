@@ -14,7 +14,7 @@ import {
 } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { cn } from "../ui/cn";
-import type { DiffChanges, OpenProjectBinding, PrSummary, PrCheck } from "../../../shared/types";
+import type { OpenProjectBinding, PrSummary, PrCheck } from "../../../shared/types";
 import { armLaneBranchDriftWarning } from "../lanes/LaneBranchDrift";
 import { useLaneGitActionRuntimeState } from "../lanes/laneGitActionRuntime";
 import { formatPrBadgeLabel } from "../prs/shared/prFormatters";
@@ -78,16 +78,6 @@ type ChatGitToolbarProps = {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function dirtyFileCount(changes: DiffChanges): number {
-  // Distinct paths, not the sum of the two lists. `git status` reports a file
-  // with both a staged and an unstaged edit as `MM`, and the parser puts it in
-  // both lists — so summing counted one dirty file as two.
-  const paths = new Set<string>();
-  for (const change of changes.staged) paths.add(change.path);
-  for (const change of changes.unstaged) paths.add(change.path);
-  return paths.size;
-}
 
 function checksIcon(status: PrSummary["checksStatus"], state: PrSummary["state"]) {
   if (state !== "open" && state !== "draft") return null;
@@ -169,7 +159,6 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   const scope = useChatRuntimeScopeForPin(runtimePin, laneId);
   // The pin when it names another copy than the tab's own: UI that means "another machine" reads this.
   const foreignPin = scope.isActiveBinding ? null : runtimePin;
-  const isRemote = scope.isRemote;
   const projectRoot = scope.rootPath;
   // Scopes the cached PR list when there is no pin (the tab's own machine).
   const prListBindingKey = scope.binding?.key ?? null;
@@ -191,7 +180,6 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
       : null,
   }), [laneBaseRef, laneBranchRef, laneExpectedBranchRef, laneHeadBranchRef, laneId, laneType]);
 
-  const [dirtyCount, setDirtyCount] = useState(0);
   const [liveLinkedPrs, setLiveLinkedPrs] = useState<PrSummary[]>([]);
   const [liveLinkedPr, setLiveLinkedPr] = useState<PrSummary | null>(null);
   // How the machine last answered a PR read: not yet, with its PRs (none is an
@@ -253,20 +241,8 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   const runtimePinKey = runtimePin?.key ?? null;
 
   // -----------------------------------------------------------------------
-  // Refresh git status + PR link
+  // Refresh the PR link
   // -----------------------------------------------------------------------
-
-  const refreshStatus = useCallback(async () => {
-    try {
-      const changes = await withChatPin(runtimePinRef.current, (chatPin) => window.ade.diff.getChanges({ laneId }, chatPin));
-      setDirtyCount(dirtyFileCount(changes));
-    } catch {
-      // best-effort
-    }
-    // Read through the ref for the same reason `refreshPr` does; the key below
-    // is what gives this callback a per-machine identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [laneId, runtimePinKey]);
 
   const refreshPr = useCallback(async (options: { live?: boolean } = {}) => {
     const requestId = refreshPrRequestRef.current + 1;
@@ -329,20 +305,22 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laneForPr, laneId, prListBindingKey, projectRoot, runtimePinKey, sessionId]);
 
+  const refreshPrRef = React.useRef(refreshPr);
+  refreshPrRef.current = refreshPr;
+  const sessionIdRef = React.useRef(sessionId);
+  sessionIdRef.current = sessionId;
+
+  // The PR belongs to the chat: a new session never pairs with the previous
+  // chat's `liveLinkedPr` in `PrWatchPill` or skips `refreshPr()` in `handlePr`.
   useEffect(() => {
-    setDirtyCount(0);
+    setPrMenuOpen(false);
     setLiveLinkedPrs(keepEmptyArray);
     setLiveLinkedPr(null);
     setLiveRead("pending");
     setPrLoaded(false);
-    setPrMenuOpen(false);
     setPrChecks(null);
-    // `diff.getChanges` follows the chat's machine now, so a foreign LOCAL lane
-    // gets its dirty count too. Only a remote machine is skipped, to keep the
-    // header off the bridge for a decoration.
-    if (!isRemote) void refreshStatus();
     void refreshPr();
-  }, [isRemote, refreshStatus, refreshPr]);
+  }, [refreshPr]);
 
   // Back online (a computer that woke): read its PR again rather than wait for
   // a PR event or the focus reconcile.
@@ -359,20 +337,17 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
   const prevBusy = React.useRef(runtime.busyAction);
   useEffect(() => {
     if (prevBusy.current && !runtime.busyAction) {
-      if (!isRemote) void refreshStatus();
       // The action may have opened or changed a PR: read the list again
       // rather than the cached copy.
       invalidatePrListCache({ projectRoot, pin: runtimePinRef.current, bindingKey: prListBindingKey });
       void refreshPr();
     }
     prevBusy.current = runtime.busyAction;
-  }, [isRemote, prListBindingKey, projectRoot, runtime.busyAction, refreshStatus, refreshPr]);
+  }, [prListBindingKey, projectRoot, runtime.busyAction, refreshPr]);
 
   // Backend reconcile-on-focus, in its OWN subscription keyed only on stable
-  // deps (laneId/projectRoot via refreshPr) — NOT linkedPr, so the idle branch's
-  // own refreshPr() can't re-run and tear down this subscription mid-reconcile.
-  // The visible ⟳ affordance and its spin/debounce state now live in
-  // ChatPrPane's title bar; the header only needs the heal-the-pill re-read.
+  // machine/project deps — NOT `refreshPr` or `sessionId`, so switching threads
+  // never tears down and re-registers `prs.onEvent`.
   useEffect(() => {
     const feedPin = runtimePinRef.current;
     if (!feedPin) return undefined;
@@ -381,12 +356,12 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
       if (event.state === "running") return;
       // A reconcile just healed backend state — re-read the linked PR.
       invalidatePrListCache({ projectRoot, pin: runtimePinRef.current, bindingKey: prListBindingKey });
-      void refreshPr();
+      void refreshPrRef.current();
     }, feedPin);
     return () => {
       unsubscribe();
     };
-  }, [refreshPr, runtimePinKey]);
+  }, [prListBindingKey, projectRoot, runtimePinKey]);
 
   // See `requestMachinePrReconcile`; the subscription above re-reads the PR
   // when the reconcile finishes.
@@ -403,26 +378,30 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
 
   // Subscribe to backend PR events so the linked-PR pill reflects external
   // changes (PR closed, merged, checks finished, etc.) without a manual refresh.
+  // Reads `laneId`, `sessionId`, and `refreshPr` from refs so thread switches
+  // within the same machine do not tear down and re-subscribe `prs.onEvent`.
   useEffect(() => {
     const feedPin = runtimePinRef.current;
     if (!feedPin) return undefined;
     const unsubscribe = window.ade.prs.onEvent((event) => {
       const current = linkedPrRef.current;
+      const activeLaneId = laneIdRef.current;
+      const activeSessionId = sessionIdRef.current;
       if (event.type === "pr-notification") {
-        if (event.laneId === laneId || event.prId === current?.id) {
+        if (event.laneId === activeLaneId || event.prId === current?.id) {
           invalidatePrListCache({ projectRoot, pin: runtimePinRef.current, bindingKey: prListBindingKey });
-          void refreshPr();
+          void refreshPrRef.current();
         }
         return;
       }
       if (event.type !== "prs-updated") return;
       invalidatePrListCache({ projectRoot, pin: runtimePinRef.current, bindingKey: prListBindingKey });
       const eventIncludesLanePr = event.prs.some((pr) => (
-        pr.laneId === laneId && (!sessionId || !prClaimedByOtherChat(pr, sessionId))
+        pr.laneId === activeLaneId && (!activeSessionId || !prClaimedByOtherChat(pr, activeSessionId))
       ));
       const eventIncludesLinkedPr = current ? event.prs.some((pr) => pr.id === current.id) : false;
       if (eventIncludesLanePr || eventIncludesLinkedPr) {
-        void refreshPr();
+        void refreshPrRef.current();
       } else if (current) {
         // The linked PR vanished from the latest snapshot — clear the pill. The
         // snapshot is the machine's answer, so the saved rows stay out too.
@@ -434,7 +413,7 @@ export const ChatGitToolbar = React.memo(function ChatGitToolbar({
     return () => {
       unsubscribe();
     };
-  }, [laneId, prListBindingKey, refreshPr, runtimePinKey, sessionId]);
+  }, [prListBindingKey, projectRoot, runtimePinKey]);
 
   const openPr = useCallback((pr: PrSummary) => {
     // The PRs tab resolves a PR id against the bound machine only, so a lane

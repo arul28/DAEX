@@ -2,7 +2,9 @@
 // (shared/envAliases.ts). A no-op when cli.ts already did it.
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import "../../desktop/src/shared/envAliasesInit";
+import { disposeWorkspaceTarget } from "./services/account/workspaceLifetime";
 import "../../desktop/src/main/services/git/inheritedGitEnvInit";
+import { persistedChatIsResting } from "../../desktop/src/main/services/sessions/restingChat";
 import { describeDaexEnvAliasConflicts, takeDaexEnvAliasConflicts } from "../../desktop/src/shared/envAliases";
 import "./lib/packagedRuntimeFlag";
 import type { PasswordService } from "./services/passwords/passwordService";
@@ -24,6 +26,7 @@ import {
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
 import type { RemoteWorkChatEnded, RemoteWorkTurnRelease } from "../../desktop/src/shared/chatRemoteWork";
 import { cloudRunnerReleaser } from "../../desktop/src/main/services/adeCloud/cloudRunnerRelease";
+import { createCloudRunnerLaneResolver } from "../../desktop/src/main/services/adeCloud/cloudRunnerLaneResolver";
 import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
@@ -42,6 +45,7 @@ import {
 } from "./lib/legacyBundledSkillsCleanup";
 export { cleanupLegacyBundledAdeSkillsForCli, inferAgentSkillsRootForCliEntry };
 import { isSourceCheckoutRuntimeModule } from "./runtimePackaging";
+import { noteLoggedBrainFailure, reportBrainFailure } from "./sentry/brainFailures";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { machineTelemetryIdReader } from "../../desktop/src/main/services/analytics/machineTelemetryId";
 import { spawnTakeoverMark } from "../../desktop/src/shared/sessionSpawnNesting";
@@ -230,12 +234,8 @@ import { accountProjectIdForCopy, localLinkOwnership } from "./services/projects
 import { createLinearInboxAttentionService } from "../../desktop/src/main/services/cto/linearInboxAttentionService";
 import { linearIssuePatchFromEvent } from "../../desktop/src/main/services/cto/linearLaneSync";
 import { createLinearProofPoster } from "../../desktop/src/main/services/cto/linearProofPoster";
-import { createCursorCloudIngressService } from "../../desktop/src/main/services/automations/cursorCloudIngressService";
-import { createCursorCloudFleetService } from "../../desktop/src/main/services/chat/cursorCloudFleetService";
 import { createCloudAgentsServiceFromHost, type CloudAgentsService } from "../../desktop/src/main/services/chat/cloudAgentsService";
 import { resolveDevinCloudBinary } from "../../desktop/src/main/services/chat/devinCloudBinary";
-import { buildCursorCloudAutomationDispatches } from "../../desktop/src/main/services/automations/cursorCloudAutomationDispatch";
-import { openCursorCloudCredentialStore } from "../../desktop/src/main/services/chat/cursorCloudCreateOptions";
 import { createAutomationSecretService } from "../../desktop/src/main/services/automations/automationSecretService";
 import { createProjectSecretService } from "../../desktop/src/main/services/secrets/projectSecretService";
 import type { createGithubService } from "../../desktop/src/main/services/github/githubService";
@@ -254,6 +254,7 @@ import {
   createUsageTrackingService,
   type UsageTrackingHost,
 } from "../../desktop/src/main/services/usage/usageTrackingService";
+import { hasActiveUsageStatsWorker } from "../../desktop/src/main/services/usage/usageStatsDbWorker";
 import { linkAccountPriceOverrides, syncAccountPriceOverrides } from "../../desktop/src/main/services/usage/usagePriceOverrides";
 import { createBudgetCapService } from "../../desktop/src/main/services/usage/budgetCapService";
 import { isProviderInstanceProvider } from "../../desktop/src/shared/types/providerInstances";
@@ -307,7 +308,6 @@ import {
   captureFallbackChainAnalytics,
   captureLeadModeAnalytics,
   captureModelFallbackAnalytics,
-  captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
   captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
@@ -429,6 +429,7 @@ import { redactedSessionLead } from "../../desktop/src/shared/lead";
 import { leadRestLine, leadWaitsForLine } from "../../desktop/src/shared/leadRestLine";
 import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
 import { cloudChatStoppedForRest, createCloudChatUploader, noteCloudChatPublishedProof } from "./services/cloudChats/cloudChatUploader";
+import { createHelperProofSaver } from "./services/cloudChats/helperProofSave";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudChatRowSettingsOf, cloudLaneColorOf } from "../../desktop/src/shared/cloudSavedChats";
 import { noteAccountLanesChanged } from "./services/account/accountLaneIndexPublisher";
@@ -441,6 +442,7 @@ import { BRAIN_HEARTBEAT_STALE_MS, readBrainHeartbeat, servesMachineRuntimeEndpo
 import { readExistingOsBoundKeyMaterialAsync } from "./services/credentials/osBoundKeyMaterial";
 import { createBrainLogger } from "./services/runtime/brainLogger";
 import { noteAgentTurnSettled, readBrainClientPresence } from "./services/runtime/brainIdleMemory";
+import { createLinuxBrowserTabs, supportsHeadlessBrowser } from "./services/builtInBrowser/linuxBrowserTabs";
 import { attachChatToLaneScreenBrowser } from "./services/builtInBrowser/laneScreenBrowserAttach";
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
@@ -513,7 +515,9 @@ import {
 } from "./services/account/sharedAccountAuthService";
 import { cliGitTokenClient } from "./services/github/cliGitTokenClient";
 import { noteGuestTurnForGitTokens } from "../../desktop/src/main/services/github/githubShellShim";
+import { openCodeProjectSessions, registerOpenCodeAccountSessions } from "../../desktop/src/main/services/opencode/openCodeAccountGuard";
 import { attachSharedModelRouter, createModelRouterService } from "../../desktop/src/main/services/router/modelRouterService";
+import { attachOpenCodePlanRegistry } from "../../desktop/src/main/services/opencode/openCodeLaunchBinding";
 import { createModelRegistryStore, createWorkerRegistryFetcher } from "../../desktop/src/main/services/router/modelRegistryStore";
 import { createTeardownStack, type RuntimeDisposeReason } from "./services/runtime/startupTeardown";
 import {
@@ -577,20 +581,26 @@ const CLOUD_TURN_SIGN_IN_WAIT_MS = 30_000;
 /**
  * `AgentChatServiceArgs.ensureTurnSignIn` on an ADE Cloud computer: when the
  * provider reads as signed out here, pull the account's vault and run one
- * sign-in pass (the Claude pass reconcile hears the pass), at most
+ * sign-in pass, at most
  * `CLOUD_TURN_SIGN_IN_WAIT_MS`. Signed in, or a provider ADE can't tell,
  * costs one local check.
  */
-function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (provider: string, modelId?: string | null) => Promise<void> {
+function ensureCloudTurnSignIn(vault: AccountVaultStore | null): (
+  provider: string, modelId?: string | null, route?: import("./services/account/cloudLaunchSignInWait").LaunchRoute | null,
+) => Promise<void> {
   let providerReady: import("./services/account/cloudLaunchSignInWait").ProviderReady | null = null;
-  return async (provider, modelId) => {
+  return async (provider, modelId, route) => {
     if (!providerReady) {
       const { createBrainProviderReady } = await import("./services/account/cloudLaunchSignInWait");
       providerReady = createBrainProviderReady(process.env);
     }
-    if ((await providerReady(provider, { model: modelId ?? null })) !== "missing") return;
+    if ((await providerReady(provider, {
+      model: modelId ?? null, presetId: route?.presetId, credentialId: route?.credentialId, instanceId: route?.instanceId,
+    })) !== "missing") return;
     const pull = (async () => {
       await vault?.sync();
+      const { syncOpenCodeApiConnections } = await import("../../desktop/src/main/services/opencode/openCodeApiConnections");
+      await syncOpenCodeApiConnections({ pullVault: false });
       const { providerLoginSync } = await import("../../desktop/src/main/services/providerLogins/providerLoginSync");
       await providerLoginSync()?.pass(null);
     })();
@@ -743,7 +753,6 @@ export type AdeRuntime = {
   jevService?: JevService | null;
   agentChatService?: ReturnType<typeof createAgentChatService> | null;
   chatLaunchService?: ChatLaunchService | null;
-  cursorCloudFleetService?: ReturnType<typeof createCursorCloudFleetService> | null;
   cloudAgentsService?: CloudAgentsService | null;
   prService?: ReturnType<typeof createPrService>;
   fileService?: ReturnType<typeof createFileService> | null;
@@ -824,7 +833,6 @@ export type AdeRuntime = {
   sendCustomNotification?: PushPublisherService["sendCustomNotification"] | null;
   automationIngressService?: ReturnType<typeof createAutomationIngressService> | null;
   linearIngressService?: ReturnType<typeof createLinearIngressService> | null;
-  cursorCloudIngressService?: ReturnType<typeof createCursorCloudIngressService> | null;
   usageTrackingService?: UsageTrackingHost | null;
   productAnalyticsService?: ProductAnalyticsService | null;
   usageProductAnalyticsExporter?: UsageProductAnalyticsExporter | null;
@@ -1203,6 +1211,12 @@ export async function createAdeRuntime(args: {
   computerSettings?: () => AccountSettingsStore | null;
   /** The account vault of a runtime that does not sync (scouts): borrowed read/write access without owning sync, migrations or dispose. */
   computerVault?: () => AccountVaultStore | null;
+  /**
+   * The account vault for the API key store alone (personal chats). That store
+   * is one per process, so a runtime without a vault would take the vault away
+   * from every other caller. This runtime's other services get no vault from it.
+   */
+  computerKeyVault?: () => AccountVaultStore | null;
   /** This computer's saved logins, for a runtime that does not sync (scouts): `daex browser signin` and the `passwords` actions. */
   computerPasswords?: () => PasswordService | null;
   /** The brain's way to another machine, for moving a chat there. */
@@ -1475,6 +1489,7 @@ export async function createAdeRuntime(args: {
       codedError(failure.message, code),
       { dbPath: paths.dbPath, projectRoot, detail, ...(sqliteClass ? { sqliteClass } : {}) },
     );
+    noteLoggedBrainFailure(coded);
     throw environmentFailure ? markExpected(coded, "environment") : coded;
   }
   clearLastFailure({ kind: "project", projectRoot });
@@ -1498,7 +1513,9 @@ export async function createAdeRuntime(args: {
   // Pushed first so it pops last: writers must stop before the store closes.
   teardown.push(() => {
     try {
-      db.flushNow();
+      // A cancelled worker can outlive the teardown budget. Don't block the
+      // event loop waiting to truncate its WAL. Committed frames remain durable.
+      if (!hasActiveUsageStatsWorker(paths.dbPath)) db.flushNow();
     } catch {
       // Close the handle even when the final flush fails.
     }
@@ -1587,8 +1604,8 @@ export async function createAdeRuntime(args: {
     // Screencast frames reach live viewers but are never kept for replay.
     const eventBuffer = createEventBuffer(undefined, { isTransient: isHighVolumeRuntimeEvent });
 
-    function pushEvent(category: BufferedEvent["category"], payload: Record<string, unknown>): void {
-      eventBuffer.push({ timestamp: new Date().toISOString(), category, payload });
+    function pushEvent(category: BufferedEvent["category"], payload: Record<string, unknown>, serializePayload?: () => string): void {
+      eventBuffer.push({ timestamp: new Date().toISOString(), category, payload }, serializePayload);
     }
 
     let conflictServiceRef: ReturnType<typeof createConflictService> | null = null;
@@ -1769,11 +1786,14 @@ export async function createAdeRuntime(args: {
     // constructed further down. Without this the brain — which owns phone sync,
     // remote commands and the PR-merge poller in a normal install — would
     // settle chats mid-turn.
+    let liveWorkChats: () => string[] = () => [];
+    let activeWatchChats: () => string[] = () => [];
     const lateSettle = createLateBoundSettle();
     const sessionService = createSessionService({
       db,
       logger,
       checkSettle: lateSettle.checkSettle,
+      activeWatchSessionIds: () => [...liveWorkChats(), ...activeWatchChats()],
       onRemoteSettleWrite: lateSettle.onRemoteSettleWrite,
       listSubagentLinks: lateSettle.listSubagentLinks,
       // Read at call time: the automation service is built later.
@@ -1856,7 +1876,7 @@ export async function createAdeRuntime(args: {
         logger.warn("sessions.closed_stranded_running", { ...stranded, reason });
       }
       const reconciledSessions = sessionService.reconcileStaleRunningSessions({
-        status: "detached",
+        isRestingChat: ({ id }) => persistedChatIsResting(paths.chatSessionsDir, id, logger),
         // A crashed brain's rows close now, not after the 2-minute grace, so
         // the restart sweep (3 s after start) continues its chats.
         ...processRegistry.staleSessionOwnerScope(),
@@ -1955,6 +1975,25 @@ export async function createAdeRuntime(args: {
       // The folder holds a copy of the vault: it goes when the brain stops.
       teardown.push(() => fs.rmSync(devAccountStoresDir, { recursive: true, force: true }));
     }
+    let accountSettingsStoreForEvents: AccountSettingsStore | null = null;
+    let lastAccountSettingsRevisionForEvents: number | null = null;
+    const emitAccountSettingsChanged = (): void => {
+      // Only real remote-row cache updates bump the store revision. A periodic
+      // sync-completion tick leaves it alone, so a stray no-op callback can
+      // never re-emit the event.
+      const revision = accountSettingsStoreForEvents?.revision();
+      if (revision !== undefined && revision === lastAccountSettingsRevisionForEvents) return;
+      if (revision !== undefined) lastAccountSettingsRevisionForEvents = revision;
+      pushEvent("runtime", { type: "account_settings_changed" });
+      applyFastModePolicyRef?.();
+      onAccountAutomationRuleRowsChangedRef?.();
+      // DAEX Scouts: the registry re-reads (it fires only when a `bots.*` row moved).
+      try {
+        if (typeof args !== "string") args.scouts?.link()?.registry.noteSettingsMayHaveChanged();
+      } catch {
+        // Never let a listener break the settings path.
+      }
+    };
     const accountRuntimeLifecycle = createAccountRuntimeLifecycle({
       enabled: syncRuntimeOptions?.enabled === true,
       storesOnly: devAccountStoresDir != null,
@@ -1965,17 +2004,7 @@ export async function createAdeRuntime(args: {
       logger,
       accountAuthService,
       getAccountAccessToken,
-      onAccountSettingsChanged: () => {
-        pushEvent("runtime", { type: "account_settings_changed" });
-        applyFastModePolicyRef?.();
-        onAccountAutomationRuleRowsChangedRef?.();
-        // DAEX Scouts: the registry re-reads (it fires only when a `bots.*` row moved).
-        try {
-          if (typeof args !== "string") args.scouts?.link()?.registry.noteSettingsMayHaveChanged();
-        } catch {
-          // Never let a listener break the settings path.
-        }
-      },
+      onAccountSettingsChanged: emitAccountSettingsChanged,
       getContexts: () => [{
         project: { rootPath: projectRoot },
         linearCredentialService: linearCredentialServiceForAccount,
@@ -1990,6 +2019,10 @@ export async function createAdeRuntime(args: {
       accountVaultStore,
       passwordService: accountPasswordService,
     } = accountRuntimeLifecycle;
+    if (accountSettingsStore) {
+      accountSettingsStoreForEvents = accountSettingsStore;
+      lastAccountSettingsRevisionForEvents = accountSettingsStore.revision();
+    }
     const passwordService = accountPasswordService ?? (embeddedRuntime ? null : resolvedArgs.computerPasswords?.() ?? null);
     const computerSettings = accountSettingsStore || embeddedRuntime ? null : resolvedArgs.computerSettings?.() ?? null;
     const computerVault = accountVaultStore || embeddedRuntime ? null : resolvedArgs.computerVault?.() ?? null;
@@ -2001,6 +2034,8 @@ export async function createAdeRuntime(args: {
     const getEffectiveAccountVault = borrowedVaultBridge
       ? () => borrowedVaultBridge
       : accountRuntimeLifecycle.getAccountVault;
+    const keyVault = effectiveVaultStore || embeddedRuntime ? null : resolvedArgs.computerKeyVault?.() ?? null;
+    const keyVaultBridge = keyVault ? createHeadlessAccountVaultBridge(() => keyVault) : null;
     if (computerSettings) {
       projectConfigService.setAccountSettingsStore({
         backend: () => computerSettings,
@@ -2031,7 +2066,7 @@ export async function createAdeRuntime(args: {
     if (!isBotsScope || effectiveVaultStore) {
       initApiKeyStore(projectRoot, {
         credentialStore: new EncryptedFileCredentialStore(),
-        getAccountVault: getEffectiveAccountVault,
+        getAccountVault: keyVaultBridge ? () => keyVaultBridge : getEffectiveAccountVault,
         getAccountUserId: () => accountAuthService.getStatus().userId,
         logger,
         analytics: productAnalyticsService,
@@ -2294,9 +2329,6 @@ export async function createAdeRuntime(args: {
     const jevService = createJevService({
       logger,
       isEnabled: (feature) => jevEnabled(projectConfigService.get().effective.ai?.chat, feature),
-      // Spending the user's own Zen balance is theirs to switch on: read the
-      // machine-local file only, never the shared layer (`ade.yaml`).
-      useZenCredit: () => projectConfigService.get().local.ai?.chat?.jevZenCreditEnabled === true,
       bonus: {
         baseUrl: () => getSharedAccountDirectoryBaseUrl(),
         accountToken: () => getAccountAccessToken(),
@@ -2706,7 +2738,9 @@ export async function createAdeRuntime(args: {
         directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl(),
         runningVersion: () => ctoAppVersion,
         logger,
-      })));
+      }), {
+        resolveRunnerLaneId: createCloudRunnerLaneResolver({ runtime: () => runtimeForCtoActions }),
+      }));
       return ctoCloudBrainAccess;
     };
     let ctoCrossMachine: ReturnType<typeof createCtoCrossMachineBridge> | null = null;
@@ -2781,6 +2815,7 @@ export async function createAdeRuntime(args: {
               : machinePlace(target.machineKey),
             targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(target.action),
+            peerAction: target.action,
             approved: target.ownRunner,
             alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });
@@ -3445,12 +3480,18 @@ export async function createAdeRuntime(args: {
     // The bots scope gets the browser too: a scout on a computer with the
     // desktop app open browses in DAEX's browser as a project's CTO does, and
     // with none attached an open says to use the scout's own screen.
+    const headlessBrowser = (!chatOnlyRuntime || scoutSeats) && supportsHeadlessBrowser(process.platform, isAdeCloudComputer(), process.env)
+      ? createLinuxBrowserTabs({
+        projectRoot, logger, cloud: isAdeCloudComputer(),
+        heldBy: (id) => macDesktopService?.personControlling(id) ?? null,
+      }) : null;
     const browserSurface = chatOnlyRuntime && !scoutSeats
       ? null
       : {
         remoteBrowserForwarder: createRemoteBrowserForwarder({
           emitEvent: (payload) => pushEvent("runtime", payload),
           logger,
+          headless: headlessBrowser,
           noDesktopNextStep: (url) => (macDesktopService?.supportsLaneDisplaySync()
             ? scoutSeats
               ? `No ${BRAND.NAME} Desktop is attached to this computer. Open the page on your own screen instead: daex screen start --text, then daex screen open ${url} --text (then daex screen observe --text).`
@@ -3973,24 +4014,26 @@ export async function createAdeRuntime(args: {
     // only), this brain's model catalog, and the ledger's quota windows, and
     // logs the route it would have picked for each subagent. It changes no
     // turn. `ADE_MODEL_ROUTER_SHADOW=0` turns the watching off.
+    const planRegistry = createModelRegistryStore({
+      dir: path.join(resolveMachineAdeLayout().adeDir, "router"),
+      overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
+      logger,
+      fetchSnapshot: createWorkerRegistryFetcher({
+        baseUrl: () => getSharedAccountDirectoryBaseUrl(),
+        getToken: async () => {
+          const token = await getAccountAccessToken();
+          if (!token) throw new Error("not signed in");
+          return token;
+        },
+      }),
+    });
+    teardown.push(attachOpenCodePlanRegistry(planRegistry));
     const sharedModelRouter = attachSharedModelRouter({
       adeDir: resolveMachineAdeLayout().adeDir,
       modelSource: async (provider) => (await agentChatService?.getAvailableModels({ provider })) ?? [],
       create: (getAvailableModels) => createModelRouterService({
         usageDir: turnUsageLedger.store.dir,
-        registry: createModelRegistryStore({
-          dir: path.join(resolveMachineAdeLayout().adeDir, "router"),
-          overrideFile: process.env.ADE_MODEL_REGISTRY_FILE?.trim() || null,
-          logger,
-          fetchSnapshot: createWorkerRegistryFetcher({
-            baseUrl: () => getSharedAccountDirectoryBaseUrl(),
-            getToken: async () => {
-              const token = await getAccountAccessToken();
-              if (!token) throw new Error("not signed in");
-              return token;
-            },
-          }),
-        }),
+        registry: planRegistry,
         getAvailableModels,
         readTurns: (sinceMs) => turnUsageLedger.store.readTurns({ sinceMs }),
         readQuotaSamples: (sinceMs) => turnUsageLedger.store.readQuotaSamples({ sinceMs }),
@@ -4001,6 +4044,12 @@ export async function createAdeRuntime(args: {
     const modelRouter = sharedModelRouter.service;
 
     let agentChatService = headlessLinearServices.agentChatService as unknown as ReturnType<typeof createAgentChatService> | null;
+    // Each brain hosts multiple projects but they use one OpenCode account
+    // store. A switch in this project must also see work in the other ones.
+    teardown.push(registerOpenCodeAccountSessions(() => openCodeProjectSessions({
+      projectId: syncRuntimeOptions?.registryProjectId ?? projectId,
+      agentChatService, sessionService, ptyService,
+    })));
     /** The chat service below runs: what a client did to a sleeping computer's chats can be done to them now. */
     let savedEditsReady = false;
     /** Settles it as a client asked. One held back (a turn runs) throws, so the ask stays for the next pass. */
@@ -4153,6 +4202,35 @@ export async function createAdeRuntime(args: {
       : null;
     cloudChatUploaderRef.current = cloudChatUploader;
     teardown.push(() => cloudChatUploader?.dispose());
+    const helperProof = !isAdeCloudComputer() && resolvedArgs.chatRuntime === "agent"
+      ? createHelperProofSaver({
+          db, projectId, broker: computerUseArtifactBrokerService, transcripts: paths.chatTranscriptsDir, logger,
+          flush: flushAllQueuedTranscriptWrites,
+          parentOf: (id) => {
+            const row = agentChatService?.readSpawnLineage([id])[0];
+            return row?.spawnKind === "subagent" && !row.isHidden ? row.orchestrationParentSessionId : null;
+          },
+          account: () => accountAuthService.getStatus().userId ?? null,
+          client: (account) => {
+            const baseUrl = getSharedAccountDirectoryBaseUrl();
+            if (!baseUrl) return null;
+            return createCloudApiClient({
+              baseUrl,
+              accessToken: async (options) => {
+                if (accountAuthService.getStatus().userId !== account) return null;
+                const token = await getAccountAccessToken(options);
+                return accountAuthService.getStatus().userId === account ? token ?? null : null;
+              },
+            });
+          },
+        })
+      : null;
+    if (helperProof) {
+      teardown.push(accountAuthService.onSignedIn(helperProof.backfill));
+      const unsubscribe = accountAuthService.onSignedOut?.(helperProof.reset);
+      if (unsubscribe) teardown.push(unsubscribe);
+      teardown.push(() => helperProof.dispose());
+    }
     if (isAdeCloudComputer() && process.env.ADE_CLOUD_INSTANCE_ID?.trim()) {
       const laneNameBaseUrl = () => getSharedAccountDirectoryBaseUrl() || null;
       const laneNameClient = createCloudServerProvider({
@@ -4323,8 +4401,7 @@ export async function createAdeRuntime(args: {
         ...(isAdeCloudComputer() ? { turnStartRefusal: () => cloudDeleteFreezeRefusal(), timedWorkHold: (sessionId) => cloudChatUploader?.savedChangesHold(sessionId) ?? null } : {}),
         // A scheduled wake on an ADE Cloud computer that just started: when the chat's provider isn't
         // signed in here yet, pull the account's sign-ins and run one sign-in pass first, as a queued
-        // message does (`cloudChatMessageQueue.ts`). A wake fired seconds after a start used to fail
-        // with "couldn't sign in" while the Claude pass was still on its way.
+        // message does (`cloudChatMessageQueue.ts`).
         ...(isAdeCloudComputer() ? { ensureTurnSignIn: ensureCloudTurnSignIn(effectiveVaultStore ?? null) } : {}),
         // ADE Free Models: one relay for every project scope of this brain. On
         // an ADE Cloud computer the account is `ADE_ACCOUNT_TOKEN`, refreshed as
@@ -4465,7 +4542,10 @@ export async function createAdeRuntime(args: {
           pushEvent("runtime", event as unknown as Record<string, unknown>);
           if (event.event.type === "done") copilotForTurns?.noteTurnEnded(event.sessionId);
           else if (event.event.type === "status" && event.event.turnStatus === "started") copilotForTurns?.noteTurnStarted(event.sessionId);
-          if (event.event.type === "done") cloudChatUploader?.noteTurnEnded(event.sessionId, event.event.status);
+          if (event.event.type === "done") {
+            cloudChatUploader?.noteTurnEnded(event.sessionId, event.event.status);
+            helperProof?.noteTurnEnded(event.sessionId);
+          }
           else if (event.event.type === "status" && event.event.turnStatus === "started") cloudChatUploader?.noteTurnStarted(event.sessionId);
           else if (event.event.type === "session_meta_updated") cloudChatUploader?.noteRowChanged(event.sessionId);
           // A routine added, changed or removed between turns is part of the copy too.
@@ -4491,6 +4571,7 @@ export async function createAdeRuntime(args: {
         onChatDeleted: (sessionId, chat, options) => {
           // A CLI's transcript is its terminal, never uploaded as a chat.
           if (options?.surface !== "cli") cloudChatUploader?.noteChatDeleted(sessionId);
+          helperProof?.noteChatDeleted(sessionId);
           noteChatDeletedForMcp(mcpProjectId, sessionId, chat);
         },
         onTranscriptImported: (sessionId) => {
@@ -4627,6 +4708,8 @@ export async function createAdeRuntime(args: {
         // The brain registers one releaser (`brainCloudRunnerRelease.ts`), so project, personal and scout chats all reach it.
         cloudRunnerChats: {
           ended: (event) => cloudRunnerReleaser()?.chatsEnded(event),
+          laneEnded: (event) => cloudRunnerReleaser()?.laneEnded(event),
+          laneRestored: (laneId) => cloudRunnerReleaser()?.laneRestored(laneId),
           reopened: (sessionId) => cloudRunnerReleaser()?.chatReopened(sessionId),
           moved: (fromSessionId, toSessionId) => cloudRunnerReleaser()?.chatMoved(fromSessionId, toSessionId),
         },
@@ -4679,12 +4762,6 @@ export async function createAdeRuntime(args: {
           outcome,
           provider,
         }),
-        onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
-          analytics: productAnalyticsService,
-          surface: "api",
-          outcome,
-          provider,
-        }),
         onModelFallback: ({ provider, outcome }) => captureModelFallbackAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
@@ -4713,6 +4790,7 @@ export async function createAdeRuntime(args: {
       }
     }
     agentChatServiceHolder.current = agentChatService;
+    liveWorkChats = () => agentChatService?.listLiveWorkChatIds?.() ?? [];
     savedEditsReady = true;
     if (agentChatService) {
       // The headless chat service (no agent runtime) has neither: it runs no
@@ -5240,10 +5318,12 @@ export async function createAdeRuntime(args: {
         listArchivedWorkingChats: agentChatService.listArchivedWorkingChats,
         sessionIdentityKeyNow: agentChatService.sessionIdentityKeyNow,
         persistChatRecordsForLane: (laneId) => agentChatService.persistChatRecordsForLane(laneId),
+        settleCliResumeTargets: agentChatService.settleCliResumeTargets,
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
         releaseRemoteWorkForLane: (laneId, ended) => agentChatService.releaseRemoteWorkForLane(laneId, ended),
         prepareCloudRunnerRelease: (laneId, ended) => agentChatService.prepareCloudRunnerRelease(laneId, ended),
+        restoreCloudRunnerLane: (laneId) => agentChatService.restoreCloudRunnerLane(laneId),
         cancelCloudRunnerReleaseForSessions: (sessionIds) => agentChatService.cancelCloudRunnerReleaseForSessions(sessionIds),
       };
       lateSettle.bind(createSettleWiring({
@@ -5260,6 +5340,8 @@ export async function createAdeRuntime(args: {
     const chatLaunchService = agentChatService
       ? createChatLaunchService({
         launchesDir: path.join(paths.cacheDir, "chat-launches"),
+        ptyService,
+        hasSession: sessionId => sessionService.get(sessionId) != null,
         logger,
         laneService,
         projectRoot,
@@ -5599,91 +5681,11 @@ export async function createAdeRuntime(args: {
       });
       linearIngressService.start();
     }
-    const cursorCloudIngressService = createCursorCloudIngressService({
-      db,
-      projectId,
-      credentialStore: openCursorCloudCredentialStore(projectRoot),
-      // Only a project with an enabled cursor.* rule polls the relay.
-      wantsEvents: () => automationService?.hasEnabledCursorCloudRules() ?? false,
-      getAccountAccessToken,
-      cursorStore: createKvIngressCursorStore(db),
-      dispatch: async (record) => {
-        await agentChatService?.handleCursorCloudStatusChange(record).catch((error: unknown) => {
-          logger.warn("agent_chat.cursor_cloud_status_change_failed", {
-            eventId: record.eventId,
-            agentId: record.agentId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-        if (!automationService) return;
-        await Promise.all(buildCursorCloudAutomationDispatches(record).map((dispatch) =>
-          automationService.dispatchIngressTrigger(dispatch).catch((error) => {
-            logger.warn("automations.cursor_cloud_relay_dispatch_failed", {
-              eventId: record.eventId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          }),
-        ));
-      },
-      logger,
-    });
-    automationService?.setCursorCloudIngressAvailable(() => {
-      // Unconfigured counts as available: enabling the first cursor.* rule is
-      // what starts the self-configuring poll, so gating on "ready" would make
-      // that first rule impossible to enable.
-      const status = cursorCloudIngressService.getStatus();
-      return status.state !== "error" || Boolean(status.webhookId);
-    });
-    teardown.push(() => cursorCloudIngressService.stop());
-    const cursorCloudFleetService = createCursorCloudFleetService({
-      projectRoot,
-      logger,
-      listCursorCloudAgents: (args) => aiIntegrationService.listCursorCloudAgents(args),
-      listCursorCloudRuns: async (args) => {
-        const result = await aiIntegrationService.listCursorCloudRuns(args);
-        return { items: result.items as Array<Record<string, unknown>> };
-      },
-      laneService: {
-        list: (args) => laneService.list(args),
-        importBranch: (args) => laneService.importBranch(args),
-      },
-      listCursorCloudSessionLinks: async () => {
-        if (!agentChatService) throw new Error("Agent chat service not available.");
-        const sessions = await agentChatService.listSessions(undefined, { includeArchived: true });
-        return sessions
-          .filter((session) => Boolean(session.cursorCloudAgentId))
-          .sort((a, b) => Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt))
-          .map((session) => ({
-            sessionId: session.sessionId,
-            agentId: session.cursorCloudAgentId ?? "",
-            laneId: session.laneId,
-            title: session.title ?? null,
-          }))
-          .filter((link) => link.agentId.length > 0);
-      },
-      openCursorCloudChat: (args) => {
-        if (!agentChatService) throw new Error("Agent chat service not available.");
-        return agentChatService.openCursorCloudChat(args);
-      },
-      cancelCursorCloudRun: (args) => {
-        if (!agentChatService) throw new Error("Agent chat service not available.");
-        return agentChatService.cancelCursorCloudRun(args);
-      },
-      getCursorCloudAgent: (agentId) => aiIntegrationService.getCursorCloudAgent(agentId),
-      getIngressStatus: () => {
-        const status = cursorCloudIngressService.getStatus();
-        return { state: status.state, lastEventAt: status.lastEventAt };
-      },
-    });
     const cloudAgentsService = createCloudAgentsServiceFromHost({
       projectRoot,
       logger,
       laneService,
       getAgentChatService: () => agentChatService ?? null,
-      cursorFleet: cursorCloudFleetService,
-      archiveCursorAgent: (agentId) => aiIntegrationService.archiveCursorCloudAgent(agentId),
-      unarchiveCursorAgent: (agentId) => aiIntegrationService.unarchiveCursorCloudAgent(agentId),
-      cursorCreateRun: (args) => aiIntegrationService.createCursorCloudRun({ ...args, workOnCurrentBranch: true }),
       resolveDevinBinary: resolveDevinCloudBinary,
     });
     const configReloadService = createConfigReloadService({
@@ -5714,6 +5716,11 @@ export async function createAdeRuntime(args: {
         projectConfigService,
         laneService,
         automationService,
+        readCloudKeys: async () => {
+          const baseUrl = getSharedAccountDirectoryBaseUrl();
+          if (!baseUrl || !accountAuthService.getStatus().signedIn) return null;
+          return createCloudApiClient({ baseUrl, accessToken: async options => (await getAccountAccessToken(options)) ?? null }).accountSignIns();
+        },
       })
       : null;
 
@@ -5837,6 +5844,8 @@ export async function createAdeRuntime(args: {
         },
       })
       : null;
+    activeWatchChats = () => (terminalWatchService?.listWatches() ?? [])
+      .filter((watch) => watch.status === "active").map((watch) => watch.chatSessionId);
     if (terminalWatchService) teardown.push(() => terminalWatchService.dispose());
 
     // A chat's own `gh pr create` / `gh pr merge` links that PR to the chat.
@@ -6008,6 +6017,9 @@ export async function createAdeRuntime(args: {
               chatSessionId: session.chatSessionId ?? null,
               status: session.status,
               runtimeState: session.runtimeState ?? null,
+              attentionSource: session.attentionSource,
+              attentionRequestedAt: session.attentionRequestedAt,
+              attentionMessage: session.attentionMessage,
               settledAt: session.settledAt ?? null,
               settleOverride: session.settleOverride ?? null,
             };
@@ -6059,7 +6071,16 @@ export async function createAdeRuntime(args: {
     });
     teardown.push(() => unregisterCloudExternalApprovalHooks());
 
-    let lastDailyAnalyticsDay: string | null = null;
+    let dailyAnalyticsStopped = false;
+    let lastDailyUsageDay: string | null = null;
+    let lastDailyJevDay: string | null = null;
+    const dailyReportingEnabled = () => !dailyAnalyticsStopped && productAnalyticsService.getStatus().effective;
+    const logDailyFailure = (error: unknown) => {
+      if (dailyAnalyticsStopped && error instanceof Error && error.name === "AbortError") return;
+      logger.debug("product_analytics.daily_summary_failed", {
+        errorKind: error instanceof Error ? error.name : "unknown",
+      });
+    };
     let dailyAnalyticsInFlight: Promise<void> | null = null;
     let usageTrackingService: ReturnType<typeof attachSharedUsageTrackingScope>;
     // Provider quota belongs to the machine, so this daemon polls it once and
@@ -6106,47 +6127,45 @@ export async function createAdeRuntime(args: {
       {
         key: `${projectId}:${projectRoot}`,
         db,
+        dailyDatabase: { dbPath: paths.dbPath, projectId },
         projectRoot,
         logger,
         disabledProviders: () => disabledProviderSet(projectConfigService.getEffective().ai),
-        onUpdate: (snapshot) => {
-          pushEvent("runtime", { type: "usage", snapshot });
+        onUpdate: (snapshot, serializeSnapshot) => {
+          pushEvent("runtime", { type: "usage", snapshot },
+            serializeSnapshot ? () => `{"type":"usage","snapshot":${serializeSnapshot()}}` : undefined);
           // A chat waiting out a usage limit may resume early on this reading.
           agentChatService?.noteUsageSnapshot?.(snapshot);
-          if (!productAnalyticsService.getStatus().effective || dailyAnalyticsInFlight) return;
+          // A shared poller can publish before boot finishes. Failed boot drains synchronously.
+          if (!runtimeCreated || dailyAnalyticsInFlight || !dailyReportingEnabled()) return;
           const target = completedDailyUsageAnalyticsTarget();
-          if (!target || lastDailyAnalyticsDay === target.day) return;
+          if (!target || (lastDailyUsageDay === target.day && lastDailyJevDay === target.day)) return;
           const current = Promise.resolve()
             .then(async () => {
-              // Report the last completed local day. Capturing the in-progress
-              // "today" bucket on the first poll systematically missed providers,
-              // models, and actions used later in the day.
-              const stats = await usageTrackingService.getAdeUsageStats({
-                preset: "today",
-                until: target.occurredAt,
-                scope: "project",
-              });
-              captureDailyUsageAnalytics({
+              if (!dailyReportingEnabled()) return;
+              const report = {
                 analytics: productAnalyticsService,
-                stats,
                 projectId,
                 reportDay: target.day,
                 occurredAt: target.occurredAt,
-              });
-              captureDailyJevAnalytics({
-                analytics: productAnalyticsService,
-                tally: jevService.tallyForDay(target.day),
-                projectId,
-                reportDay: target.day,
-                occurredAt: target.occurredAt,
-              });
-              lastDailyAnalyticsDay = target.day;
+              };
+              // Jev keeps its own tally. Retry only the report that failed.
+              if (lastDailyJevDay !== target.day) {
+                try {
+                  captureDailyJevAnalytics({ ...report, tally: jevService.tallyForDay(target.day) });
+                  lastDailyJevDay = target.day;
+                } catch (error) {
+                  logDailyFailure(error);
+                }
+              }
+              if (lastDailyUsageDay === target.day || !dailyReportingEnabled()) return;
+              const stats = await usageTrackingService.getDailyProjectUsageStats(target.occurredAt);
+              // The project can close or consent can change during the database read.
+              if (!dailyReportingEnabled()) return;
+              captureDailyUsageAnalytics({ ...report, stats });
+              lastDailyUsageDay = target.day;
             })
-            .catch((error) => {
-              logger.debug("product_analytics.daily_summary_failed", {
-                errorKind: error instanceof Error ? error.name : "unknown",
-              });
-            })
+            .catch(logDailyFailure)
             .finally(() => {
               if (dailyAnalyticsInFlight === current) dailyAnalyticsInFlight = null;
             });
@@ -6155,10 +6174,6 @@ export async function createAdeRuntime(args: {
       },
     );
     usageTrackingServiceRef = usageTrackingService;
-    // Start automation ingress (GitHub + Cursor) AFTER usageTrackingServiceRef
-    // is attached so the weekly-quota brake sees the cached snapshot from the
-    // very first delivery.
-    cursorCloudIngressService.start();
     void automationIngressService.start().catch((error) => {
       logger.warn("automations.ingress_start_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -6187,7 +6202,12 @@ export async function createAdeRuntime(args: {
     }
     // Detaches this project. The shared poller keeps running for the scopes
     // that are still open and shuts down only with the last one.
-    teardown.push(() => usageTrackingService.dispose());
+    teardown.push(() => {
+      dailyAnalyticsStopped = true;
+      usageTrackingService.dispose();
+      // Let the reader release its WAL snapshot before the final database checkpoint.
+      return dailyAnalyticsInFlight;
+    });
     const storageInsightsService = createStorageInsightsService({
       projectRoot,
       adeHome: resolveMachineAdeLayout().adeDir,
@@ -6360,7 +6380,6 @@ export async function createAdeRuntime(args: {
         computerUseArtifactBrokerService,
         agentChatService,
         chatLaunchService,
-        cursorCloudFleetService,
         // Read when a phone asks: the runtime is built a little later.
         cloudActions: () => (runtimeForCtoActions ? (getAdeActionDomainServices(runtimeForCtoActions).cloud as Record<string, unknown> | null | undefined) ?? null : null),
         // The ADE Cloud iPhone's pane on the phone and in ADE Web: the same
@@ -6486,6 +6505,7 @@ export async function createAdeRuntime(args: {
         try {
           await currentSyncService.initialize();
         } catch (error) {
+          reportBrainFailure("sync_initialize", error);
           logger.warn("sync.runtime_initialize_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -6628,7 +6648,6 @@ export async function createAdeRuntime(args: {
       jevService,
       agentChatService,
       chatLaunchService,
-      cursorCloudFleetService,
       cloudAgentsService,
       ctoStateService,
       ctoMemoryService,
@@ -6653,7 +6672,6 @@ export async function createAdeRuntime(args: {
       automationService,
       automationIngressService,
       linearIngressService,
-      cursorCloudIngressService,
       automationPlannerService,
       computerUseArtifactBrokerService,
       iosSimulatorService,
@@ -6712,6 +6730,7 @@ export async function createAdeRuntime(args: {
     automationService?.bindAdeActionRegistry(
       createAutomationAdeActionLookup(() => getAdeActionDomainServices(runtime)),
     );
+    teardown.push(() => disposeWorkspaceTarget(runtime));
     runtimeForCtoActions = runtime;
     // Now, not at the first device command: a card a restart left open must take its answer.
     deviceWorkFor(runtime);

@@ -463,7 +463,7 @@ export function createCtoCrossMachineToolKit(deps: CtoCrossMachineToolDeps) {
       spawnKind: null,
       followUp,
       note: followUp.scheduled
-        ? `Runs on ${target.name}. It cannot wake you; a check-in is scheduled on your thread in ${followUp.minutes} min. Check it sooner with getChatStatus({ sessionId, machine: "${target.machineId}" }).`
+        ? `Runs on ${target.name}. It cannot wake you; a check-in is scheduled on your chat in ${followUp.minutes} min. Check it sooner with getChatStatus({ sessionId, machine: "${target.machineId}" }).`
         : `Runs on ${target.name}. It cannot wake you and no check-in was scheduled${followUp.reason ? ` (${followUp.reason})` : ""}: use scheduleWork to check back, or getChatStatus({ sessionId, machine: "${target.machineId}" }).`,
       ...(warnings.length ? { warnings } : {}),
     };

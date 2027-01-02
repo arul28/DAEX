@@ -593,6 +593,7 @@ struct FilesProofArtifactSheet: View {
   private var syncService: SyncService { syncPublishes.service }
 
   let artifact: ComputerUseArtifactSummary
+  let owner: LaneDetailAddress
 
   @State private var blob: SyncFileBlob?
   /// Decoded once per load: this body runs on every sync publish, several a second on a busy machine.
@@ -665,7 +666,7 @@ struct FilesProofArtifactSheet: View {
           .accessibilityLabel("Copy proof reference")
         }
       }
-      .task(id: artifact.id) {
+      .task(id: owner.key + "|" + artifact.id) {
         await loadArtifact()
       }
     }
@@ -715,19 +716,26 @@ struct FilesProofArtifactSheet: View {
 
   @MainActor
   private func loadArtifact() async {
+    guard !Task.isCancelled else { return }
+    blob = nil
+    previewImage = nil
     errorMessage = nil
     do {
-      let loaded = try await syncService.readArtifact(artifactId: artifact.id, uri: artifact.uri)
-      // A video shows its fallback, never a picture: its megabytes are not decoded.
-      if !isVideo {
-        previewImage = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-          let bytes = loaded.encoding.lowercased() == "base64" ? Data(base64Encoded: loaded.content) : Data(loaded.content.utf8)
-          return bytes.flatMap { UIImage(data: $0) }?.preparingForDisplay()
-        }.value
-      }
-      // Last: a blob with no picture is drawn as "Preview unavailable".
+      // Videos show only the reference. Avoid fetching their bytes on cellular.
+      guard !isVideo else { return }
+      let loaded = try await syncService.readLaneProof(artifactId: artifact.id, uri: artifact.uri, owner: owner)
+      try Task.checkCancellation()
+      let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+        let bytes = loaded.encoding.lowercased() == "base64" ? Data(base64Encoded: loaded.content) : Data(loaded.content.utf8)
+        return bytes.flatMap { UIImage(data: $0) }?.preparingForDisplay()
+      }.value
+      try Task.checkCancellation()
+      previewImage = image
       blob = loaded
+    } catch is CancellationError {
+      if !Task.isCancelled { dismiss() }
     } catch {
+      guard !Task.isCancelled else { return }
       blob = nil
       previewImage = nil
       errorMessage = error.localizedDescription

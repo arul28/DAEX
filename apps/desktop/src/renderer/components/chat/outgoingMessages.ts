@@ -24,6 +24,7 @@ import { APP_WILL_QUIT_EVENT } from "../../../shared/appWillQuit";
 import { isSettledSteerDeliveryState, steerReachedModel } from "../../../shared/chatTranscript";
 import { OUTGOING_MESSAGE_METADATA_KEY } from "../../../shared/chatUserMessageStatus";
 import { prependThreadReview } from "../../../shared/threadComments";
+import { isAccountReadCurrent, onAccountScopeChange, type AccountReadStamp } from "../../state/accountScopedStorage";
 import { userMessageVisibleText } from "./chatRuntimeState";
 
 type UserMessageEvent = Extract<AgentChatEvent, { type: "user_message" }>;
@@ -40,6 +41,8 @@ export function outgoingBubbleText(text: string, review: OutgoingReview | null |
 
 export type OutgoingMessage = {
   clientSendId: string;
+  /** A personal send belongs to the account at Enter, even while it waits its turn. */
+  personalAccount?: AccountReadStamp | null;
   sessionId: string;
   /** Enter, ISO 8601: the bubble's time. */
   timestamp: string;
@@ -77,6 +80,15 @@ function write(sessionId: string, next: readonly OutgoingMessage[]): void {
   for (const listener of listeners) listener();
 }
 
+// Session IDs alone cannot separate accounts. Remove the queued preview
+// immediately, even if the earlier send blocking its dispatch never settles.
+onAccountScopeChange(() => {
+  for (const [id, messages] of byChat) {
+    const kept = messages.filter((message) => !message.personalAccount || isAccountReadCurrent(message.personalAccount));
+    if (kept.length !== messages.length) write(id, kept);
+  }
+});
+
 export function subscribeOutgoingMessages(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
@@ -87,6 +99,7 @@ export function outgoingMessagesOf(sessionId: string | null | undefined): readon
 }
 
 export function addOutgoingMessage(message: OutgoingMessage): void {
+  if (message.personalAccount && !isAccountReadCurrent(message.personalAccount)) return;
   write(message.sessionId, [...outgoingMessagesOf(message.sessionId), message]);
 }
 

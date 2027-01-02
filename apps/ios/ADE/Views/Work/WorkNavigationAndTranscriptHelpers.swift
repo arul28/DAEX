@@ -682,7 +682,7 @@ private func collapseDuplicatedStreamPunctuation(in input: String) -> String {
 
 func workSessionPreviewText(_ rawPreview: String?) -> String? {
   guard let rawPreview else { return nil }
-  let trimmed = collapseDuplicatedWorkStreamTextIfNeeded(rawPreview)
+  let trimmed = collapseDuplicatedWorkStreamTextIfNeeded(WorkMentionConnection.preview(rawPreview))
     .trimmingCharacters(in: .whitespacesAndNewlines)
   return trimmed.isEmpty ? nil : trimmed
 }
@@ -1153,6 +1153,7 @@ struct WorkToolCardFold {
         turnId: turnId ?? existing?.turnId,
         parentItemId: existing?.parentItemId
       )
+      cardsById[itemId]?.isGeneratedMedia = envelope.isGeneratedMedia || existing?.isGeneratedMedia == true
     case .webSearch(let query, let action, let actions, let results, let status, let itemId, let turnId):
       // Web searches are tool calls — render them as tool cards so they're
       // absorbed into the same `Tool calls` cluster as Read/Bash/etc. on the

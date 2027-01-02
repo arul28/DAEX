@@ -8,9 +8,13 @@ import {
   DEVELOPMENT_ADE_CLERK_OAUTH_CLIENT_ID,
 } from "../../../shared/accountDirectory";
 import { MemoryStorage } from "../sync/envStore";
+import { accountDeleteFailureReason, stripElectronErrorWrapper } from "../../../shared/codedError";
 import { BrowserAccountClient, readBrowserAccountConfig } from "./client";
 import { webAccountCloudApi } from "./cloudApi";
 import { BrowserAccountSessionStore } from "./sessionStore";
+import { parseOpenTarget } from "../shell/webRoutes";
+import { resolveWebAccountProjectLink } from "../shell/ownedLinkResolution";
+import { ACCOUNT_PROJECT_PATHS } from "../../../shared/accountProject";
 import { CLOUD_PATHS, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "../../../../../account-directory/src/cloud/contract";
 
 class MemorySessionStorage {
@@ -461,8 +465,13 @@ describe("BrowserAccountClient", () => {
     expect(client.isSessionLeaseCurrent(initialLease!)).toBe(false);
 
     now += 1_000;
-    await expect(client.getAccessToken()).rejects.toThrow("temporary network failure");
+    const refresh = client.getAccessToken();
+    const machines = client.loadMachines();
+    await expect(refresh).rejects.toThrow("temporary network failure");
+    // The session survives, but the old computer list cannot authorize a shared key.
+    await expect(machines).resolves.toMatchObject({ state: "signed_in", machinesUnconfirmed: true });
     expect(client.getSnapshot().state).toBe("signed_in");
+    expect(client.getSnapshot()).not.toHaveProperty("machinesUnconfirmed");
     await expect(client.getAccessToken()).resolves.toBe(refreshedToken);
     expect(refreshAttempts).toBe(3);
   });
@@ -847,6 +856,74 @@ describe("BrowserAccountClient", () => {
     expect(client.getSnapshot().machines.map((machine) => machine.machineKey)).toEqual(["alpha"]);
   });
 
+  describe("account deletion", () => {
+    async function signedInClient(onDelete: (init: RequestInit) => Promise<Response>) {
+      const assigned: string[] = [];
+      const location = browserLocation(assigned);
+      const client = new BrowserAccountClient({
+        config: {
+          issuer: "https://clerk.example",
+          clientId: "client_ade",
+          directoryBaseUrl: "https://directory.example",
+          relayBaseUrls: [],
+        },
+        fetchImpl: async (input, init) => {
+          if (String(input) === "https://clerk.example/oauth/token") {
+            return Response.json({ access_token: accessToken(), refresh_token: "refresh", expires_in: 3600 });
+          }
+          if (String(input) === "https://directory.example/account/delete") return onDelete(init!);
+          return Response.json({ machines: [] });
+        },
+        location,
+        history: { replaceState: () => {} },
+        storage: new MemorySessionStorage(),
+        sessionStore: new BrowserAccountSessionStore(new MemoryStorage()),
+      });
+      await completeSignIn(client, location, assigned);
+      return client;
+    }
+
+    it("allows the server's full deletion window, then reports a timeout without losing the session", async () => {
+      const client = await signedInClient(({ signal }) => new Promise((_, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+      }));
+      vi.useFakeTimers();
+      try {
+        const result = client.deleteAccount().catch((error: Error) => error);
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(vi.getTimerCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(1);
+        const error = await result;
+        expect(error).toMatchObject({ code: "account_delete_timeout" });
+        expect(accountDeleteFailureReason(error)).toBe("timeout");
+        expect(client.getSnapshot().state).toBe("signed_in");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the session on failure and signs out only after a confirmed deletion", async () => {
+      const statuses = [401, 401, 503, 403, 200, 200];
+      const client = await signedInClient(async ({ method, body }) => {
+        expect(method).toBe("POST");
+        expect(JSON.parse(String(body))).toEqual({ confirm: "delete" });
+        const status = statuses.shift();
+        return Response.json(statuses.length ? { error: { message: "Refusal" } } : { deleted: true }, { status });
+      });
+      await expect(client.deleteAccount("another_user")).rejects.toMatchObject({ code: "account_delete_signed_out" });
+      for (const reason of ["unauthorized", "unavailable", "refused", "refused"]) {
+        const error = await client.deleteAccount().catch((cause: Error) => cause);
+        expect(error).toMatchObject({ code: `account_delete_${reason}` });
+        const ipc = new Error(`Error invoking remote method 'deleteAccount': ${String(error)}`);
+        expect(accountDeleteFailureReason(ipc)).toBe(reason);
+        expect(stripElectronErrorWrapper(ipc.message)).toBe("Refusal");
+        expect(client.getSnapshot().state).toBe("signed_in");
+      }
+      await expect(client.deleteAccount()).resolves.toMatchObject({ state: "signed_out" });
+      await expect(client.deleteAccount()).rejects.toMatchObject({ code: "account_delete_signed_out" });
+    });
+  });
+
   it("turns a hung directory delete into a timeout the confirm sheet can dismiss", async () => {
     const assigned: string[] = [];
     const location = browserLocation(assigned);
@@ -921,6 +998,42 @@ describe("BrowserAccountClient", () => {
       `GET ${CLOUD_PATHS.bootstrap}`, `GET ${CLOUD_PATHS.account}`, `GET ${CLOUD_PATHS.access}`, `POST ${CLOUD_PATHS.billingPortal}`, `GET ${CLOUD_PATHS.account}`,
     ]);
     for (const headers of sent.values()) expect(headers.get(CLOUD_PRICING_HEADER)).toBe(CLOUD_PRICING_VERSION);
+  });
+
+  it("keeps an account-only link retryable through a directory outage while an explicit owner can still open", async () => {
+    const assigned: string[] = [];
+    const location = browserLocation(assigned);
+    const id = `ap_${"1".repeat(32)}`;
+    const copy = { machineKey: "machine-a", checkoutId: "checkout-a", projectId: id, rootPath: "/demo" };
+    let offline = true;
+    const client = new BrowserAccountClient({
+      config: { issuer: "https://clerk.example", clientId: "client_ade", directoryBaseUrl: "https://directory.example", relayBaseUrls: [] },
+      location, history: { replaceState: () => {} }, storage: new MemorySessionStorage(),
+      sessionStore: new BrowserAccountSessionStore(new MemoryStorage()),
+      fetchImpl: async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/oauth/token") return Response.json({ access_token: accessToken(), refresh_token: "fake", expires_in: 3600 });
+        if (path !== ACCOUNT_PROJECT_PATHS.root) return Response.json({ machines: [{ machineKey: "machine-a", online: true }] });
+        if (offline) return new Response(null, { status: 503 });
+        return Response.json({ cursor: 1, projects: [
+          { id, host: "github", owner: "acme", name: "demo", repoKey: "github.com/acme/demo", copies: [copy] },
+        ] });
+      },
+    });
+    await completeSignIn(client, location, assigned);
+    const url = `?type=pr&number=12&accountProjectId=${id}`;
+    const link = parseOpenTarget(url)!;
+    const explicit = parseOpenTarget(`${url}&accountMachineKey=machine-b&projectId=checkout-b`)!;
+    expect(await resolveWebAccountProjectLink(link, client)).toMatchObject({
+      kind: "stop", failure: { kind: "directory-unavailable", retryable: true },
+    });
+    expect(await resolveWebAccountProjectLink(explicit, client)).toEqual({ kind: "go", target: explicit });
+    offline = false;
+    expect(await resolveWebAccountProjectLink(link, client)).toMatchObject({
+      kind: "go", target: { ownership: { accountMachineKey: "machine-a", projectId: "checkout-a" } },
+    });
+    offline = true;
+    expect(await resolveWebAccountProjectLink(link, client)).toMatchObject({ kind: "stop", failure: { retryable: true } });
   });
 
   it("ignores stale applyBootstrapMachines payloads after sign-out or newer directory updates", async () => {

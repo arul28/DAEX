@@ -12,14 +12,6 @@
  * - Pi's `auth.json` is merged one entry at a time under Pi's own lock (the
  *   `<file>.lock` folder of proper-lockfile). Kimi's config gets one section,
  *   only when it has none. Qwen's settings get only their auth part.
- *   Antigravity's sign-in is the agy CLI's token file
- *   (`~/.gemini/antigravity-cli/antigravity-oauth-token`); the CLI's settings
- *   are not written.
- * - OpenCode's sign-in is a row of ADE's own OpenCode store, written through
- *   OpenCode's own API (`setOpenCodeCredentialWriter`), never by SQL: OpenCode
- *   makes and migrates its store, checks the value, and a running server has
- *   the row at once. The row is removed only while it is still the one ADE
- *   wrote; a sign-in the person made there is another row and stays.
  * - A cloud computer that does not own a renewing sign-in gets it
  *   access-only: its refresh token is taken out (`accessOnlyFile`). Only a
  *   cloud computer that took the renewal over (step 3b, `full`) gets the full
@@ -44,19 +36,18 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
+import { ANTIGRAVITY_TOKEN_FILE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, inspectAntigravityCredentials, storedAntigravityGeminiKey } from "../ai/antigravityAuth";
 import { writeFileAtomic } from "../state/durableFile";
-import { captureError } from "../../../shared/sentry/capture";
+import { pathsEqual } from "../shared/pathCompare";
+import { splitGrokAuth } from "../shared/grokAuthFile";
 import { isRecord } from "../shared/utils";
-import { isDetachedOpenCodeCredential, readOpenCodeCarryMark, readOpenCodeCredentialValue, type OpenCodeCarryCredential } from "../opencode/openCodeCredentials";
 import {
-  OPENCODE_DB_REL,
   accessOnlyFile,
-  accessOnlyOpenCodeValue,
   accessOnlyPiEntry,
   carryRootDir,
   carryRow,
   isApplyFileAllowed,
-  parseAntigravitySettings,
   type CarriedFile,
   type CarryContext,
   type ParsedLogin,
@@ -64,6 +55,7 @@ import {
 import { carriedFileBytes, loginContentHash, shortHash } from "./providerLoginPayload";
 
 export type AppliedFile = { abs: string; hash: string };
+type OpenCodeAppliedRow = { dbPath: string; id: string; valueHash: string };
 
 export type AppliedEntry = {
   provider: ProviderLoginProvider;
@@ -79,13 +71,20 @@ export type AppliedEntry = {
   loginHashes: string[];
   pi?: { authPath: string; slot: string; entryHash: string };
   kimiConfig?: { path: string };
-  qwen?: { path: string; partHash: string; envKeys: string[]; wroteProviders: boolean };
-  /** The OpenCode credential row apply wrote: its id, and the short hash of its value as OpenCode stored it. */
+  /** Only auth.type is ours. Restore the prior OAuth selector on removal. */
+  antigravity?: { path: string; previousType?: "oauth-personal" | "oauth-business"; createdAuth: boolean };
+  qwen?: {
+    path: string;
+    partHash: string;
+    /** An interrupted replacement owns exactly the before and after settings blocks. */
+    pendingPartHash?: string;
+    envKeys: string[];
+    wroteProviders: boolean;
+    keyModelsVersion?: number;
+  };
+  /** Old row identifiers only. Never open, update or remove the OpenCode store from sync. */
   openCode?: OpenCodeAppliedRow;
-  /** Earlier OpenCode rows apply wrote whose removal failed (a busy store): each later apply and the sign-out try again. */
   openCodeLeft?: OpenCodeAppliedRow[];
-  /** The agent settings fields apply wrote, by dotted name, with the short hash of each value. */
-  antigravity?: { path: string; fields: Record<string, string> };
   /** The copy's expiry (epoch ms), for the short wait before a turn (step 3a); null when it has none. */
   expiresAt?: number | null;
   /** This cloud computer took the renewal over: the full copy is here, and it renews and pushes it (step 3b). */
@@ -145,7 +144,13 @@ export function readAppliedState(adeDir: string): AppliedStateFile | null {
 export function writeAppliedState(adeDir: string, state: AppliedStateFile): void {
   const filePath = appliedStatePath(adeDir);
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  writeFileAtomic(filePath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  // A failed replacement must leave the prior ownership record intact.
+  const qwen = state.applied.qwen;
+  writeFileAtomic(filePath, `${JSON.stringify(state)}\n`, {
+    mode: 0o600,
+    renameOnly: qwen?.source === "key:qwen",
+    fsync: qwen?.qwen?.pendingPartHash != null,
+  });
 }
 
 // ── writing ───────────────────────────────────────────────────────────
@@ -211,12 +216,50 @@ function readBytes(file: string): Buffer | null {
   return Buffer.isBuffer(result) ? result : null;
 }
 
-/** Remove a file only while it is still the one ADE wrote. */
-function removeIfOurs(file: AppliedFile): "removed" | "changed" | "gone" {
-  const current = readBytes(file.abs);
+/** A Grok `auth.json` in its two parts (`splitGrokAuth`); null for any other content. */
+function grokAuthParts(bytes: Buffer): ReturnType<typeof splitGrokAuth> | null {
+  try {
+    const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
+    return isRecord(parsed) ? splitGrokAuth(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The hash of the Grok Build part, as capture reads it; null when the file holds none. */
+function grokBuildHash(bytes: Buffer): string | null {
+  const build = grokAuthParts(bytes)?.build;
+  return build && Object.keys(build).length ? shortHash(encodeJson(build)) : null;
+}
+
+/** `bytes` (a Grok Build login) plus the other logins the file here holds; null when either can't be read. */
+function withLocalGrokLogins(abs: string, bytes: Buffer): Buffer | null {
+  const incoming = grokAuthParts(bytes);
+  const current = readBytesChecked(abs);
+  if (!incoming || current === "unreadable") return null;
+  const rest = current === "missing" ? {} : grokAuthParts(current)?.rest;
+  if (!rest) return null;
+  // A copy an older DAEX made can hold the other computer's 1.x login: that part is never written.
+  return Object.keys({ ...rest, ...incoming.rest }).length ? encodeJson({ ...rest, ...incoming.build }) : bytes;
+}
+
+/** What `current` is to an applied file: what DAEX wrote, something else, or (Grok) a file whose Grok Build part is gone. */
+function compareApplied(provider: ProviderLoginProvider, file: AppliedFile, current: Buffer): "same" | "changed" | "missing" {
+  if (shortHash(current) === file.hash) return "same";
+  if (provider !== "grok") return "changed";
+  const parts = grokAuthParts(current);
+  if (parts && !Object.keys(parts.build).length) return "missing";
+  return grokBuildHash(current) === file.hash ? "same" : "changed";
+}
+
+/** Remove a file only while it is still the one ADE wrote. From a Grok file, only the Grok Build part goes. */
+function removeIfOurs(provider: ProviderLoginProvider, file: AppliedFile, current = readBytes(file.abs)): "removed" | "changed" | "gone" {
   if (!current) return "gone";
-  if (shortHash(current) !== file.hash) return "changed";
-  fs.rmSync(file.abs, { force: true });
+  const state = compareApplied(provider, file, current);
+  if (state !== "same") return state === "missing" ? "gone" : "changed";
+  const rest = provider === "grok" ? grokAuthParts(current)?.rest : null;
+  if (rest && Object.keys(rest).length) writePrivateFileAtomic(file.abs, encodeJson(rest));
+  else fs.rmSync(file.abs, { force: true });
   return "removed";
 }
 
@@ -224,7 +267,7 @@ export type AppliedEntryState = "present" | "missing" | "changed" | "unreadable"
 
 /** True when an applied entry wrote files or store entries on disk (not an own-login or memory-only marker). */
 export function hasAppliedTargets(entry: AppliedEntry): boolean {
-  return entry.files.length > 0 || Boolean(entry.pi || entry.qwen || entry.openCode);
+  return entry.files.length > 0 || Boolean(entry.pi || entry.qwen || entry.antigravity);
 }
 
 /**
@@ -233,15 +276,19 @@ export function hasAppliedTargets(entry: AppliedEntry): boolean {
  * - "missing": at least one written part is gone and none changed (signed out / removed).
  * - "changed": at least one written part was replaced or modified locally.
  * - "unreadable": a file or store could not be read right now (lock, permissions).
- * Antigravity's settings fields are left out: Antigravity rewrites them itself.
  */
 export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
+  if (entry.provider === "opencode") return "changed";
   let missing = false;
   for (const file of entry.files) {
     const current = readBytesChecked(file.abs);
     if (current === "unreadable") return "unreadable";
     if (current === "missing") missing = true;
-    else if (shortHash(current) !== file.hash) return "changed";
+    else {
+      const state = compareApplied(entry.provider, file, current);
+      if (state === "changed") return "changed";
+      if (state === "missing") missing = true;
+    }
   }
   if (entry.pi) {
     const current = readJsonObject(entry.pi.authPath);
@@ -249,21 +296,17 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
     if (current === "missing" || !(entry.pi.slot in current)) missing = true;
     else if (shortHash(JSON.stringify(current[entry.pi.slot])) !== entry.pi.entryHash) return "changed";
   }
+  if (entry.antigravity && entry.source === "key:antigravity") {
+    const current = readJsonObject(entry.antigravity.path);
+    if (current === "unreadable") return "unreadable";
+    if (current === "missing" || !isRecord(current.auth) || !("type" in current.auth)) missing = true;
+    else if (current.auth.type !== "gemini-api-key") return "changed";
+  }
   if (entry.qwen) {
     const current = readJsonObject(entry.qwen.path);
     if (current === "unreadable") return "unreadable";
     if (current === "missing") missing = true;
-    else if (qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) return "changed";
-  }
-  if (entry.openCode) {
-    const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
-    if (current === "unreadable") return "unreadable";
-    if (current && !openCodeRowIsDaexs(current, entry.openCode)) return "changed";
-    // A sign-in made here after apply is another row, and OpenCode uses it: the copy is no longer the one in use.
-    const inUse = readOpenCodeCarryMark(entry.openCode.dbPath);
-    if (inUse === "unreadable") return "unreadable";
-    if (inUse && inUse.id !== entry.openCode.id) return "changed";
-    if (!current || isDetachedOpenCodeCredential(current) || !inUse) missing = true;
+    else if (!ownsQwenPart(entry.qwen, qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)))) return "changed";
   }
   return missing ? "missing" : "present";
 }
@@ -272,32 +315,11 @@ export function appliedEntryState(entry: AppliedEntry): AppliedEntryState {
  * Every part of an applied entry is still what ADE wrote, or gone: its files,
  * and the parts kept outside them, Pi's entry in its shared auth file and
  * Qwen's auth fields in its settings (an entry for them has no files). A
- * changed part is someone's own sign-in now. Antigravity's fields are left
- * out: Antigravity rewrites them itself.
+ * changed part is someone's own sign-in now.
  */
 export function appliedEntryUnchanged(entry: AppliedEntry): boolean {
   const state = appliedEntryState(entry);
   return state === "present" || state === "missing";
-}
-
-// ── OpenCode's store (written through OpenCode's own server) ─────────
-
-/**
- * Writes the carried opencode.ai row into ADE's OpenCode store through
- * OpenCode's `credential` API. The brain sets the real one
- * (`openCodeCarryWriter.ts`); without it an OpenCode sign-in is not applied.
- */
-export type OpenCodeCredentialWriter = {
-  /** Add the row (a new id) to the store at `dbPath` and make it the one in use. "not_installed": no OpenCode here yet. */
-  put(dbPath: string, row: OpenCodeCarryCredential): Promise<"ok" | "not_installed">;
-  /** Take the row out of the store at `dbPath`, with OpenCode not installed too. */
-  remove(dbPath: string, id: string): Promise<void>;
-};
-
-let openCodeWriter: OpenCodeCredentialWriter | null = null;
-
-export function setOpenCodeCredentialWriter(writer: OpenCodeCredentialWriter | null): void {
-  openCodeWriter = writer;
 }
 
 // ── Pi's lock (proper-lockfile 4.1.2, as Pi takes it) ─────────────────
@@ -406,77 +428,13 @@ function qwenPartOf(settings: Record<string, unknown>, envKeys?: readonly string
 
 const qwenPartHash = (part: QwenPart): string => shortHash(JSON.stringify(part));
 
-// ── Antigravity's agent settings (`~/.gemini/antigravity-cli/settings.json`) ──
-
-function readDotted(record: Record<string, unknown>, name: string): unknown {
-  const [group, field] = name.split(".") as [string, string];
-  const inner = record[group];
-  return isRecord(inner) ? inner[field] : undefined;
-}
-
-const fieldHash = (record: Record<string, unknown>, name: string): string => shortHash(JSON.stringify(readDotted(record, name) ?? null));
-
-/** Take these dotted fields out, and a group left empty with them. */
-function withoutFields(record: Record<string, unknown>, names: readonly string[]): Record<string, unknown> {
-  const next = { ...record };
-  for (const name of names) {
-    const [group, field] = name.split(".") as [string, string];
-    if (!isRecord(next[group])) continue;
-    const inner = { ...(next[group] as Record<string, unknown>) };
-    delete inner[field];
-    if (Object.keys(inner).length) next[group] = inner;
-    else delete next[group];
-  }
-  return next;
-}
-
-/** The settings file as an object, "missing", or "unreadable" (Hjson the loose read cannot take). */
-function readAntigravitySettingsFile(file: string): Record<string, unknown> | "missing" | "unreadable" {
-  const raw = readBytes(file);
-  if (!raw) return "missing";
-  return parseAntigravitySettings(raw.toString("utf8")) ?? "unreadable";
+function ownsQwenPart(qwen: NonNullable<AppliedEntry["qwen"]>, hash: string): boolean {
+  return hash === qwen.partHash || hash === qwen.pendingPartHash;
 }
 
 // ── the readback that tells capture "this file is the account's" ──────
 
 /** Hash what capture would read back from this provider's files now (one slot for Pi). */
-/** The login hashes capture will read for an OpenCode row, from the row itself. */
-function openCodeLoginHashes(row: OpenCodeCarryCredential, ctx: CarryContext): string[] {
-  const carry = carryRow("opencode");
-  const bundle = carry.locate?.(ctx)[0];
-  if (!bundle || !carry.parse) return [];
-  const parsed = carry.parse(bundle, new Map([[OPENCODE_DB_REL, Buffer.from(JSON.stringify(row))]]), ctx);
-  return "unreadable" in parsed ? [] : parsed.logins.map((login) => loginContentHash(login));
-}
-
-type OpenCodeAppliedRow = { dbPath: string; id: string; valueHash: string };
-
-/** Still what apply wrote, or a removal of DAEX's own that stopped halfway. Anything else is the person's. */
-function openCodeRowIsDaexs(value: Record<string, unknown>, row: OpenCodeAppliedRow): boolean {
-  return isDetachedOpenCodeCredential(value) || shortHash(JSON.stringify(value)) === row.valueHash;
-}
-
-/**
- * Take ADE's own earlier OpenCode rows out: a row that is gone or that
- * someone changed is left alone. Answers the rows a failure kept, to try again.
- */
-async function removeOpenCodeRows(rows: readonly OpenCodeAppliedRow[]): Promise<OpenCodeAppliedRow[]> {
-  const left: OpenCodeAppliedRow[] = [];
-  for (const row of rows) {
-    const current = readOpenCodeCredentialValue(row.dbPath, row.id);
-    if (current === null || (current !== "unreadable" && !openCodeRowIsDaexs(current, row))) continue;
-    try {
-      if (current === "unreadable") throw Object.assign(new Error("OpenCode's store is busy."), { code: "EBUSY" });
-      if (!openCodeWriter) throw Object.assign(new Error("OpenCode is not available here."), { code: "ENOWRITER" });
-      await openCodeWriter.remove(row.dbPath, row.id);
-    } catch (error) {
-      captureError(error, { level: "warning", handled: true, tags: { area: "provider_logins", seam: "opencode_previous_copy" } });
-      left.push(row);
-    }
-  }
-  return left;
-}
-
 export function readBackLoginHashes(provider: ProviderLoginProvider, slot: string | null, ctx: CarryContext): string[] {
   return readBackLogins(provider, slot, ctx).map(loginContentHash);
 }
@@ -488,8 +446,8 @@ export function readBackLogins(provider: ProviderLoginProvider, slot: string | n
   for (const bundle of row.locate(ctx)) {
     const contents = new Map<string, Buffer>();
     for (const spec of bundle.files) {
-      const bytes = spec.store ? spec.store.read(spec.abs) : readBytes(spec.abs);
-      if (bytes && bytes !== "unreadable") contents.set(spec.rel, bytes);
+      const bytes = readBytes(spec.abs);
+      if (bytes) contents.set(spec.rel, bytes);
     }
     if (!contents.size) continue;
     const parsed = row.parse(bundle, contents, ctx);
@@ -510,7 +468,7 @@ export function readBackLogins(provider: ProviderLoginProvider, slot: string | n
  * settings with comments). What goes with a login but is not one stays: Kimi's device id.
  */
 export function entryOfLocalLogin(provider: ProviderLoginProvider, key: string, login: ParsedLogin, ctx: CarryContext, now: number): AppliedEntry | null {
-  if (provider === "proxy" || provider === "copilot") return null;
+  if (provider === "proxy" || provider === "copilot" || provider === "opencode") return null;
   const entry: AppliedEntry = {
     provider, source: key, contentHash: loginContentHash(login), accessOnly: false, renewalSafe: true, files: [], loginHashes: [], appliedAt: now,
   };
@@ -529,16 +487,13 @@ export function entryOfLocalLogin(provider: ProviderLoginProvider, key: string, 
     if (file.rel === "device_id") continue;
     const dir = carryRootDir(file.root, ctx);
     if (!dir) return null;
-    entry.files.push({ abs: path.join(dir, ...file.rel.split("/")), hash: shortHash(carriedFileBytes(file)) });
+    const abs = path.join(dir, ...file.rel.split("/"));
+    entry.files.push({ abs, hash: shortHash(carriedFileBytes(file)) });
   }
   if (provider === "pi" && isRecord(login.parts?.piEntry)) {
     entry.pi = { authPath: path.join(carryRootDir("piAgent", ctx)!, "auth.json"), slot: login.slot, entryHash: shortHash(JSON.stringify(login.parts.piEntry)) };
   }
-  const row = provider === "opencode" && isRecord(login.parts?.openCodeCredential) ? login.parts.openCodeCredential : null;
-  if (row && typeof row.id === "string") {
-    entry.openCode = { dbPath: path.join(carryRootDir("openCodeData", ctx)!, OPENCODE_DB_REL), id: row.id, valueHash: shortHash(JSON.stringify(row.value)) };
-  }
-  return entry.files.length || entry.pi || entry.openCode ? entry : null;
+  return entry.files.length || entry.pi ? entry : null;
 }
 
 export type LocalLoginFileBackup = ReadonlyArray<
@@ -639,7 +594,7 @@ export type ApplySignIn = {
 
 export type ApplyResult =
   | { ok: true; entry: AppliedEntry }
-  | { ok: false; reason: "refused_path" | "unreadable_target" | "nothing_to_write" | "write_failed" | "not_installed"; code?: string | null };
+  | { ok: false; reason: "refused_path" | "unreadable_target" | "nothing_to_write" | "write_failed"; code?: string | null };
 
 /**
  * Write one sign-in. A renewing copy is access-only unless this cloud
@@ -648,9 +603,9 @@ export type ApplyResult =
  * that this one does not write is removed when it is still ADE's.
  */
 export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | null, ctx: CarryContext, now: number): Promise<ApplyResult> {
+  if (carryRow(want.provider).carry !== "carried") return { ok: false, reason: "refused_path" };
   const accessOnly = want.class === "renewing" && !want.full;
   let renewalSafe = true;
-  let openCodeSentHashes: string[] | null = null;
   const files: AppliedFile[] = [];
   const entry: AppliedEntry = {
     provider: want.provider,
@@ -698,8 +653,16 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
         bytes = cut.data;
         renewalSafe &&= cut.renewalSafe;
       }
+      let hash = shortHash(bytes);
+      if (want.provider === "grok") {
+        if (!grokBuildHash(bytes)) return { ok: false, reason: "nothing_to_write" };
+        const merged = withLocalGrokLogins(abs, bytes);
+        if (!merged) return { ok: false, reason: "unreadable_target" };
+        bytes = merged;
+        hash = grokBuildHash(bytes) ?? hash;
+      }
       writePrivateFileAtomic(abs, bytes);
-      if (!entry.qwen || entry.qwen.path !== abs) files.push({ abs, hash: shortHash(bytes) });
+      if (!entry.qwen || entry.qwen.path !== abs) files.push({ abs, hash });
     }
 
     const piEntry = want.provider === "pi" && isRecord(want.parts?.piEntry) ? want.parts!.piEntry as Record<string, unknown> : null;
@@ -731,45 +694,16 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
         entry.kimiConfig = previous.kimiConfig;
       }
     }
-
-    if (want.provider === "opencode") {
-      const row = isRecord(want.parts?.openCodeCredential) ? want.parts!.openCodeCredential as Record<string, unknown> : null;
-      const value = row && isRecord(row.value) ? row.value as Record<string, unknown> : null;
-      if (!row || !value || typeof row.id !== "string" || !row.id) return { ok: false, reason: "nothing_to_write" };
-      if (!openCodeWriter) return { ok: false, reason: "not_installed" };
-      const written = accessOnly ? accessOnlyOpenCodeValue(value) : value;
-      const label = typeof row.label === "string" && row.label ? row.label : "default";
-      const dbPath = path.join(carryRootDir("openCodeData", ctx)!, OPENCODE_DB_REL);
-      // Each copy is a new row: the copy before stays in use until this one is in, so a failed write loses nothing.
-      const id = `cred_ade${crypto.randomBytes(10).toString("hex")}`;
-      const previousUnchanged = previous?.openCode ? appliedEntryUnchanged({ ...previous, files: [] }) : false;
-      if (await openCodeWriter.put(dbPath, { id, label, value: written }) === "not_installed") return { ok: false, reason: "not_installed" };
-      const stored = readOpenCodeCredentialValue(dbPath, id);
-      if (!stored) return { ok: false, reason: "write_failed" };
-      // OpenCode took the row but the store is busy now: it is tracked with what was sent, so capture never
-      // reads ADE's copy as this computer's own sign-in and sign-out still removes it.
-      entry.openCode = { dbPath, id, valueHash: shortHash(JSON.stringify(stored === "unreadable" ? written : stored)) };
-      if (stored === "unreadable") openCodeSentHashes = openCodeLoginHashes({ id, label, value: written }, ctx);
-      // Then the copy before goes, while it is still ADE's; a row the person changed stays. The new copy is
-      // in use already, so a failed removal is never a failed apply: the row is kept on the entry to try again.
-      const earlier = [...(previous?.openCodeLeft ?? []), ...(previous?.openCode && previousUnchanged ? [previous.openCode] : [])];
-      const left = earlier.length ? await removeOpenCodeRows(earlier) : [];
-      if (left.length) entry.openCodeLeft = left;
-    }
-
-    // Antigravity: the token file is the whole sign-in (it names its own
-    // method), so agy's settings are not touched. An entry an earlier ADE left
-    // in them is undone by `removeEntry`.
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
   }
 
   // A file the previous copy wrote that this one does not (a Kimi slot that moved) goes, if still ADE's.
   for (const old of previous?.files ?? []) {
-    if (!files.some((file) => file.abs === old.abs)) removeIfOurs(old);
+    if (!files.some((file) => file.abs === old.abs)) removeIfOurs(want.provider, old);
   }
   entry.renewalSafe = renewalSafe;
-  entry.loginHashes = openCodeSentHashes ?? readBackLoginHashes(want.provider, want.provider === "pi" ? want.slot : null, ctx);
+  entry.loginHashes = readBackLoginHashes(want.provider, want.provider === "pi" ? want.slot : null, ctx);
   return { ok: true, entry };
 }
 
@@ -777,7 +711,6 @@ export async function applySignIn(want: ApplySignIn, previous: AppliedEntry | nu
 
 /** The providers whose sign-in a cloud computer can take over and so may come back renewed. */
 const WRITE_BACK_FILES: Partial<Record<ProviderLoginProvider, RegExp>> = {
-  codex: /^auth\.json$/,
   grok: /^auth\.json$/,
   // Only the token file: the person's `device_id` and config here stay as they are.
   kimi: /^credentials\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/,
@@ -794,7 +727,7 @@ export type WriteBack = {
 
 export type WriteBackResult =
   | { ok: true; loginHashes: string[] }
-  | { ok: false; reason: "local_changed" | "refused_path" | "unreadable_target" | "nothing_to_write" | "write_failed"; code?: string | null };
+  | { ok: false; reason: "local_changed" | "refused_path" | "unreadable_target" | "unreadable_copy" | "nothing_to_write" | "write_failed"; code?: string | null };
 
 function modeOf(abs: string): number {
   try {
@@ -852,7 +785,9 @@ export async function writeBackSignIn(back: WriteBack, ctx: CarryContext): Promi
       // Only over the login file that is there: a sign-out here is never undone.
       if (!fs.existsSync(target.abs)) return { ok: false, reason: "local_changed" };
       if (!stillOurs()) return { ok: false, reason: "local_changed" };
-      writePrivateFileAtomic(target.abs, target.bytes, modeOf(target.abs));
+      const bytes = back.provider === "grok" ? withLocalGrokLogins(target.abs, target.bytes) : target.bytes;
+      if (!bytes) return { ok: false, reason: "unreadable_copy" };
+      writePrivateFileAtomic(target.abs, bytes, modeOf(target.abs));
     }
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
@@ -860,42 +795,47 @@ export async function writeBackSignIn(back: WriteBack, ctx: CarryContext): Promi
   return { ok: true, loginHashes: readBackLoginHashes(back.provider, back.provider === "pi" ? back.slot : null, ctx) };
 }
 
-/** The Codex `auth.json` a saved OpenAI key becomes, in the shape `codex login --with-api-key` writes. */
-function codexKeyFileBytes(token: string): Buffer {
-  return encodeJson({ auth_mode: "apikey", OPENAI_API_KEY: token });
-}
-
-export function applyCodexKey(source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number): ApplyResult {
-  const abs = path.join(carryRootDir("codexHome", ctx)!, "auth.json");
-  const bytes = codexKeyFileBytes(token);
-  try {
-    writePrivateFileAtomic(abs, bytes);
-  } catch (error) {
-    return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
+/** Refuse redirected settings paths, including a symlinked .gemini directory. */
+function safeAntigravitySettings(dir: string): string | null {
+  const file = path.join(dir, "settings.json");
+  for (const part of [path.dirname(dir), dir, file]) {
+    const stat = fs.lstatSync(part, { throwIfNoEntry: false });
+    if (stat && !(part === file ? stat.isFile() : stat.isDirectory())) return null;
   }
-  for (const old of previous?.files ?? []) if (old.abs !== abs) removeIfOurs(old);
-  return {
-    ok: true,
-    entry: {
-      provider: "codex",
-      source,
-      contentHash: shortHash(token),
-      accessOnly: false,
-      renewalSafe: true,
-      files: [{ abs, hash: shortHash(bytes) }],
-      loginHashes: [],
-      appliedAt: now,
-    },
-  };
+  return file;
 }
 
-/** The model a saved Qwen key (a DashScope key) signs in to, as Qwen's own docs set it up. */
+/** Select a per-chat Gemini route without changing the machine's agy login. */
+export async function prepareAntigravityNewChat(explicit = false): Promise<boolean> {
+  if (!storedAntigravityGeminiKey()) return false;
+  const { getApiCredentialSummary } = await import("../ai/apiKeyStore");
+  const key = getApiCredentialSummary("antigravity-gemini");
+  if (key?.rejectedAt || (!explicit && key?.useWhenSignedOut === false)) return false;
+  if (explicit) return true;
+  const state = await inspectAntigravityCredentials();
+  if (state.method !== null || state.effectiveMethod !== "gemini-api-key") return false;
+  const dir = antigravityCliDir();
+  const file = safeAntigravitySettings(dir);
+  if (!file || ANTIGRAVITY_TOKEN_FILES.some(name => fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false }))) return false;
+  const current = readJsonObject(file);
+  return current === "missing" || (current !== "unreadable" && !current.modelProvider
+    && (current.auth === undefined || (isRecord(current.auth) && current.auth.type == null)));
+}
+
+/** Default for a DAEX-managed DashScope key. Keep it first on upgrades. */
 export const QWEN_KEY_MODEL = {
   id: "qwen3.5-plus",
   name: "Qwen 3.5 Plus",
   baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
   envKey: "DASHSCOPE_API_KEY",
 } as const;
+
+export const QWEN_KEY_MODELS_VERSION = 2;
+const QWEN_KEY_MODELS = [
+  QWEN_KEY_MODEL,
+  { ...QWEN_KEY_MODEL, id: "qwen4-max", name: "Qwen4 Max" },
+  { ...QWEN_KEY_MODEL, id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B" },
+];
 
 /**
  * A saved ADE Cloud Qwen key in Qwen's `settings.json`: the DashScope model
@@ -906,7 +846,14 @@ export const QWEN_KEY_MODEL = {
  * person's later edit stays and a removed key leaves only ADE's part. A
  * default model is set only where the file names none.
  */
-export function applyQwenKey(source: string, token: string, ctx: CarryContext, previous: AppliedEntry | null, now: number): ApplyResult {
+export function applyQwenKey(
+  source: string,
+  token: string,
+  ctx: CarryContext,
+  previous: AppliedEntry | null,
+  now: number,
+  savePending: (entry: AppliedEntry) => boolean,
+): ApplyResult {
   const dir = carryRootDir("qwenHome", ctx);
   if (!dir) return { ok: false, reason: "refused_path" };
   const abs = path.join(dir, "settings.json");
@@ -917,16 +864,28 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
   security.auth = { selectedType: "openai" };
   target.security = security;
   target.env = { ...(isRecord(target.env) ? target.env : {}), [QWEN_KEY_MODEL.envKey]: token };
-  target.modelProviders = { openai: [{ ...QWEN_KEY_MODEL }] };
+  target.modelProviders = { openai: QWEN_KEY_MODELS };
   const model = isRecord(target.model) ? target.model : null;
   if (typeof model?.name !== "string" || !model.name.trim()) target.model = { ...(model ?? {}), name: QWEN_KEY_MODEL.id };
   const envKeys = [QWEN_KEY_MODEL.envKey];
+  const partHash = qwenPartHash(qwenPartOf(target, envKeys));
+  const prior = previous?.qwen;
+  if (previous?.source === source && prior?.wroteProviders && current !== "missing") {
+    // Persist both possibilities before replacing managed settings. On a retry the
+    // actual file may already match the pending hash from an interrupted write.
+    const currentHash = qwenPartHash(qwenPartOf(current, prior.envKeys));
+    if (prior.path !== abs || !ownsQwenPart(prior, currentHash)) return { ok: false, reason: "refused_path" };
+    if (currentHash !== partHash && !savePending({
+      ...previous,
+      qwen: { ...prior, partHash: currentHash, pendingPartHash: partHash },
+    })) return { ok: false, reason: "write_failed" };
+  }
   try {
     writePrivateFileAtomic(abs, encodeJson(target));
   } catch (error) {
     return { ok: false, reason: "write_failed", code: (error as NodeJS.ErrnoException)?.code ?? null };
   }
-  for (const old of previous?.files ?? []) removeIfOurs(old);
+  for (const old of previous?.files ?? []) removeIfOurs("qwen", old);
   return {
     ok: true,
     entry: {
@@ -937,27 +896,127 @@ export function applyQwenKey(source: string, token: string, ctx: CarryContext, p
       renewalSafe: true,
       files: [],
       loginHashes: readBackLoginHashes("qwen", null, ctx),
-      qwen: { path: abs, partHash: qwenPartHash(qwenPartOf(target, envKeys)), envKeys, wroteProviders: true },
+      qwen: { path: abs, partHash, envKeys, wroteProviders: true, keyModelsVersion: QWEN_KEY_MODELS_VERSION },
       appliedAt: now,
     },
   };
 }
 
+const PROXY_RETIRED_AUTH_FILE = /^[A-Za-z0-9._-]+\.json$/;
+const PROXY_RETIRED_BORROWED_PREFIX = "ade-borrow-";
+
+function directRetiredProxyFileName(resolvedDir: string, realDir: string, fileAbs: string): string | null {
+  const resolvedFile = path.resolve(fileAbs);
+  const dir = path.dirname(resolvedFile);
+  const name = path.basename(resolvedFile);
+  if (
+    !name
+    || !PROXY_RETIRED_AUTH_FILE.test(name)
+    || name.toLowerCase().startsWith(PROXY_RETIRED_BORROWED_PREFIX)
+  ) {
+    return null;
+  }
+  if (pathsEqual(dir, resolvedDir) || pathsEqual(dir, realDir)) return name;
+  // Legacy entries recorded before the ~/.ade -> ~/.daex home rename point
+  // through the .ade link to the same verified proxy/auth folder.
+  try {
+    if (pathsEqual(fs.realpathSync.native(dir), realDir)) return name;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Take one applied sign-in away: each file only while it is still the one
  * ADE wrote; Pi's entry only while it is unchanged; Kimi's section only when
- * ADE wrote it; Qwen's auth part only while it is unchanged; Antigravity's
- * settings fields only while they are still the values apply wrote.
+ * ADE wrote it; Qwen's auth part only while it is unchanged.
  */
-export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number }> {
+export async function removeApplied(entry: AppliedEntry, homeDir?: string, adeDir?: string): Promise<{ kept: number }> {
+  if (entry.provider === "opencode") return { kept: 1 };
+  if (entry.provider === "proxy") {
+    if (!adeDir || !entry.source.startsWith("proxy/") || !entry.files.length) return { kept: 0 };
+    const proxyDir = path.join(adeDir, "proxy");
+    const proxyAuthDir = path.join(proxyDir, "auth");
+    for (const part of [proxyDir, proxyAuthDir]) {
+      const stat = fs.lstatSync(part, { throwIfNoEntry: false });
+      if (!stat) return { kept: 0 };
+      if (!stat.isDirectory()) return { kept: entry.files.length };
+    }
+    if (!isAtOwnPlace(adeDir, proxyAuthDir)) return { kept: entry.files.length };
+    const resolvedDir = path.resolve(proxyAuthDir);
+    const realDir = fs.realpathSync.native(proxyAuthDir);
+    let kept = 0;
+    const taken: Array<{ abs: string; bytes: Buffer }> = [];
+    try {
+      for (const file of entry.files) {
+        const name = directRetiredProxyFileName(resolvedDir, realDir, file.abs);
+        if (!name) {
+          kept += 1;
+          continue;
+        }
+        const target = path.join(realDir, name);
+        const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isFile()) {
+          kept += 1;
+          continue;
+        }
+        const bytes = readBytesChecked(target);
+        if (bytes === "missing") continue;
+        if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
+        const result = removeIfOurs(entry.provider, { abs: target, hash: file.hash }, bytes);
+        if (result === "changed") kept += 1;
+        if (result === "removed") taken.push({ abs: target, bytes });
+      }
+    } catch (error) {
+      for (const { abs, bytes } of taken) writePrivateFileAtomic(abs, bytes);
+      throw error;
+    }
+    return { kept };
+  }
+  if (entry.provider === "antigravity") {
+    if (entry.source === "key:antigravity") {
+      const mark = entry.antigravity;
+      if (!mark) return { kept: 0 };
+      const file = safeAntigravitySettings(antigravityCliDir(homeDir));
+      if (!file || file !== mark.path) return { kept: 1 };
+      const current = readJsonObject(file);
+      if (current === "unreadable") throw Object.assign(new Error("Antigravity settings are unreadable."), { code: "EBUSY" });
+      if (current === "missing") return { kept: 0 };
+      if (!isRecord(current.auth) || current.auth.type !== "gemini-api-key") return { kept: 1 };
+      if (mark.previousType) current.auth.type = mark.previousType;
+      else delete current.auth.type;
+      if (mark.createdAuth && !Object.keys(current.auth).length) delete current.auth;
+      writePrivateFileAtomic(file, encodeJson(current));
+      return { kept: 0 };
+    }
+    // Only this file was carried. Never follow a redirected directory, touch
+    // legacy settings fields, or sign out the native keyring or unified store.
+    const dir = antigravityCliDir(homeDir);
+    const token = path.join(dir, ANTIGRAVITY_TOKEN_FILE);
+    const file = entry.files.find((candidate) => candidate.abs === token);
+    if (!file || !entry.source.startsWith("antigravity/")) return { kept: 0 };
+    for (const part of [path.dirname(dir), dir, token]) {
+      const stat = fs.lstatSync(part, { throwIfNoEntry: false });
+      if (!stat) return { kept: 0 };
+      if (part === token ? !stat.isFile() : !stat.isDirectory()) return { kept: 1 };
+    }
+    const bytes = readBytesChecked(token);
+    if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
+    return { kept: bytes !== "missing" && removeIfOurs(entry.provider, file, bytes) === "changed" ? 1 : 0 };
+  }
   let kept = 0;
   const taken: Array<{ abs: string; bytes: Buffer }> = [];
   try {
     for (const file of entry.files) {
-      const bytes = readBytes(file.abs);
-      const result = removeIfOurs(file);
+      // A file can become locked after the whole-login check. Let the caller retry.
+      const bytes = readBytesChecked(file.abs);
+      if (bytes === "missing") continue;
+      if (bytes === "unreadable") throw Object.assign(new Error("Login file is unreadable."), { code: "EBUSY" });
+      const result = removeIfOurs(entry.provider, file, bytes);
       if (result === "changed") kept += 1;
-      if (result === "removed" && bytes) taken.push({ abs: file.abs, bytes });
+      if (result === "removed") taken.push({ abs: file.abs, bytes });
     }
   } catch (error) {
     // A login is never left with half its files.
@@ -988,7 +1047,7 @@ export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number
   if (entry.qwen) {
     const current = readJsonObject(entry.qwen.path);
     if (isRecord(current)) {
-      if (qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)) !== entry.qwen.partHash) {
+      if (!ownsQwenPart(entry.qwen, qwenPartHash(qwenPartOf(current, entry.qwen.envKeys)))) {
         kept += 1;
       } else {
         const next = { ...current };
@@ -1007,37 +1066,15 @@ export async function removeApplied(entry: AppliedEntry): Promise<{ kept: number
       }
     }
   }
-  if (entry.openCode) {
-    const current = readOpenCodeCredentialValue(entry.openCode.dbPath, entry.openCode.id);
-    if (current === "unreadable") throw Object.assign(new Error("OpenCode's store is busy."), { code: "EBUSY" });
-    if (current && !openCodeRowIsDaexs(current, entry.openCode)) {
-      // Changed since apply wrote it (the person renewed or replaced it there): it stays.
-      kept += 1;
-    } else if (current) {
-      if (!openCodeWriter) throw Object.assign(new Error("OpenCode is not available here."), { code: "ENOWRITER" });
-      await openCodeWriter.remove(entry.openCode.dbPath, entry.openCode.id);
-    }
-  }
-  if (entry.openCodeLeft?.length && (await removeOpenCodeRows(entry.openCodeLeft)).length) {
-    // The entry stays (the caller keeps it on a throw), so the next pass tries again.
-    throw Object.assign(new Error("An earlier OpenCode copy is still there."), { code: "EBUSY" });
-  }
-  if (entry.antigravity && isRecord(entry.antigravity.fields)) {
-    const { path: settingsPath, fields } = entry.antigravity;
-    const current = readAntigravitySettingsFile(settingsPath);
-    if (isRecord(current)) {
-      // Each field still as apply wrote it leaves; one the agent or the person changed stays.
-      const unchanged = Object.entries(fields).filter(([name, hash]) => fieldHash(current, name) === hash).map(([name]) => name);
-      kept += Object.keys(fields).length - unchanged.length;
-      if (unchanged.length) writePrivateFileAtomic(settingsPath, encodeJson(withoutFields(current, unchanged)));
-    }
-  }
   return { kept };
 }
 
 /** `removeApplied` for a login that leaves whole: one that changed since it was read stays whole. */
-export async function removeWholeLogin(entry: AppliedEntry): Promise<{ kept: number }> {
-  return appliedEntryUnchanged(entry) ? await removeApplied(entry) : { kept: 1 };
+export async function removeWholeLogin(entry: AppliedEntry): Promise<{ kept: number; unreadable: number }> {
+  const state = appliedEntryState(entry);
+  if (state === "unreadable") return { kept: 1, unreadable: 1 };
+  if (state === "changed") return { kept: 1, unreadable: 0 };
+  return { ...(await removeApplied(entry)), unreadable: 0 };
 }
 
 /**
@@ -1046,7 +1083,7 @@ export async function removeWholeLogin(entry: AppliedEntry): Promise<{ kept: num
  * rules manage it from now on (a key removed from the account leaves). Null
  * when the file is not that file.
  */
-export function adoptOldCodexKeyFile(bootKey: string, ctx: CarryContext, now: number): AppliedEntry | null {
+export function adoptOldCodexKeyFile(bootKeyHash: string, ctx: CarryContext, now: number): AppliedEntry | null {
   const abs = path.join(carryRootDir("codexHome", ctx)!, "auth.json");
   const bytes = readBytes(abs);
   if (!bytes) return null;
@@ -1056,11 +1093,12 @@ export function adoptOldCodexKeyFile(bootKey: string, ctx: CarryContext, now: nu
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || parsed.auth_mode !== "apikey" || parsed.OPENAI_API_KEY !== bootKey) return null;
+  if (!isRecord(parsed) || parsed.auth_mode !== "apikey" || typeof parsed.OPENAI_API_KEY !== "string"
+    || Object.keys(parsed).length !== 2 || shortHash(parsed.OPENAI_API_KEY) !== bootKeyHash) return null;
   return {
     provider: "codex",
     source: "key:codex",
-    contentHash: shortHash(bootKey),
+    contentHash: bootKeyHash,
     accessOnly: false,
     renewalSafe: true,
     files: [{ abs, hash: shortHash(bytes) }],

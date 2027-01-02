@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const sentry = vi.hoisted(() => vi.fn());
+vi.mock("@sentry/cloudflare", async (original) => ({ ...(await original<typeof import("@sentry/cloudflare")>()), captureMessage: sentry }));
 import { encodeGravityAttribution } from "../../desktop/src/shared/gravityAttribution";
 import { sanitizeSignupMeta } from "../src/githubApp/clerkAccountAuth";
 import { handleGithubAppRequest, type GithubAppEnv } from "../src/githubApp/routes";
@@ -237,6 +239,45 @@ describe("GitHub App sign-in", () => {
     expect(await replay.text()).not.toContain("GitHub is connected");
     const read = await call("GET", `/github/app/sign-in/${page.signInId}`);
     expect(await read.json()).toMatchObject({ status: "done", resultCode: "ok" });
+  });
+
+  it("pickAccount forces oauth_reauth with prompt=select_account and surfaces a free-plan conflict note only for Free accounts", async () => {
+    Object.assign(env, { GITHUB_APP_INSTALL_URL: `${WEB}/apps/daex-test/installations/new` });
+    const started = await call("POST", "/github/app/sign-in", { client: "desktop", mode: "auto", pickAccount: true });
+    expect(started.status).toBe(201);
+    const { authorizeUrl, connectMode } = await started.json() as { authorizeUrl: string; connectMode: string };
+    const parsed = new URL(authorizeUrl);
+    expect(connectMode).toBe("oauth_reauth");
+    expect(parsed.pathname).toBe("/login/oauth/authorize");
+    expect(parsed.searchParams.get("prompt")).toBe("select_account");
+
+    // Another DAEX user already claimed GitHub id 4242 on the free plan.
+    db.raw.prepare("insert into cloud_free_github_claims (github_user_id, user_id, claimed_at) values (?, ?, ?)")
+      .run(4242, "user_other", Date.now());
+    const page = await toConfirmPage();
+    const connected = await confirmForm({ signIn: page.signInId, confirm: page.confirm, choice: "connect" });
+    expect(connected.status).toBe(200);
+    const freeHtml = await connected.text();
+    expect(freeHtml).toContain("already unlocked a free plan on another DAEX account");
+
+    // Card-unlocked Free account gets the credits-only note (Free Models are already unlocked).
+    const now = Date.now();
+    db.raw.prepare("insert into cloud_accounts (user_id, plan, free_card_unlocked_at, included_milli, used_milli, period_start, period_end, created_at, updated_at) values (?, 'free', ?, 0, 0, ?, ?, ?, ?)")
+      .run(userId, now, now, now + 86_400_000, now, now);
+    const cardPage = await toConfirmPage();
+    const cardConnected = await confirmForm({ signIn: cardPage.signInId, confirm: cardPage.confirm, choice: "connect" });
+    expect(cardConnected.status).toBe(200);
+    const cardHtml = await cardConnected.text();
+    expect(cardHtml).toContain("won&#39;t unlock free cloud credits here");
+    expect(cardHtml).not.toContain("DAEX Free Models");
+
+    // Paid account connecting the same GitHub does not get the Free-plan hold note.
+    db.raw.prepare("update cloud_accounts set plan = 'paid', paid_plan = 'pro', included_milli = 2000000 where user_id = ?")
+      .run(userId);
+    const paidPage = await toConfirmPage();
+    const paidConnected = await confirmForm({ signIn: paidPage.signInId, confirm: paidPage.confirm, choice: "connect" });
+    expect(paidConnected.status).toBe(200);
+    expect(await paidConnected.text()).not.toContain("already unlocked a free plan on another DAEX account");
   });
 
   // GitHub answers as user 4242. The page protects an account from a forwarded link, so it may go only when
@@ -792,6 +833,28 @@ describe("GitHub App sign-in", () => {
       expect(crossJson.isNewAccount).toBe(true);
       expect(db.raw.prepare("select count(distinct ip_hash) as addresses, count(*) as accounts from cloud_signup_ips").get()).toEqual({ addresses: 1, accounts: 1 });
       expect(crossJson.ticket).not.toContain("user_victim");
+    });
+
+    it("reports a Clerk creation refusal without its body and discards the GitHub token", async () => {
+      const started = await startAuth({ client: "web", returnTo: "https://app.daex.test/" });
+      const cb = await authCallback({ code: "private-code", setup_action: "install", state: started.url.searchParams.get("state") ?? "" });
+      const callbackCode = new URL(cb.headers.get("location")!).searchParams.get("code")!;
+      const answer = github.spy.getMockImplementation()!;
+      github.spy.mockImplementation(async (input, init) => {
+        if (String(input) === "https://api.clerk.com/v1/users" && init?.method === "POST") {
+          return Response.json({ errors: [{ code: "private-refusal" }] }, { status: 403 });
+        }
+        return answer(input, init);
+      });
+      sentry.mockClear();
+      const redeemed = await redeemAuth(started.signInId, started.redeemSecret, callbackCode);
+      expect(await redeemed.json()).toMatchObject({ status: "failed", resultCode: "error" });
+      expect(github.deleted).toContain(github.lastAccess());
+      expect(db.raw.prepare("select count(*) as n from github_app_grants").get()).toEqual({ n: 0 });
+      expect(sentry.mock.calls).toMatchObject([["github_app.account_auth_failed: transient", {
+        tags: { "github_app.clerk_create_status": "403" },
+      }]]);
+      expect(JSON.stringify(sentry.mock.calls)).not.toMatch(/private-|octo|ghu_access/);
     });
 
     it("refuses unverified GitHub emails at redeem and deletes the issued token", async () => {

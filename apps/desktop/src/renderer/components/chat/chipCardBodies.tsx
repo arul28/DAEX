@@ -1,5 +1,5 @@
 import { Lock } from "@phosphor-icons/react";
-import { modelMentionEffortLabel, modelMentionPermissionLabel } from "../../../shared/modelMentions";
+import { modelMentionEffortLabel, modelMentionHarnessLabel, modelMentionPermissionLabel, modelMentionSubtitle } from "../../../shared/modelMentions";
 import type { ComputerUseArtifactView } from "../../../shared/types";
 import { isImageArtifact, useArtifactPreview } from "./useArtifactPreview";
 
@@ -45,7 +45,7 @@ export function ExtraChipCardBody({ data }: { data: ExtraChipCardData }) {
   if (data.kind === "model") {
     return <div className="max-w-[240px] text-[11px] text-fg/65">
       <div className="truncate text-[12px] font-medium text-fg/90">{data.name}</div>
-      <div className="truncate">{data.route} · {data.provider}</div>
+      <div className="truncate">{modelMentionSubtitle(modelMentionHarnessLabel(data.provider), data.route)}</div>
       <div className="truncate">Effort {modelMentionEffortLabel(data.effort)} · {modelMentionPermissionLabel(data.permission, data.provider)}</div>
     </div>;
   }

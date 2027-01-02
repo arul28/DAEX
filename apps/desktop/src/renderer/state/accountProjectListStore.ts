@@ -6,7 +6,7 @@
  * no import cycle runs back through them.
  */
 import { useEffect, useState, useSyncExternalStore } from "react";
-import type { AccountProjectView } from "../../shared/accountProject";
+import type { AccountProjectRetiredId, AccountProjectView } from "../../shared/accountProject";
 import { sameRepository } from "../../shared/repositoryAliases";
 import { captureError } from "../../shared/sentry/capture";
 
@@ -19,6 +19,8 @@ export type AccountProjectListState = {
   loadFailed?: boolean;
   /** Live projects (removed and merged rows left out), with their copies on every machine. */
   projects: readonly AccountProjectView[];
+  /** Resolve an open detail link after a rename or merge. */
+  retired?: readonly AccountProjectRetiredId[];
   /** Machine names by account machine key, for copies on machines with no saved connection. */
   machineNames?: Readonly<Record<string, string>>;
 };

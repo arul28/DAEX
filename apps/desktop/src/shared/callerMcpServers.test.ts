@@ -57,7 +57,6 @@ describe("callerMcpServers", () => {
         "claude",
         "codex",
         "copilot",
-        "cursor",
         "devin",
         "droid",
         "grok",
@@ -109,7 +108,7 @@ describe("callerMcpServers", () => {
       // The refusal message names these. A hand-written list drifts the moment
       // a provider is added.
       expect([...CALLER_MCP_CAPABLE_PROVIDERS].sort())
-        .toEqual(["antigravity", "claude", "codex", "copilot", "cursor", "devin", "droid", "grok", "kimi", "muse", "opencode", "pi", "qwen"]);
+        .toEqual(["antigravity", "claude", "codex", "copilot", "devin", "droid", "grok", "kimi", "muse", "opencode", "pi", "qwen"]);
     });
   });
 

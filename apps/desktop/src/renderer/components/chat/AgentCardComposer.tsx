@@ -7,6 +7,7 @@ import { readPendingInputTimeLimit } from "../../../shared/pendingInputTimeLimit
 import { readNativeInputCard } from "../../../shared/nativeInputCards";
 import { mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
 import { PublishProjectCard } from "./PublishProjectCard";
+import { useChatPaneScope } from "./agentChatApi";
 import { redactCommandLine } from "../../../shared/secretRedaction";
 import { openUrlInAdeBrowser } from "../../lib/openExternal";
 import { ApprovalText } from "./ApprovalText";
@@ -92,6 +93,7 @@ function AgentCardComposerBody({
   restoredNote,
   onAnswer,
 }: ComponentProps<typeof AgentCardComposer>) {
+  const isGuest = useChatPaneScope()?.kind === "lane_share_guest";
   const itemId = request.itemId ?? request.requestId;
   const [clicked, setClicked] = useState<string | null>(null);
   const [opened, setOpened] = useState(false);
@@ -215,11 +217,17 @@ function AgentCardComposerBody({
     );
   } else if (card.body.kind === "approve") {
     const approve = card.body;
+    // A guest can answer this request, but only its owner can save a grant.
+    const allowForChat = isGuest ? null : approve.allowForChat;
+    const choices = (approve.choices ?? []).filter((choice) => !isGuest || choice.decision !== "accept_for_session");
+    const needsOwner = isGuest && approve.allow === false
+      && approve.choices?.some((choice) => choice.decision === "accept_for_session")
+      && !choices.some((choice) => choice.decision === "accept");
     const typedNote = note.trim();
     const deny = () => answer("decline", "decline", undefined, approve.denyNote && typedNote ? typedNote : null);
     // The provider's own extra choices (ACP's "Reject always", Copilot's
     // whole-site allow, Droid's and Muse's own), each sent by its value.
-    const choiceActions: CardAction[] = (approve.choices ?? []).map((choice, index) => ({
+    const choiceActions: CardAction[] = choices.map((choice, index) => ({
       id: `choice:${index}`,
       label: choice.label,
       busyLabel: AGENT_CARD_LABELS.sending,
@@ -238,10 +246,10 @@ function AgentCardComposerBody({
       ...(approve.allow === false
         ? []
         : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: deletes ? "danger" as const : "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: keyboardStart === "allow" }]),
-      ...(approve.allowForChat
+      ...(allowForChat
         ? [{
             id: "accept_for_session",
-            label: approve.allowForChat.label,
+            label: allowForChat.label,
             busyLabel: AGENT_CARD_LABELS.sending,
             tone: "secondary" as const,
             onClick: () => answer("accept_for_session", "accept_for_session"),
@@ -295,9 +303,10 @@ function AgentCardComposerBody({
             </>
           ) : null}
         />
-        {request.subagent && approve.allowForChat && !approve.allowForChat.savesRule ? (
+        {needsOwner ? <p className="ade-pc-foot">Only the owner can approve this request.</p> : null}
+        {request.subagent && allowForChat && !allowForChat.savesRule ? (
           <p className="ade-pc-foot">
-            {approve.allowForChat.label} covers this whole chat: the main agent and all its subagents.
+            {allowForChat.label} covers this whole chat: the main agent and all its subagents.
           </p>
         ) : null}
       </>

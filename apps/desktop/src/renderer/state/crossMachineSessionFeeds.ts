@@ -1,5 +1,5 @@
 import type { OpenProjectBinding, RemoteRuntimeConnectionStatus, TerminalSessionSummary } from "../../shared/types";
-import { isHiddenFromWork, SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
+import { isDisposedWorkShell, isHiddenFromWork, SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { isSameLiveConnection } from "../../shared/remoteConnectionPhase";
 import { isAdeAvailable } from "../lib/adeAvailability";
 import { BindingKeyMap } from "../lib/pathUtils";
@@ -130,7 +130,7 @@ function patchSessions(
     // A terminal the CTO or a scout opened is never added; one held here for
     // its open tab is kept fresh (it is no sidebar row, `buildWorkNesting`).
     if (hidden && !isChatToolType(session.toolType) && !session.archivedAt && !currentIds.has(sessionId)) continue;
-    const keep = session && !session.archivedAt && !(hidden && isChatToolType(session.toolType)) ? session : null;
+    const keep = session && !session.archivedAt && !isDisposedWorkShell(session) && !(hidden && isChatToolType(session.toolType)) ? session : null;
     if (!keep) droppedIds.push(sessionId);
     if (keep && !currentIds.has(sessionId) && isChatToolType(keep.toolType)) {
       unlistedChats.push(keep);
@@ -148,9 +148,12 @@ function patchSessions(
     }
     const next = replaced.get(session.id);
     if (next) {
+      if (session.rolledUpSubagent || next.rolledUpSubagent
+        || session.rolledUpSubagentCount !== next.rolledUpSubagentCount) needsListRead = true;
       sessions.push(next);
     } else if (
-      (session.settledSubagentCount ?? 0) > 0
+      session.rolledUpSubagent || (session.rolledUpSubagentCount ?? 0) > 0
+      || (session.settledSubagentCount ?? 0) > 0
       || (session.spawnKind === "subagent" && Boolean(session.settledAt))
     ) {
       // Removing a parent with rolled-up settled children (or a settled subagent)
@@ -204,7 +207,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
    * nested Lead, or promoted to a pinned Lead). A list that returns it takes it off.
    */
   const unlistedChatEligibilityKey = (chat: TerminalSessionSummary): string =>
-    `${chat.settledAt ?? ""}|${chat.pinned ? 1 : 0}|${chat.lead ? 1 : 0}`;
+    `${chat.settledAt ?? ""}|${chat.rolledUpSubagent ? 1 : 0}|${chat.pinned ? 1 : 0}|${chat.lead ? 1 : 0}`;
   const unlistedChatsByMachineId = new Map<string, { asked: Map<string, string>; hidden: Map<string, string> }>();
   const unlistedChatsOf = (machineId: string) => {
     let entry = unlistedChatsByMachineId.get(machineId);
@@ -319,8 +322,14 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (running.length === 0) return slice.sessions;
     const rowKey = (sessionId: string) => `${machineId}\u0000${sessionId}`;
     const picked = running
-      .map((session) => ({ id: session.id, readAtMs: runningRowReadAtMs.get(rowKey(session.id)) ?? 0 }))
-      .sort((a, b) => a.readAtMs - b.readAtMs)
+      .map((session) => ({
+        id: session.id,
+        // Chats persist `status: "running"` between turns (`runtimeState: "idle"`), so
+        // genuinely active turns and live terminals go ahead of resting chats.
+        active: session.runtimeState === "running" || !isChatToolType(session.toolType),
+        readAtMs: runningRowReadAtMs.get(rowKey(session.id)) ?? 0,
+      }))
+      .sort((a, b) => (Number(b.active) - Number(a.active)) || (a.readAtMs - b.readAtMs))
       .slice(0, MAX_RUNNING_SESSION_READS)
       .map(({ id }) => id);
     let read: Map<string, TerminalSessionSummary | null>;
@@ -493,6 +502,13 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
 
   function requestSessionChange(slotId: string, event: TerminalSessionChangedEvent): void {
     if (!deps.attached() || !event?.sessionId) return;
+    if (event.reason === "deleted") {
+      // Evict hydrated / older-paged / optimistic retention immediately so a
+      // subsequent coalesce into a full read (`slotReadIds`, burst > limit, or
+      // hidden-window clear) can never resurrect the deleted row.
+      const binding = deps.bindingForSlot(slotId);
+      if (binding) deps.onSessionsDropped?.(binding, [event.sessionId]);
+    }
     const changes = sessionChangesByMachineId.get(slotId) ?? new Map<string, TerminalSessionChangedEvent["reason"]>();
     // A delete is final; any other change of the same session is one re-read.
     if (changes.get(event.sessionId) !== "deleted") changes.set(event.sessionId, event.reason);

@@ -39,6 +39,7 @@
 import { sendAnalyticsEvent } from "../cloud/analytics";
 import { CLERK_USERS_URL, isExampleAddress, lookupClerkUser, postToResend, REQUEST_TIMEOUT_MS, type ResendAnswer, type ResendRefusal } from "../cloud/email";
 import { lowPriorityHold, type LowPriorityHold } from "../cloud/resendBudget";
+import { readEmailSuppression } from "../resendWebhook";
 import { SITE_URL } from "../emailFrame";
 import { logCloud, reportCloudFailure, warnCloud } from "../cloud/store";
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
@@ -276,7 +277,7 @@ export async function processRecipient(
   const before = await readRow(db, campaign, candidate);
   const settled = settledOutcome(before, campaign, now);
   if (settled) return { userId, result: "skipped", reason: `already_${settled}` };
-  const hold = dryRun ? null : await lowPriorityHold(db, now);
+  const hold = dryRun ? null : await lowPriorityHold(db, now, env);
   if (hold) return { result: "held", hold };
   const optOut = await db.prepare(`
     select (select 1 from email_opt_outs where user_id = ?) as all_tips,
@@ -298,6 +299,8 @@ export async function processRecipient(
   if (user.internal) return skip("internal");
   // An example.com address is a test account's: Resend refuses it.
   if (!user.email || isExampleAddress(user.email)) return skip("no_address");
+  // Permanently bounced or complained addresses stay suppressed for lifecycle mail.
+  if (await readEmailSuppression(env, user.email)) return skip("suppressed");
 
   const phLink = options.phLink ?? null;
   const prepared = await campaign.prepare({
@@ -353,7 +356,7 @@ export async function processRecipient(
     },
     tags: [{ name: "kind", value: campaign.id }, { name: "category", value: campaign.category }],
   };
-  const sendOnce = () => postToResend(env, sender.resendKey, payload, idempotencyKey);
+  const sendOnce = () => postToResend(env, sender.resendKey, "lifecycle", payload, idempotencyKey);
   let answer: ResendAnswer;
   try {
     await options.pacer?.wait();
@@ -479,6 +482,10 @@ async function listClerkUserIds(env: LifecycleEmailEnv, offset: number, limit: n
 }
 
 function holdWords(hold: LowPriorityHold, campaign: LifecycleCampaign): string {
+  if (hold.reason === "monthly_quota_spent") return "Resend's monthly email quota is used up. Send again next month or enable overages in Resend billing.";
+  if (hold.reason === "monthly_soft_cap") {
+    return `This month's emails reached the soft cap of ${hold.cap} (${hold.used} sent), keeping headroom for owner alerts, security, billing, and credits emails.`;
+  }
   const later = "Send again after midnight UTC: nobody gets it twice.";
   if (hold.reason === "daily_quota_spent") return `Resend's email quota is used up. ${later}`;
   return [
@@ -575,7 +582,7 @@ export async function handleOwnerLifecycleRequest(request: Request, env: Lifecyc
   if (!dryRun) {
     if (!enabled) return refuse("campaign_off", `${campaign.id} is off. Turn it on first (lifecycle-set ${campaign.id} on).`, 409);
     if (settings.kind === "blocked") return refuse("unavailable", `No email can go out yet: ${settings.reason}.`, 503);
-    const hold = await lowPriorityHold(db, Date.now());
+    const hold = await lowPriorityHold(db, Date.now(), env);
     if (hold) return refuse("emails_paused", holdWords(hold, campaign), 503);
   }
   let ids: string[];

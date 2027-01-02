@@ -19,7 +19,7 @@ import { computerLabel, computerWords, signsInOnEach, type ProviderAccount, type
 import { useAccountComputers } from "./useAccountComputers";
 
 /** Why a check can't sign a computer in by itself. */
-const signInOnEachWords = (providerLabel: string) => `${providerLabel} can't be copied, so you sign in once on each computer.`;
+const signInOnEachWords = (providerLabel: string) => `A ${providerLabel} sign-in can't be copied, so you sign in once on each computer.`;
 
 /** "Sign in on 5 computers": their sign-ins open one after another. */
 function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComputer[]; onClick: () => void }) {
@@ -36,13 +36,10 @@ function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComp
 
 /** One checkmark must mean one account: not a row of several that name nobody, nor a login with nothing to send or switch. */
 export function picksComputers(provider: ProviderLoginProvider, account: Pick<ProviderAccount, "named" | "keys" | "kind">): boolean {
-  if (provider === "claude") return account.kind !== "pass";
+  if (provider === "claude" || provider === "codex") return true;
   if (provider === "copilot" || provider === "muse") return account.kind !== "key";
   return account.keys.length === 1 || (account.named && account.keys.length > 1);
 }
-
-/** A Claude account with a verified pass: a check puts the pass there, with no sign-in. */
-export const CLAUDE_PASS_CARRY_WORDS = "Uses your Claude pass on checked computers without signing in again. Uncheck one to remove it there.";
 
 const CHIPS_SHOWN = 3;
 
@@ -67,7 +64,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
     if (onSignIn) onSignIn(computers);
     else openOn(computers[0]!)?.();
   };
-  const { rows, toggle, picked, signOutEverywhere, claudePassKey } = useAccountComputers({
+  const { rows, toggle, picked, signOutEverywhere } = useAccountComputers({
     where,
     account,
     providerLabel: where.providerLabel,
@@ -105,7 +102,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
       <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" remeasureKey={`${shown.length}:${Math.min(picked.length, 2)}`} role="dialog" aria-label={`Computers with ${name}`} className="ade-mpick-menu ade-acm-menu">
         <div className="ade-acm-head">
           <span className="ade-acm-title" data-ph-mask="">{name}</span>
-          <span className="ade-acm-sub">{copyOff ?? (claudePassKey ? CLAUDE_PASS_CARRY_WORDS : `${each ? `${signInOnEachWords(where.providerLabel)} ` : isProviderInstanceProvider(where.provider) ? "Check a computer to use it there too. " : "Check a computer to switch it to this account. "}Uncheck one to sign out there.`)}</span>
+          <span className="ade-acm-sub">{copyOff ?? (`${each ? `${signInOnEachWords(where.providerLabel)} ` : isProviderInstanceProvider(where.provider) ? "Check a computer to use it there too. " : "Check a computer to switch it to this account. "}Uncheck one to sign out there.`)}</span>
         </div>
         {shown.map((row) => {
           const { computer } = row;

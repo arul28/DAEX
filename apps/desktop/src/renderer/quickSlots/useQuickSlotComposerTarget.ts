@@ -1,8 +1,6 @@
 import { useEffect, useId, useRef } from "react";
 import type {
   AgentChatClaudePermissionMode,
-  AgentChatCursorConfigOption,
-  AgentChatCursorModeSnapshot,
   AgentChatDevinPermissionMode,
   AgentChatDroidPermissionMode,
   AgentChatInteractionMode,
@@ -54,8 +52,6 @@ export type QuickSlotComposerState = {
   /** Devin's own mode, and whether the composer is starting a chat or a terminal. */
   devinPermissionMode: AgentChatDevinPermissionMode;
   devinPermissionSurface: "chat" | "cli";
-  cursorModeSnapshot: AgentChatCursorModeSnapshot | null | undefined;
-  cursorModeOption: AgentChatCursorConfigOption | null;
   codexPreset: CodexPermissionPreset;
   onModelChange: (modelId: string, options?: undefined, onApplied?: () => void) => boolean | void | "pending";
   onReasoningEffortChange: (effort: string | null) => void;
@@ -70,7 +66,6 @@ export type QuickSlotComposerState = {
   applyCopilotMode: (mode: CopilotPermissionMode) => void;
   applyMuseMode: (value: MusePermissionPickerValue) => void;
   applyDevinMode: (mode: AgentChatDevinPermissionMode) => void;
-  applyCursorMode: (modeId: string) => void;
   applyCodexPreset: (preset: CodexPreset) => void;
 };
 
@@ -110,7 +105,6 @@ function currentPermission(state: QuickSlotComposerState): string | null {
     case "copilot": return state.copilotPermissionMode ?? null;
     case "droid": return state.droidPermissionMode ?? "auto-low";
     case "muse": return state.interactionMode === "plan" ? "plan" : state.musePermissionMode ?? "onRequest";
-    case "cursor": return state.cursorModeSnapshot?.currentModeId ?? null;
     case "devin": return state.devinPermissionMode;
     case "pi": return piPermissionModeFromControls({ opencodePermissionMode: state.opencodePermissionMode ?? "edit" });
     default: return state.opencodePermissionMode ?? "edit";
@@ -168,18 +162,6 @@ function cyclePermission(state: QuickSlotComposerState): { from: string; to: str
       const from = state.codexPreset;
       const to = clampNext(CODEX_CYCLE, from);
       if (to !== from) state.applyCodexPreset(to);
-      return { from, to };
-    }
-    case "cursor": {
-      const option = state.cursorModeOption;
-      const values = option?.options?.map((entry) => entry.value) ?? state.cursorModeSnapshot?.availableModeIds ?? [];
-      if (!values.length) return null;
-      const rawCurrent = option?.currentValue;
-      const from = (typeof rawCurrent === "string" ? rawCurrent.trim() : "")
-        || state.cursorModeSnapshot?.currentModeId
-        || values[0]!;
-      const to = clampNext(values, from);
-      if (to !== from) state.applyCursorMode(to);
       return { from, to };
     }
     default:

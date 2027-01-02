@@ -54,3 +54,7 @@
     ),
     var(--color-surface);
 }
+
+/* A message or a loading card inside a pane that already paints the page:
+   the pane's gradient goes on behind it instead of starting again. */
+.ade-tool-picker-static .ade-tool-picker-static { background: none; }

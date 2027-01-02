@@ -20,8 +20,9 @@ import {
   type ProviderInstanceSettingsPatch,
 } from "../../../../../shared/types/providerInstances";
 import type { OpenProjectBinding } from "../../../../../shared/types/core";
-import { accountIdentityLine } from "./accountPresentation";
+import { accountIdentityLine, providerInstanceUsesOutsideLogin } from "./accountPresentation";
 import { BRAND } from "../../../../../shared/brand";
+import type { NoticeTone } from "../../../ui/notice/noticeTones";
 
 export type RowMenuAction = "signIn" | "signOut" | "remove" | "removeLogin";
 
@@ -34,7 +35,7 @@ export type CardState =
 type MenuView = "main" | "compaction" | "mainCache" | "cache" | "onExtraUsage";
 const MENU_VIEW_WIDTH: Record<MenuView, number | undefined> = { main: undefined, compaction: 340, mainCache: 264, cache: 264, onExtraUsage: 264 };
 /** The account settings that only a Claude account has. */
-export type ClaudeAccountSettingPatch = Pick<ProviderInstanceSettingsPatch, "mainPromptCacheTtl" | "subagentPromptCacheTtl" | "onExtraUsage">;
+export type ClaudeAccountSettingPatch = Pick<ProviderInstanceSettingsPatch, "nickname" | "mainPromptCacheTtl" | "subagentPromptCacheTtl" | "onExtraUsage">;
 
 /**
  * Only ever "around": the date can be a 30-day estimate and the login can end
@@ -56,6 +57,10 @@ export function AccountCard({
   pin,
   state,
   badge,
+  badgeTone = "accent",
+  off = false,
+  control = null,
+  offNote = null,
   selectable,
   nowMs,
   reducedMotion,
@@ -64,9 +69,10 @@ export function AccountCard({
   onSignIn,
   replacedNote,
   places = null,
+  machineFirst = false,
+  onRename,
   compactionControl,
   onSetClaudeSetting,
-  pass = null,
   cardRef,
   highlighted = false,
 }: {
@@ -75,9 +81,14 @@ export function AccountCard({
   /** The machine this Settings page shows (`useSettingsMachineScope().pin`); null is this one. */
   pin: OpenProjectBinding | null;
   state: CardState;
-  /** "New chats" / "Next chat": where new chats go. Absent for every other card. */
+  /** "Default" / "Next chat": where new chats go. Absent for every other card. */
   badge: string | null;
-  /** The card picks the account on click (smart balance off, a working login). */
+  badgeTone?: NoticeTone;
+  /** Turned off for new chats. `control` is its switch, `offNote` what off means. */
+  off?: boolean;
+  control?: React.ReactNode;
+  offNote?: React.ReactNode;
+  /** The card can become the default (a working login that isn't it yet). While it is off, its button says why it can't. */
   selectable: boolean;
   nowMs: number;
   reducedMotion: boolean;
@@ -87,18 +98,12 @@ export function AccountCard({
   replacedNote: React.ReactNode;
   /** The computers this account is on. */
   places?: React.ReactNode;
+  machineFirst?: boolean;
+  onRename?: () => void;
   /** This account's own compaction settings, shown as a page of the actions menu. */
   compactionControl?: React.ReactNode;
   /** Claude only: sets one of this account's Claude settings; null restores Claude Code's own behavior. */
   onSetClaudeSetting?: (instance: ProviderInstance, patch: ClaudeAccountSettingPatch) => void;
-  /**
-   * A Claude pass account: it is not signed in or out, or removed, here. The
-   * card shows the pass's state in place of the sign-in end date. On a cloud
-   * computer (DAEX Cloud made the account) the line leads to DAEX Cloud and the
-   * menu has only the account's settings. On the person's own computer
-   * (`local`) the menu signs in there for real, or stops the pass there.
-   */
-  pass?: { line: React.ReactNode; title: string; local?: { place: "here" | "there"; onSignInHere: () => void; onStopHere: () => void } | null } | null;
   /** DOM ref for scrolling/focusing a deep-linked account card. */
   cardRef?: React.Ref<HTMLDivElement>;
   /** Transient highlight when opened from the top-bar signed-out chip. */
@@ -113,21 +118,26 @@ export function AccountCard({
     setMenuOpen(false);
     setMenuView("main");
   }, []);
-  const signedOut = state.kind === "signedOut";
+  // A key or a token set outside DAEX: it works, and it has no account to name.
+  const outsideLogin = providerInstanceUsesOutsideLogin(instance);
+  const signedOut = state.kind === "signedOut" && !outsideLogin;
+  const signInLabel = outsideLogin || (signedOut && (!machineFirst || !providerInstanceHasAccount(instance))) ? "Sign in" : "Sign in again";
   const isCopy = state.kind === "copy";
-  const inUse = badge !== null;
+  const inUse = badge !== null && !off;
+  const picks = selectable && !off;
   // The registry's copy of the email, else the one the usage poll read.
   const email = instance.account?.email ?? limitRow?.account?.email ?? null;
-  // An account is its email; it has no other name (its id is a storage key).
+  // A nickname is only for display. A login always keeps its real email.
   // Without one, a working login (a key login has no plan either) is still
   // signed in: the registry's signed-in state decides, not the plan.
-  const name = email?.trim()
-    || pass?.title
-    || (providerInstanceHasAccount(instance) ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN);
+  const nickname = machineFirst ? instance.nickname : undefined;
+  const name = nickname || email?.trim()
+    || (providerInstanceHasAccount(instance) ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL
+      : outsideLogin ? (instance.apiKeyLogin ? "API key" : "Login token") : PROVIDER_ACCOUNT_NOT_SIGNED_IN);
   // The usage row carries its own signed-out pill when the poller saw the
   // broken login on this computer; the header says it only when the row cannot.
   const rowSaysSignedOut = limitRow?.account?.login === "signed_out" && !limitRow?.account?.notSignedInHere;
-  const loginEnd = !pass && providerInstanceHasAccount(instance)
+  const loginEnd = providerInstanceHasAccount(instance)
     ? claudeLoginEndText(instance.claudeLoginEndsAt, nowMs, signedOut)
     : null;
   const longPromptCache = instance.subagentPromptCacheTtl === "1h";
@@ -161,24 +171,13 @@ export function AccountCard({
     </button>
   );
   const item = (action: RowMenuAction, text: string, danger = false) => menuButton(action, text, () => onAction(action, instance), danger);
-  const localPass = pass?.local ?? null;
   // The computer's own login, signed in to someone's email: it can be taken out of DAEX here without signing it out.
-  const removesLogin = isBaseProviderInstance(instance) && !pass && Boolean(instance.account?.email?.trim())
+  const removesLogin = isBaseProviderInstance(instance) && Boolean(instance.account?.email?.trim())
     && providerInstanceHasAccount(instance);
-  const signsOut = !instance.isDefault && !pass && providerInstanceHasAccount(instance);
-  const removes = !instance.isDefault && !pass && !isBaseProviderInstance(instance);
+  const signsOut = !instance.isDefault && providerInstanceHasAccount(instance);
+  const removes = !instance.isDefault && !isBaseProviderInstance(instance);
   const menuRuleStyle: React.CSSProperties = { height: 1, margin: "4px 0", background: COLORS.borderMuted };
-  const topMenuAction = localPass
-    ? menuButton("signInHere", `Sign in ${localPass.place}`, localPass.onSignInHere)
-    : pass
-      ? null
-      : item("signIn", signedOut ? "Sign in" : "Sign in again");
-  const bottomMenuSection = localPass ? (
-    <>
-      <div style={menuRuleStyle} />
-      {menuButton("stopPassHere", `Stop using pass ${localPass.place}`, localPass.onStopHere, true)}
-    </>
-  ) : signsOut || removes || removesLogin ? (
+  const bottomMenuSection = signsOut || removes || removesLogin ? (
     <>
       <div style={menuRuleStyle} />
       {signsOut ? item("signOut", "Sign out", true) : null}
@@ -270,7 +269,7 @@ export function AccountCard({
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocusWithin(false);
       }}
       // The whole card picks the account, except its own controls.
-      onClick={selectable
+      onClick={picks
         ? (event) => {
           if ((event.target as HTMLElement).closest("button, input, [role='menu']")) return;
           onSelect();
@@ -279,16 +278,16 @@ export function AccountCard({
       style={{
         display: "flex",
         flexDirection: "column",
-        gap: 12,
-        padding: 14,
+        gap: machineFirst ? 8 : 12,
+        padding: machineFirst ? 12 : 14,
         borderRadius: 12,
         border: `1px solid ${inUse ? "color-mix(in srgb, var(--color-accent) 38%, transparent)" : COLORS.borderMuted}`,
         background: inUse
           ? "color-mix(in srgb, var(--color-accent) 5%, transparent)"
-          : hovered && selectable
+          : hovered && picks
             ? COLORS.hoverBg
             : COLORS.cardBg,
-        cursor: selectable ? "pointer" : "default",
+        cursor: picks ? "pointer" : "default",
         transition: "background 120ms ease, border-color 120ms ease",
         minWidth: 0,
       }}
@@ -300,12 +299,13 @@ export function AccountCard({
               the same, so the hover names the one thing that tells them apart:
               the id `--instance` takes. Never shown as visible text. */}
           <span
-            title={email?.trim() ? name : `${name} · account id ${instance.id}`}
+            title={email?.trim() || `${name} · account id ${instance.id}`}
+            data-ph-mask={email ? "" : undefined}
             style={{
               fontSize: 13,
               fontWeight: 500,
               fontFamily: SANS_FONT,
-              color: email ? COLORS.textPrimary : COLORS.textMuted,
+              color: email && !off ? COLORS.textPrimary : COLORS.textMuted,
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
@@ -313,31 +313,33 @@ export function AccountCard({
           >
             {name}
           </span>
-          {badge ? <NoticeBadge tone="accent">{badge}</NoticeBadge> : null}
-          {signedOut && !pass && !rowSaysSignedOut && providerInstanceHasAccount(instance) ? <NoticeBadge tone="warning">Not signed in</NoticeBadge> : null}
+          {badge ? <NoticeBadge tone={badgeTone}>{badge}</NoticeBadge> : null}
+          {signedOut && !machineFirst && !rowSaysSignedOut && providerInstanceHasAccount(instance) ? <NoticeBadge tone="warning">Not signed in</NoticeBadge> : null}
           {isCopy ? <NoticeBadge tone="neutral">Copy</NoticeBadge> : null}
           {longPromptCache ? <NoticeBadge tone="neutral">1h cache</NoticeBadge> : null}
         </div>
-        {signedOut && !pass ? (
+        {signedOut || (machineFirst && limitRow?.account?.login === "expired") ? (
           <button
             type="button"
             data-account-sign-in-button="true"
             onClick={() => onSignIn(instance)}
             style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
           >
-            Sign in
+            {signInLabel}
           </button>
-        ) : selectable && !inUse && (hovered || focusWithin) ? (
-          // Only while the card is pointed at or focused: a reserved invisible
-          // button would squeeze every card's header.
+        ) : selectable && !inUse && (machineFirst || hovered || focusWithin) ? (
+          // Machine-first cards keep the action visible even without a pointer.
           <button
             type="button"
             aria-pressed={false}
-            aria-label={`Use ${name} for new chats`}
-            onClick={onSelect}
-            style={outlineButton({ height: 26, padding: "0 10px", fontSize: 12 })}
+            aria-label={`Make ${name} the default for new chats`}
+            aria-disabled={off || undefined}
+            title={off ? "Turn it on to make it the default." : undefined}
+            onClick={() => { if (!off) onSelect(); }}
+            className="kit-btn"
+            data-size="sm"
           >
-            Use
+            Make default
           </button>
         ) : null}
         <span style={{ position: "relative", display: "inline-flex" }}>
@@ -384,14 +386,18 @@ export function AccountCard({
           >
             {menuView === "main" ? (
               <>
-                {topMenuAction}
-                {topMenuAction && (compactionControl || onSetClaudeSetting) ? <div style={menuRuleStyle} /> : null}
+                {onRename ? menuButton("rename", "Rename", onRename) : null}
+                {item("signIn", signInLabel)}
+                {compactionControl || onSetClaudeSetting ? <div style={menuRuleStyle} /> : null}
                 {compactionControl ? subviewRow("compaction", "Auto-compact", instance.compaction ? "Custom" : "Default") : null}
                 {onSetClaudeSetting ? subviewRow("mainCache", "Main chat cache", mainPromptCache === "1h" ? "1 hour" : mainPromptCache === "5m" ? "5 minutes" : "Automatic") : null}
                 {onSetClaudeSetting ? subviewRow("cache", "Subagent cache", longPromptCache ? "1 hour" : "5 minutes") : null}
                 {onSetClaudeSetting ? subviewRow("onExtraUsage", "Extra usage", stopsOnExtraUsage ? "Stop the turn" : "Continue") : null}
                 {/* The store refuses both on the default, and Remove on the machine's own login. */}
                 {bottomMenuSection}
+                {machineFirst && instance.isDefault ? (
+                  <p style={{ ...menuNoteStyle, maxWidth: 228 }}>To sign out, first make another account the default.</p>
+                ) : null}
               </>
             ) : menuView === "compaction" ? (
               <>
@@ -435,10 +441,12 @@ export function AccountCard({
             id: `same-login-${instance.id}`,
             tone: "neutral",
             title: "Same login as another account here",
-            detail: `${email ? `${email} is already signed in on another card, ` : "Another card already holds this login, "}so this adds no quota. Smart balance skips it.`,
+            detail: `${email ? `${email} is already signed in on another card, ` : "Another card already holds this login, "}so this adds no quota.${instance.provider === "claude" ? " Smart balance skips it." : ""}`,
             actions: [{ label: "Sign in to another account", variant: "link", onClick: () => onSignIn(instance) }],
           }}
         />
+      ) : machineFirst && signedOut ? (
+        <span className="text-xs text-muted-fg">Sign in again to use this account for new chats.</span>
       ) : limitRow && providerInstanceHasAccount(instance) ? (
         <UsageAccountRow
           row={limitRow}
@@ -449,12 +457,13 @@ export function AccountCard({
           dim={signedOut}
           hideIdentity
         />
-      ) : pass && !providerInstanceHasAccount(instance) ? null : (
+      ) : (
         <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
           {/* The header badge already says "Not signed in". */}
           <span style={{ fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textSecondary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {/* The title already says "Not signed in". */}
-            {providerInstanceHasAccount(instance) ? accountIdentityLine(instance, false) : "Sign in to use it for chats."}
+            {providerInstanceHasAccount(instance) ? accountIdentityLine(instance, false)
+              : outsideLogin ? `Set outside ${BRAND.NAME} on this computer.${instance.apiKeyLogin ? " Billed per use." : ""}` : "Sign in to use it for chats."}
           </span>
           {instance.signedIn ? (
             <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>No usage yet</span>
@@ -462,12 +471,14 @@ export function AccountCard({
         </span>
       )}
 
+      {nickname && email ? <span className="ade-pv-login-email" data-ph-mask="">{email}</span> : null}
       {loginEnd ? <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>{loginEnd}</span> : null}
-      {pass ? pass.line : null}
-      {/* At the bottom, so the chips of cards in one row line up. */}
+      {off ? offNote : null}
+      {/* At the bottom, so the chips and switches of cards in one row line up. */}
       {places ? <div style={{ marginTop: "auto" }}>{places}</div> : null}
 
       {replacedNote}
+      {control ? <div className="ade-cx-foot" data-after-places={places ? "true" : undefined}>{control}</div> : null}
     </div>
   );
 }

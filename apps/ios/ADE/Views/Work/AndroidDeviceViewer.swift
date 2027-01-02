@@ -413,7 +413,7 @@ struct AndroidDeviceViewer: View {
     .accessibilityHint(controlling ? "" : (menuOpen ? "Double-tap to close stream controls." : "Double-tap to open stream controls."))
     .accessibilityAddTraits(controlling ? .allowsDirectInteraction : .isButton)
     .accessibilityAction { if !controlling { menuOpen.toggle() } }
-    .accessibilityAction(named: "Take over") { takeOver() }
+    .accessibilityAction(named: LiveStageDeviceOrbBuilder.controlTitle(deviceNoun: "emulator", agentDriving: agentDriving)) { takeOver() }
   }
 
   /// Android video arrives upright, so the layer sits directly inside `rect`.
@@ -493,16 +493,26 @@ struct AndroidDeviceViewer: View {
 
   @ViewBuilder
   private var stagePlaceholder: some View {
-    if model.deviceOff || model.starting {
+    // One branch, so its clock runs on from the boot into the video.
+    if deviceBusyBooting || (!model.deviceOff && model.health.isDialing) {
+      DeviceBootView(
+        mark: "smartphone",
+        name: deviceName,
+        subtitle: model.machineName,
+        step: deviceBusyBooting ? .booting : .streaming,
+        streamingLabel: model.health.phase == .reconnecting ? "Reconnecting video" : "Connecting video",
+        slowNote: "The first boot of a new device can take about a minute."
+      )
+    } else if model.deviceOff {
       let status = model.status
       let state = androidDeviceState(status)
-      let busy = deviceBusyBooting || state == "stopping"
+      let busy = state == "stopping"
       let canStart = model.canStart && status?.device != nil && status?.unavailable == nil && state != "stopping"
       let startsAnyway = canStart && model.lowMemorySentence != nil
       DeviceStagePlaceholder(
         symbol: "smartphone",
-        title: offTitle(status: status, state: state, busy: deviceBusyBooting),
-        detail: offDetail(status: status, state: state, busy: deviceBusyBooting, canStart: canStart),
+        title: offTitle(status: status, state: state),
+        detail: offDetail(status: status, state: state, canStart: canStart),
         busy: busy,
         actionTitle: canStart && !busy ? (startsAnyway ? "Start anyway" : "Start") : nil,
         actionSymbol: canStart && !busy ? "play.fill" : nil,
@@ -511,14 +521,10 @@ struct AndroidDeviceViewer: View {
         aspect: drawnAspect ?? 0.46
       )
     } else if let message = model.overlayMessage {
-      let busy = model.health.phase == .connecting
-        || model.health.phase == .requestingTicket
-        || model.health.phase == .reconnecting
       DeviceStagePlaceholder(
         symbol: "smartphone",
-        title: busy ? message : "Couldn't reach \(deviceName)",
-        detail: busy ? nil : message,
-        busy: busy,
+        title: "Couldn't reach \(deviceName)",
+        detail: message,
         actionTitle: model.health.offersReconnect ? "Try again" : nil,
         actionSymbol: model.health.offersReconnect ? "arrow.clockwise" : nil,
         actionIdentifier: "AndroidViewer.Reconnect",
@@ -528,21 +534,19 @@ struct AndroidDeviceViewer: View {
     }
   }
 
-  private func offTitle(status: AndroidDeviceStatus?, state: String?, busy: Bool) -> String {
+  private func offTitle(status: AndroidDeviceStatus?, state: String?) -> String {
     if let unavailable = status?.unavailable, !unavailable.isEmpty { return unavailable }
     guard status?.device != nil else { return "No emulator in this lane" }
-    if busy { return "Starting \(deviceName)…" }
     if state == "stopping" { return "\(deviceName) is stopping…" }
     if state == "crashed" { return "\(deviceName) stopped" }
     return "\(deviceName) is off"
   }
 
-  private func offDetail(status: AndroidDeviceStatus?, state: String?, busy: Bool, canStart: Bool) -> String? {
+  private func offDetail(status: AndroidDeviceStatus?, state: String?, canStart: Bool) -> String? {
     if status?.unavailable?.isEmpty == false { return nil }
     guard status?.device != nil else {
       return "Set one up in \(Brand.name) on your computer."
     }
-    if busy { return "The screen appears once it boots." }
     if canStart, let lowMemory = model.lowMemorySentence {
       return lowMemory
     }
@@ -585,6 +589,14 @@ struct AndroidDeviceViewer: View {
     )
   }
 
+  /// An agent uses the emulator now: this chat's in its turn, or another chat's.
+  private var agentDriving: Bool {
+    if hold.isWaiting { return true }
+    guard let owner = model.status?.owner else { return false }
+    return androidDeviceForeignOwner(owner, viewerChatSessionId: chatSessionId) != nil
+      || LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true
+  }
+
   private var orbHero: LiveStageOrbHero {
     let state = androidDeviceState(model.status)
     let canStart = model.canStart && model.status?.device != nil && model.status?.unavailable == nil && state != "stopping"
@@ -603,6 +615,7 @@ struct AndroidDeviceViewer: View {
       controlling: controlling,
       heldByAgent: hold.isHeld,
       agentWaiting: hold.isWaiting,
+      agentDriving: agentDriving,
       holdReason: hold.reason,
       controlBlocker: model.controlBlocker,
       onStart: { Task { await model.startDevice(force: startsAnyway) } },

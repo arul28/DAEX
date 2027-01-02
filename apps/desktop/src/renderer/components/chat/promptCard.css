@@ -110,6 +110,14 @@
 .ade-pc-inline { box-shadow: none; animation: none; border-radius: 16px; }
 .ade-pc-inline .ade-pc-thing { animation: none; }
 
+/* A short ask over the prompt box, in one row: a piece of the sky, the words, the buttons. */
+.ade-pc-bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px 12px; padding: 10px 12px 10px 10px; }
+.ade-pc-bar > .ade-pc-receipt { border-radius: 11px; }
+.ade-pc-bar-words { min-width: 0; }
+.ade-pc-bar .ade-pc-question { margin: 0; line-height: 1.35; }
+.ade-pc-bar .ade-pc-fact { margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-pc-bar-actions { display: flex; gap: 8px; }
+
 /* ── The whole card as the sky: a question and its answers ── */
 .ade-pc[data-scene] {
   --pc-night: #17123f;
@@ -515,6 +523,13 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
   .ade-pc-option-text > span { margin-left: 0; }
 }
 
+/* The one-row ask: its buttons take a row of their own and share it. */
+@container (max-width: 480px) {
+  .ade-pc-bar { grid-template-columns: auto minmax(0, 1fr); padding-right: 10px; }
+  .ade-pc-bar-actions { grid-column: 1 / -1; flex-wrap: wrap; }
+  .ade-pc-bar-actions > .ade-pc-btn { flex: 1 1 auto; justify-content: center; }
+}
+
 /* So narrow that two tabs with pictures do not fit on one line. */
 @container (max-width: 360px) {
   .ade-icc-connect .ade-icc-tab > svg { display: none; }
@@ -523,3 +538,23 @@ button.ade-pc-option:focus-visible { outline: 2px solid var(--pc-accent); outlin
 @media (prefers-reduced-motion: reduce) { .ade-pc, .ade-pc-thing, .ade-pc-time > i { animation: none; } :is(.ade-pc-turn, .ade-pc-plug) { transition: none; } }
 html[data-motion="reduced"] :is(.ade-pc, .ade-pc-thing, .ade-pc-time > i) { animation: none; }
 html[data-motion="reduced"] :is(.ade-pc-turn, .ade-pc-plug) { transition: none; }
+
+/* Access stays visible on the chat approval before the user shares anything. */
+.ade-pc-mcp-access { min-width: 0; font-size: 0.95em; overflow-wrap: anywhere; }
+.ade-pc-mcp-access > summary { cursor: pointer; }
+.ade-pc-mcp-access > summary span { display: inline-block; margin-inline-start: 8px; text-decoration: underline; }
+.ade-pc-mcp-access > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.ade-pc-mcp-access > div > label { flex: 1 1 180px; display: grid; min-width: 0; gap: 4px; }
+.ade-pc-mcp-access select {
+  background: var(--pc-field);
+  color: var(--pc-ink);
+  font: inherit;
+  padding: 6px 8px;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--pc-line);
+  border-radius: 8px;
+  text-overflow: ellipsis;
+}
+.ade-pc-mcp-access p { margin: 6px 0 0; }
+.ade-pc-mcp-access input { accent-color: var(--pc-accent); vertical-align: middle; }

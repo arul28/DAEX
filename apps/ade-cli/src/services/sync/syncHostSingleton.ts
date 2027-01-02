@@ -125,6 +125,16 @@ export function isSyncHostLeaseHeld(ownerId: string): boolean {
   return heldLeaseIds.has(ownerId);
 }
 
+/** A project can take over the same lock while a projectless start is probing. */
+export function hasOtherSyncHostLease(ownerId: string): boolean {
+  const current = heldLeases.get(ownerId);
+  if (!current) return false;
+  for (const lease of heldLeases.values()) {
+    if (lease !== current && lease.lockPath === current.lockPath) return true;
+  }
+  return false;
+}
+
 /** True when this process holds the machine-wide sync host lease. */
 export function holdsSyncHostSingleton(): boolean {
   return heldLeaseIds.size > 0;
@@ -182,6 +192,9 @@ function withPidKillFallback(
 }
 
 function userId(): string {
+  // Node always reports uid -1 on Windows. Keep the same lock name without
+  // blocking the brain on a Windows account lookup during each status check.
+  if (process.platform === "win32") return "-1";
   try {
     return String(typeof process.getuid === "function" ? process.getuid() : os.userInfo().uid);
   } catch {
@@ -371,7 +384,15 @@ function safeReadLock(
   platform: NodeJS.Platform = process.platform,
 ): SyncHostSingletonLockFile | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8")) as unknown;
+    return parseLock(fs.readFileSync(lockPath, "utf8"), platform);
+  } catch {
+    return null;
+  }
+}
+
+function parseLock(contents: string, platform: NodeJS.Platform): SyncHostSingletonLockFile | null {
+  try {
+    const parsed = JSON.parse(contents) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const record = parsed as Record<string, unknown>;
     const owner = record.owner;
@@ -768,17 +789,21 @@ function darwinSyncHostOwners(
 
 /**
  * `scanNativeSyncHostListeners` on macOS with `lsof` and `ps` run through
- * `runProbe`, so neither holds the caller's thread. A failed or timed-out
- * probe reads its partial output, as `defaultScanText` does.
+ * `runProbe`, so neither holds the caller's thread. Keep complete rows
+ * even when a probe times out.
  */
-async function scanDarwinSyncHostListenersAsync(runProbe: SyncHostProbeRunner): Promise<SyncHostSingletonOwner[]> {
+async function scanDarwinSyncHostListenersAsync(runProbe: SyncHostProbeRunner, signal?: AbortSignal): Promise<SyncHostSingletonOwner[]> {
   const lsof = await runProbe("lsof", DARWIN_LISTENER_LSOF_ARGS, 2_000, 4 * 1024 * 1024).catch(() => ({ stdout: "", failed: true }));
+  signal?.throwIfAborted();
   const listeners = darwinListenersFromLsof(lsof.stdout);
   const psArgs = psCommandLineArgs(listeners.map((listener) => listener.pid));
   const ps = psArgs
     ? await runProbe("ps", psArgs, 2_000, 4 * 1024 * 1024).catch(() => ({ stdout: "", failed: true }))
     : null;
-  return darwinSyncHostOwners(listeners, ps ? parsePsCommandLines(ps.stdout) : new Map());
+  // A failed ps can stop mid-command. Let lsof identify that process by
+  // name instead of treating a command prefix as evidence against it.
+  const commands = ps?.failed ? ps.stdout.slice(0, ps.stdout.lastIndexOf("\n") + 1) : ps?.stdout ?? "";
+  return darwinSyncHostOwners(listeners, parsePsCommandLines(commands));
 }
 
 function activeLockConflict(
@@ -844,7 +869,7 @@ export function detectSyncHostSingletonConflict(
   return listener ? { reason: "listener", owner: listener } : null;
 }
 
-/** Runs one short Windows probe and reports whether it finished cleanly. */
+/** Runs one native probe and reports whether it finished cleanly. */
 export type SyncHostProbeRunner = (
   command: string,
   args: string[],
@@ -1040,9 +1065,17 @@ export function acquireSyncHostSingleton(
       if (attempt === 1) writeLock(lockPath, owner, "wx");
     }
   }
+  return registerLease(owner, lockPath, deps.platform);
+}
+
+function registerLease(
+  owner: SyncHostSingletonOwner,
+  lockPath: string,
+  platform?: NodeJS.Platform,
+): SyncHostSingletonLease {
   const hadAuthority = holdsSyncHostSingleton();
   heldLeaseIds.add(owner.id);
-  heldLeases.set(owner.id, { owner, lockPath, platform: deps.platform });
+  heldLeases.set(owner.id, { owner, lockPath, platform });
   if (!hadAuthority) notifyAuthorityChanged(true);
   if (acquiredHandlers.size > 0) {
     queueMicrotask(() => {
@@ -1064,7 +1097,7 @@ export function acquireSyncHostSingleton(
         updatedAt: new Date().toISOString(),
       };
       Object.assign(owner, next);
-      const lock = safeReadLock(lockPath, deps.platform);
+      const lock = safeReadLock(lockPath, platform);
       if (lock?.owner.id === owner.id && lock.owner.pid === process.pid) {
         writeLock(lockPath, owner, "w");
       }
@@ -1072,7 +1105,7 @@ export function acquireSyncHostSingleton(
     dispose() {
       heldLeases.delete(owner.id);
       try {
-        const lock = safeReadLock(lockPath, deps.platform);
+        const lock = safeReadLock(lockPath, platform);
         if (lock?.owner.id === owner.id && lock.owner.pid === process.pid) {
           // Another lease of this process still holds sync: the file names it
           // instead of disappearing, so other brains still see an owner.
@@ -1119,18 +1152,34 @@ function execFileText(
  * synchronously they froze the brain for 2-5 s around every start. Here they
  * run as child processes the event loop does not wait on, with the same
  * command lines and budgets, and their answers feed the same synchronous lock
- * logic, so the verdicts do not change. Elsewhere, and whenever a caller
- * injects its own probes, this is `acquireSyncHostSingleton`.
+ * logic, so the verdicts do not change. On macOS only the listener scan
+ * runs asynchronously. The lock and process identity checks stay synchronous.
  */
 export async function acquireSyncHostSingletonAsync(
   args: { port?: number | null; projectRoot?: string | null },
   deps: SyncHostSingletonDeps = {},
+  options: { runProbe?: SyncHostProbeRunner; signal?: AbortSignal } = {},
 ): Promise<SyncHostSingletonLease> {
+  options.signal?.throwIfAborted();
   const platform = deps.platform ?? process.platform;
-  const injected = Boolean(
-    deps.processMatchesOwner || deps.scanListeners || deps.scanListenersReadText || deps.readOwnProcessStartTimeMs,
+  const scanEnabled = !isTestProcess() || (
+    process.env.ADE_SYNC_HOST_SINGLETON_TEST_MODE === "1" && process.env.ADE_SYNC_HOST_LEGACY_SCAN === "1"
   );
-  if (platform !== "win32" || injected || isTestProcess()) return acquireSyncHostSingleton(args, deps);
+  if (platform === "darwin" && scanEnabled && !deps.skipListenerScan
+    && !deps.scanListeners && !deps.scanListenersReadText && !isDevTestMachineProcess()) {
+    // Reject an existing owner before starting lsof. Acquisition checks the
+    // lock again in case another brain took it while lsof or ps was running.
+    assertNoSyncHostSingletonConflict({ ...deps, skipListenerScan: true });
+    const listeners = await scanDarwinSyncHostListenersAsync(options.runProbe ?? execFileText, options.signal);
+    options.signal?.throwIfAborted();
+    return acquireSyncHostSingleton(args, { ...deps, scanListeners: () => listeners });
+  }
+  // Tests must opt in with an isolated lock and an injected Windows probe.
+  const probeTest = isTestProcess() && scanEnabled && deps.platform === "win32" && Boolean(deps.lockPath && options.runProbe);
+  if (platform !== "win32" || deps.scanListeners || deps.scanListenersReadText || deps.readOwnProcessStartTimeMs
+    || (!probeTest && (deps.processMatchesOwner || isTestProcess()))) {
+    return acquireSyncHostSingleton(args, deps);
+  }
   let powershell: string;
   try {
     powershell = resolveTrustedWindowsTool("powershell");
@@ -1139,36 +1188,55 @@ export async function acquireSyncHostSingletonAsync(
   }
   const lockPath = deps.lockPath ?? syncHostSingletonLockPath();
   const pidAlive = deps.pidAlive ?? defaultPidAlive;
-  const lockOwner = safeReadLock(lockPath, platform)?.owner ?? null;
+  // This snapshot chooses a probe only. It never authorizes replacing a lock.
+  const lockOwner = await fs.promises.readFile(lockPath, "utf8")
+    .then((contents) => parseLock(contents, platform)?.owner ?? null, () => null);
+  options.signal?.throwIfAborted();
+  const runProbe = options.runProbe ?? execFileText;
   const checkOwner = lockOwner && lockOwner.pid !== process.pid && pidAlive(lockOwner.pid) ? lockOwner : null;
   const [ownerOutput, scanOutput, startOutput] = await Promise.all([
     checkOwner
-      ? execFileText(powershell, windowsOwnerMatchArgs(checkOwner), WINDOWS_OWNER_MATCH_TIMEOUT_MS, 64 * 1024)
+      ? runProbe(powershell, windowsOwnerMatchArgs(checkOwner), WINDOWS_OWNER_MATCH_TIMEOUT_MS, 64 * 1024)
       : null,
     deps.skipListenerScan || isDevTestMachineProcess()
       ? null
-      : execFileText(
+      : runProbe(
         powershell,
         buildWindowsListeningPortHolderQueryArgs(DEFAULT_SYNC_HOST_PORT, SYNC_HOST_MAX_PORT),
         WINDOWS_LISTENER_SCAN_TIMEOUT_MS,
         4 * 1024 * 1024,
       ),
-    execFileText(powershell, windowsOwnStartTimeArgs(), WINDOWS_OWN_START_TIME_TIMEOUT_MS, 16 * 1024),
+    runProbe(powershell, windowsOwnStartTimeArgs(), WINDOWS_OWN_START_TIME_TIMEOUT_MS, 16 * 1024),
   ]);
+  options.signal?.throwIfAborted();
   const ownerVerdict = checkOwner && ownerOutput && !ownerOutput.failed
     ? windowsOwnerMatchFromOutput(checkOwner, ownerOutput.stdout)
     : null;
   const startedAtMs = startOutput.failed ? null : ownStartTimeFromOutput(startOutput.stdout);
-  return acquireSyncHostSingleton(args, {
+  // Keep partial results even if the listener probe timed out.
+  const listeners = scanOutput ? windowsSyncHostOwnersFromScan(scanOutput.stdout) : [];
+  const acquireWithConflictCheck = () => acquireSyncHostSingleton(args, {
     ...deps,
-    // The lock may have changed hands while the probes ran; any other owner
-    // gets the synchronous check, as before.
+    lockPath,
+    // Only reuse the probe for the owner we actually checked.
     processMatchesOwner: (owner) => checkOwner && owner.id === checkOwner.id && owner.pid === checkOwner.pid
       ? ownerVerdict
-      : defaultProcessMatchesOwner(owner, platform),
-    ...(scanOutput ? { scanListeners: () => windowsSyncHostOwnersFromScan(scanOutput.stdout) } : {}),
+      : (deps.processMatchesOwner ?? defaultProcessMatchesOwner)(owner, platform),
+    scanListeners: () => listeners,
     readOwnProcessStartTimeMs: () => startedAtMs,
   });
+  if (listeners.length) return acquireWithConflictCheck();
+
+  // An exclusive create proves there is no competing lock without a second
+  // blocking read. No await between creation and registering authority.
+  const owner = currentOwner(args, () => startedAtMs);
+  try {
+    writeLock(lockPath, owner, "wx");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+    return acquireWithConflictCheck();
+  }
+  return registerLease(owner, lockPath, platform);
 }
 
 export function formatSyncHostSingletonConflictMessage(

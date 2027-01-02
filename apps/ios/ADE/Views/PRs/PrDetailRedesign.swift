@@ -189,7 +189,8 @@ struct PrNextStepInput: Equatable {
   var requiredApprovals: Int?
   var changesRequestedBy: [String]
   var unresolvedThreads: Int
-  var canBypass: Bool
+  /// Tri-state: `true` = can bypass, `false` = confirmed cannot bypass, `nil` = unknown (do not lock out client-side).
+  var canBypass: Bool?
   var autoMergeAllowed: Bool?
   var autoMergeEnabled: Bool
   var autoMergeMethod: String?
@@ -294,7 +295,8 @@ struct PrNextStep: Equatable {
     }
 
     let protectionBlocks = input.mergeStateStatus == .blocked || input.mergeStateStatus == .behind
-    var anyway = PrMergeAnyway(visible: true, blocked: false, blockedReason: nil, bypass: protectionBlocks && input.canBypass, skips: skipList)
+    let bypassKnownFalse = input.canBypass == false
+    var anyway = PrMergeAnyway(visible: true, blocked: false, blockedReason: nil, bypass: protectionBlocks && !bypassKnownFalse, skips: skipList)
 
     if state == "draft" || input.mergeStateStatus == .draft {
       var draftAnyway = anyway
@@ -309,11 +311,11 @@ struct PrNextStep: Equatable {
       conflictAnyway.blockedReason = "GitHub cannot merge while there are conflicts."
       return PrNextStep(kind: .conflicts, tone: .danger, headline: "Conflicts with \(input.baseBranch)", detail: "Resolve them before GitHub can merge.", primary: .resolveConflicts, secondary: nil, mergeAnyway: conflictAnyway, chips: chipList)
     }
-    if protectionBlocks && !input.canBypass {
+    if protectionBlocks && bypassKnownFalse {
       anyway.blocked = true
       anyway.blockedReason = input.mergeStateStatus == .behind
         ? "The base branch requires this PR to be up to date with \(input.baseBranch). Update the branch first."
-        : "Branch rules block this merge. A repository admin can bypass them."
+        : "Branch rules block this merge. Someone with bypass permission can override them."
     }
     if input.mergeabilityComputing && !hasLiveMergeBox(input) {
       return PrNextStep(kind: .computing, tone: .info, headline: "GitHub is checking mergeability", detail: nil, primary: nil, secondary: nil, mergeAnyway: anyway, chips: chipList)

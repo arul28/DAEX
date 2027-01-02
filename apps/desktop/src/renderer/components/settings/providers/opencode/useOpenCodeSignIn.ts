@@ -98,10 +98,13 @@ export type OpenCodeSignIn = {
 export function useOpenCodeSignIn({
   target,
   onConnected,
+  onBlocked,
 }: {
   target: OpenCodeSignInTarget;
   /** The login is saved. Runs once per sign-in, also when the approval beat a cancel. */
   onConnected: () => void;
+  /** A session uses the provider now, so the computer refused the start. The list of accounts names it. */
+  onBlocked?: () => void;
 }): OpenCodeSignIn {
   const { pin } = useSettingsMachineScope();
   const pinKey = pin?.key ?? null;
@@ -122,8 +125,8 @@ export function useOpenCodeSignIn({
 
   // Read through refs, so the feed below re-subscribes only for another
   // computer or provider: a pinned feed that restarts mid-flow can miss the end.
-  const latest = useRef({ pin, onConnected, stage });
-  latest.current = { pin, onConnected, stage: latest.current.stage };
+  const latest = useRef({ pin, onConnected, onBlocked, stage });
+  latest.current = { pin, onConnected, onBlocked, stage: latest.current.stage };
   const setStage = useCallback((next: OpenCodeSignInStage) => {
     latest.current.stage = next;
     setStageState(next);
@@ -199,6 +202,18 @@ export function useOpenCodeSignIn({
             ? Object.fromEntries(asked.map((prompt) => [prompt.key, given[prompt.key]?.trim() ?? ""]))
             : undefined,
         }, latest.current.pin);
+        // Refused before anything ran: there is no attempt to cancel.
+        if (started.error || started.blockers?.length) {
+          if (late()) return;
+          activeRef.current = null;
+          if (started.blockers?.length && latest.current.onBlocked) {
+            setStage("idle");
+            latest.current.onBlocked();
+          } else {
+            fail({ title: "The sign-in could not start.", detail: started.error ?? null });
+          }
+          return;
+        }
         const url = started.url || null;
         const refusal = late() || !url
           ? null

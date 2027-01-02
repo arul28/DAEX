@@ -10,6 +10,8 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 /** A Work or Personal draft a Home send displaced: its words, files and every context item. */
 export type StashedPreHandoffDraft = {
   id: string;
+  modelId?: string;
+  payer?: import("./workDraftConnections").WorkDraftPayer;
   text: string;
   attachments: AgentChatFileRef[];
   contextAttachments: AgentChatContextAttachment[];

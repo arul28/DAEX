@@ -1,5 +1,5 @@
 /**
- * The parts the ADE Cloud account cards share (`PassCard`, `SignInAccountCard`):
+ * The parts the ADE Cloud account cards share (`SignInAccountCard`):
  * the card with its title row (the accent marks the one in use), and the
  * card's "…" menu. The cards decide the words and run every write.
  */

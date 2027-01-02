@@ -14,7 +14,7 @@ Read **daex-proof-artifacts** before filing anything a person will see. Clear un
 | Browser | `daex browser proof --tab <id> --caption "<what>"` | `daex browser record start --tab <id> --caption "<what>"`, then `record stop --tab <id>` |
 
 - `daex proof capture` and `daex proof record` capture the lane's display and refuse the user's real screen unless `--real-screen` is explicitly requested by the user.
-- For Apple work, follow `daex apple plan preview --ask` or `share --ask`, verify the expected screen with `apple snapshot` on the same target before capture, and keep the plan's machine/slot flags.
+- For Apple work, keep the active session and its machine and slot flags. If you need a new session, follow **daex-apple**. Verify the expected screen with `apple snapshot` before capture.
 - `screen screenshot --out <path>` must land inside the lane worktree or `$TMPDIR`. `screen proof` refuses without `--caption` and prints the re-observed state — confirm it matches your caption before citing.
 
 ## 2. Stage before showcase proof

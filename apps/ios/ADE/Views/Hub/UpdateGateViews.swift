@@ -4,7 +4,7 @@ import UIKit
 // The two faces of the launch update gate (`ClientUpdateGate.swift`):
 // - `PhoneUpdateBlockedScreen`: this phone is below its install's minimum;
 //   it covers the whole app, with one way out (the update).
-// - `FocusedMachineUpdateGate`: the computer the phone works on is below its
+// - `WorkspaceMachineUpdateGate`: the computer the phone works on is below its
 //   track's minimum; it covers that machine's project tabs only, with that
 //   machine's update, and the way back to the other machines.
 
@@ -88,26 +88,26 @@ struct MachineVersionBlock: Equatable {
   var facts: HostUpdateFacts? = nil
 }
 
-/// The block of the focused machine (or of `machineKey`), or nil while it may
+/// The block of the workspace owner (or of `machineKey`), or nil while it may
 /// keep working. A sleeping (or offline) ADE Cloud computer is never blocked:
 /// reading it never wakes it, and only doing does. A desktop stays blocked
 /// while its update is in flight, so the card follows the restart instead of
 /// vanishing under it.
 @MainActor
-func focusedMachineVersionBlock(
+func workspaceMachineVersionBlock(
   sync: SyncService,
   gate: ClientUpdateGateStore,
   updates: MachineUpdateStore,
   machineKey: String? = nil
 ) -> MachineVersionBlock? {
-  guard let key = machineKey ?? sync.focusedMachineKey else { return nil }
-  let isFocused = key == sync.focusedMachineKey
-  let machine = isFocused ? nil : sync.machineFleet?.machine(for: key)
-  guard let version = isFocused ? sync.hostAppVersionByMachineKey[key] : machine?.appVersion,
+  guard let key = machineKey ?? sync.workspaceMachineKey else { return nil }
+  let usesProjectLink = key == sync.workspaceMachineKey
+  let machine = usesProjectLink ? nil : sync.machineFleet?.machine(for: key)
+  guard let version = usesProjectLink ? sync.hostAppVersionByMachineKey[key] : machine?.appVersion,
         let requirement = gate.desktopRequirement(forMachineVersion: version) else { return nil }
-  let connected = isFocused ? sync.presentedLink.showsLive : machine?.state == .live
+  let connected = usesProjectLink ? sync.presentedLink.showsLive : machine?.state == .live
   let name = machine?.name ?? sync.machineDisplayName
-  let facts = isFocused ? sync.hostUpdateFactsByMachineKey[key] : machine?.updateFacts
+  let facts = usesProjectLink ? sync.hostUpdateFactsByMachineKey[key] : machine?.updateFacts
   if sync.cloudMachineFleetKeys.contains(key) {
     guard connected else { return nil }
     if let instance = sync.cloudServerInstance(fleetKey: key), !instance.isAwake { return nil }
@@ -139,8 +139,8 @@ func focusedMachineVersionBlock(
   )
 }
 
-/// Over the project tabs while the focused machine must update.
-struct FocusedMachineUpdateGate: View {
+/// Over the project tabs while the workspace owner must update.
+struct WorkspaceMachineUpdateGate: View {
   /// Over a chat of the Hub, which lies over the tabs and their gate.
   var coversHubChat = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
@@ -151,7 +151,7 @@ struct FocusedMachineUpdateGate: View {
   static let updateOrigin = "machine.versionGate"
 
   var body: some View {
-    if let block = focusedMachineVersionBlock(sync: syncService, gate: gate, updates: updates) {
+    if let block = workspaceMachineVersionBlock(sync: syncService, gate: gate, updates: updates) {
       let origin = coversHubChat ? "\(Self.updateOrigin).hubChat" : Self.updateOrigin
       MachineVersionBlockScreen(block: block, syncService: syncService, origin: origin, leavesPage: coversHubChat)
         .machineUpdateConfirmation(origin: origin)
@@ -162,7 +162,7 @@ struct FocusedMachineUpdateGate: View {
 
 extension View {
   /// Covers a chat or lane page while the other computer it is on must update.
-  /// The tabs' `FocusedMachineUpdateGate` covers the focused computer's.
+  /// The tabs' `WorkspaceMachineUpdateGate` covers the workspace owner's.
   /// The page itself observes nothing for this.
   /// `onLeave`: how Back leaves the page where nothing presents it (a column).
   func machineVersionGate(laneId: String?, onLeave: (() -> Void)? = nil) -> some View {
@@ -190,11 +190,11 @@ private struct PageMachineUpdateGate: View {
   @ObservedObject private var gate = ClientUpdateGateStore.shared
   @ObservedObject private var updates = MachineUpdateStore.shared
   /// Its own: two pages of one computer must not both ask to confirm.
-  @State private var origin = "\(FocusedMachineUpdateGate.updateOrigin).\(UUID().uuidString)"
+  @State private var origin = "\(WorkspaceMachineUpdateGate.updateOrigin).\(UUID().uuidString)"
 
   private var block: MachineVersionBlock? {
-    guard machineKey != syncService.focusedMachineKey else { return nil }
-    return focusedMachineVersionBlock(sync: syncService, gate: gate, updates: updates, machineKey: machineKey)
+    guard machineKey != syncService.workspaceMachineKey else { return nil }
+    return workspaceMachineVersionBlock(sync: syncService, gate: gate, updates: updates, machineKey: machineKey)
   }
 
   var body: some View {
@@ -210,7 +210,7 @@ struct MachineVersionBlockScreen: View {
   let block: MachineVersionBlock
   let syncService: SyncService
   /// Whose confirmation this screen asks for.
-  var origin = FocusedMachineUpdateGate.updateOrigin
+  var origin = WorkspaceMachineUpdateGate.updateOrigin
   /// Over one page, not the project: Back leaves that page.
   var leavesPage = false
   /// Leaves a page that nothing presents, such as one in a column.
@@ -437,7 +437,7 @@ struct MachineVersionGatePreviewHost: View {
       ADEColor.surfaceBackground.ignoresSafeArea()
       if ready {
         MachineVersionBlockScreen(block: block, syncService: syncService)
-          .machineUpdateConfirmation(origin: FocusedMachineUpdateGate.updateOrigin)
+          .machineUpdateConfirmation(origin: WorkspaceMachineUpdateGate.updateOrigin)
       }
     }
     .task {

@@ -33,6 +33,7 @@ daex://repo/<owner>/<repo>/branch/<branch>[?pr=<n>]
 daex://pr/<owner>/<repo>/<number>
 daex://linear-issue/<ADE-123>[?branch=<branch>]
 daex://automation-run/<rule-id>/<run-id>[?session=<chat-id>]
+daex://settings/<page-or-card-id>[?project=<ap_…>]
 daex://bot/<scout-id>
 daex://call/bot/<scout-id>
 daex://call/session/<id>[?lane=<lane-uuid>]
@@ -130,7 +131,7 @@ Lane, session, commit and artifact links also carry a portable **envelope**
 | `pr/<owner>/<repo>/<n>` | `pr` | The PRs tab, or create-lane-from-branch. |
 | `linear-issue/<KEY>` | `linear-issue` | The Linear pane focused on the issue. |
 | `automation-run/<rule>/<run>` | `automation-run` | `/automations?rule=&run=`; phones and the web open the run's chat. Takes ownership. |
-| `settings/<entry-id>` | `settings` | One card by its `shared/settingsManifest.ts` id; `machine` picks a Computer page. |
+| `settings/<id>` | `settings` | One card (`appearance.theme`) or a whole page (`appearance`), by its id in `shared/settingsManifest.ts` (`resolveSettingsLink`). `machine` picks a Computer page; `settings/projects?project=<ap_…>` opens one project. An id this build does not have, or a page this window cannot show, opens Settings with a short message. A computer that is gone, or not the one DAEX Web shows, gets a message too. An iPhone app older than whole-page links opens Settings without a message. |
 | `lane-share/<grant-id>` | `lane-share` | Invite to a shared lane (`ls_` + 32 hex); routes to `/shared?grant=<id>` ([lane sharing](../lanes/lane-sharing.md)). |
 | `bot/<scout-id>` | `bot` | Opens the Scout's page (`?type=bot&id=<id>`). Every link a Scout texts to its owner. |
 | `call/bot/<scout-id>` | `call` | Opens the Scout and starts a live DAEX Voice call (`?type=call&bot=<id>`). |

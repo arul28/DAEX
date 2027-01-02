@@ -1,11 +1,12 @@
+import { freeModelsSheet } from "./freeModelsSheet";
 import { BRAND } from "../../../../shared/brand";
 import { useState } from "react";
 import { LockSimpleOpen, Megaphone, ShareNetwork } from "@phosphor-icons/react";
 import type { CloudSponsoredConsent } from "../../../../shared/adeCloud";
-import { setCloudFreeModelsConsent } from "../../../state/cloudAccountStore";
+import { cloudAccountGeneration, setCloudFreeModelsConsent } from "../../../state/cloudAccountStore";
 import { ipcErrorMessage } from "../../../lib/format";
 import { showToast } from "../../app/toast/toastStore";
-import { Dialog, DialogTitle, openDialog } from "../../ui/dialog";
+import { Dialog, DialogTitle } from "../../ui/dialog";
 import { NoticeCloseButton } from "../../ui/notice/NoticeParts";
 import { DaexRoundMark } from "../ProviderLogos";
 import "./adeFreeModelsConsent.css";
@@ -15,7 +16,9 @@ import "./adeFreeModelsConsent.css";
  * (`shared/adeFreeModels.ts`): these models are free because their chats show
  * ads, and what Gravity, who hosts them, receives. The answer is saved on the
  * account server, so it holds on every machine, the web and the phone.
- * The owner chose a filled Agree; "Not now" stays the same size and fully visible.
+ * Shown only where the law needs a yes first: elsewhere the account state
+ * already says `granted`, and nothing asks.
+ * The owner chose a filled Agree; "Disable ads" stays the same size and fully visible.
  *
  * The owner chose these few words (2026-12-15). What Gravity and other model
  * providers get in full is on the Privacy page (`/privacy#sponsored`).
@@ -28,13 +31,14 @@ import "./adeFreeModelsConsent.css";
  */
 export const ADE_FREE_MODELS_SHEET_TERMS_VERSION = 3;
 
-function AdeFreeModelsConsentDialog({ onDone }: { onDone: (answer: CloudSponsoredConsent | null) => void }) {
+function AdeFreeModelsConsentDialog({ generation, onDone }: { generation: number; onDone: (answer: CloudSponsoredConsent | null) => void }) {
   const [busy, setBusy] = useState<CloudSponsoredConsent | null>(null);
   const answer = (consent: CloudSponsoredConsent) => {
     setBusy(consent);
-    void setCloudFreeModelsConsent(consent, ADE_FREE_MODELS_SHEET_TERMS_VERSION).then(
+    void setCloudFreeModelsConsent(consent, ADE_FREE_MODELS_SHEET_TERMS_VERSION, generation).then(
       () => onDone(consent),
       (error: unknown) => {
+        if (generation !== cloudAccountGeneration()) return onDone(null);
         setBusy(null);
         showToast({ tone: "error", title: "Couldn't save your answer", message: ipcErrorMessage(error) || "Try again in a moment." });
       },
@@ -58,7 +62,7 @@ function AdeFreeModelsConsentDialog({ onDone }: { onDone: (answer: CloudSponsore
         if (!open && busy === null) onDone(null);
       }}
       actions={[
-        { label: "Not now", variant: "secondary", busy: busy === "declined", disabled: busy !== null, onClick: () => answer("declined") },
+        { label: "Disable ads", variant: "secondary", busy: busy === "declined", disabled: busy !== null, onClick: () => answer("declined") },
         { label: "Agree", variant: "solid", busy: busy === "granted", disabled: busy !== null, onClick: () => answer("granted") },
       ]}
       testId="ade-free-models-consent"
@@ -102,32 +106,41 @@ function AdeFreeModelsConsentDialog({ onDone }: { onDone: (answer: CloudSponsore
   );
 }
 
-let asking: Promise<CloudSponsoredConsent | null> | null = null;
-
 /**
  * Opens the sheet and resolves with the answer once the account saved it:
- * "granted", "declined" (the person is asked again on their next pick), or
+ * "granted", "declined" (the caller says ads are off, with the way back on), or
  * null when it was closed with no answer (nothing saved). A failed save keeps
  * the sheet open with its toast. One sheet at a time: a second ask gets the
  * open one's answer.
  */
-export function askAdeFreeModelsConsentAnswer(): Promise<CloudSponsoredConsent | null> {
-  if (asking) return asking;
-  asking = new Promise<CloudSponsoredConsent | null>((resolve) => {
-    openDialog((close) => (
-      <AdeFreeModelsConsentDialog
-        onDone={(answer) => {
-          asking = null;
-          resolve(answer);
-          close();
-        }}
-      />
-    ), { key: "ade-free-models-consent" });
-  });
-  return asking;
-}
+export const askAdeFreeModelsConsentAnswer = freeModelsSheet<CloudSponsoredConsent>(
+  "ade-free-models-consent",
+  (onDone, generation) => <AdeFreeModelsConsentDialog generation={generation} onDone={onDone} />,
+);
 
 /** `askAdeFreeModelsConsentAnswer`, true only for a saved yes. */
 export function askAdeFreeModelsConsent(): Promise<boolean> {
   return askAdeFreeModelsConsentAnswer().then((answer) => answer === "granted");
+}
+
+/**
+ * Says ads are off after a no, with the way back on, where no recovery card
+ * can (the model picker, a hand-off): `message` is what to do instead.
+ * `onTurnedOn` runs once the yes is saved.
+ */
+export function toastFreeModelsAdsOff(message: string, onTurnedOn?: () => void): void {
+  showToast({
+    id: "ade-free-models-ads-off",
+    tone: "info",
+    title: "Ads are off",
+    message,
+    actions: [{
+      label: "Turn ads on",
+      onClick: () => {
+        void askAdeFreeModelsConsent().then((granted) => {
+          if (granted) onTurnedOn?.();
+        });
+      },
+    }],
+  });
 }

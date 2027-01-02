@@ -64,7 +64,7 @@ struct LaneMoveItem: Identifiable, Equatable, Hashable {
 /// The chat providers whose full history a move carries (desktop
 /// `CROSS_MACHINE_HANDOFF_FORK_PROVIDERS`). Every other provider of the 13
 /// arrives as a summary.
-let laneMoveFullHistoryProviders: Set<String> = ["claude", "codex", "opencode", "droid", "cursor", "muse"]
+let laneMoveFullHistoryProviders: Set<String> = ["claude", "codex", "opencode", "droid", "muse"]
 
 /// The CLIs whose own conversation file a move carries (desktop
 /// `CLI_TOOLS_WITH_FULL_HISTORY`); the rest start again from a summary.
@@ -101,7 +101,7 @@ func laneMoveItems(sessions: [TerminalSessionSummary], chats: [AgentChatSessionS
   for row in sessions {
     guard row.archivedAt == nil, !laneMoveLockedAway(row.crossMachineHandoff), seen.insert(row.id).inserted else { continue }
     if isWorkChatToolType(row.toolType) {
-      guard let chat = work[row.id], row.settledAt == nil, chat.archivedAt == nil,
+      guard let chat = work[row.id], row.settledAt == nil || row.isLead, chat.archivedAt == nil,
             !laneMoveLockedAway(chat.crossMachineHandoff) else { continue }
       let provider = nonEmptyTrimmed(chat.provider)?.lowercased() ?? laneMoveChatProvider(toolType: row.toolType) ?? ""
       items.append(LaneMoveItem(

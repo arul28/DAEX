@@ -126,7 +126,7 @@ describe("codexAppServerPool", () => {
     expect(terminate).not.toHaveBeenCalled();
   });
 
-  it("retires a poisoned shared process without stopping it, and stops it with its last chat", async () => {
+  it.each(["missing reply", "missing close"])("keeps peers running after an unsubscribe timeout (%s) until the last detach", async (failure) => {
     const { proc, pool, host, terminate } = setup();
     const leaving = chat("chat-leaving", ["thread-leaving"]);
     const staying = chat("chat-staying", ["thread-staying"]);
@@ -134,13 +134,27 @@ describe("codexAppServerPool", () => {
     host.attach(staying.client);
 
     expect(host.detach(leaving.client, ["thread-leaving"])).toBe(1);
-    host.poison();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const release = host.unloadReleasedThread("thread-leaving", 10_000);
+      if (failure === "missing close") {
+        proc.say({ id: proc.written[0]!.id, result: { status: "unsubscribed" } });
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(release).resolves.toBe("timeout");
+    } finally {
+      vi.useRealTimers();
+    }
     // No new chat joins the retired process...
     const replacement = fakeAppServer();
     expect(pool.acquire({ key: "same-launch", spawn: () => replacement })).not.toBe(host);
     // ...but the chat still on it keeps its process (and its turn) alive.
     expect(terminate).not.toHaveBeenCalled();
     expect(staying.exits).toEqual([]);
+    const turn = { method: "turn/completed", params: { threadId: "thread-staying" } };
+    proc.say(turn);
+    await settle();
+    expect(staying.delivered).toContainEqual(turn);
     // The leaving chat's thread is still loaded there, so its writer lock
     // blocks a resume anywhere else: the pool unloads it on request, and
     // never a thread a chat still on the process owns.
@@ -148,7 +162,7 @@ describe("codexAppServerPool", () => {
       .resolves.toEqual({ found: 0, unloaded: false });
     const unloading = pool.unloadReleasedThread({ threadId: "thread-leaving", timeoutMs: 1_000 });
     await settle();
-    const unsubscribe = proc.written.find((line) => line.method === "thread/unsubscribe");
+    const unsubscribe = proc.written.filter((line) => line.method === "thread/unsubscribe").at(-1);
     expect(unsubscribe).toMatchObject({ params: { threadId: "thread-leaving" } });
     proc.say({ id: unsubscribe!.id, result: { status: "unsubscribed" } });
     proc.say({ method: "thread/closed", params: { threadId: "thread-leaving" } });
@@ -158,8 +172,8 @@ describe("codexAppServerPool", () => {
     expect(terminate).toHaveBeenCalledWith(proc, null);
   });
 
-  it("unloads a thread a departed chat's request created, tells every chat when the process dies, and stops it with the last chat", async () => {
-    const { proc, host, terminate } = setup();
+  it.each(["closed", "missing reply", "missing close"])("handles a late thread after its chat leaves (%s) without interrupting peers", async (outcome) => {
+    const { proc, pool, host, terminate } = setup();
     const leaving = chat("chat-leaving");
     const staying = chat("chat-staying", ["thread-staying"]);
     host.attach(leaving.client);
@@ -169,21 +183,37 @@ describe("codexAppServerPool", () => {
     const leavingHeard = vi.fn();
     host.expectResponse(startId, leaving.client, leavingHeard);
     host.detach(leaving.client);
-    proc.say({ id: startId, result: { thread: { id: "thread-orphan" } } });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      proc.say({ id: startId, result: { thread: { id: "thread-orphan" } } });
+      await settle();
+      expect(leavingHeard).not.toHaveBeenCalled();
+      const unsubscribe = proc.written[0]!;
+      expect(unsubscribe).toMatchObject({ method: "thread/unsubscribe", params: { threadId: "thread-orphan" } });
+      if (outcome !== "missing reply") proc.say({ id: unsubscribe.id, result: { status: "unsubscribed" } });
+      if (outcome === "closed") proc.say({ method: "thread/closed", params: { threadId: "thread-orphan" } });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pool.size()).toBe(outcome === "closed" ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
+    const turn = { method: "turn/completed", params: { threadId: "thread-staying" } };
+    proc.say(turn);
     await settle();
-    expect(leavingHeard).not.toHaveBeenCalled();
-    expect(proc.written).toContainEqual(expect.objectContaining({ method: "thread/unsubscribe", params: { threadId: "thread-orphan" } }));
+    expect(staying.delivered).toEqual([turn]);
 
     proc.emit("exit", null, "SIGKILL");
     expect(staying.exits).toEqual([null]);
     expect(leaving.exits).toEqual([]);
+    expect(terminate).not.toHaveBeenCalled();
 
-    const { host: next, proc: nextProc, terminate: nextTerminate } = setup();
+    const nextProc = fakeAppServer();
+    const next = pool.acquire({ key: "same-launch", spawn: () => nextProc });
     const only = chat("chat-only", ["thread-only"]);
     next.attach(only.client);
     expect(next.detach(only.client, ["thread-only"])).toBe(0);
-    expect(nextTerminate).toHaveBeenCalledWith(nextProc, null);
-    expect(terminate).not.toHaveBeenCalled();
+    expect(terminate).toHaveBeenCalledWith(nextProc, null);
+    nextProc.emit("exit", 0, null);
   });
 
   it("keeps the stderr tail whole when a character is split across chunks or at the tail's edge", async () => {

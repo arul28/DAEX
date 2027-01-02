@@ -153,6 +153,8 @@ struct WorkHeldModelPick: Equatable {
 func workSummaryShowingHeldPick(_ summary: AgentChatSessionSummary?, _ pick: WorkHeldModelPick?) -> AgentChatSessionSummary? {
   guard var summary, let pick else { return summary }
   if let modelId = pick.modelId {
+    // Another model is a way on for a paid OpenCode chat that needs a key.
+    if !workModelIdsEquivalent(modelId, summary.modelId ?? summary.model) { summary.openCodeRecovery = nil }
     summary.provider = pick.provider ?? workComposerRuntimeProvider(forModelId: modelId, currentProvider: summary.provider)
     summary.modelId = modelId
     summary.model = modelId

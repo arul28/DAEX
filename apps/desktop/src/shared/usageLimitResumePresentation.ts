@@ -62,7 +62,7 @@ export function parseUsageLimitResume(value: unknown): AgentChatUsageLimitResume
   const attempts = typeof record.attempts === "number" && Number.isFinite(record.attempts)
     ? Math.max(0, Math.trunc(record.attempts))
     : 0;
-  const alternateAccount = parseUsageLimitAlternateAccount(record.alternateAccount);
+  const alternateAccount = provider === "codex" ? null : parseUsageLimitAlternateAccount(record.alternateAccount);
   return {
     state: state as AgentChatUsageLimitResumeState,
     provider: provider as AgentChatProvider,
@@ -93,14 +93,13 @@ function parseUsageLimitAlternateAccount(value: unknown): AgentChatUsageLimitAlt
 const PROVIDER_LABELS: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   pi: "Pi",
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
 };
 

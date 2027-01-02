@@ -104,7 +104,7 @@ export const FreeModelsEmptyState = memo(function FreeModelsEmptyState({
     return (
       <FreeModelsMessage
         title="Getting free models…"
-        body={percent != null ? `${percent}% downloaded` : "Downloading OpenCode for this machine."}
+        body={percent != null ? `Initializing OpenCode… ${percent}%` : "Initializing OpenCode…"}
         progress={percent}
         live
       />

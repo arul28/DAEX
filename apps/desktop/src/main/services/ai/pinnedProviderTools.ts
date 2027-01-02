@@ -42,7 +42,7 @@ import {
 import { markExpected } from "../../../shared/expectedError";
 import { ACP_PROVIDER_IDS, ACP_PROVIDER_METADATA, type AcpProviderId } from "../../../shared/acpProviderMetadata";
 import type { MuseBinaryStatus } from "../../../shared/museBinary";
-import type { PinnedProviderToolStatus } from "../../../shared/types/config";
+import type { PinnedProviderToolStatus, ProviderInitializingProgress } from "../../../shared/types/config";
 import { PINNED_PROVIDER_TOOLS } from "../../../shared/pinnedToolSpawnEnv";
 import { reportedClaudeCodeVersion } from "./claudeCodeInit";
 import { claudeFallForwardStatusLine } from "./claudeFallForward";
@@ -51,6 +51,7 @@ import { museFallForwardStatusLine } from "./museFallForward";
 import { getMuseBinaryStatus, startMuseBinaryFetch } from "./museExecutable";
 import { devinDeletedPinFallback } from "./devinFallForward";
 import { BRAND } from "../../../shared/brand";
+import { CHAT_PROVIDER_IDS } from "../../../shared/types/chat";
 
 // Every tracked download of Devin (a chat, a CLI, a launch's prefetch, a
 // Retry) reaches this; when Devin's host no longer has the pinned build, its
@@ -72,14 +73,11 @@ export function pinnedToolForProvider(provider: string): { tool: string; label: 
 /**
  * The pinned tools a chat or a CLI of `provider` runs on this machine: a
  * chat's runtime (`pinnedToolForProvider`; Copilot's is `copilot`), a CLI's
- * terminal tools (`copilot-cli`; Pi's CLI also needs `node`). A Cursor chat
- * runs the Cursor SDK that ships with ADE, so it needs none; only Cursor's
- * terminal runs `cursor-cli`. For a CLI, `provider` is the launch profile,
+ * terminal tools (`copilot-cli`; Pi's CLI also needs `node`). For a CLI, `provider` is the launch profile,
  * which is the provider id (a shell needs none).
  */
 export function pinnedToolsForLaunch(kind: "chat" | "cli", provider: string): string[] {
   if (kind === "cli") return PINNED_PROVIDER_TOOLS[provider]?.terminal?.tools.map(({ tool }) => tool) ?? [];
-  if (provider === "cursor") return [];
   const pinned = pinnedToolForProvider(provider);
   return pinned ? [pinned.tool] : [];
 }
@@ -129,6 +127,11 @@ function capitalized(label: string): string {
 
 type ToolErrorKind = NonNullable<PinnedToolStatus["errorKind"]>;
 
+/** A download that runs now. `isPinnedToolNotReadyMessage` (agentRegistry.ts) knows it by its words. */
+function pinnedToolInitializingSentence(label: string): string {
+  return `${BRAND.NAME} is initializing ${label} for this machine. Chats with it start when it is ready.`;
+}
+
 const ERROR_KIND_WORDS: Readonly<Partial<Record<ToolErrorKind, string>>> = {
   network: "the download failed",
   integrity: `the download did not match ${BRAND.NAME}'s checksum`,
@@ -175,7 +178,7 @@ export function pinnedToolBlocker(label: string, status: PinnedToolStatus): stri
     case "ready":
       return null;
     case "downloading":
-      return `${BRAND.NAME} is downloading ${label} for this machine. Chats with it start when it finishes.`;
+      return pinnedToolInitializingSentence(label);
     case "failed":
       // The install lock outlived this process's wait and names a process on
       // this machine that is still running: another ADE is still installing
@@ -318,28 +321,6 @@ export function beginPinnedToolDownload(tool: string): void {
   }
 }
 
-/** How to run ADE's pinned Cursor CLI: an entry plus the arguments before the CLI's own. */
-export type PinnedCursorAgentCli = { command: string; leadingArgs: string[]; env: Record<string, string> };
-
-/**
- * ADE's pinned Cursor CLI (`cursor-cli`): Cursor's own bundled Node running
- * `index.js`, exactly as its `cursor-agent` launcher does (`--disable-sigusr1`
- * and `--use-system-ca` on POSIX, `CURSOR_INVOKED_AS`), with its self-update
- * off. `--disable-sigusr1` keeps the user's other processes from opening
- * Node's debugger while the CLI loads. Null when it is not on this machine.
- * Never a `cursor-agent` from the PATH, never a download.
- */
-export function resolvePinnedCursorAgentCli(platform: NodeJS.Platform = process.platform): PinnedCursorAgentCli | null {
-  const pinned = resolvePinnedTool(PINNED_PROVIDER_TOOLS.cursor.tool, { platform });
-  const script = pinned?.files.script;
-  if (!pinned || !script) return null;
-  return {
-    command: pinned.entryPath,
-    leadingArgs: [...(platform === "win32" ? [] : ["--disable-sigusr1", "--use-system-ca"]), script, "--disable-auto-update"],
-    env: { CURSOR_INVOKED_AS: "cursor-agent" },
-  };
-}
-
 /** Thrown by a runtime start whose pinned tool is not on this machine. */
 export class PinnedToolNotReadyError extends Error {
   readonly tool: string;
@@ -445,7 +426,7 @@ function museToolStatus(status: MuseBinaryStatus): PinnedProviderToolStatus {
   const message = state === "ready"
     ? null
     : state === "downloading"
-      ? `${BRAND.NAME} is downloading ${label} for this machine. Chats with it start when it finishes.`
+      ? pinnedToolInitializingSentence(label)
       : state === "failed"
         ? `Couldn't download ${label}: ${failureReason(status.errorKind)}. ${FAILED_DOWNLOAD_HINT}`
         : state === "unavailable"
@@ -528,6 +509,30 @@ export function getPinnedProviderToolStatus(provider: string): PinnedProviderToo
     ...(pinned.tool === "claude-code" ? { notice: claudeFallForwardStatusLine() } : {}),
     ...(pinned.tool === "codex" ? { notice: codexFallForwardStatusLine() } : {}),
   };
+}
+
+/**
+ * The providers whose agent's first download runs in this process now, with
+ * its progress. A tool that already has a copy and only updates is not one,
+ * and neither is Cursor: its chats run on the SDK, so its CLI's download holds
+ * back no chat. Undefined when there is none. Never throws.
+ */
+export function initializingProviderTools(): Record<string, ProviderInitializingProgress> | undefined {
+  const initializing: Record<string, ProviderInitializingProgress> = {};
+  for (const provider of CHAT_PROVIDER_IDS) {
+    const [tool] = pinnedToolsForLaunch("chat", provider);
+    if (!tool) continue;
+    try {
+      // The in-flight check is a map read; the full status reads the disk.
+      if (tool !== MUSE_TOOL_NAME && !pinnedToolFetchInFlight(tool)) continue;
+      const status = getPinnedProviderToolStatus(provider);
+      if (status.state !== "downloading") continue;
+      initializing[provider] = { receivedBytes: status.receivedBytes, totalBytes: status.totalBytes };
+    } catch {
+      // A broken manifest or cache read: the provider's own row says what is wrong.
+    }
+  }
+  return Object.keys(initializing).length ? initializing : undefined;
 }
 
 /**

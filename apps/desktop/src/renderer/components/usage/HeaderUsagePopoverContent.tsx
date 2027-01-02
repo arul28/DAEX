@@ -92,11 +92,11 @@ export function HeaderUsagePopoverContent({
         type="button"
         onClick={() => {
           onClose();
-          navigateToAppTarget({ kind: "settings", tab: "stats", anchor: "ade-usage" });
+          navigateToAppTarget({ kind: "settings", tab: "agents" });
         }}
         className="usage-popover-foot"
       >
-        Open Usage
+        Manage providers
         <ArrowSquareOut size={12} weight="regular" />
       </button>
     </div>

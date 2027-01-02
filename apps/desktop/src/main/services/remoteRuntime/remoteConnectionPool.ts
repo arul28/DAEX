@@ -1,4 +1,5 @@
 import { app } from "electron";
+import { EXPECTED_CHECKOUT_PARAM } from "../../../shared/runtimeClientNames";
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { captureError } from "../../../shared/sentry/capture";
@@ -29,6 +30,7 @@ import {
 import type { AdeActionRegistryEntry } from "../../../shared/types/automations";
 import type { SyncHostHealth } from "../../../shared/types/sync";
 import { hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
+import { assertConnectionRouteSupport, requiresConnectionRoutes } from "../../../shared/connectionRouteCapability";
 import { hostUpdatingChangeKey, hostUpdatingFromHealth } from "../../../shared/machineUpdating";
 import { hostGoingAwayChangeKey, hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
 import {
@@ -65,7 +67,6 @@ import {
   IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS,
   PI_LOGIN_IPC_TIMEOUT_MS,
-  CURSOR_LOGIN_IPC_TIMEOUT_MS,
   LANE_ENV_SETUP_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_PREVIEW_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS,
@@ -335,7 +336,6 @@ const REMOTE_RUNTIME_TRANSPORT_TIMEOUT_OVERRIDES: ReadonlyArray<readonly [string
   ["ios_simulator.addDuoSkill", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
   ["ios_simulator.attachRenderProof", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
   ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS - 30_000],
-  ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS - 30_000],
   // `foreground --wait` asks for up to 30s; the replay-safe 25s default ended it early.
   ["ios_simulator.getForegroundApp", 60_000],
   // A lease waits in line for up to nine minutes.
@@ -470,9 +470,13 @@ function shouldRetryRemoteRuntimeAction(
  */
 export function isDedupedSend(
   request: RemoteRuntimeActionRequest,
-  capabilities: Pick<RemoteRuntimeCapabilities, "clientSendDedupe" | "agentCliTypeNow" | "threadCommentClientDedupe"> | null | undefined,
+  capabilities: Pick<RemoteRuntimeCapabilities, "clientSendDedupe" | "agentCliTypeNow" | "threadCommentClientDedupe" | "connectionRoutes"> | null | undefined,
 ): boolean {
   if (!chatWriteDedupeId(request.domain, request.action, request.args)) return false;
+  // If only the original host could honor the chip, the first send's outcome
+  // stays unknown. A replacement's dedupe support alone cannot make it safe.
+  if (capabilities?.connectionRoutes !== true
+    && requiresConnectionRoutes("ade/actions/call", { name: "run_ade_action", arguments: request })) return false;
   switch (request.action) {
     case "sendMessage":
       return capabilities?.clientSendDedupe === true;
@@ -795,8 +799,12 @@ export class RemoteConnectionPool {
   private linkRoundTripMs: ((targetId: string) => number | null) | null = null;
   /** Upload meter per machine, so a paste starts at the rate the last one measured. */
   private readonly uploadMeterByTargetId = new Map<string, LinkMeter>();
-  /** The live connection's client per machine: the link summary log, its liveness, a ping on it (`pingOpenLink`). */
-  private readonly clientByTargetId = new Map<string, RuntimeRpcClient>();
+  /** Keep the open client and its own handshake together for calls that must never dial. */
+  private readonly liveEntryByTargetId = new Map<string, PoolEntry>();
+  private readonly projectRefusals = new WeakMap<RuntimeRpcClient, {
+    target: RemoteRuntimeTarget;
+    ids: WeakMap<Error, string>;
+  }>();
   /** The link check out per machine: maintenance, a waiting call and a timed-out call share it. */
   private readonly linkChecks = new SharedLinkChecks();
   private readonly evictionListeners = new Set<
@@ -1011,7 +1019,7 @@ export class RemoteConnectionPool {
         this.relayAccountOwnerByTargetId.delete(target.id);
       }
       this.resolvedTransportByTargetId.set(target.id, entry.transport);
-      this.clientByTargetId.set(target.id, entry.client);
+      this.liveEntryByTargetId.set(target.id, entry);
       if (entry.transport === "paired") {
         this.hostAcceptsProbesByTargetId.set(
           target.id,
@@ -1173,6 +1181,26 @@ export class RemoteConnectionPool {
     };
   }
 
+  /** Only the open link that refused this id can answer a follow-up list and read. */
+  projectRefusalLink(targetId: string, projectId: string, error: unknown): { target: RemoteRuntimeTarget } | null {
+    const client = this.openClient(targetId);
+    const link = client && this.projectRefusals.get(client);
+    return error instanceof Error && link?.ids.get(error) === projectId ? link : null;
+  }
+
+  /** A repaired read must reach the refusing host with its own repository check.
+   * Never join an ordinary in-flight read or reuse its conditional response. */
+  async retryProjectRead(
+    targetId: string, projectId: string, request: RemoteRuntimeActionRequest,
+    link: object, expectedCheckout: string, refusal: unknown,
+  ): Promise<RemoteRuntimeActionResult> {
+    const entry = await this.requireEntry(targetId);
+    if (!expectedCheckout || this.projectRefusals.get(entry.client) !== link || !entry.result.capabilities?.expectedCheckoutCheck
+      || adeActionAccess(request.domain, request.action) !== "read" || !isReplaySafeAdeAction(request.domain, request.action)) throw refusal;
+    assertRequiredActionRoute(entry, request.requiredRouteKind);
+    return this.callActionWithEntryUncoalesced(entry, projectId, request, undefined, expectedCheckout);
+  }
+
   async projects(targetId: string): Promise<unknown> {
     const entry = await this.requireEntry(targetId);
     return await entry.client.call("projects.list", {}, {
@@ -1221,6 +1249,7 @@ export class RemoteConnectionPool {
       target,
       (entry) => {
         assertMachineProjectCapability(entry, method);
+        assertConnectionRouteSupport(entry.result.capabilities?.connectionRoutes, method, params);
         return options.timeoutMs
           ? entry.client.call(method, params, { timeoutMs: options.timeoutMs })
           : entry.client.call(method, params);
@@ -1241,8 +1270,10 @@ export class RemoteConnectionPool {
     options: { timeoutMs?: number } = {},
   ): Promise<{ connected: true; value: unknown } | { connected: false }> {
     if (!this.entries.has(targetId)) return { connected: false };
-    const client = this.clientByTargetId.get(targetId);
-    if (!client) return { connected: false };
+    const entry = this.liveEntryByTargetId.get(targetId);
+    if (!entry) return { connected: false };
+    assertConnectionRouteSupport(entry.result.capabilities?.connectionRoutes, method, params);
+    const { client } = entry;
     const value = options.timeoutMs
       ? await client.call(method, params, { timeoutMs: options.timeoutMs })
       : await client.call(method, params);
@@ -1676,6 +1707,7 @@ export class RemoteConnectionPool {
         if (settled) {
           return Promise.reject(new RemoteSyncCallTimeoutError(target.name, method, step, REMOTE_RUNTIME_SYNC_DEADLINE_MS));
         }
+        assertConnectionRouteSupport(entry.result.capabilities?.connectionRoutes, method, params);
         return entry.client.call(method, {
           ...params,
           projectId,
@@ -1787,6 +1819,7 @@ export class RemoteConnectionPool {
     projectId: string,
     request: RemoteRuntimeActionRequest,
     follow?: { jobId: string },
+    expectedCheckout?: string,
   ): Promise<RemoteRuntimeActionResult> {
     const optionalFallback = optionalRemoteActionFallbackResult(request);
     const optionalFallbackKey = optionalFallback
@@ -1804,7 +1837,7 @@ export class RemoteConnectionPool {
     // and one-shot bulk reads (`file.readFile`, `diff.*`, `chat.getHistory*`,
     // `search.query`) are skipped so they neither waste host SHA-1 hashing nor
     // evict hot list/status reads from the 96-entry cache.
-    const conditionalKey = !follow
+    const conditionalKey = !follow && !expectedCheckout
       && isReplaySafeAdeAction(request.domain, request.action)
       && isConditionalCacheableAction(request.domain, request.action)
       ? this.conditionalResults.key(entry.result.target.id, projectId, request, conditionalResultScope(entry.result.target))
@@ -1818,6 +1851,7 @@ export class RemoteConnectionPool {
       const params = {
         projectId,
         name: "run_ade_action",
+        ...(expectedCheckout ? { [EXPECTED_CHECKOUT_PARAM]: expectedCheckout } : {}),
         ...callerReportsFailureParam(),
         ...(conditionalKey ? { [CONDITIONAL_ACTION_PARAM]: true } : {}),
         ...(etag ? { [CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM]: etag } : {}),
@@ -1832,12 +1866,25 @@ export class RemoteConnectionPool {
           ...(request.argsList ? { argsList: request.argsList } : {}),
         },
       };
+      // Runs on each attempt, including a repaired checkout or a newly dialed host.
+      assertConnectionRouteSupport(entry.result.capabilities?.connectionRoutes, "ade/actions/call", params);
       return entry.client.call("ade/actions/call", params, callOptions);
     };
     let value: unknown;
     try {
       value = await callWith(conditionalKey ? this.conditionalResults.etagFor(conditionalKey) : null);
     } catch (error) {
+      // ProjectScopeRegistry.get refuses before dispatch. An action's own
+      // { ok: false } reply below can contain the same text and must stand.
+      if (entry.result.capabilities?.expectedCheckoutCheck && error instanceof Error && !expectedErrorKind(error)
+        && error.message === `Remote ${BRAND.NAME} service method ade/actions/call failed (code -32603): Unknown projectId: ${projectId}`) {
+        let link = this.projectRefusals.get(entry.client);
+        if (!link) {
+          link = { target: entry.result.target, ids: new WeakMap() };
+          this.projectRefusals.set(entry.client, link);
+        }
+        link.ids.set(error, projectId);
+      }
       if (optionalFallback && optionalFallbackKey && isRemoteActionNotCallableError(error)) {
         this.unsupportedOptionalActionKeys.add(optionalFallbackKey);
         return optionalFallback;
@@ -2293,10 +2340,10 @@ export class RemoteConnectionPool {
    * `current`: the link it checks is still the machine's link, not a newer one.
    */
   shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean; current: () => boolean } {
-    const link = this.clientByTargetId.get(targetId) ?? null;
+    const link = this.liveEntryByTargetId.get(targetId)?.client ?? null;
     return {
       ...this.linkChecks.run(targetId, link, start),
-      current: () => (this.clientByTargetId.get(targetId) ?? null) === link,
+      current: () => (this.liveEntryByTargetId.get(targetId)?.client ?? null) === link,
     };
   }
 
@@ -2347,8 +2394,8 @@ export class RemoteConnectionPool {
       }
       // The connection's counters go with it; a stale client would keep the
       // closed transport's buffers alive.
-      if (this.clientByTargetId.get(targetId) === entry.client) {
-        this.clientByTargetId.delete(targetId);
+      if (this.liveEntryByTargetId.get(targetId) === entry) {
+        this.liveEntryByTargetId.delete(targetId);
       }
       this.resolvedEntryPromises.delete(entryPromise);
       this.relayAccountOwnerByTargetId.delete(targetId);
@@ -2437,7 +2484,7 @@ export class RemoteConnectionPool {
    */
   lastInboundAt(targetId: string): number | null {
     if (!this.entries.has(targetId)) return null;
-    return this.clientByTargetId.get(targetId)?.lastInboundAt() ?? null;
+    return this.liveEntryByTargetId.get(targetId)?.client.lastInboundAt() ?? null;
   }
 
   /**
@@ -2451,15 +2498,16 @@ export class RemoteConnectionPool {
   }
 
   /** Any call on the machine's open connection only, as `pingOpenLink`: it never dials. */
-  callOpenLink(targetId: string, method: string, params: Record<string, unknown>, options: { timeoutMs?: number }): Promise<unknown> {
-    const client = this.entries.has(targetId) ? this.clientByTargetId.get(targetId) : undefined;
-    if (!client || client.isClosed()) return Promise.reject(new Error(`Remote ${BRAND.NAME} service connection closed.`));
-    return client.call(method, params, options);
+  async callOpenLink(targetId: string, method: string, params: Record<string, unknown>, options: { timeoutMs?: number }): Promise<unknown> {
+    const entry = this.entries.has(targetId) ? this.liveEntryByTargetId.get(targetId) : undefined;
+    if (!entry || entry.client.isClosed()) throw new Error(`Remote ${BRAND.NAME} service connection closed.`);
+    assertConnectionRouteSupport(entry.result.capabilities?.connectionRoutes, method, params);
+    return entry.client.call(method, params, options);
   }
 
   /** The machine's connection when one is open right now; null while none is, or one is still opening. */
   private openClient(targetId: string): RuntimeRpcClient | null {
-    const client = this.entries.has(targetId) ? this.clientByTargetId.get(targetId) : undefined;
+    const client = this.entries.has(targetId) ? this.liveEntryByTargetId.get(targetId)?.client : undefined;
     return client && !client.isClosed() ? client : null;
   }
 
@@ -2494,7 +2542,7 @@ export class RemoteConnectionPool {
   /** Bytes on the machine's current connection since it opened, or null with none. */
   connectionTraffic(targetId: string): { bytesIn: number; bytesOut: number } | null {
     if (!this.entries.has(targetId)) return null;
-    return this.clientByTargetId.get(targetId)?.traffic() ?? null;
+    return this.liveEntryByTargetId.get(targetId)?.client.traffic() ?? null;
   }
 
   /**

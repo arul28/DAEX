@@ -13,7 +13,7 @@ of the `DAEX*` names.
 |---|---|
 | [Threads](https://daex.dev/docs/sdk/threads) | Lifecycle, attachments, paged history, configuration and model switching |
 | [Accounts](https://daex.dev/docs/sdk/accounts) | Isolated sign-in, provider accounts, credentials, endpoint presets and usage limits |
-| [Bring your own AI plan](https://daex.dev/docs/sdk/connect) | Sign in with ChatGPT or Cursor; AI calls on the user's own plan |
+| [Bring your own AI plan](https://daex.dev/docs/sdk/connect) | Sign in with ChatGPT; AI calls on the user's own plan |
 | [MCP servers](https://daex.dev/docs/sdk/mcp) | Injected tools, credentials that change, resource links, and the strict-mode honesty table |
 | [Permissions](https://daex.dev/docs/sdk/permissions) | The policy object, per-provider enforcement, answering approvals |
 | [Accounts](https://daex.dev/docs/sdk/accounts) | Isolated sign-in, provider accounts, stored credentials, presets and usage limits |
@@ -72,14 +72,18 @@ Reopening `"support"` after a restart resumes the same conversation. Call
 ## Provider auth
 
 The sidecar reuses the provider CLIs and logins already on the machine
-(`claude`, `codex`, `cursor`, …). DAEX state under `home` is isolated; Claude /
-Codex / Cursor credentials still live in those tools' own config homes
-(`~/.claude`, `~/.codex`, `~/.cursor`). If the host user can already run that
+(`claude`, `codex`, …). DAEX state under `home` is isolated; Claude /
+Codex credentials still live in those tools' own config homes
+(`~/.claude`, `~/.codex`). If the host user can already run that
 provider in a terminal, the sidecar can too. SDK 0.7 defaults to isolated
 provider logins. **BREAKING from SDK 0.6:** pass
 `useMachineLogin: true` to keep relying on the host machine's Claude or Codex
 login, or sign the user in through `daex.accounts.signIn()` (see
 [Accounts](https://daex.dev/docs/sdk/accounts)).
+
+Codex threads wait for their workspace’s quota to reset even with
+`onUsageLimit: "failover"`. The SDK ignores alternate Codex accounts
+reported by older runtimes.
 
 `daex.providers.status()` reports, per provider, whether a binary was found, at
 which path and version, and whether credentials are present. Read `source`
@@ -208,7 +212,6 @@ provider exposes:
 |---|---|---|
 | claude | enforced | nothing MCP-wise (user rules/commands/output styles still load — they are not MCP) |
 | codex | best-effort | servers contributed by a Codex *plugin* |
-| cursor | best-effort | user-layer servers (`~/.cursor`; DAEX's own preToolUse hook lives there) |
 | droid | best-effort | tools that appear only after the first disable pass |
 | opencode | best-effort | the global OpenCode config directory (for auth) |
 | muse | best-effort | servers in `~/.config/muse` and a trusted workspace's `.mcp.json` |
@@ -331,14 +334,12 @@ unnamed tool is refused outright rather than contained. Read
 ## Bring your own AI plan (`@daex-dev/sdk/connect`)
 
 Let your app's users power its AI features with a plan they already pay for,
-so your app pays for no AI. They press **Sign in with ChatGPT** or **Sign in
-with Cursor** once; your server keeps the sign-in sealed and renewed and makes
+so your app pays for no AI. They press **Sign in with ChatGPT** once; your server keeps the sign-in sealed and renewed and makes
 AI calls with it. This entry point does not start a DAEX runtime.
 
 ```ts
-import { createConnectHandler, createConnectVault, provideCursorSdk } from "@daex-dev/sdk/connect";
+import { createConnectHandler, createConnectVault } from "@daex-dev/sdk/connect";
 
-provideCursorSdk(() => import("@cursor/sdk")); // only if you offer Cursor
 
 const vault = createConnectVault({ storage: yourKeyValueStore, secret: process.env.CONNECT_SECRET! });
 const handler = createConnectHandler({
@@ -359,7 +360,6 @@ On the page:
 import { createConnectClient } from "@daex-dev/sdk/connect/browser";
 
 const connect = createConnectClient({ baseUrl: "/connect" });
-await connect.signIn("cursor");
 await connect.signIn("codex", { askForRedirectUrl: () => askUserToPaste() });
 for await (const event of connect.respond({ provider: "codex", prompt: "Summarize my notes" })) {
   if (event.type === "text") append(event.delta);
@@ -369,12 +369,7 @@ for await (const event of connect.respond({ provider: "codex", prompt: "Summariz
 On the server, `createConnectAI({ vault }).respond(userId, { provider, prompt })`
 does the same without HTTP. Every request can set `model`, `effort`,
 `responseFormat` (JSON schema), `rawEvents`, raw OpenAI Responses fields
-(`codex: { tools, reasoning, text, … }`) and Cursor model parameters and agent
-options (`cursor: { params, agent, send }`); yours win over the defaults. A
-browser may set model, instructions, effort, format and Cursor `params`;
-`prepareRequest` decides everything else (raw `codex` fields and Cursor agent
-options run with your server's authority, so they never come from a page
-unless you pass them on). `ConnectError.code` says what to show:
+(`codex: { tools, reasoning, text, … }`) to override defaults. Only the server can set raw Codex fields. `ConnectError.code` indicates the error, for example
 `not_signed_in`, `sign_in_required`, `usage_limit` (with `manageUrl`),
 `plan_usage_disabled`, `provider_unavailable` and more.
 
@@ -382,9 +377,6 @@ unless you pass them on). `ConnectError.code` says what to show:
   `http://127.0.0.1:…`. A desktop app catches it with
   `signInWithCodexOnThisDevice`; a web page asks the user to paste the address
   the tab ended on. Tokens renew themselves; one server holds each sign-in.
-- **Cursor**: `npm install @cursor/sdk`. The user opens a link and your server
-  waits; Cursor mints a 90-day key on the user's plan. Replies run as a Cursor
-  agent on an in-memory file tree.
 - Storage is any key-value store (`get`/`set`/`delete`, optional `lock` for
   several server instances). Rows are AES-256-GCM sealed and keyed by a hash of
   the user ID. Runnable example: `examples/connect`.

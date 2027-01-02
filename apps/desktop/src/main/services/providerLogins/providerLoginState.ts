@@ -50,31 +50,25 @@ export type OffHereMark = {
   origin?: ProviderLoginOrigin;
 };
 
-/** One Codex account of this computer besides its base login, by account id (`providerLoginCodexAccounts.ts`). */
-export type CodexAccountMark = {
-  /** The vault key of its login. */
-  key: string;
-  /** The login came from the account, not from a sign-in here. */
-  copy: boolean;
-  /** This computer took its renewal over: the full copy is here. */
-  owned: boolean;
-  /** Turned off on this computer: the account's home stays, without a login. */
-  off: boolean;
-  absentSince: number | null;
-  account: { email: string | null; id: string | null } | null;
-  /** `contentHash` of the account's copy that is here, and of the file here (a copy has no refresh token). */
-  accountContent: string;
-  localContent: string;
-  expiresAt: number | null;
-};
+/** Only the copy flag and local hash are needed to retire a legacy Codex login. */
+type CodexAccountMark = { copy: boolean; localContent: string };
+
+function pendingCodexCopies(value: unknown): Record<string, CodexAccountMark> | undefined {
+  if (!isRecord(value)) return undefined;
+  const pending: Record<string, CodexAccountMark> = Object.create(null);
+  for (const [id, mark] of Object.entries(value)) {
+    if (id === "codex" || !isRecord(mark) || mark.copy !== true) continue;
+    if (typeof mark.localContent !== "string" || !mark.localContent) continue;
+    pending[id] = { copy: true, localContent: mark.localContent };
+  }
+  return Object.keys(pending).length ? pending : undefined;
+}
 
 export type ProviderLoginStateFile = {
   v: 1;
   accountUserId: string | null;
   bundles: Record<string, BundleMarks>;
   pushed: Record<string, PushedLogin>;
-  /** The person's last Allow of an OS keyring read, by provider (a desktop only): when, the slot, the key it wrote, and which login it was. */
-  keychain?: Record<string, { allowedAt: number; slot: string; key: string; familyHash?: string }>;
   /**
    * The write-back (step 3b), by vault key: the newer copy a cloud computer
    * renewed, which ADE wrote into this computer's login file. `contentHash`
@@ -98,10 +92,6 @@ export type ProviderLoginStateFile = {
   /** The "turn it on there" requests of other computers that this one took, by vault key, with the time each names. */
   turnedOnSeen?: Record<string, number>;
   codexAccounts?: Record<string, CodexAccountMark>;
-  /** Vault keys of Codex accounts the person turned on here, until each is an account here. */
-  codexWanted?: string[];
-  /** Codex accounts the person signed out of here after a copy came: hashed, never brought back by themselves. */
-  codexStaysOut?: string[];
 };
 
 /**
@@ -120,7 +110,11 @@ function providerLoginStatePath(adeDir: string): string {
 
 export function readProviderLoginState(adeDir: string, accountUserId: string | null): ProviderLoginStateFile {
   const saved = readSavedLoginState(adeDir);
-  return saved?.accountUserId === accountUserId ? saved : emptyState(accountUserId);
+  if (saved?.accountUserId === accountUserId) return saved;
+  // Cleanup belongs to the machine, even if the next pass is for another user.
+  const state = emptyState(accountUserId);
+  if (saved?.codexAccounts) state.codexAccounts = saved.codexAccounts;
+  return state;
 }
 
 /** What the file holds, whichever account it is of. */
@@ -137,15 +131,12 @@ export function readSavedLoginState(adeDir: string): ProviderLoginStateFile | nu
     accountUserId: typeof parsed.accountUserId === "string" ? parsed.accountUserId : null,
     bundles: isRecord(parsed.bundles) ? parsed.bundles as Record<string, BundleMarks> : {},
     pushed: isRecord(parsed.pushed) ? parsed.pushed as Record<string, PushedLogin> : {},
-    ...(isRecord(parsed.keychain) ? { keychain: parsed.keychain as NonNullable<ProviderLoginStateFile["keychain"]> } : {}),
     ...(isRecord(parsed.writtenBack) ? { writtenBack: parsed.writtenBack as Record<string, WrittenBack> } : {}),
     ...(isRecord(parsed.signedOut) ? { signedOut: parsed.signedOut as Record<string, number> } : {}),
     ...(isRecord(parsed.offHere) ? { offHere: parsed.offHere as Record<string, OffHereMark> } : {}),
     ...(isRecord(parsed.nextWhere) ? { nextWhere: parsed.nextWhere as NonNullable<ProviderLoginStateFile["nextWhere"]> } : {}),
     ...(isRecord(parsed.turnedOnSeen) ? { turnedOnSeen: parsed.turnedOnSeen as Record<string, number> } : {}),
-    ...(isRecord(parsed.codexAccounts) ? { codexAccounts: parsed.codexAccounts as Record<string, CodexAccountMark> } : {}),
-    ...(Array.isArray(parsed.codexWanted) ? { codexWanted: parsed.codexWanted as string[] } : {}),
-    ...(Array.isArray(parsed.codexStaysOut) ? { codexStaysOut: parsed.codexStaysOut as string[] } : {}),
+    codexAccounts: pendingCodexCopies(parsed.codexAccounts),
     ...(Array.isArray(parsed.whereSeen) ? { whereSeen: parsed.whereSeen as ProviderLoginProvider[] } : {}),
   };
 }
@@ -156,8 +147,16 @@ export function writeProviderLoginState(adeDir: string, state: ProviderLoginStat
   writeFileAtomic(filePath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
 }
 
-export function removeProviderLoginState(adeDir: string): void {
-  fs.rmSync(providerLoginStatePath(adeDir), { force: true });
+/** Forget the account without losing the hashes needed to retry locked copies. */
+export function clearProviderLoginState(adeDir: string, remaining: ProviderLoginStateFile["codexAccounts"]): void {
+  const codexAccounts = pendingCodexCopies(remaining);
+  const file = providerLoginStatePath(adeDir);
+  if (codexAccounts) {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    writeFileAtomic(file, JSON.stringify({ v: 1, codexAccounts }) + "\n", { mode: 0o600 });
+  } else {
+    fs.rmSync(file, { force: true });
+  }
 }
 
 export function sameMarks(left: readonly FileMark[] | undefined, right: readonly FileMark[]): boolean {

@@ -36,9 +36,11 @@ import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { refreshAccountProjectList } from "../../state/accountProjectListClient";
 import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } from "../../state/addProjectRequest";
-import { useAppStore } from "../../state/appStore";
+import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
+import { ChatSceneBackdrop } from "../personalChats/ChatSceneBackdrop";
+import { DEFAULT_SCENE_PREFERENCES, isWebDefaultScene } from "../../scene/scenePreferences";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { webStoppedTabCopies } from "../app/webResumeOwnedTabs";
 import { Banner, type NoticeAction } from "../ui/notice";
@@ -51,15 +53,17 @@ import {
 } from "../app/projectTabGrouping";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
+import type { FederatedWebAdapter } from "../../webclient/adapter/federated";
 import { webRecentProjects } from "../../webclient/workspace/webWorkspaceModel";
 import { ProjectsCard } from "./ProjectWelcomeProjectsCard";
+import { SamplePrompts, samplePromptsShownFor } from "../home/SamplePrompts";
 import { greetingFor, HomeAction, WelcomeHero, useMachineRows } from "./ProjectWelcomeHome";
 import { BotsCluster } from "../bots/BotsCluster";
 import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
-import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
+import { homeComposerDraftStore, layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerItems,
@@ -71,11 +75,12 @@ import {
 } from "../home/homeProjectPickerModel";
 import { isHomeSendKey } from "../home/homeSendKey";
 import { useAppearanceStore } from "../../state/appearanceStore";
-import { scheduleAfterIdleAndTyping, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { noteComposerTypingActivity, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
   peekFirstRunPreferredProject,
+  peekHomePromptHandoff,
 } from "../../lib/homePromptHandoff";
 import { useHomeComposerSend } from "./useHomeComposerSend";
 import { arePathsEqual } from "../../lib/pathUtils";
@@ -141,51 +146,6 @@ const MergeWorktreeProjectDialog = lazy(() =>
   import("./MergeWorktreeProjectDialog").then((m) => ({ default: m.MergeWorktreeProjectDialog })),
 );
 
-/** The web default stays plain outside Home. Do not even assign an image
- * source until the composer is ready, the catalog is empty and input is idle. */
-function TwilightPicture() {
-  const [requested, setRequested] = useState(false);
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
-    const wide = window.matchMedia("(min-width: 1024px)");
-    const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
-    let cancel: (() => void) | undefined;
-    const update = () => {
-      cancel?.();
-      if (!wide.matches || connection?.saveData) {
-        setRequested(false);
-        setReady(false);
-        return;
-      }
-      // A parked tab can run timers before it has painted a single frame.
-      const frame = requestAnimationFrame(() => {
-        cancel = scheduleAfterIdleAndTyping(() => setRequested(true));
-      });
-      cancel = () => cancelAnimationFrame(frame);
-    };
-    update();
-    wide.addEventListener("change", update);
-    connection?.addEventListener?.("change", update);
-    return () => {
-      cancel?.();
-      wide.removeEventListener("change", update);
-      connection?.removeEventListener?.("change", update);
-    };
-  }, []);
-  if (!requested) return null;
-  return (
-    <img
-      className="ade-home-twilight-picture"
-      data-ready={ready}
-      alt=""
-      draggable={false}
-      decoding="async"
-      src={`${import.meta.env.BASE_URL}scenes/1920/twilight-sky.webp`}
-      onLoad={() => setReady(true)}
-    />
-  );
-}
-
 function recentKey(rp: RecentProjectSummary): string {
   return recentProjectLocationKey(rp);
 }
@@ -215,8 +175,7 @@ export function ProjectWelcomePage() {
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
   const [projectRequest, setProjectRequest] = useState<AddProjectRequest | null>(null);
-  const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
-  const [composerReady, setComposerReady] = useState(false);
+  const webTwilight = useAppearanceStore((s) => webMode && isWebDefaultScene(s.interfacePreferences.scene ?? DEFAULT_SCENE_PREFERENCES));
   const openProjectWindow = useCallback((intent: AddProjectIntent) => setProjectRequest({ intent }), []);
   const openAddProject = useCallback(() => openProjectWindow("project-add"), [openProjectWindow]);
   useAddProjectRequest(setProjectRequest);
@@ -438,12 +397,19 @@ export function ProjectWelcomePage() {
       ?? null;
   }, [ownWebMachines, workspace?.snapshot.lastActiveMachineKey]);
 
+  const webAdapter = webMode ? workspace?.adapter ?? null : null;
+  const webProjectBound = webAdapter?.getActiveBinding() != null;
+  const enteredAdapterRef = useRef<FederatedWebAdapter | null>(null);
   useEffect(() => {
-    if (!webMode || !workspace) return;
+    const entering = enteredAdapterRef.current !== webAdapter;
+    enteredAdapterRef.current = webAdapter;
     // Point the federated adapter back at its machine-less fallback while the
     // welcome surface is up, unless a project tab is still bound behind it.
-    if (!workspace.adapter.getActiveBinding()) workspace.adapter.activateHub();
-  }, [webMode, workspace]);
+    // Not on every workspace snapshot: that would cancel the Chats machine
+    // this page itself is opening, which also ends the project's binding.
+    if (!webAdapter || webProjectBound) return;
+    if (entering || !webAdapter.getDisplayedTargetId()) webAdapter.activateHub({ passive: true });
+  }, [webAdapter, webProjectBound]);
 
   // One source: the account's projects decide the rows and the count, on
   // every client; a project with no computer online opens as its repository
@@ -475,39 +441,48 @@ export function ProjectWelcomePage() {
 
   // Selecting anything on the hosted client connects its machine first — a
   // machine the account can reach is never a dead end (bug-ledger C2d).
+  const webOpenRef = useRef(0);
   const openWebProject = useCallback(
-    (machineKey: string, projectId: string, rowKey: string, onUnreachable?: () => boolean) => {
+    (machineKey: string, projectId: string, rowKey: string, onUnreachable: () => boolean, existingTab = false) => {
       if (!workspace) return;
-      const machine = webMachineByKey.get(machineKey);
+      const machine = existingTab ? undefined : webMachineByKey.get(machineKey);
       setRowError(null);
       const accountMachineKey = machine?.accountMachine?.machineKey ?? machineKey;
       const restingCloud = Boolean(machine && isRestingAdeCloudMachine(accountMachineKey, machine.status === "offline"));
-      if (!machine || restingCloud) {
-        // The row of an open tab or a resting DAEX Cloud computer opens through
-        // `switchRemoteProject` -> resting account-answered tab, never waking it.
-        void (async () => {
-          try {
-            const opened = await switchRemoteProject(machineKey, projectId);
-            if (isOpenBinding(opened)) navigate(workspace.consumePendingProjectPath() ?? "/work");
-          } catch (error) {
-            if (onUnreachable?.()) return;
-            setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that project.`));
-          }
-        })();
-        return;
-      }
-      setOpeningRowKey(rowKey);
+      // A second row can win before either connection has reached the adapter.
+      const request = ++webOpenRef.current;
+      const address = window.location.href;
+      const { adapter } = workspace;
+      const direct = machine && !restingCloud;
+      // The new row wins at the click, even if its machine needs a long dial.
+      // Only the subsequent project open may make that machine active.
+      if (direct) adapter.ade.remoteRuntime.cancelOpen?.();
+      let stillSelected = adapter.captureNavigation();
+      const current = () => request === webOpenRef.current && window.location.href === address && stillSelected();
+      const choice = { isCurrent: () => Boolean(pageRef.current) && current() };
+      setOpeningRowKey(direct || existingTab ? rowKey : null);
       void (async () => {
         try {
-          const targetId = await workspace.connectMachineEntry(machine);
-          await workspace.adapter.openProject(targetId, projectId);
+          // Existing tabs and resting cloud computers open through the store
+          // so the repository can open without waking a computer.
+          const targetId = direct ? await workspace.connectMachineEntry(machine, choice) : machineKey;
+          // Leaving Home can keep the same URL. Check the page only before
+          // opening, since a successful open itself can unmount Home.
+          if (!pageRef.current || !current()) return;
+          const opening = direct ? adapter.openProject(targetId, projectId) : switchRemoteProject(targetId, projectId);
+          // Starting the open itself advances the adapter's selection.
+          stillSelected = adapter.captureNavigation();
+          const opened = await opening;
+          if (!current() || adapter.getActiveBinding()?.key !== opened.key || (!direct && !isOpenBinding(opened))) return;
           navigate(workspace.consumePendingProjectPath() ?? "/work");
         } catch (error) {
+          if (!pageRef.current || !current() || isSupersededRemoteOpenError(error)) return;
           // An account row whose computer did not answer opens with no machine.
-          if (onUnreachable?.()) return;
+          if (onUnreachable()) return;
           setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that project.`));
         } finally {
-          setOpeningRowKey((current) => (current === rowKey ? null : current));
+          if (direct) workspace.manager.endChoice(choice);
+          if (request === webOpenRef.current) setOpeningRowKey(null);
         }
       })();
     },
@@ -560,14 +535,14 @@ export function ProjectWelcomePage() {
 
   const openWebChats = useCallback(() => {
     if (!workspace || !activeWebMachine) return;
+    ++webOpenRef.current;
+    setOpeningRowKey(null);
     setRowError(null);
     // No row chrome to drive: this button is not a recents row, and marking its
     // machine busy is what used to spin every card that machine happened to own.
     void (async () => {
       try {
-        const targetId = await workspace.connectMachineEntry(activeWebMachine);
-        await workspace.adapter.activateChats(targetId);
-        navigate("/bots");
+        if (await workspace.adapter.activateChats((choice) => workspace.connectMachineEntry(activeWebMachine, choice))) navigate("/bots");
       } catch (error) {
         setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open the chats.`));
       }
@@ -588,20 +563,7 @@ export function ProjectWelcomePage() {
           && !webMachines.some((machine) => machine.session?.targetId === binding.targetId && machine.session.state === "live")
         ));
         if (unreachableTab) {
-          const rowKey = recentKey(rp);
-          setOpeningRowKey(rowKey);
-          void switchRemoteProject(unreachableTab.targetId, unreachableTab.projectId).then(
-            (opened) => {
-              // A later choice can supersede this open. The open can land on
-              // the repository's ADE Cloud tab, so it checks what it returned.
-              if (isOpenBinding(opened)) {
-                navigate(workspace?.consumePendingProjectPath() ?? "/work");
-              }
-            },
-            (error: unknown) => {
-              if (!openNoMachineTab(rp)) setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that project.`));
-            },
-          ).finally(() => setOpeningRowKey((current) => (current === rowKey ? null : current)));
+          openWebProject(unreachableTab.targetId, unreachableTab.projectId, recentKey(rp), () => openNoMachineTab(rp), true);
           return;
         }
         const targetId = rp.remote.targetId;
@@ -616,6 +578,8 @@ export function ProjectWelcomePage() {
             openWebProject(machine.key, rp.remote.projectId, recentKey(rp), () => openNoMachineTab(rp));
             return;
           }
+          ++webOpenRef.current;
+          setOpeningRowKey(null);
           if (!openNoMachineTab(rp)) setRowError("No computer with this project is online.");
           return;
         }
@@ -674,12 +638,10 @@ export function ProjectWelcomePage() {
       openWebProject,
       project?.rootPath,
       switchProjectToPath,
-      navigate,
       switchRemoteProject,
       webMachineByAccountKey,
       webMachines,
       webMode,
-      workspace,
     ],
   );
 
@@ -871,7 +833,6 @@ export function ProjectWelcomePage() {
     return () => window.removeEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
-  const composerDraft = useHomeComposerDraftStore((state) => state.draft);
   const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
   const composerAttachments = useHomeComposerDraftStore((state) => state.attachments);
   const setComposerAttachments = useHomeComposerDraftStore((state) => state.setAttachments);
@@ -880,7 +841,9 @@ export function ProjectWelcomePage() {
   // Scope the persisted Home composer draft to the active account.
   useEffect(() => {
     syncComposerDraftOwner(accountStatus.userId ?? null);
-  }, [accountStatus.userId, syncComposerDraftOwner]);
+    // A prompt a reload left on its way too long comes back to the box here (once the list names its account).
+    if (accountStatus.userId) peekHomePromptHandoff();
+  }, [accountListState, accountStatus.userId, syncComposerDraftOwner]);
 
   const handleOpenComposerTarget = useCallback(
     (target: HomePickerSelection) => {
@@ -902,7 +865,11 @@ export function ProjectWelcomePage() {
     [handleOpen, navigate, openWebChats, switchProjectToPath, webMode],
   );
 
+  // A draft that came back after a reload keeps its destination. Never the default in its place:
+  // the prompt and its pictures would go to another project.
+  const restoredTarget = useHomeComposerDraftStore((state) => state.restoredDestination?.target ?? null);
   const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
+    useHomeComposerDraftStore.getState().dropRestoredDestination();
     setManualSelection(next);
   }, []);
 
@@ -914,25 +881,30 @@ export function ProjectWelcomePage() {
   const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
 
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
-    if (manualSelection) {
-      if (manualSelection.kind === "personal") {
-        return showChatWithoutProject ? manualSelection : null;
+    if (!manualSelection && restoredTarget?.kind === "project") {
+      return pickerItems.find((item) => item.id === restoredTarget.id) ?? null;
+    }
+    const picked = manualSelection ?? (restoredTarget?.kind === "project" ? null : restoredTarget);
+    if (picked) {
+      if (picked.kind === "personal") {
+        return showChatWithoutProject ? picked : null;
       }
-      if (manualSelection.kind === "new") {
-        return manualSelection;
+      if (picked.kind === "new") {
+        return picked;
       }
-      if (manualSelection.kind === "local-folder") {
+      if (picked.kind === "local-folder") {
         // Once the folder is a saved project, its real row takes over.
         const saved = pickerItems.find(
-          (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, manualSelection.rootPath),
+          (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, picked.rootPath),
         );
-        return saved ?? manualSelection;
+        return saved ?? picked;
       }
       // The same project under a new row (the account list took it in) stays picked.
-      const updated = pickerItems.find((item) => item.id === manualSelection.id)
-        ?? pickerItems.find((item) => sameProjectRow(item, manualSelection));
+      const updated = pickerItems.find((item) => item.id === picked.id)
+        ?? pickerItems.find((item) => sameProjectRow(item, picked));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
-      if (updated) return updated;
+      // Never for a draft that came back: the person picks where it goes.
+      if (updated || restoredTarget) return updated ?? null;
     }
     const existingDefault = defaultHomePickerSelection({
       items: pickerItems,
@@ -951,8 +923,13 @@ export function ProjectWelcomePage() {
     manualSelection,
     pickerItems,
     preferredFirstRunRoot,
+    restoredTarget,
     showChatWithoutProject,
   ]);
+  // From here it is a normal pick, so it follows the project if its row changes.
+  useEffect(() => {
+    if (!manualSelection && restoredTarget?.kind === "project" && selectedComposerTarget) setManualSelection(selectedComposerTarget);
+  }, [manualSelection, restoredTarget, selectedComposerTarget]);
   const accountListError = accountListFailed && (webMode || accountStatus.signedIn)
     ? `${BRAND.NAME} couldn't load your projects. Your draft is safe.`
     : null;
@@ -985,18 +962,25 @@ export function ProjectWelcomePage() {
   const homeProjectCount = homeRows.length + homeList.hiddenRows.length;
   const freeGithubGateRaw = (cloudAccount as { freeGithubGate?: "on" | "open" } | null)?.freeGithubGate;
   const freeGithubGateMode = freeGithubGateRaw === "open" || freeGithubGateRaw === "on" ? freeGithubGateRaw : "unknown";
+  // Half of new accounts see the sample prompts. No account read yet: neither group.
+  const samplePromptGroup = homeMode === "chat" && emptyHome && destinationsHydrated && !accountStatusLoading && accountStatus.userId
+    ? samplePromptsShownFor(accountStatus.userId) ? "shown" as const : "hidden" as const
+    : null;
   const landingSeenReportedRef = useRef<string | null>(null);
   useEffect(() => {
     if (homeMode !== "chat" || !homeHydrated) return;
-    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}`;
+    // An empty Home waits for the account, so its one event carries the sample group.
+    if (emptyHome && (!destinationsHydrated || accountStatusLoading)) return;
+    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}:${samplePromptGroup ?? ""}`;
     if (landingSeenReportedRef.current === key) return;
     landingSeenReportedRef.current = key;
     captureHomeLandingSeen({
       hasProjects: homeProjectCount > 0,
       projectCount: homeProjectCount,
       freeGithubGateMode,
+      samplePromptGroup,
     });
-  }, [freeGithubGateMode, homeHydrated, homeMode, homeProjectCount]);
+  }, [accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup]);
 
   const clearComposerAfterWorktreeSend = useCallback(() => {
     setComposerDraft("");
@@ -1221,8 +1205,9 @@ export function ProjectWelcomePage() {
       }}
     >
       <div aria-hidden className={webTwilight ? "ade-home-backdrop ade-twilight" : "ade-home-backdrop"}>
+        {/* The web default: a painted sky at once, and the picture over it once it is decoded. */}
         {webTwilight
-          ? firstPrompt && destinationsHydrated && composerReady && <TwilightPicture />
+          ? <ChatSceneBackdrop />
           : <WorkToolPickerBackdrop theme={theme} field="window" />}
       </div>
       {isDragOver ? (
@@ -1315,19 +1300,15 @@ export function ProjectWelcomePage() {
         {homeMode === "chat" ? (
           <div className="ade-home-chat-stage" data-first-prompt={firstPrompt || undefined}>
             <div className="ade-home-chat-column">
-              {firstPrompt ? (
-                <h1 className="ade-home-question">What do you want to build?</h1>
-              ) : (
-                <div className="ade-home-chat-brand">
-                  <div className="ade-home-chat-wordmark">
-                    <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
-                  </div>
-                  <h1 className="ade-home-chat-greeting">
-                    {greetingFor(new Date().getHours())}
-                    {firstName ? `, ${firstName}` : ""}.
-                  </h1>
+              <div className="ade-home-chat-brand">
+                <div className="ade-home-chat-wordmark">
+                  <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
                 </div>
-              )}
+                <h1 className="ade-home-chat-greeting">
+                  {greetingFor(new Date().getHours())}
+                  {firstName ? `, ${firstName}` : ""}.
+                </h1>
+              </div>
 
               {rowError ? (
                 <Banner
@@ -1379,26 +1360,13 @@ export function ProjectWelcomePage() {
               ) : null}
 
               <Suspense fallback={firstPrompt ? (
-                <textarea
-                  autoFocus
-                  aria-label="Message"
-                  className="ade-home-first-draft"
-                  placeholder="Describe your idea..."
-                  value={composerDraft}
-                  readOnly={composerSendRequested}
-                  aria-busy={composerSendRequested}
-                  onChange={(event) => setComposerDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (!isHomeSendKey(event)) return;
-                    event.preventDefault();
-                    // The box sends it as soon as it is here.
-                    if (composerDraft.trim()) setComposerSendRequested(true);
-                  }}
+                <HomeFirstDraftFallback
+                  sendRequested={composerSendRequested}
+                  onSendRequested={() => setComposerSendRequested(true)}
                 />
               ) : <div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                 <HomeComposer
                   firstPrompt={firstPrompt}
-                  onReady={webTwilight ? setComposerReady : undefined}
                   projectItems={pickerItems}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
@@ -1409,7 +1377,7 @@ export function ProjectWelcomePage() {
                   showChatWithoutProject={showChatWithoutProject}
                   onProjectAction={openProjectWindow}
                   onSubmit={handleHomeComposerSubmit}
-                  draft={composerDraft}
+                  draftStore={homeComposerDraftStore}
                   onDraftChange={setComposerDraft}
                   attachments={composerAttachments}
                   onAttachmentsChange={setComposerAttachments}
@@ -1422,6 +1390,8 @@ export function ProjectWelcomePage() {
                   autoFocus
                 />
               </Suspense>
+
+              {firstPrompt && samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
 
               <div
                 className="ade-home-chat-widgets"
@@ -1617,7 +1587,7 @@ export function ProjectWelcomePage() {
                     showChatWithoutProject={showChatWithoutProject}
                       onProjectAction={openProjectWindow}
                     onSubmit={handleHomeComposerSubmit}
-                    draft={composerDraft}
+                    draftStore={homeComposerDraftStore}
                     onDraftChange={setComposerDraft}
                     attachments={composerAttachments}
                     onAttachmentsChange={setComposerAttachments}
@@ -1689,5 +1659,42 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * Isolated fallback textarea while the lazy `HomeComposer` chunk loads.
+ * Keeps `useHomeComposerDraftStore.draft` subscriptions out of the top-level
+ * `ProjectWelcomePage` so typing never re-renders the whole welcome surface.
+ */
+function HomeFirstDraftFallback({
+  sendRequested,
+  onSendRequested,
+}: {
+  sendRequested: boolean;
+  onSendRequested: () => void;
+}) {
+  const draft = useHomeComposerDraftStore((state) => state.draft);
+  const setDraft = useHomeComposerDraftStore((state) => state.setDraft);
+  return (
+    <textarea
+      autoFocus
+      aria-label="Message"
+      className="ade-home-first-draft"
+      placeholder="Describe your idea..."
+      value={draft}
+      readOnly={sendRequested}
+      aria-busy={sendRequested}
+      onChange={(event) => {
+        noteComposerTypingActivity();
+        setDraft(event.target.value);
+      }}
+      onKeyDown={(event) => {
+        if (!isHomeSendKey(event)) return;
+        event.preventDefault();
+        // The box sends it as soon as it is here.
+        if (draft.trim()) onSendRequested();
+      }}
+    />
   );
 }

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseYaml } from "../shared/lazyPackages";
-import { harnessAccountProviderLabel, harnessBodyLabel, isHarnessPresetAccountProvider } from "../../../shared/harnessPresets";
+import { isHarnessPresetSubscriptionProvider, harnessAccountProviderLabel, harnessBodyLabel, isHarnessPresetAccountProvider } from "../../../shared/harnessPresets";
 
 import type {
   ProxySubscriptionProvider,
@@ -190,6 +190,7 @@ export function defaultReadProxyConnection(
     return Number.isNaN(expires) || expires - now() > BORROW_MIN_REMAINING_MS;
   };
   return (provider, instanceId) => {
+    if (!isHarnessPresetSubscriptionProvider(provider)) return { reason: "login-not-lent" };
     const endpoint = readEndpoint();
     if (!endpoint || "reason" in endpoint) return endpoint;
     const { port, apiKey, authDir } = endpoint;

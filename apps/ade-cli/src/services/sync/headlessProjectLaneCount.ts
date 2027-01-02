@@ -3,6 +3,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { retrySqliteBusy } from "../../../../desktop/src/main/services/state/sqliteErrors";
 import { unansweringRootOf } from "../../../../desktop/src/main/services/state/unansweringRoots";
 import { resolveGitMetadataDirectory } from "../../../../desktop/src/main/services/projects/worktreeParent";
 
@@ -55,6 +56,7 @@ function hasTable(db: DatabaseSyncType, tableName: string): boolean {
  * the real number for the same project.
  */
 function gitLaneCount(projectRoot: string): number | null {
+  if (unansweringRootOf(projectRoot) !== null) return null;
   try {
     const gitDir = resolveGitMetadataDirectory(projectRoot);
     if (!gitDir) return null;
@@ -80,29 +82,32 @@ function gitLaneCount(projectRoot: string): number | null {
  * Never throws: a missing, locked, or schema-shifted DB falls back to the git
  * worktree count, and only a project with no git metadata either reports 0.
  */
-function computeHeadlessProjectLaneCount(projectRoot: string): number {
+async function computeHeadlessProjectLaneCount(projectRoot: string): Promise<number> {
   const dbPath = resolveAdeLayout(projectRoot).dbPath;
   if (!fs.existsSync(dbPath)) return gitLaneCount(projectRoot) ?? 0;
 
   let db: DatabaseSyncType | null = null;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    // Matches the desktop's `inspectAdeProject` timeout: a shorter one made the
-    // headless read give up on a busy DB the desktop would have waited out, and
-    // fall back to the coarser git count for no reason.
-    db.exec("PRAGMA busy_timeout = 5000");
-    if (!hasTable(db, "lanes")) return gitLaneCount(projectRoot) ?? 0;
-
-    const rows = db
-      .prepare(
-        `
-          select lane_type, worktree_path, attached_root_path
-          from lanes
-          where coalesce(status, 'active') != 'archived'
-            and archived_at is null
-        `,
-      )
-      .all<LaneCountRow>();
+    const reader = new DatabaseSync(dbPath, { readOnly: true });
+    db = reader;
+    // Match the desktop's five-second wait for a locked schema without
+    // blocking every other request while SQLite waits for one project.
+    db.exec("PRAGMA busy_timeout = 0");
+    const rows = await retrySqliteBusy(() => {
+      if (unansweringRootOf(projectRoot) !== null) return [];
+      if (!hasTable(reader, "lanes")) return [];
+      return reader
+        .prepare(
+          `
+            select lane_type, worktree_path, attached_root_path
+            from lanes
+            where coalesce(status, 'active') != 'archived'
+              and archived_at is null
+          `,
+        )
+        .all<LaneCountRow>();
+    });
+    if (unansweringRootOf(projectRoot) !== null) return 0;
 
     let count = 0;
     for (const row of rows) {
@@ -135,15 +140,28 @@ function computeHeadlessProjectLaneCount(projectRoot: string): number {
 const LANE_COUNT_TTL_MS = 5_000;
 const laneCountMemo = new Map<string, { value: number; at: number }>();
 
-export function headlessProjectLaneCount(projectRoot: string): number {
-  const now = Date.now();
+const pendingCounts = new Map<string, Promise<number>>();
+
+export async function headlessProjectLaneCount(projectRoot: string): Promise<number> {
   const cached = laneCountMemo.get(projectRoot);
-  if (cached && now - cached.at < LANE_COUNT_TTL_MS) return cached.value;
+  if (cached && Date.now() - cached.at < LANE_COUNT_TTL_MS) return cached.value;
   // The count opens the project database natively, which no `fs` guard sees:
   // under a folder waiting on a permission prompt that open would freeze the
   // brain. Keep the last count until the folder answers.
   if (unansweringRootOf(projectRoot) !== null) return cached?.value ?? 0;
-  const value = computeHeadlessProjectLaneCount(projectRoot);
+  const pending = pendingCounts.get(projectRoot);
+  if (pending) return pending;
+  const count = refreshLaneCount(projectRoot, cached?.value ?? 0).finally(() => pendingCounts.delete(projectRoot));
+  pendingCounts.set(projectRoot, count);
+  return count;
+}
+
+// Joiners must also see the last known count if the root stopped answering
+// while SQLite was busy. Publish the result before clearing the pending read.
+async function refreshLaneCount(projectRoot: string, fallback: number): Promise<number> {
+  const value = await computeHeadlessProjectLaneCount(projectRoot);
+  if (unansweringRootOf(projectRoot) !== null) return fallback;
+  const now = Date.now();
   laneCountMemo.set(projectRoot, { value, at: now });
   // No timer to keep the process alive: sweep expired entries opportunistically
   // so a long-lived brain can't accumulate roots it will never see again.

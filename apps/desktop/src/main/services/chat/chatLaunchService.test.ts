@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,7 +18,13 @@ import type { LaneCreateRuntimeOptions } from "../lanes/laneService";
 import { createChatLaunchService, type ChatLaunchServiceDeps } from "./chatLaunchService";
 import { fetchLaneStartBranch, type LaneStartFetchDeps } from "./chatLaunchStartFetch";
 import { buildLaneSetupCard, chatLaunchAlreadyStartedMessage } from "../../../shared/chatLaunch";
-import { CLOUD_LAUNCH_ENV, CLOUD_SNAPSHOT_ENV } from "../../../../../account-directory/src/cloud/contract";
+import {
+  CLOUD_LAUNCH_ENV, CLOUD_SNAPSHOT_ENV, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
+  type CloudLaunchRecord, type CloudLaunchStagesUpdate,
+} from "../../../../../account-directory/src/cloud/contract";
+import { runCloudBootLaunch, type CloudBootLaunchDeps } from "../../../../../ade-cli/src/services/account/cloudBootLaunch";
+import type { CloudApiClient } from "../../../shared/cloudApiClient";
+import { parseChatLaunchArgs } from "./chatLaunchArgs";
 
 const LAUNCH_ID = "6f1c2a4e-1b2c-4d5e-8f90-123456789abc";
 const LANE_ID = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
@@ -235,6 +242,19 @@ afterEach(() => {
 });
 
 describe("chatLaunchService", () => {
+  it("reports a detached checkout defect while leaving ordinary repository refusals alone", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      for (const failure of [new Error("branch already exists"), new TypeError("private branch")]) {
+        const h = harness();
+        await h.service.start(chatArgs());
+        await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
+        h.laneCreate.reject(failure);
+        await h.waitFor((snapshot) => snapshot.phase === "failed");
+        expect(issues).toEqual(failure instanceof TypeError ? [["brain", "chat_launch", "chat_checkout_defect"]] : []);
+      }
+    });
+  });
+
   it("returns a running snapshot at once with only the stages true for this launch", async () => {
     const h = harness();
     const snapshot = await h.service.start(chatArgs());
@@ -548,18 +568,197 @@ describe("chatLaunchService", () => {
     expect(h.calls.some((call) => call.startsWith("chat.create"))).toBe(false);
   });
 
-  it("CLI launches stop at awaiting-client and complete when the client reports its session", async () => {
+  it("starts the CLI on the brain, delivers queued input and ignores late client completion", async () => {
     const h = harness();
-    await h.service.start(chatArgs({ kind: "cli", chat: undefined }));
-    await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
+    const create = vi.fn(async () => ({ sessionId: LAUNCH_ID, ptyId: "pty-1", pid: 1 }));
+    const type = vi.fn(async () => ({ outcome: "held" }));
+    h.deps.agentChatService.typeIntoAgentCliWhenFree = type;
+    h.deps.ptyService = { create, dispose: vi.fn() };
+    const workGroup = { id: "grp_tests", name: "Tests" };
+    const parent = "remote:device-a:lead-1";
+    await h.service.start(chatArgs({
+      kind: "cli", provider: "codex", chat: undefined,
+      cli: { permissionMode: "default", orchestrationParentSessionId: parent, spawnKind: "peer", workGroup },
+    }));
+    await h.service.queueMessage({ launchId: LAUNCH_ID, text: "second input" });
     h.laneCreate.resolve(laneSummary());
-    await h.waitFor((snapshot) => snapshot.phase === "awaiting-client");
-    expect(h.latest().stages.at(-1)?.status).toBe("running");
-    expect(h.deps.agentChatService.createSession).not.toHaveBeenCalled();
-
-    await h.service.completeClient({ launchId: LAUNCH_ID, sessionId: "pty-session-1" });
     await h.waitFor((snapshot) => snapshot.phase === "completed");
-    expect(h.latest().sessionId).toBe("pty-session-1");
+    expect(h.deps.agentChatService.createSession).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: LAUNCH_ID, allowNewSessionId: true, chatSessionId: LAUNCH_ID, workGroup,
+      spawnLineage: { parentChatSessionId: parent, spawnKind: "peer" },
+      laneId: LANE_ID, runtimeCliLaunch: expect.objectContaining({ provider: "codex", initialPrompt: "fix the flaky test" }),
+    }), undefined);
+    expect(type).toHaveBeenCalledWith(expect.objectContaining({ sessionId: LAUNCH_ID, text: "second input", holdUntilFree: true }));
+    await h.service.completeClient({ launchId: LAUNCH_ID, sessionId: "late" });
+    expect(h.latest()).toMatchObject({ sessionId: LAUNCH_ID, orchestrationParentSessionId: parent, spawnKind: "peer", workGroup });
+  });
+
+  it.each(["awake", "reboot", "asleep", "lost claim", "lost login", "lost fence", "lost report", "lost session race"])("resumes only the original retained Cloud CLI once (%s)", async scenario => {
+    const h = harness({ cloudBootLaunchId: () => LAUNCH_ID });
+    const provider = scenario === "awake" ? "codex" : "claude";
+    const named = provider === "codex" ? { instanceId: "codex-2" } : {};
+    const modelId = provider === "claude" ? "claude-opus-4-6" : "gpt-5.5";
+    const args = { launchId: LAUNCH_ID, laneId: LANE_ID, instanceId: "cloudbox01" };
+    const paste = scenario === "asleep" ? "Original pasted text" : "";
+    const prompt = "Continue this one";
+    const launch = {
+      kind: "cli", mode: "background", provider, modelId, launchId: LAUNCH_ID, laneId: LANE_ID,
+      prompt: paste ? `Pasted text:\n${paste}\n\n${prompt}` : prompt, cli: { permissionMode: "plan", ...named },
+      priorStages: ["computer", "join", "clone"].map(id => ({ id, status: "done" })),
+    };
+    const create = vi.fn(async () => ({ sessionId: LAUNCH_ID, ptyId: "pty-1", pid: 1 }));
+    h.deps.ptyService = { create, dispose: vi.fn() };
+    const expired = vi.fn(async () => { throw new Error(CLOUD_LAUNCH_SIGN_IN_TIMED_OUT); });
+    await h.service.start(parseChatLaunchArgs(launch), expired, { origin: "cloud", messageId: LAUNCH_ID });
+    h.laneCreate.resolve(laneSummary());
+    await h.waitFor(snapshot => snapshot.phase === "failed");
+    expect(create).not.toHaveBeenCalled();
+    let existing = false;
+    h.deps.hasSession = () => existing;
+    h.deps.laneService.findLaneIdentity = id => id === LANE_ID ? laneSummary() : null;
+    if (scenario !== "awake") {
+      h.service.dispose();
+      if (scenario === "reboot" || scenario === "asleep") {
+        // A retained launch from a previous release, asleep for six days.
+        const file = path.join(h.launchesDir, LAUNCH_ID + ".json");
+        const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+        legacy.snapshot.updatedAt = new Date(Date.now() - 6 * 86_400_000).toISOString();
+        legacy.snapshot.error = scenario === "asleep" ? null : LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT;
+        if (scenario === "asleep") legacy.snapshot.phase = "running";
+        legacy.cli = Object.fromEntries(Object.entries(legacy.cli).reverse());
+        delete legacy.openingSubmit;
+        fs.writeFileSync(file, JSON.stringify(legacy));
+      }
+      h.service = createChatLaunchService(h.deps);
+    }
+    // Just after a wake, before the boot launch is followed again: certainly not sent.
+    await expect(h.service.resumeCloudCliSignIn(args)).rejects.toMatchObject({ code: "cli_sign_in_not_submitted" });
+    const stateFile = path.join(h.launchesDir, "boot.json");
+    fs.writeFileSync(stateFile, JSON.stringify({ phase: "handed_off", projectId: "project", launchId: LAUNCH_ID }));
+    const waiting: CloudLaunchRecord = {
+      ...args, kind: "lane", state: "failed", updatedAt: 123, sessionId: null, computerInUse: true,
+      sizeId: "medium", projectOrigin: "https://github.com/test/test", laneName: "Lane", approval: null,
+      createdAt: 100, expiresAt: 900, error: CLOUD_LAUNCH_SIGN_IN_TIMED_OUT,
+      retainedCliSignIn: { provider, ...(named.instanceId ? { providerInstanceId: named.instanceId } : {}) },
+      request: {
+        launchId: LAUNCH_ID, kind: "lane", sizeId: "medium", lane: { id: LANE_ID, name: "Lane" }, launch,
+        cli: { provider, prompt, modelId, ...(paste ? { attachments: [{
+          fileId: "paste", name: "paste.txt", intent: "user_prompt" as const, sizeBytes: paste.length, contentType: "text/plain",
+        }] } : {}) }, project: { origin: "https://github.com/test/test" },
+      },
+      stages: [{ id: "agent", status: "pending" }],
+    };
+    let current = waiting;
+    let ready = false;
+    const revision = 456;
+    const claim = vi.fn(async (_launchId: string, _request: { claimId: string }) => {
+      current = { ...waiting, error: null, retainedCliSignIn: undefined, state: "running", cliSignInResumedAt: revision,
+        stages: [{ id: "agent", status: "running" }] };
+      if (scenario === "lost claim") throw new Error("connection dropped");
+      if (scenario === "lost login") ready = false;
+      if (scenario === "lost session race") existing = true;
+      return current;
+    });
+    const reports: CloudLaunchStagesUpdate[] = [];
+    const api = {
+      launchStatus: async () => current, resumeCloudCliSignIn: claim, launchMessages: async () => ({ messages: [] }),
+      readLaunchFile: async () => new TextEncoder().encode(paste).buffer,
+      reportLaunchStages: async (_id: string, update: CloudLaunchStagesUpdate) => {
+        reports.push(update);
+        if (scenario === "lost report" && update.state === "running") throw new Error("stage refused");
+        if (scenario === "lost fence" && update.state === "running") {
+          const acknowledged = current;
+          current = { ...current, cliSignInResumedAt: 999 };
+          return acknowledged;
+        }
+        if (update.cliSignInResumedAt === current.cliSignInResumedAt) {
+          current = { ...current, sessionId: update.sessionId ?? null, state: update.state ?? current.state };
+        }
+        return current;
+      },
+    } as unknown as CloudApiClient;
+    const providerReady = vi.fn<Parameters<NonNullable<CloudBootLaunchDeps["providerReady"]>>, Promise<"ready" | "unknown">>(
+      async () => ready ? "ready" : "unknown");
+    const attach = () => runCloudBootLaunch({
+      launchId: LAUNCH_ID, instanceId: args.instanceId, joinCode: null, stateFile, logger: h.deps.logger,
+      api: () => api, account: { isSignedIn: () => true, startDeviceLogin: vi.fn(), pollDeviceLogin: vi.fn() },
+      approveHeadless: null, providerReady, typeIntoCli: vi.fn(), sleep: async () => {}, setUpProject: async () => { throw new Error("unexpected checkout"); },
+      launches: async () => ({ start: h.service.start, get: async launchId => h.service.get({ launchId }),
+        holdFirstMessage: h.service.holdFirstMessage, subscribe: h.service.subscribe }),
+    });
+    const boot = attach();
+    await vi.waitFor(() => expect(reports[0]?.state).toBe("failed"));
+    const resume = () => h.service.resumeCloudCliSignIn(args);
+    await expect(h.service.retry(args)).rejects.toThrow();
+    await expect(h.service.resumeCloudCliSignIn({ ...args, instanceId: "other" })).rejects.toThrow();
+    await expect(h.service.resumeCloudCliSignIn({ ...args, laneId: LAUNCH_ID })).rejects.toThrow();
+    existing = true;
+    await expect(resume()).rejects.toThrow();
+    existing = false;
+    await expect(resume()).rejects.toMatchObject({ code: "cli_sign_in_not_submitted", message: expect.stringMatching(/signing in/) });
+    ready = true;
+    for (const mismatch of [{ sessionId: LAUNCH_ID }, { instanceId: "other" }, { retainedCliSignIn: undefined },
+      { request: { ...waiting.request!, cli: { ...waiting.request!.cli!, prompt: "Replaced" } } },
+      { request: { ...waiting.request!, launch: { ...launch, cli: { ...launch.cli, credentialId: "default" } } } }]) {
+      current = { ...waiting, ...mismatch };
+      await expect(resume()).rejects.toThrow();
+    }
+    expect(claim).not.toHaveBeenCalled();
+    current = waiting;
+    if (scenario.startsWith("lost")) {
+      await expect(resume()).rejects.not.toMatchObject({ code: "cli_sign_in_not_submitted" });
+      // A later refusal can't certify what the first request did.
+      await expect(resume()).rejects.not.toMatchObject({ code: "cli_sign_in_not_submitted" });
+      await expect(h.service.retry(args)).rejects.toThrow();
+      if (scenario !== "lost claim") await vi.waitFor(() => expect(reports.at(-1)).toMatchObject({
+        state: "failed", cliSignInResumedAt: revision, stages: expect.arrayContaining([expect.objectContaining({ id: "agent", status: "failed" })]),
+      }));
+      expect(create).not.toHaveBeenCalled();
+    } else {
+      const [first, second] = await Promise.all([resume(), resume()]);
+      expect(first).toMatchObject({ phase: "completed", sessionId: LAUNCH_ID });
+      expect(second).toEqual(first);
+      await boot;
+      await expect(resume()).rejects.toThrow();
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: LAUNCH_ID, laneId: LANE_ID, runtimeCliLaunch: expect.objectContaining({
+          provider, instanceId: named.instanceId ?? provider, permissionMode: "plan", model: modelId, initialPrompt: launch.prompt,
+        }),
+      }), { openingSubmit: { origin: "cloud", messageId: LAUNCH_ID } });
+      expect(reports.at(-1)).toMatchObject({ state: "done", sessionId: LAUNCH_ID, cliSignInResumedAt: revision });
+      if (scenario === "reboot") {
+        // Simulate a restart after saving the terminal but before reporting done.
+        h.service.dispose();
+        const file = path.join(h.launchesDir, LAUNCH_ID + ".json");
+        const started = JSON.parse(fs.readFileSync(file, "utf8"));
+        started.snapshot.phase = "running";
+        fs.writeFileSync(file, JSON.stringify(started));
+        fs.writeFileSync(stateFile, JSON.stringify({ phase: "handed_off", projectId: "project", launchId: LAUNCH_ID }));
+        h.service = createChatLaunchService(h.deps);
+        const count = reports.length;
+        await attach();
+        expect(reports.slice(count)).toEqual([expect.objectContaining({
+          state: "done", sessionId: LAUNCH_ID, cliSignInResumedAt: revision,
+        })]);
+        await expect(resume()).rejects.toThrow();
+        expect(create).toHaveBeenCalledTimes(1);
+      }
+    }
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(h.deps.laneService.create).toHaveBeenCalledTimes(1);
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(claim).toHaveBeenCalledWith(LAUNCH_ID, { claimId: expect.any(String), laneId: LANE_ID, instanceId: args.instanceId, expectedUpdatedAt: 123, expectedProjectOrigin: waiting.projectOrigin });
+    expect(providerReady).toHaveBeenCalledWith(provider, expect.objectContaining({
+      fresh: true, cli: true, subscriptionOnly: true, instanceId: named.instanceId ?? provider,
+    }));
+    expect(reports[0]).not.toHaveProperty("cliSignInResumedAt");
+    // A lost answer names no generation, only this claim's own id, and only as a failure.
+    if (scenario === "lost claim") await vi.waitFor(() => expect(reports.slice(1)).toEqual([expect.objectContaining({
+      state: "failed", laneId: LANE_ID, cliSignInResumedAt: 0, cliSignInClaimId: claim.mock.calls[0]![1].claimId,
+    })]));
+    else expect(reports.slice(1).every(report => report.cliSignInResumedAt === revision && !report.signIn)).toBe(true);
   });
 
   it("marks a launch interrupted by a restart as failed, with the lane state intact", async () => {
@@ -826,11 +1025,18 @@ describe("chatLaunchService", () => {
     reloaded.dispose();
   });
 
-  it("Retry resends an opening prompt the provider never answered", async () => {
+  it("Retry resends an unanswered opening prompt with the same Cloud key revision after restart", async () => {
     const h = harness();
     const send = deferred<void>();
     vi.mocked(h.deps.agentChatService.sendMessage).mockImplementationOnce(async () => send.promise);
-    await h.service.start(chatArgs());
+    const args = chatArgs();
+    const chat = args.chat!;
+    chat.create.credentialId = "default";
+    const cloudKeyVersion = "a".repeat(32);
+    // Only the revision arrives during setup. The slot and model stay the same.
+    await h.service.start(args, async () => ({
+      ...args, chat: { ...chat, create: { ...chat.create, cloudKeyVersion } },
+    }));
     await vi.waitFor(() => expect(h.laneCreateOptions).toBeDefined());
     h.laneCreate.resolve(laneSummary());
     await vi.waitFor(() => expect(h.deps.agentChatService.sendMessage).toHaveBeenCalledTimes(1));
@@ -844,6 +1050,10 @@ describe("chatLaunchService", () => {
     await reloaded.retry({ launchId: LAUNCH_ID });
     await vi.waitFor(() => expect(reloaded.get({ launchId: LAUNCH_ID })?.phase).toBe("completed"));
     expect(h.deps.agentChatService.sendMessage).toHaveBeenCalledTimes(2);
+    expect(h.deps.agentChatService.createSession).toHaveBeenCalledWith(expect.objectContaining({ cloudKeyVersion }));
+    for (const [message] of vi.mocked(h.deps.agentChatService.sendMessage).mock.calls) {
+      expect(message).toMatchObject({ sessionId: LAUNCH_ID, cloudKeyVersion });
+    }
     expect(reloaded.get({ launchId: LAUNCH_ID })?.agentStarted).toBe(true);
     reloaded.dispose();
   });

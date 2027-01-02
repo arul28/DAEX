@@ -1,32 +1,9 @@
-/**
- * The end warning's one fact (`cloudAccess.read().signInEnd`), computed here in
- * desktop main from the account's vault: one `list` of the account vault over
- * the brain bridge, then the same parse and state as the pass card
- * (`summarizeClaudePass`). No network, no token leaves this file.
- *
- * It names the saved sign-ins ADE can't renew on its own, the ones that need
- * the person before they stop working. Two kinds:
- * - A Claude pass. Due: Claude ended the pass, its expected end has passed, or
- *   its notice is due (`noticeDueAt`, 7 days before the expected end).
- * - A key ADE Cloud carries whose end date the provider itself wrote (a
- *   `fixed` sign-in with `expiresAt`: today Cursor's key from the Cursor
- *   sign-in, `apiKeyExpiresAtMs`). Due 7 days before that date, and ended once
- *   it is past. A key with no end date from its provider is never named, and
- *   a sign-in that renews itself is not a key. Only the key ADE Cloud uses for
- *   its place counts: on for ADE Cloud (the account setting, read only when
- *   one is due), and the place's pick by the apply pass's own rule
- *   (`cloudPlacePicks`), so an older copy or a key the saved key beats
- *   is never named.
- *
- * The soonest wins; an ended one first.
- */
+/** Warn only about expiring keys in use. Claude passes can no longer be renewed. */
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { SIGN_IN_END_NOTICE_MS, type CloudSignInEnd } from "../../../shared/cloudSignIns";
 import { readCloudSetting, type ProviderLoginsCloudSetting } from "../../../shared/providerLoginsCloudSetting";
 import type { AccountVaultItem, AccountVaultResult } from "../../../shared/types/accountVault";
-import { isClaudePassKey } from "../../../shared/types/providerLogins";
 import { getErrorMessage } from "../shared/utils";
-import { CLAUDE_PASS_VAULT_KIND, parseClaudePass, summarizeClaudePass } from "./claudePassStore";
 import { PROVIDER_LOGIN_VAULT_KIND, parseProviderLoginKey, readProviderLoginMeta } from "../providerLogins/providerLoginPayload";
 import { cloudPlacePicks, savedKeyTokenOf, savedKeyVaultKey } from "../providerLogins/providerLoginSyncShared";
 
@@ -89,32 +66,9 @@ export async function readCloudSignInEnd(
   const keys: CloudSignInEnd[] = [];
   for (const row of result.value) {
     if (row.deleted || !row.value) continue;
-    if (row.kind === PROVIDER_LOGIN_VAULT_KIND && !isClaudePassKey(row.key)) {
-      const end = keyEnd(row, now);
-      if (end) keys.push(end);
-      continue;
-    }
-    if (row.kind !== CLAUDE_PASS_VAULT_KIND || !isClaudePassKey(row.key)) continue;
-    const pass = parseClaudePass(row.value);
-    if (!pass) continue;
-    const summary = summarizeClaudePass(row.key, pass, now);
-    const state: CloudSignInEnd["state"] | null = summary.state === "ended"
-      ? "ended"
-      : summary.state === "estimate_passed"
-        ? "estimate_passed"
-        : summary.noticeDueAt <= now ? "ending" : null;
-    if (!state) continue;
-    due.push({
-      kind: "claude_pass",
-      key: row.key,
-      state,
-      email: summary.email,
-      expiresAt: summary.expiresAt,
-      endedAt: summary.endedAt,
-      endsInDays: summary.endsInDays,
-      more: 0,
-      fingerprint: "",
-    });
+    if (row.kind !== PROVIDER_LOGIN_VAULT_KIND) continue;
+    const end = keyEnd(row, now);
+    if (end) keys.push(end);
   }
   if (keys.length > 0) {
     // A setting that can't be read counts as absent (on, as the sync reads it),

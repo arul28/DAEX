@@ -5,16 +5,12 @@
  *
  * A quota card that says "Claude · 78% of the weekly window" is ambiguous the
  * moment a machine has ever been signed into two accounts: the number is real,
- * but the reader cannot tell whose limit it is. The email is the only identity
- * both providers expose locally, so the poller stamps it onto the per-provider
- * status and every client (desktop, iOS, web) renders the same line.
+ * but the reader cannot tell whose limit it is. Codex can also have several
+ * workspaces under one email, so keep its workspace id when available.
  *
- * Nothing here reads or returns a token. Codex's `auth.json` holds an OIDC
- * `id_token` whose payload carries `email`; we decode the payload (base64url,
- * no signature check — we are reading a file we already trust, not accepting a
- * bearer assertion) and keep only the address. Claude's credential file has no
- * email at all; the CLI records the signed-in account in `.claude.json` under
- * `oauthAccount.emailAddress`, which is plain config, not a secret.
+ * Codex quota readings and keyring-backed identities use native account/read.
+ * File-backed profiles use the local ID token's display claims. No caller
+ * receives credential material from the profile readers.
  *
  * Windows/Linux parity: every path comes from `os.homedir()` (or the provider's
  * own env override) and no branch depends on the macOS Keychain. Claude's
@@ -22,6 +18,10 @@
  * platform-specific to fall back from. Unknown stays `undefined` rather than
  * being guessed.
  */
+import { baseClaudeLoginHome } from "../shared/providerConfigHomes";
+import { codexLoginInKeyring } from "../ai/codexKeyringAuth";
+import { NOOP_LOGGER } from "../logging/machineLogger";
+import { runCodexAppServerJsonRpc } from "./codexAppServerRpc";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +30,8 @@ import { isRecord, safeJsonParse } from "../shared/utils";
 
 /** What a provider's local config says about the signed-in account. */
 export type ProviderAccountIdentity = {
+  /** The native CLI uses a key instead of a ChatGPT account. Never contains the key. */
+  apiKeyLogin?: true;
   email?: string;
   /** Subscription label, e.g. "ChatGPT Pro" / "Claude Max". Absent when unknown. */
   plan?: string;
@@ -58,7 +60,7 @@ const ACCOUNT_EMAIL_TTL_MS = 5 * 60_000;
 
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function normalizeEmail(value: unknown): string | undefined {
+export function normalizeEmail(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 254) return undefined;
@@ -68,11 +70,7 @@ function normalizeEmail(value: unknown): string | undefined {
 /**
  * The `email` claim of a JWT, read from the payload segment only.
  *
- * Deliberately does not verify the signature: the token came out of a file in
- * the user's own home directory that we are already trusting for the access
- * token, and we are extracting a display string, not authorizing anything. A
- * malformed token yields `undefined`, never a throw — this runs inside the
- * poll loop.
+ * These are display claims only. They never authorize a request.
  */
 export function decodeJwtClaims(token: string | undefined | null): Record<string, unknown> | null {
   if (typeof token !== "string") return null;
@@ -198,26 +196,62 @@ export function codexAuthPath(home: string = os.homedir(), configHome?: string):
   return path.join(codexHome, "auth.json");
 }
 
-/**
- * `~/.codex/auth.json` → `tokens.id_token` → `email` and the OpenAI auth claim's
- * `chatgpt_plan_type`. Honours `CODEX_HOME`, or an explicit instance home.
- */
+export function codexWorkspaceId(account: Record<string, unknown> | null, routing?: unknown): string | undefined {
+  const workspace = isRecord(routing) ? routing.chatgptAccountId : null;
+  if (typeof workspace === "string" && workspace.trim()) return workspace.trim();
+  const id = account?.accountId ?? account?.account_id ?? account?.chatgptAccountId ?? account?.chatgpt_account_id ?? account?.id;
+  return typeof id === "string" ? id.trim() || undefined : undefined;
+}
+
+/** Read the active store through Codex without exposing credentials or forcing renewal. */
+export async function readNativeCodexAccount(configHome: string): Promise<Record<string, unknown> | null> {
+  const replies = await runCodexAppServerJsonRpc({
+    logger: NOOP_LOGGER, configHome,
+    requests: [{ id: 2, method: "account/read", params: { refreshToken: false } }],
+  });
+  const result = replies.get(2)?.result;
+  const account = result?.account;
+  if (account === null) return null;
+  if (isRecord(account)) {
+    const accountId = codexWorkspaceId(account, result?.workspaceRouting);
+    return accountId ? { ...account, accountId } : account;
+  }
+  throw new ProviderAccountUnreadableError(path.join(configHome, "config.toml"));
+}
+
+/** Only registry refresh and verification opt into starting the native CLI. */
 export async function readCodexAccount(
   home: string = os.homedir(),
   configHome?: string,
+  { probeNative = false } = {},
 ): Promise<ProviderAccountIdentity> {
-  const parsed = await readJsonFile(codexAuthPath(home, configHome));
+  const file = codexAuthPath(home, configHome);
+  const directory = path.dirname(file);
+  if (codexLoginInKeyring(directory)) {
+    // Even an existing file can describe a different, inactive workspace.
+    if (!probeNative) return {};
+    const account = await readNativeCodexAccount(directory);
+    if (!account) return {};
+    if (account.type === "apiKey") return { apiKeyLogin: true };
+    const email = normalizeEmail(account.email);
+    const plan = formatCodexPlan(account.planType);
+    const id = codexWorkspaceId(account);
+    return { ...(email ? { email } : {}), ...(plan ? { plan } : {}), ...(id ? { id } : {}) };
+  }
+  const parsed = await readJsonFile(file);
   if (!parsed) return {};
+  if ((parsed.auth_mode === "apikey" || (parsed.auth_mode == null && !parsed.tokens))
+    && typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.trim()) return { apiKeyLogin: true };
   const tokens = isRecord(parsed.tokens) ? parsed.tokens : parsed;
   const idToken = typeof tokens.id_token === "string" ? tokens.id_token : undefined;
   const claims = decodeJwtClaims(idToken);
-  if (!claims) return {};
-  const auth = isRecord(claims["https://api.openai.com/auth"]) ? claims["https://api.openai.com/auth"] : null;
+  const auth = isRecord(claims?.["https://api.openai.com/auth"]) ? claims["https://api.openai.com/auth"] : null;
   // The email/preferred_username fallback lives in `decodeJwtEmail`; the raw
   // claim set is still needed here for the OpenAI plan claim.
   const email = decodeJwtEmail(idToken);
   const plan = formatCodexPlan(auth?.chatgpt_plan_type);
-  const id = typeof tokens.account_id === "string" ? tokens.account_id.trim() : "";
+  const id = (typeof tokens.account_id === "string" && tokens.account_id.trim())
+    || (typeof auth?.chatgpt_account_id === "string" ? auth.chatgpt_account_id.trim() : "");
   return { ...(email ? { email } : {}), ...(plan ? { plan } : {}), ...(id ? { id } : {}) };
 }
 
@@ -230,15 +264,10 @@ export async function readCodexAccount(
  * someone else's session and must never be stamped on this one's usage.
  */
 export function claudeAccountCandidatePaths(home: string = os.homedir(), configHome?: string): string[] {
-  const configDir = configHome?.trim() || process.env.CLAUDE_CONFIG_DIR?.trim();
+  const configDir = configHome?.trim() || baseClaudeLoginHome(process.env);
   return configDir
     ? [path.join(configDir, ".claude.json")]
     : [path.join(home, ".claude.json"), path.join(home, ".claude", ".claude.json")];
-}
-
-export function claudeCredentialPath(home: string = os.homedir(), configHome?: string): string {
-  const configDir = configHome?.trim() || process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, ".claude");
-  return path.join(configDir, ".credentials.json");
 }
 
 /** Claude's signed-in account, from the CLI's own config. */
@@ -260,23 +289,11 @@ export async function readClaudeAccount(
     if (email || plan) {
       return {
         ...(email ? { email } : {}),
-        ...(plan ? { plan } : { ...(await claudeCredentialPlan(home, configHome)) }),
+        ...(plan ? { plan } : {}),
       };
     }
   }
-  return { ...(await claudeCredentialPlan(home, configHome)) };
-}
-
-/**
- * The tier recorded next to the OAuth credentials, used when the CLI config has
- * no account block. Only `subscriptionType`/`rateLimitTier` are read — the
- * tokens in that file are never touched.
- */
-async function claudeCredentialPlan(home: string, configHome?: string): Promise<ProviderAccountIdentity> {
-  const parsed = await readJsonFile(claudeCredentialPath(home, configHome));
-  const oauth = parsed && isRecord(parsed.claudeAiOauth) ? parsed.claudeAiOauth : null;
-  const plan = formatClaudePlan(oauth?.subscriptionType ?? oauth?.rateLimitTier);
-  return plan ? { plan } : {};
+  return {};
 }
 
 /**
@@ -331,6 +348,7 @@ function isCacheFresh(
  */
 export async function resolveProviderAccounts(
   nowMs: number = Date.now(),
+  { includeCodex = true } = {},
 ): Promise<ProviderAccountResolution> {
   const identities: Partial<Record<UsageProvider, ProviderAccountIdentity>> = {};
   const unreadable: Partial<Record<UsageProvider, boolean>> = {};
@@ -343,10 +361,14 @@ export async function resolveProviderAccounts(
     {
       provider: "claude",
       read: readClaudeAccount,
-      sources: [...claudeAccountCandidatePaths(), claudeCredentialPath()],
+      sources: claudeAccountCandidatePaths(),
     },
-    { provider: "codex", read: readCodexAccount, sources: [codexAuthPath()] },
   ];
+  // Switching credential stores changes the identity source even if auth.json is absent.
+  if (includeCodex) {
+    const file = codexAuthPath();
+    readers.push({ provider: "codex", read: readCodexAccount, sources: [file, path.join(path.dirname(file), "config.toml")] });
+  }
   // Total by construction: this is the ONE guard for account identity. Callers
   // (the usage poller, `buildProviderConnections`) used to wrap it in a catch
   // each, which is two guards for a call that already swallows every IO and
@@ -361,12 +383,12 @@ export async function resolveProviderAccounts(
       const cached = cache.get(provider);
       if (isCacheFresh(cached, nowMs, sourceFingerprints)) {
         const identity = cached.identity;
-        if (identity.email || identity.plan) identities[provider] = identity;
+        if (identity.email || identity.plan || identity.id) identities[provider] = identity;
         return;
       }
       const identity = await read();
       cache.set(provider, { at: nowMs, identity, sourceFingerprints });
-      if (identity.email || identity.plan) identities[provider] = identity;
+      if (identity.email || identity.plan || identity.id) identities[provider] = identity;
     } catch {
       // Identity is a display string. A provider whose config exists but cannot
       // be read must not blank a line that was correct a second ago, so the
@@ -379,7 +401,7 @@ export async function resolveProviderAccounts(
       // so a sign-out that is followed by an unreadable pass carries nothing.
       unreadable[provider] = true;
       const carried = cache.get(provider)?.identity;
-      if (carried && (carried.email || carried.plan)) identities[provider] = carried;
+      if (carried && (carried.email || carried.plan || carried.id)) identities[provider] = carried;
     }
   }));
   return { identities, unreadable };

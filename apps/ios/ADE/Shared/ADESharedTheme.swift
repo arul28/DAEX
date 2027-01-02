@@ -71,7 +71,6 @@ public enum ADESharedTheme {
         if raw == "pi" || raw.hasPrefix("pi/") || raw.hasPrefix("pi-") { return "pi" }
         if raw.hasPrefix("muse") { return "muse" }
         if raw.hasPrefix("opencode") { return "opencode" }
-        if raw.hasPrefix("cursor") { return "cursor" }
         if raw == "factory" || raw.hasPrefix("droid") { return "droid" }
         if raw == "gemini" || raw.hasPrefix("google") { return "google" }
         // Copilot before the bare `github` fold: `github-copilot` is the legacy
@@ -95,7 +94,6 @@ public enum ADESharedTheme {
         case "codex", "openai":     return brandCodex
         case "pi":                   return brandPi
         case "muse":                return brandMuse
-        case "cursor":              return brandCursor
         case "opencode":            return brandOpenCode
         case "google", "gemini":    return brandGoogle
         case "mistral":             return brandMistral
@@ -126,7 +124,6 @@ public enum ADESharedTheme {
         case "anthropic":           return "ProviderAnthropic"
         case "codex":               return "ProviderCodex"
         case "openai":              return "ProviderOpenAI"
-        case "cursor":              return "ProviderCursor"
         case "opencode":            return "ProviderOpenCode"
         case "droid", "factory":    return "ProviderDroid"
         case "pi":                   return nil
@@ -134,7 +131,8 @@ public enum ADESharedTheme {
         case "github":              return "ProviderGitHub"
         case "qwen":                return "ProviderQwen"
         case "kimi":                return "ProviderKimi"
-        case "grok", "xai":         return "ProviderXAI"
+        case "grok":                return "ProviderGrokBuild"
+        case "xai":                 return "ProviderXAI"
         // GitHub's own mark, already bundled for the GitHub surfaces.
         case "copilot":             return "ProviderGitHub"
         case "devin":               return "ProviderDevin"
@@ -155,7 +153,6 @@ public enum ADESharedTheme {
         case "anthropic":           return "Anthropic"
         case "codex":               return "Codex"
         case "openai":              return "OpenAI"
-        case "cursor":              return "Cursor"
         case "opencode":            return "OpenCode"
         case "droid", "factory":    return "Droid"
         case "pi":                   return "Pi"
@@ -163,7 +160,7 @@ public enum ADESharedTheme {
         case "google", "gemini":    return "Gemini"
         case "mistral":             return "Mistral"
         case "deepseek":            return "DeepSeek"
-        case "xai", "grok":         return "Grok"
+        case "xai", "grok":         return "Grok Build"
         case "groq":                return "Groq"
         case "cto":                 return "CTO"
         case "github":              return "GitHub"
@@ -200,7 +197,6 @@ public enum ADESharedTheme {
         if value.contains("gpt") || value.contains("openai") || value.hasPrefix("o3") || value.hasPrefix("o4") {
             return "openai"
         }
-        if value.contains("cursor") { return "cursor" }
         if value.contains("opencode") { return "opencode" }
         if value.contains("droid") || value.contains("factory") { return "droid" }
         if value.contains("gemini") || value.contains("google") { return "google" }

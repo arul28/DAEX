@@ -465,8 +465,11 @@ final class ChatThreadRegistry {
   private func loadOlderPage(_ key: ChatThreadKey, model: ChatThreadModel) async -> WorkChatOlderHistoryLoadResult {
     let engine = model.engine
     let before = model.frame?.presentation.timelineCount ?? 0
-    // Disk first: it costs no network.
-    if await engine.loadOlderFromDisk() > 0 {
+    // A Lead can have hundreds of worker events between replies. Read the
+    // same larger disk slice used for a saved place until one page of the
+    // conversation is here. This never changes the network byte budget.
+    let sparseLead = model.overlays.summary.isLead && before < workTimelinePageSize
+    if await engine.loadOlderFromDisk(maxEvents: sparseLead ? 1_000 : 200) > 0 {
       guard let frame = await engine.flush() else { return .failed }
       receiveIfPublished(frame, on: model)
       return .loaded(

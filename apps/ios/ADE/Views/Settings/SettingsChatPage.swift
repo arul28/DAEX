@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Settings › Chat: the chat settings that live on the connected machine, in
 /// the desktop Chat tab's order (`ChatSection.tsx`): Speed & spend, Composer,
-/// Next prompt, Smart decisions, Agents and Claude mods, then Scheduled work. Fast mode is
+/// Next prompt, Smart helper, Agents and Claude mods, then Scheduled work. Fast mode is
 /// the account's; the rest is the active project's `local.yaml` on that
 /// machine, read with `projectConfig.get` and written with `ai.updateConfig`
 /// like the desktop, so a change here shows there. The transcript and
@@ -17,7 +17,6 @@ struct SettingsChatPage: View {
   private struct Known {
     var fastModeEnabled: Bool?
     var config: SettingsProjectChatConfig?
-    var zen: String?
   }
 
   /// The account's Fast permission, read over the sync host. Nil until it was
@@ -36,8 +35,6 @@ struct SettingsChatPage: View {
   @State private var savingKeys: Set<String> = []
   /// What turning the model hint back on restores.
   @State private var lastHintMode: SettingsModelHintMode = .modelAndEffort
-  /// The machine's OpenCode Zen sign-in; nil hides Smart decisions, as on the desktop.
-  @State private var zen: String?
   /// The computer and project the values were read from (`settingsScope`), so
   /// another project's switches never show, or save, under this one.
   @State private var loadedScope: String
@@ -50,7 +47,6 @@ struct SettingsChatPage: View {
     _loadedScope = State(initialValue: scope)
     _fastModeEnabled = State(initialValue: known.fastModeEnabled)
     _config = State(initialValue: known.config)
-    _zen = State(initialValue: known.zen)
     if let mode = known.config?.modelHintMode, mode != .off { _lastHintMode = State(initialValue: mode) }
   }
 
@@ -61,7 +57,7 @@ struct SettingsChatPage: View {
   private func remember() {
     guard loadedScope == syncService.settingsScope else { return }
     ScreenMemory.shared.store(
-      Known(fastModeEnabled: fastModeEnabled, config: config, zen: zen),
+      Known(fastModeEnabled: fastModeEnabled, config: config),
       "settings-chat",
       scope: loadedScope
     )
@@ -94,7 +90,6 @@ struct SettingsChatPage: View {
         let known = Self.known(scope)
         fastModeEnabled = known.fastModeEnabled
         config = known.config
-        zen = known.zen
         configError = nil
         loadedScope = scope
       }
@@ -175,9 +170,7 @@ struct SettingsChatPage: View {
     } else if let config {
       composerSection
       nextPromptSection
-      if zen != nil {
-        smartDecisionsSection(config)
-      }
+      smartDecisionsSection(config)
       agentsSection
       claudeModsSection
       scheduledWorkSection
@@ -275,8 +268,8 @@ struct SettingsChatPage: View {
     ) {
       ADESettingsRows {
         toggleRow(
-          "Smart decisions (Jev)",
-          hint: "\(Brand.name) asks the small Jev model quick questions, like whether a finished turn asked you something. It's free through OpenCode. When Jev can't answer, \(Brand.name)'s built-in rules decide.",
+          "Use Smart helper",
+          hint: "A small, free model that answers quick questions for \(Brand.name), like whether a finished turn asked you something. Off, simple rules decide.",
           key: .smartDecisionsEnabled
         )
       }
@@ -310,22 +303,6 @@ struct SettingsChatPage: View {
             hint: "Picks an emoji for a new lane from its name.",
             key: .smartLaneEmojiEnabled
           )
-          // Who pays for Jev, as the last row of what Jev does. It had a
-          // panel of its own, which read as a third unrelated block.
-          if zen == "signed_in" {
-            toggleRow(
-              "Use my OpenCode Zen credit",
-              hint: "Once the free allowance is out, spend your own OpenCode Zen balance on Jev before \(Brand.name)'s bonus.",
-              key: .jevZenCreditEnabled
-            )
-          } else {
-            ADESettingsRow(
-              "Use my OpenCode Zen credit",
-              hint: zen == "token_expired"
-                ? "Your OpenCode Zen sign-in expired. Sign in again on your computer to use your own balance."
-                : "Optional. Sign in to OpenCode Zen on your computer to spend your own balance on Jev."
-            )
-          }
         }
       }
     }
@@ -419,12 +396,8 @@ struct SettingsChatPage: View {
   private func loadProjectConfig() async {
     guard let projectId = syncService.activeProjectId, supportsProjectConfig else { return }
     configError = nil
-    async let zenRead = syncService.fetchJevZenState()
     do {
       let loaded = try await syncService.fetchProjectChatConfig()
-      // Never read: Smart decisions comes with the other sections, not between
-      // them a moment later.
-      if zen == nil { zen = await zenRead }
       // The project changed while the read was out: the new load owns the page.
       guard syncService.activeProjectId == projectId else { return }
       // A switch flipped while the read was out keeps its new value.
@@ -440,8 +413,6 @@ struct SettingsChatPage: View {
     } catch {
       if config == nil { configError = SyncUserFacingError.message(for: error) }
     }
-    // Nil also when the read failed, and it hides a whole section.
-    if let read = await zenRead, syncService.activeProjectId == projectId { zen = read }
   }
 
   /// Optimistic, like the desktop's `useChatConfigToggle`: a failed save puts
@@ -462,7 +433,7 @@ struct SettingsChatPage: View {
     }
   }
 
-  /// The `ai.chat` key of Jev's model and effort hint.
+  /// The `ai.chat` key of the model and effort hint.
   private static let modelHintKey = "modelHintMode"
 
   private func saveModelHint(_ next: SettingsModelHintMode) {
@@ -485,7 +456,7 @@ struct SettingsChatPage: View {
 
 /// The project's chat settings, one per section. The page without a project
 /// lists the same ones, dimmed, so the two never drift apart.
-private enum SettingsChatTopic: CaseIterable {
+enum SettingsChatTopic: CaseIterable {
   case composer, nextPrompt, smartDecisions, agents, claudeMods, scheduledWork
 
   var title: String {
@@ -493,7 +464,7 @@ private enum SettingsChatTopic: CaseIterable {
     case .composer: return "Composer"
     case .agents: return "Agents"
     case .nextPrompt: return "Next prompt"
-    case .smartDecisions: return "Smart decisions"
+    case .smartDecisions: return "Smart helper"
     case .claudeMods: return "Claude mods"
     case .scheduledWork: return "Scheduled work"
     }

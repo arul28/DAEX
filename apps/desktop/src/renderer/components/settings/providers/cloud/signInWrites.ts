@@ -13,7 +13,7 @@ import type { ProviderLoginProvider, ProviderLoginStatus } from "../../../../../
 import { confirmDialog } from "../../../ui/dialog/confirm";
 import { showToast } from "../../../app/toast/toastStore";
 import { ipcErrorMessage } from "../../../../lib/format";
-import { COPILOT_REPO_LINE, GONE_COMPUTER_NAME } from "./adeCloudSignInModel";
+import { GONE_COMPUTER_NAME } from "./adeCloudSignInModel";
 import type { HeldWrites } from "./useHeldWrites";
 import { BRAND } from "../../../../../shared/brand";
 
@@ -91,12 +91,11 @@ export async function confirmUseOnCloud(args: {
   runWrite: RunWrite;
 }): Promise<void> {
   const { provider, key, slot, name, current, previous, pin, runWrite } = args;
-  const repo = provider === "copilot" ? ` ${COPILOT_REPO_LINE}` : "";
   const ok = await confirmDialog({
     title: `Use ${name} on ${BRAND.CLOUD_NAME}?`,
     message: current && current.key !== key
-      ? `A turn that runs now finishes on ${current.name}. The next message in each cloud chat uses ${name}.${repo}`
-      : `The next message in each cloud chat uses ${name}.${repo}`,
+      ? `A turn that runs now finishes on ${current.name}. The next message in each cloud chat uses ${name}.`
+      : `The next message in each cloud chat uses ${name}.`,
     confirmLabel: "Use it",
   });
   if (!ok) return;

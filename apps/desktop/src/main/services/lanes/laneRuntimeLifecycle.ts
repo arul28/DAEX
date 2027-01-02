@@ -5,15 +5,10 @@ import type {
   LaneSummary,
   PortLease,
 } from "../../../shared/types";
-import { resolveLaneOverlayContext } from "./laneOverlayContext";
+import { resolveLaneOverlayContext, type LaneOverlayContextDependencies } from "./laneOverlayContext";
 
 type LaneRuntimeLifecycleDependencies = {
-  laneService: {
-    list: (options: {
-      includeArchived?: boolean;
-      includeStatus: boolean;
-    }) => Promise<LaneSummary[]>;
-  };
+  laneService: LaneOverlayContextDependencies["laneService"];
   projectConfigService?: {
     getEffective: () => {
       laneEnvInit?: LaneEnvInitConfig;
@@ -154,7 +149,7 @@ export type LaneEnvTeardownDependencies = Pick<
 export async function buildLaneEnvTeardown(
   dependencies: LaneEnvTeardownDependencies,
   laneId: string,
-  options: { includeArchived?: boolean } = {},
+  options: { includeArchived?: boolean; skipReconciliation?: boolean } = {},
 ): Promise<(() => Promise<void>) | undefined> {
   const environmentService = dependencies.laneEnvironmentService;
   const projectConfigService = dependencies.projectConfigService;
@@ -165,7 +160,7 @@ export async function buildLaneEnvTeardown(
     context = await resolveLaneOverlayContext(
       { ...dependencies, projectConfigService, laneEnvironmentService: environmentService },
       laneId,
-      options.includeArchived === true ? { includeArchived: true } : {},
+      options,
     );
   } catch (error) {
     dependencies.logger?.warn("lane_env_cleanup.teardown_context_failed", {

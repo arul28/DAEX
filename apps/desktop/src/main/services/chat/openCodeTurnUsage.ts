@@ -1,10 +1,11 @@
 import path from "node:path";
 import { isLocalProviderFamily, openCodeRegistryIdFor } from "../../../shared/modelRegistry";
+import { modelOnlyRunsInOpenCode } from "../../../shared/harnessRoutes";
 import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
 import { urlOriginOnly } from "../../../shared/remoteLoopbackUrl";
 import type { AgentChatEvent, AgentChatUsageAccount } from "../../../shared/types/chat";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
-import { openCodeCredentialsGeneration, readOpenCodeCredentials, readOpenCodeDb } from "../opencode/openCodeCredentials";
+import { openCodeCredentialsGeneration, readOpenCodeCredentials } from "../opencode/openCodeCredentials";
 import { asRecord, evictOldestEntries, finiteNumberOrNull, positiveCountOrZero } from "../shared/utils";
 import { contextPercentage, liveContextUsageEvent } from "./liveContextUsageEvent";
 
@@ -228,7 +229,7 @@ export function resolveOpenCodeUsageAccount(args: {
   providerID: string;
   auth: OpenCodeAuthEntry | null;
   localEndpoint?: string | null;
-  planEmail?: string | null;
+  modelID?: string | null;
 }): AgentChatUsageAccount {
   const upstream = args.providerID;
   if (isLocalProviderFamily(upstream)) {
@@ -244,12 +245,14 @@ export function resolveOpenCodeUsageAccount(args: {
     };
   }
   if (isOpenCodeHouseProvider(upstream)) {
-    return {
-      provider: "opencode",
-      kind: "subscription",
-      upstream,
-      ...(args.planEmail ? { email: args.planEmail } : {}),
-    };
+    // The Console key can belong to a different person from the last
+    // browser login on this machine. The service and model identify the
+    // billing route. They do not identify an account.
+    if (upstream === "opencode-go") return { provider: "opencode", kind: "subscription", upstream };
+    if (!args.modelID) return { provider: "opencode", kind: "unknown", upstream };
+    return modelOnlyRunsInOpenCode(upstream, args.modelID)
+      ? { provider: "opencode", kind: "unknown", upstream, plan: "Zen Free" }
+      : { provider: "opencode", kind: "api_key", upstream };
   }
   const type = args.auth?.type?.toLowerCase() ?? null;
   const kind = type === "key" ? "api_key" : type === "oauth" ? "subscription" : "unknown";
@@ -273,7 +276,7 @@ export function readOpenCodeAuthEntries(dbPath: string): Map<string, OpenCodeAut
   const entries = new Map<string, OpenCodeAuthEntry>();
   for (const credential of readOpenCodeCredentials(dbPath)) {
     // Rows arrive active-first, newest-first, so the first one wins.
-    if (entries.has(credential.integrationId)) continue;
+    if (isOpenCodeHouseProvider(credential.integrationId) || entries.has(credential.integrationId)) continue;
     entries.set(credential.integrationId, {
       type: credential.type,
       accountId: credential.accountId,
@@ -281,26 +284,6 @@ export function readOpenCodeAuthEntries(dbPath: string): Map<string, OpenCodeAut
     });
   }
   return entries;
-}
-
-/**
- * Email of the OpenCode Zen/Go account, from the tiny `account` table. The
- * database itself can be large, so this touches nothing else and never selects
- * a token column.
- */
-export function readOpenCodePlanEmail(dbPath: string): string | null {
-  // The answer is cached for minutes, so a locked store answers "no email".
-  return readOpenCodeDb(dbPath, null, (db) => {
-    const row = db.prepare(`
-      SELECT a.email AS email
-        FROM account a
-        LEFT JOIN account_state s ON s.active_account_id = a.id
-       ORDER BY (s.active_account_id IS NOT NULL) DESC, a.time_updated DESC
-       LIMIT 1
-    `).get() as { email?: unknown } | undefined;
-    const email = typeof row?.email === "string" ? row.email.trim() : "";
-    return email || null;
-  });
 }
 
 const OPENCODE_ACCOUNT_CACHE_TTL_MS = 5 * 60_000;
@@ -324,15 +307,12 @@ export function createOpenCodeUsageAccountResolver(options: {
   /** The endpoint ADE hands OpenCode for a local server (`lmstudio`, `ollama`). */
   localEndpoint?: (providerID: string) => string | null;
   readAuthEntries?: (dbPath: string) => Map<string, OpenCodeAuthEntry>;
-  readPlanEmail?: (dbPath: string) => string | null;
   now?: () => number;
-} = {}): (args: { providerID: string; dataDirs?: readonly string[] }) => AgentChatUsageAccount {
+} = {}): (args: { providerID: string; modelID?: string | null; dataDirs?: readonly string[] }) => AgentChatUsageAccount {
   const defaultDataDirs = options.dataDirs ?? (() => [resolveAdeOpenCodeStoreDir()]);
   const readAuthEntries = options.readAuthEntries ?? readOpenCodeAuthEntries;
-  const readPlanEmail = options.readPlanEmail ?? readOpenCodePlanEmail;
   const now = options.now ?? Date.now;
   const authCache = new Map<string, TimedValue<Map<string, OpenCodeAuthEntry>>>();
-  const planEmailCache = new Map<string, TimedValue<string | null>>();
   const endpointCache = new Map<string, TimedValue<string | null>>();
 
   const cached = <T>(cache: Map<string, TimedValue<T>>, key: string, ttlMs: number, load: () => T): T => {
@@ -354,15 +334,6 @@ export function createOpenCodeUsageAccountResolver(options: {
       return new Map<string, OpenCodeAuthEntry>();
     });
 
-  const planEmail = (dirs: readonly string[]): string | null =>
-    cached(planEmailCache, dirs.join("\0"), OPENCODE_ACCOUNT_CACHE_TTL_MS, () => {
-      for (const dir of dirs) {
-        const email = readPlanEmail(path.join(dir, "opencode.db"));
-        if (email) return email;
-      }
-      return null;
-    });
-
   const localEndpoint = (providerID: string): string | null => {
     const read = options.localEndpoint;
     if (!read) return null;
@@ -375,14 +346,14 @@ export function createOpenCodeUsageAccountResolver(options: {
     });
   };
 
-  return ({ providerID, dataDirs }) => {
+  return ({ providerID, modelID, dataDirs }) => {
     if (isLocalProviderFamily(providerID)) {
       return resolveOpenCodeUsageAccount({ providerID, auth: null, localEndpoint: localEndpoint(providerID) });
     }
-    const dirs = dataDirs ?? defaultDataDirs();
     if (isOpenCodeHouseProvider(providerID)) {
-      return resolveOpenCodeUsageAccount({ providerID, auth: null, planEmail: planEmail(dirs) });
+      return resolveOpenCodeUsageAccount({ providerID, modelID, auth: null });
     }
+    const dirs = dataDirs ?? defaultDataDirs();
     return resolveOpenCodeUsageAccount({ providerID, auth: authEntries(dirs).get(providerID) ?? null });
   };
 }

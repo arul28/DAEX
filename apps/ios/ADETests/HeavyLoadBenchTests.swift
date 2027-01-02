@@ -56,10 +56,10 @@ final class HeavyLoadBenchTests: XCTestCase {
   // MARK: - Hub
 
   /// The fleet merge and card build that one Hub rebuild runs on the main
-  /// actor: 50 focused projects and three other machines with copies.
+  /// actor: 50 workspace projects and three other machines with copies.
   func testHubRebuildCoreOnThreeMachines() {
-    let focusedRoster = benchRoster(projects: 50, chatsPerProject: 100)
-    let focused = focusedRoster.map { roster in
+    let workspaceRoster = benchRoster(projects: 50, chatsPerProject: 100)
+    let projectLink = workspaceRoster.map { roster in
       (
         project: MobileProjectSummary(id: roster.projectId, displayName: roster.displayName, rootPath: roster.rootPath, laneCount: 10, isAvailable: true, isCached: false),
         roster: Optional(roster)
@@ -73,8 +73,8 @@ final class HeavyLoadBenchTests: XCTestCase {
       let machineIndex = tick % machines.count
       machines[machineIndex].projects[7].chats[3].preview = "streamed \(tick)"
       machines[machineIndex].rosterRevision += 1
-      let merge = hubMergeFleetRosters(focused: focused, machines: machines.map(hubMachineWithListedWork))
-      let cards = focused.map { entry in
+      let merge = hubMergeFleetRosters(projectLink: projectLink, machines: machines.map(hubMachineWithListedWork))
+      let cards = projectLink.map { entry in
         buildHubProjectPresentation(
           project: entry.project,
           roster: merge.mergedRosters[entry.project.id] ?? entry.roster,
@@ -88,12 +88,12 @@ final class HeavyLoadBenchTests: XCTestCase {
     print("BENCH hubRebuildCore.50+3x50x100 \(ms)")
     let listed = machines.map(hubMachineWithListedWork)
     let mergeMs = benchMs(iterations: 20) {
-      XCTAssertFalse(hubMergeFleetRosters(focused: focused, machines: listed).mergedRosters.isEmpty)
+      XCTAssertFalse(hubMergeFleetRosters(projectLink: projectLink, machines: listed).mergedRosters.isEmpty)
     }
     print("BENCH hubMergeFleetRosters.50+3x50x100 \(mergeMs)")
   }
 
-  /// Hub rebuilds in a 10 s storm: the focused computer and three others
+  /// Hub rebuilds in a 10 s storm: the workspace owner and three others
   /// each send a roster delta about every 250 ms. Without the throttle every
   /// delta rebuilds the Hub; with it, at most one per window.
   func testHubRebuildCountUnderFourComputerDeltaStorm() {
@@ -172,13 +172,13 @@ final class HeavyLoadBenchTests: XCTestCase {
       )
     }
     let input = SyncService.ActiveSessionsReductionInput(
-      focusedSessions: [],
-      focusedProjectId: "project-0",
-      focusedProjectName: "Project 0",
-      focusedMachineKey: "focused-mac",
-      focusedMachineListsWork: true,
-      otherFocusedProjects: [],
-      focusedRosterProjectsForSideChats: [],
+      workspaceSessions: [],
+      workspaceProjectId: "project-0",
+      workspaceProjectName: "Project 0",
+      workspaceMachineKey: "local-mac",
+      workspaceMachineListsWork: true,
+      otherWorkspaceProjects: [],
+      workspaceRosterProjectsForSideChats: [],
       fleetMachines: fleetMachines,
       activityHiddenChatIds: [],
       activityHiddenProjectKeys: [],

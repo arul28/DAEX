@@ -50,6 +50,10 @@ import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../desktop/src/shared/types/
 
 /** Raw bytes per chunk. ~683 KiB once base64-inflated, far under the wire cap. */
 export const ATTACHMENT_CHUNK_BYTES = 512 * 1024;
+/** Bounded in-flight append window advertised to clients that send explicit offsets. */
+export const ATTACHMENT_APPEND_WINDOW_CHUNKS = 2;
+/** Coded error returned when a chunk arrives out of order or with a mismatched offset. */
+export const ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE = "attachment_chunk_offset_mismatch";
 /** A staging session with no activity for this long is abandoned. */
 export const ATTACHMENT_UPLOAD_SESSION_TTL_MS = 300_000;
 /** Ceiling on concurrent staging sessions per host, oldest-first eviction. */
@@ -115,6 +119,8 @@ type PendingUpload = {
   owner?: string;
   totalBytes?: number;
   received: number;
+  pendingAppends: number;
+  expectOffsets: boolean;
   touchedAtMs: number;
   /**
    * Serialization tail for this upload id. `append`, `finish`, and `abort` are
@@ -131,6 +137,12 @@ export type AttachmentUploadBeginResult = {
   uploadId: string;
   chunkBytes: number;
   maxBytes: number;
+  /**
+   * Advertises that `append` validates an explicit byte `offset` inside its
+   * per-upload exclusive lock and accepts up to this many pipelined append RPCs
+   * in flight. Older hosts omit it; older clients ignore unknown fields.
+   */
+  maxInFlightChunks?: number;
 };
 
 export type AttachmentUploadAppendResult = { uploadId: string; receivedBytes: number };
@@ -148,7 +160,7 @@ export type AttachmentChunkResult = {
 
 export type ChunkedAttachmentStagingRegistry = {
   begin(args: { owner?: string; projectRoot: string; filename: unknown; totalBytes?: unknown }): AttachmentUploadBeginResult;
-  append(args: { owner?: string; uploadId: unknown; base64: unknown }): Promise<AttachmentUploadAppendResult>;
+  append(args: { owner?: string; uploadId: unknown; base64: unknown; offset?: unknown }): Promise<AttachmentUploadAppendResult>;
   finish(args: { owner?: string; uploadId: unknown }): Promise<AttachmentUploadFinishResult>;
   abort(args: { owner?: string; uploadId: unknown }): Promise<{ aborted: boolean }>;
   pendingCount(): number;
@@ -166,7 +178,7 @@ function requireString(value: unknown, message: string): string {
   return raw;
 }
 
-function decodeChunk(base64: unknown): Buffer {
+function decodeChunk(base64: unknown, limit: number): Buffer {
   const raw = typeof base64 === "string" ? base64.replace(/\s+/g, "") : "";
   if (!raw) throw new Error("Attachment chunk is empty.");
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(raw) || raw.length % 4 === 1) {
@@ -174,11 +186,11 @@ function decodeChunk(base64: unknown): Buffer {
   }
   // Reject on the encoded length before allocating, so an oversized frame never
   // becomes a buffer first.
-  if (raw.length > Math.ceil((ATTACHMENT_CHUNK_BYTES * 2) / 3) * 4) {
+  if (raw.length > Math.ceil(limit / 3) * 4) {
     throw new Error("Attachment chunk is too large.");
   }
   const buffer = Buffer.from(raw, "base64");
-  if (buffer.byteLength > ATTACHMENT_CHUNK_BYTES * 2) {
+  if (buffer.byteLength > limit) {
     throw new Error("Attachment chunk is too large.");
   }
   return buffer;
@@ -198,7 +210,28 @@ export function createChunkedAttachmentStagingRegistry(options?: {
   const finishes = new Map<string, {
     owner?: string; expires: number; result: Promise<AttachmentUploadFinishResult>;
   }>();
+  // Sessions aborted due to an out-of-order chunk offset. Retaining only the
+  // id/owner briefly lets trailing chunks from the same pipelined window fail
+  // with the same mismatch code regardless of which reply reaches the client first.
+  const reordered = new Map<string, { owner?: string; expires: number }>();
   let lastSweep: Promise<void> = Promise.resolve();
+
+  const offsetMismatchError = (expected?: number, received?: number): Error =>
+    Object.assign(
+      new Error(
+        expected != null && received != null
+          ? `Attachment chunk offset mismatch (expected ${expected}, received ${received}).`
+          : "Attachment chunk offset mismatch.",
+      ),
+      { code: ATTACHMENT_CHUNK_OFFSET_MISMATCH_CODE },
+    );
+
+  const markReordered = (entry: PendingUpload): void => {
+    if (reordered.size >= MAX_PENDING_SESSIONS * 4) {
+      reordered.delete(reordered.keys().next().value!);
+    }
+    reordered.set(entry.uploadId, { owner: entry.owner, expires: now() + ttlMs });
+  };
 
   /**
    * Sweep `.part` files the in-memory map can no longer account for.
@@ -237,6 +270,9 @@ export function createChunkedAttachmentStagingRegistry(options?: {
     for (const [key, entry] of finishes) {
       if (entry.expires <= now()) finishes.delete(key);
     }
+    for (const [key, entry] of reordered) {
+      if (entry.expires <= now()) reordered.delete(key);
+    }
     for (const [key, entry] of pending) {
       if (entry.touchedAtMs <= cutoff) {
         pending.delete(key);
@@ -255,7 +291,13 @@ export function createChunkedAttachmentStagingRegistry(options?: {
   const requireUpload = (uploadId: unknown, owner?: string): PendingUpload => {
     const id = requireString(uploadId, "Missing attachment upload id.");
     const entry = pending.get(id);
-    if (!entry || entry.owner !== owner) throw new Error("This attachment upload expired. Attach the file again.");
+    if (!entry || entry.owner !== owner) {
+      const mismatched = reordered.get(id);
+      if (mismatched && mismatched.owner === owner && mismatched.expires > now()) {
+        throw offsetMismatchError();
+      }
+      throw new Error("This attachment upload expired. Attach the file again.");
+    }
     return entry;
   };
 
@@ -269,6 +311,10 @@ export function createChunkedAttachmentStagingRegistry(options?: {
    */
   const requireLive = (entry: PendingUpload): void => {
     if (pending.get(entry.uploadId) !== entry) {
+      const mismatched = reordered.get(entry.uploadId);
+      if (mismatched && mismatched.owner === entry.owner && mismatched.expires > now()) {
+        throw offsetMismatchError();
+      }
       throw new Error("This attachment upload expired. Attach the file again.");
     }
   };
@@ -325,18 +371,44 @@ export function createChunkedAttachmentStagingRegistry(options?: {
         destPath,
         filename: name,
         received: 0,
+        pendingAppends: 0,
+        expectOffsets: false,
         touchedAtMs: now(),
         tail: Promise.resolve(),
       });
-      return { uploadId, chunkBytes: ATTACHMENT_CHUNK_BYTES, maxBytes };
+      return {
+        uploadId,
+        chunkBytes: ATTACHMENT_CHUNK_BYTES,
+        maxBytes,
+        maxInFlightChunks: ATTACHMENT_APPEND_WINDOW_CHUNKS,
+      };
     },
 
-    async append({ uploadId, base64, owner }): Promise<AttachmentUploadAppendResult> {
+    async append({ uploadId, base64, offset, owner }): Promise<AttachmentUploadAppendResult> {
       prune();
       const entry = requireUpload(uploadId, owner);
-      const chunk = decodeChunk(base64);
+      if (offset !== undefined && (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)) {
+        throw new Error("Invalid attachment chunk offset.");
+      }
+      // Bound admission before chaining onto the per-file queue. Only the
+      // active writer needs a decoded buffer, even across multiple sockets.
+      if (entry.pendingAppends >= ATTACHMENT_APPEND_WINDOW_CHUNKS) {
+        throw Object.assign(new Error("Too many attachment chunks in flight."), { code: "attachment_window_full" });
+      }
+      entry.pendingAppends += 1;
       return runExclusive(entry, async () => {
         requireLive(entry);
+        // Preserve the earlier tolerance for clients without byte offsets.
+        const chunk = decodeChunk(base64, offset === undefined ? ATTACHMENT_CHUNK_BYTES * 2 : ATTACHMENT_CHUNK_BYTES);
+        if (offset !== undefined) {
+          entry.expectOffsets = true;
+        }
+        if (entry.expectOffsets && offset !== entry.received) {
+          pending.delete(entry.uploadId);
+          markReordered(entry);
+          await unlinkStagedAttachmentQuietly(entry.partPath);
+          throw offsetMismatchError(entry.received, typeof offset === "number" ? offset : -1);
+        }
         if (entry.received + chunk.byteLength > maxBytes) {
           pending.delete(entry.uploadId);
           await unlinkStagedAttachmentQuietly(entry.partPath);
@@ -377,7 +449,7 @@ export function createChunkedAttachmentStagingRegistry(options?: {
         }
         entry.touchedAtMs = now();
         return { uploadId: entry.uploadId, receivedBytes: entry.received };
-      });
+      }).finally(() => { entry.pendingAppends -= 1; });
     },
 
     async finish({ uploadId, owner }): Promise<AttachmentUploadFinishResult> {

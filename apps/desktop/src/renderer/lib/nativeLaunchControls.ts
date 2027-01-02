@@ -24,11 +24,6 @@ import {
   type PiPermissionMode,
 } from "../../shared/modelPermissions";
 import {
-  CURSOR_AVAILABLE_MODE_IDS,
-  formatCursorModeLabel,
-  legacyPermissionModeToCursorModeId,
-} from "../../shared/cursorModes";
-import {
   getModelById,
   resolveProviderGroupForModel,
   type ModelDescriptor,
@@ -38,19 +33,7 @@ import type { NativeControlState } from "./draftLaunchJobs";
 import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/ModelPicker/modelCatalog";
 
 type ChatRuntimeProviderKey =
-  | "claude"
-  | "codex"
-  | "muse"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "muse" | "droid" | "opencode" | "pi" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 type CliProvider = ChatRuntimeProviderKey;
 
 /**
@@ -72,8 +55,6 @@ export function defaultNativeControls(): NativeControlState {
     droidPermissionMode: "auto-high",
     copilotPermissionMode: "full-auto",
     musePermissionMode: "allowAll",
-    cursorModeId: "full-auto",
-    cursorConfigValues: {},
   };
 }
 
@@ -92,8 +73,6 @@ export function askFirstNativeControls(): NativeControlState {
     opencodePermissionMode: "edit",
     droidPermissionMode: "auto-low",
     musePermissionMode: DEFAULT_MUSE_PERMISSION_MODE,
-    cursorModeId: "agent",
-    cursorConfigValues: {},
   };
 }
 
@@ -111,20 +90,7 @@ export function summarizeNativeControls(
   controls: NativeControlState,
 ): Pick<
   import("../../shared/types").AgentChatSessionSummary,
-  | "interactionMode"
-  | "claudePermissionMode"
-  | "codexApprovalPolicy"
-  | "codexSandbox"
-  | "codexConfigSource"
-  | "opencodePermissionMode"
-  | "droidPermissionMode"
-  | "copilotPermissionMode"
-  | "copilotContextTier"
-  | "copilotAutoTier"
-  | "musePermissionMode"
-  | "devinPermissionMode"
-  | "permissionMode"
-  | "cursorModeId"
+  "interactionMode" | "claudePermissionMode" | "codexApprovalPolicy" | "codexSandbox" | "codexConfigSource" | "opencodePermissionMode" | "droidPermissionMode" | "copilotPermissionMode" | "copilotContextTier" | "copilotAutoTier" | "musePermissionMode" | "devinPermissionMode" | "permissionMode"
 > {
   if (provider === "claude") {
     let permissionMode: AgentChatPermissionMode;
@@ -151,17 +117,6 @@ export function summarizeNativeControls(
       codexSandbox: controls.codexSandbox,
       codexConfigSource: controls.codexConfigSource,
       ...(permissionMode ? { permissionMode } : {}),
-    };
-  }
-  if (provider === "cursor") {
-    const modeId = controls.cursorModeId?.trim().toLowerCase() ?? "";
-    let permissionMode: AgentChatPermissionMode = "default";
-    if (modeId.includes("full") || modeId.includes("auto")) permissionMode = "full-auto";
-    else if (modeId.includes("plan")) permissionMode = "plan";
-    else if (modeId.includes("ask")) permissionMode = "edit";
-    return {
-      cursorModeId: controls.cursorModeId,
-      permissionMode,
     };
   }
   if (provider === "droid") {
@@ -224,11 +179,10 @@ export function summarizeNativeControls(
 export function buildChatLaunchNativePayload(
   modelId: string,
   controls: NativeControlState,
-): ReturnType<typeof summarizeNativeControls> & { cursorConfigValues?: NativeControlState["cursorConfigValues"] } {
+): ReturnType<typeof summarizeNativeControls> & { } {
   const provider = resolveChatRuntimeProvider(modelId);
   return {
     ...summarizeNativeControls(provider, controls),
-    ...(provider === "cursor" ? { cursorConfigValues: controls.cursorConfigValues } : {}),
   };
 }
 
@@ -276,9 +230,9 @@ export function applyUnifiedPermissionToNativeControls(
   modelId: string,
   mode: AgentChatPermissionMode,
   current: NativeControlState,
+  provider = resolveChatRuntimeProvider(modelId),
 ): NativeControlState {
-  const provider = resolveChatRuntimeProvider(modelId);
-  const next = { ...current, cursorConfigValues: { ...current.cursorConfigValues } };
+  const next = { ...current, };
 
   if (provider === "claude") {
     if (mode === "plan") {
@@ -296,11 +250,6 @@ export function applyUnifiedPermissionToNativeControls(
   }
 
   if (provider === "codex") return applyCodexPresetToControls(mode, next);
-
-  if (provider === "cursor") {
-    const cursorModeId = legacyPermissionModeToCursorModeId(mode) ?? "agent";
-    return { ...next, cursorModeId };
-  }
 
   if (provider === "droid") {
     const droidPermissionMode = droidPermissionModeFromLegacyPermissionMode(mode) ?? "auto-high";
@@ -392,14 +341,6 @@ export function readUnifiedPermissionFromNativeControls(
 export function defaultUnifiedPermissionForModel(modelId: string): AgentChatPermissionMode {
   const defaults = defaultNativeControls();
   return readUnifiedPermissionFromNativeControls(modelId, defaults);
-}
-
-export function cursorModeChoices(): string[] {
-  return [...CURSOR_AVAILABLE_MODE_IDS];
-}
-
-export function cursorModeLabel(modeId: string): string {
-  return formatCursorModeLabel(modeId);
 }
 
 export type CodexPermissionPreset = "default" | "edit" | "auto" | "plan" | "full-auto" | "config-toml" | "custom";

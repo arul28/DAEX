@@ -1,11 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomInt } from "node:crypto";
 import fs from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { captureProblem } from "../../../../shared/sentry/capture";
 import { standaloneNativeHelperCandidates } from "../../native/nativeHelperPaths";
 import { CopilotError } from "./copilotErrors";
 
@@ -72,38 +73,83 @@ const BRAKE_PROBLEMS: Record<string, () => CopilotError> = {
   ),
 };
 
+const RETRYABLE_CLEANUP_ERRORS = new Set(["EPERM", "EBUSY", "EACCES", "ENOTEMPTY"]);
+
+function reportCleanupFailure(code: string, attempts: number): void {
+  // Native filesystem errors include the person's private screenshot path.
+  try {
+    captureProblem("Screen control helper cleanup failed", {
+      level: "warning", handled: true,
+      fingerprint: ["cua", "copilot", "native-cleanup", code],
+      tags: { code, platform: process.platform },
+      extra: { attempts },
+    });
+  } catch {
+    // A reporting failure must not interrupt shutdown.
+  }
+}
+
+async function removeSessionFolder(folder: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await rm(folder, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") return;
+      if (!code || !RETRYABLE_CLEANUP_ERRORS.has(code)) return reportCleanupFailure("other", attempt);
+      if (attempt >= 5) return reportCleanupFailure(code, attempt);
+      // A scanner can still hold a handle briefly after both children exit.
+      await new Promise<void>((resolve) => setTimeout(resolve, 50 * 2 ** (attempt - 1)).unref());
+    }
+  }
+}
+
 export const startCopilotNative: StartCopilotNative = async (handlers) => {
   const windows = process.platform === "win32";
   const brakePath = await findHelper("ade-capture-helper", BRAKE_FLAG);
   const stagePath = windows ? brakePath : await findHelper("ade-notch-helper", STAGE_FLAG);
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "daex-copilot-"));
   const latchPath = path.join(folder, "latch");
-  fs.writeFileSync(latchPath, Buffer.alloc(8), { mode: 0o600, flag: "wx" });
-  const tag = randomInt(1, 2 ** 47);
-
   let ended = false;
   let nextId = 0;
   const waiting = new Map<string, (reply: CopilotReply) => void>();
-  const children: ChildProcessWithoutNullStreams[] = [];
+  const children = new Set<ChildProcessWithoutNullStreams>();
+  let armable: (event: CopilotNativeEvent | null) => void = () => undefined;
+  let closeDeadline: ReturnType<typeof setTimeout> | undefined;
 
   const dispose = (): void => {
     if (ended) return;
     ended = true;
+    armable(null);
     for (const answer of [...waiting.values()]) answer({ ok: false, code: "not_started" });
+    if (!children.size) {
+      void removeSessionFolder(folder);
+      return;
+    }
+    // Both helpers map the same latch on Windows. Even if a helper closes
+    // late, leave the directory in place until its last handle is released.
+    closeDeadline = setTimeout(() => reportCleanupFailure("children_open", 0), QUIT_GRACE_MS + 1_000);
+    closeDeadline.unref();
     for (const child of children) {
-      if (!child.stdin.destroyed) child.stdin.end();
       const timer = setTimeout(() => {
-        if (child.exitCode == null && child.signalCode == null) child.kill("SIGKILL");
+        if (child.exitCode == null && child.signalCode == null && child.pid != null) {
+          try { child.kill("SIGKILL"); } catch { reportCleanupFailure("kill_failed", 0); }
+        }
       }, QUIT_GRACE_MS);
       timer.unref();
       child.once("close", () => clearTimeout(timer));
+      try {
+        if (!child.stdin.destroyed) child.stdin.end();
+      } catch {
+        reportCleanupFailure("stdin_failed", 0);
+      }
     }
-    fs.rmSync(folder, { recursive: true, force: true });
   };
 
   const launch = (binary: string, flag: string, onEvent: (event: CopilotNativeEvent) => void) => {
     const child = spawn(binary, [flag], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-    children.push(child);
+    children.add(child);
     child.stderr.resume();
     child.stdin.on("error", () => undefined);
     const lost = () => {
@@ -111,8 +157,20 @@ export const startCopilotNative: StartCopilotNative = async (handlers) => {
       dispose();
       handlers.onLost();
     };
-    child.once("error", lost);
-    child.once("close", lost);
+    const closed = () => {
+      if (!children.delete(child)) return;
+      if (!ended) lost();
+      else if (!children.size) {
+        clearTimeout(closeDeadline);
+        void removeSessionFolder(folder);
+      }
+    };
+    child.once("close", closed);
+    child.on("error", () => {
+      // Failed spawn has no process to wait for. Other errors do not prove exit.
+      if (child.pid == null) closed();
+      else lost();
+    });
     readline.createInterface({ input: child.stdout }).on("line", (line) => {
       let event: unknown;
       try {
@@ -130,44 +188,48 @@ export const startCopilotNative: StartCopilotNative = async (handlers) => {
     };
   };
 
-  let armable: (event: CopilotNativeEvent | null) => void = () => undefined;
-  const ready = new Promise<CopilotNativeEvent | null>((resolve) => {
-    armable = resolve;
-  });
-  const brake = launch(brakePath, BRAKE_FLAG, (event) => (event.type === "brake_ready" ? armable(event) : handlers.onEvent(event)));
-  const stage = launch(stagePath, STAGE_FLAG, (event) => {
-    if (event.type === "result") waiting.get(String(event.id))?.(event as unknown as CopilotReply);
-    else handlers.onEvent(event);
-  });
+  try {
+    fs.writeFileSync(latchPath, Buffer.alloc(8), { mode: 0o600, flag: "wx" });
+    const tag = randomInt(1, 2 ** 47);
 
-  const ask: CopilotNative["ask"] = (command, timeoutMs = 10_000) => new Promise((resolve) => {
-    if (ended) return resolve({ ok: false, code: "not_started" });
-    const id = `q${(nextId += 1)}`;
-    const finish = (reply: CopilotReply) => {
-      clearTimeout(timer);
-      waiting.delete(id);
-      resolve(reply);
-    };
-    const timer = setTimeout(() => finish({ ok: false, code: "timeout" }), timeoutMs);
-    waiting.set(id, finish);
-    stage.send({ ...command, id });
-  });
+    const ready = new Promise<CopilotNativeEvent | null>((resolve) => {
+      armable = resolve;
+    });
+    const brake = launch(brakePath, BRAKE_FLAG, (event) => (event.type === "brake_ready" ? armable(event) : handlers.onEvent(event)));
+    const stage = launch(stagePath, STAGE_FLAG, (event) => {
+      if (event.type === "result") waiting.get(String(event.id))?.(event as unknown as CopilotReply);
+      else handlers.onEvent(event);
+    });
 
-  brake.send({ type: "start", tag, latchPath });
-  const timer = setTimeout(() => armable(null), 10_000);
-  brake.child.once("close", () => armable(null));
-  const answer = await ready;
-  clearTimeout(timer);
-  if (ended || answer?.armable !== true || !brake.child.pid) {
+    const ask: CopilotNative["ask"] = (command, timeoutMs = 10_000) => new Promise((resolve) => {
+      if (ended) return resolve({ ok: false, code: "not_started" });
+      const id = `q${(nextId += 1)}`;
+      const finish = (reply: CopilotReply) => {
+        clearTimeout(timer);
+        waiting.delete(id);
+        resolve(reply);
+      };
+      const timer = setTimeout(() => finish({ ok: false, code: "timeout" }), timeoutMs);
+      waiting.set(id, finish);
+      stage.send({ ...command, id });
+    });
+
+    brake.send({ type: "start", tag, latchPath });
+    const timer = setTimeout(() => armable(null), 10_000);
+    const answer = await ready;
+    clearTimeout(timer);
+    if (ended || answer?.armable !== true || !brake.child.pid) {
+      throw (typeof answer?.reason === "string" ? BRAKE_PROBLEMS[answer.reason]?.() : undefined)
+        ?? new CopilotError("copilot_native_failed", "The hand brake did not start, so screen control did not start either.");
+    }
+    stage.send({ type: "start", tag, latchPath, brakePid: brake.child.pid });
+    const screens = await ask({ type: "displays" });
+    if (ended || !screens.ok) {
+      throw new CopilotError("copilot_native_failed", "The screen control drawing process did not answer.");
+    }
+    return { folder, brake: brake.send, stage: stage.send, ask, dispose };
+  } catch (error) {
     dispose();
-    throw (typeof answer?.reason === "string" ? BRAKE_PROBLEMS[answer.reason]?.() : undefined)
-      ?? new CopilotError("copilot_native_failed", "The hand brake did not start, so screen control did not start either.");
+    throw error;
   }
-  stage.send({ type: "start", tag, latchPath, brakePid: brake.child.pid });
-  const screens = await ask({ type: "displays" });
-  if (!screens.ok) {
-    dispose();
-    throw new CopilotError("copilot_native_failed", "The screen control drawing process did not answer.");
-  }
-  return { folder, brake: brake.send, stage: stage.send, ask, dispose };
 };

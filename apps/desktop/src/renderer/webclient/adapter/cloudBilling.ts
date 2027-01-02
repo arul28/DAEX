@@ -9,6 +9,7 @@ import { readCloudPlanCleanup, type CloudAccountState, type CloudOpenCheckoutRes
 import { parseCodedErrorMessage } from "../../../shared/codedError";
 import { isCloudPhoneProviderChoice, type CloudPhoneProviderChoice, type CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
 import { captureError } from "../../../shared/sentry/capture";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import type { BrowserAccountClient } from "../account/client";
 import { stashCloudLink, type WebCloudLink } from "../shell/cloudPlanLink";
 import { BRAND } from "../../../shared/brand";
@@ -65,16 +66,18 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 /** Leaves this page for a Stripe page; the person comes back to the web app. */
-function openStripePage(url: string): void {
+function openStripePage(url: unknown, checkout = false): void {
   // The address comes from the account server. Only https: never a `javascript:` or other scheme in this tab.
   // Not pinned to stripe.com: Stripe may serve checkout from a custom domain.
   let parsed: URL;
   try {
+    if (typeof url !== "string" || !url) throw new Error(BAD_ANSWER);
     parsed = new URL(url);
+    if (parsed.protocol !== "https:") throw new Error(BAD_ANSWER);
   } catch {
+    if (checkout) reportPersistenceFailure("web_checkout", "invalid_response");
     throw new Error(BAD_ANSWER);
   }
-  if (parsed.protocol !== "https:") throw new Error(BAD_ANSWER);
   window.location.assign(parsed.toString());
 }
 
@@ -181,23 +184,20 @@ export function createWebCloudBilling(accountClient: CloudBillingAccountClient) 
         const freeing = Array.isArray(body.freeing) ? body.freeing.filter((id): id is string => typeof id === "string") : null;
         return { opened: false, change: body.change, ...(over ? { cleanup: over } : {}), ...(freeing ? { freeing } : {}) };
       }
-      if (typeof body?.url !== "string" || !body.url) throw new Error(BAD_ANSWER);
-      openStripePage(body.url);
+      openStripePage(body?.url, true);
       return { opened: true };
     },
 
     async openBillingPortal(): Promise<{ opened: boolean }> {
       const body = record(await post(CLOUD_PATHS.billingPortal, { returnTo: "web" }, page));
-      if (typeof body?.url !== "string" || !body.url) throw new Error(BAD_ANSWER);
-      openStripePage(body.url);
+      openStripePage(body?.url);
       return { opened: true };
     },
 
     async openFreeUnlock(): Promise<{ opened: boolean; unlocked: boolean }> {
       const body = record(await post(CLOUD_PATHS.billingFreeUnlock, { returnTo: "web" }, page)) as Partial<CloudFreeUnlockResult> | null;
       if (body?.unlocked === true) return { opened: false, unlocked: true };
-      if (typeof body?.url !== "string" || !body.url) throw new Error(BAD_ANSWER);
-      openStripePage(body.url);
+      openStripePage(body?.url);
       return { opened: true, unlocked: false };
     },
 

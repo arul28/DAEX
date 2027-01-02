@@ -67,6 +67,20 @@ function changeKey(pin: OpenProjectBinding | null, provider: ProviderInstancePro
   return `${pin?.key ?? ""}|${provider}`;
 }
 
+function subscribe(key: string, listener: () => void) {
+  const set = changeListeners.get(key) ?? new Set();
+  set.add(listener);
+  changeListeners.set(key, set);
+  return () => {
+    set.delete(listener);
+    if (!set.size) changeListeners.delete(key);
+  };
+}
+
+export function subscribeProviderAccounts(pin: OpenProjectBinding | null, provider: ProviderInstanceProvider, listener: () => void) {
+  return subscribe(changeKey(pin, provider), listener);
+}
+
 function notifyAccounts(key: string, except: (() => void) | null = null): void {
   for (const listener of changeListeners.get(key) ?? []) if (listener !== except) listener();
 }
@@ -150,13 +164,7 @@ export function useProviderInstances(provider: ProviderInstanceProvider): Provid
   useEffect(() => {
     const listener = () => void reload();
     listenerRef.current = listener;
-    const set = changeListeners.get(key) ?? new Set();
-    set.add(listener);
-    changeListeners.set(key, set);
-    return () => {
-      set.delete(listener);
-      if (!set.size) changeListeners.delete(key);
-    };
+    return subscribe(key, listener);
   }, [key, reload]);
   const announce = useCallback(() => notifyAccounts(key, listenerRef.current), [key]);
 
@@ -303,12 +311,13 @@ export function useSmartBalanceProviders(active = true): ReadonlySet<ProviderIns
       try {
         const results = await Promise.all(
           PROVIDER_INSTANCE_PROVIDERS.map(async (provider) => {
+            if (provider === "codex") return null;
             const settings = await api.getSettings({ provider });
             return settings.smartBalance ? provider : null;
           }),
         );
         if (cancelled) return;
-        setEnabled(results.filter((value): value is ProviderInstanceProvider => value != null));
+        setEnabled(results.filter((value) => value != null));
       } catch {
         // No note is the honest default when the registry cannot be read.
       }

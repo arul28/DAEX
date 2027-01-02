@@ -29,7 +29,7 @@ private struct HubChatCoverModifier: ViewModifier {
       HubChatCover(target: target, syncService: syncService) { self.target = nil }
         .machineVersionGate(machineKey: target.machineKey)
         .overlay {
-          if target.machineKey == nil { FocusedMachineUpdateGate(coversHubChat: true) }
+          if target.machineKey == nil { WorkspaceMachineUpdateGate(coversHubChat: true) }
         }
         .environmentObject(syncService)
         .environmentObject(dictationController)
@@ -44,7 +44,7 @@ struct WorkChatCrossProjectContext: Hashable {
   let projectId: String
   let projectRootPath: String?
   let displayName: String
-  /// Set when the chat lives on another paired machine (not the focused one).
+  /// Set when the chat lives on another paired machine (not the workspace owner).
   /// Every read, write and stream then goes through that machine's roster
   /// connection, and the project is never activated.
   var machineKey: String? = nil
@@ -64,7 +64,7 @@ extension WorkChatCrossProjectContext {
 
 extension SyncService {
   /// The checkout a Work row or a link with a namespaced lane id opens its chat
-  /// through: another machine's, or another folder's on the focused one. Nil
+  /// through: another machine's, or another folder's on the workspace owner. Nil
   /// for a chat of the open project. The rosters answer for a chat the Work
   /// list does not hold (an archived one, or one of another project).
   func otherCheckoutChatContext(sessionId: String, laneId: String?) -> WorkChatCrossProjectContext? {
@@ -88,7 +88,7 @@ extension SyncService {
             preferredMachineKey: lane.machineKey,
             preferredProjectId: lane.checkoutProjectId
           ),
-          location.machineKey != focusedMachineKey
+          location.machineKey != workspaceMachineKey
             || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
     else { return nil }
     return WorkChatCrossProjectContext(remote: SyncRemoteMachineChat(
@@ -104,6 +104,7 @@ extension SyncService {
 private enum HubChatOpenMode: Equatable {
   case deciding
   case activated(TerminalSessionSummary?)
+  case remoteTerminal(WorkRemoteTerminalContext)
   case failed(String)
 }
 
@@ -181,20 +182,20 @@ func hubChatCrossProjectContext(
   )
 }
 
-/// The chat lives on a paired machine other than the focused one.
-func hubChatTargetIsOnOtherMachine(_ target: HubChatTarget, focusedMachineKey: String?) -> Bool {
+/// The chat lives on a paired machine other than the workspace owner.
+func hubChatTargetIsOnOtherMachine(_ target: HubChatTarget, workspaceMachineKey: String?) -> Bool {
   guard let machineKey = target.machineKey else { return false }
-  return machineKey != focusedMachineKey
+  return machineKey != workspaceMachineKey
 }
 
 /// Cross-project context for a Hub chat cover, carrying the machine for a
 /// chat on another machine.
 func hubChatCoverCrossProjectContext(
   target: HubChatTarget,
-  focusedMachineKey: String?,
+  workspaceMachineKey: String?,
   isActiveProject: Bool
 ) -> WorkChatCrossProjectContext? {
-  if hubChatTargetIsOnOtherMachine(target, focusedMachineKey: focusedMachineKey) {
+  if hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: workspaceMachineKey) {
     return WorkChatCrossProjectContext(
       projectId: target.project.id,
       projectRootPath: target.project.rootPath,
@@ -297,13 +298,19 @@ private struct HubChatCover: View {
     self.syncService = syncService
     self.onClose = onClose
     let stub = makeRosterSessionStub(chat: target.chat, lane: target.lane)
-    if hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey) {
-      // Another machine: paint from the roster stub and stream through that
-      // machine's roster connection. Never activate the project (that would
-      // tear down the focused socket for nothing).
-      _mode = State(initialValue: stub.map { .activated($0) } ?? .failed(
-        "Terminal sessions open from their machine's project. Open this project on its machine to see it."
-      ))
+    if hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) {
+      // Another machine: paint chats from the roster stub and stream terminals
+      // over that machine's roster connection when supported. Never activate
+      // the project (that would tear down the project socket for nothing).
+      if let stub {
+        _mode = State(initialValue: .activated(stub))
+      } else if let remote = Self.remoteTerminalContext(for: target, sync: syncService) {
+        _mode = State(initialValue: .remoteTerminal(remote))
+      } else {
+        _mode = State(initialValue: .failed(
+          "Terminal sessions open from their machine's project. Open this project on its machine to see it."
+        ))
+      }
       return
     }
     let ownerIsActive = syncService.isActiveProject(target.project)
@@ -314,6 +321,41 @@ private struct HubChatCover: View {
         canPaintFromStub: canPaint,
         requiresActivation: requiresActivation
       ) ? .activated(stub) : .deciding
+    )
+  }
+
+  /// Streams a peer terminal over its machine's light link when supported and
+  /// the owning project is booted (or just created the terminal on that peer).
+  private static func remoteTerminalContext(
+    for target: HubChatTarget,
+    sync: SyncService
+  ) -> WorkRemoteTerminalContext? {
+    guard !target.chat.isChatTool,
+          !target.chat.isIdentityChat,
+          let machineKey = target.machineKey,
+          machineKey != sync.workspaceMachineKey,
+          let connection = sync.machineFleet?.connection(for: machineKey),
+          connection.canStreamTerminals
+    else { return nil }
+    let projectBooted = target.allowsImmediateRemoteTerminal
+      || target.terminalSession != nil
+      || sync.machineFleet?.machine(for: machineKey)?.projects.first(where: { $0.projectId == target.project.id })?.booted == true
+    guard projectBooted else { return nil }
+    var summary = target.terminalSession ?? target.chat.asTerminalSessionSummary(
+      laneName: target.lane?.displayName ?? target.chat.laneId
+    )
+    if summary.laneName.isEmpty, let laneName = target.lane?.displayName {
+      summary.laneName = laneName
+    }
+    if (target.chat.provider ?? "").lowercased() == "shell",
+       (summary.toolType ?? "").lowercased() != "shell" {
+      summary.toolType = "shell"
+    }
+    return WorkRemoteTerminalContext(
+      machineKey: machineKey,
+      projectId: target.project.id,
+      rootPath: target.project.rootPath ?? "",
+      session: summary
     )
   }
 
@@ -330,6 +372,16 @@ private struct HubChatCover: View {
     )
   }
 
+  private func terminalDestination(_ remote: WorkRemoteTerminalContext) -> some View {
+    WorkSessionDestinationView(
+      sessionId: remote.session.id, initialOpeningPrompt: nil,
+      initialSession: remote.session, initialChatSummary: nil, isLive: true,
+      navigationChrome: .pushedDetail, lanes: target.lane.map { [$0.asLaneSummary()] } ?? [],
+      crossProjectContext: remote.commandContext
+    )
+    .environmentObject(syncService)
+  }
+
   var body: some View {
     NavigationStack {
       Group {
@@ -343,13 +395,12 @@ private struct HubChatCover: View {
           // start this phone ran hands over to the chat or terminal it made,
           // in place.
           WorkChatLaunchGate(sessionId: target.chat.id) { handOver in
-            // A terminal on a machine that is not the focused one (now, not
+            // A terminal on a machine that is not the workspace owner (now, not
             // at Send) streams from that machine when its link can (Work's
             // rule, `terminalOpening`).
             switch handOver?.terminalOpening(sync: syncService) {
             case .streamed(let remote):
-              TerminalSessionScreen(session: remote.session, laneName: remote.session.laneName, leading: .back, remoteTerminal: remote)
-                .environmentObject(syncService)
+              terminalDestination(remote)
             case .throughRow:
               ADEEmptyStateView(
                 symbol: "terminal",
@@ -357,7 +408,7 @@ private struct HubChatCover: View {
                 message: "It runs on its machine. Open the project there to see it."
               )
               .adeScreenBackground()
-            case .focused, nil:
+            case .projectLink, nil:
               WorkSessionDestinationView(
                 sessionId: handOver?.sessionId ?? target.chat.id,
                 initialOpeningPrompt: handOver?.openingPrompt,
@@ -371,7 +422,7 @@ private struct HubChatCover: View {
                 initialSession: handOver != nil ? handOver?.terminal : sessionStub,
                 // A chat on another machine has no host summary on this phone;
                 // its roster row names the provider and model the composer shows.
-                initialChatSummary: handOver != nil ? handOver?.chat : (hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey)
+                initialChatSummary: handOver != nil ? handOver?.chat : (hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey)
                   ? target.chat.rosterChatSummary
                   : nil),
                 isLive: true,
@@ -379,13 +430,16 @@ private struct HubChatCover: View {
                 lanes: target.lane.map { [$0.asLaneSummary()] } ?? [],
                 crossProjectContext: hubChatCoverCrossProjectContext(
                   target: target,
-                  focusedMachineKey: syncService.focusedMachineKey,
+                  workspaceMachineKey: syncService.workspaceMachineKey,
                   isActiveProject: syncService.isActiveProject(target.project)
                 )
               )
             }
           }
           .id(target.id)
+        case .remoteTerminal(let remote):
+          terminalDestination(remote)
+            .id(target.id)
         case .failed(let message):
           HubChatActivationFailedView(
             projectName: target.project.displayName,
@@ -402,7 +456,7 @@ private struct HubChatCover: View {
       activationGeneration &+= 1
       activationWatchdog?.cancel()
       activationWatchdog = nil
-      if !hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey) {
+      if !hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) {
         syncService.abandonInFlightHubProjectActivation(for: target.project)
       }
     }
@@ -413,7 +467,17 @@ private struct HubChatCover: View {
   }
 
   private func decideAndOpen() async {
-    guard !hubChatTargetIsOnOtherMachine(target, focusedMachineKey: syncService.focusedMachineKey) else { return }
+    if hubChatTargetIsOnOtherMachine(target, workspaceMachineKey: syncService.workspaceMachineKey) {
+      if makeRosterSessionStub(chat: target.chat, lane: target.lane) != nil { return }
+      if let remote = Self.remoteTerminalContext(for: target, sync: syncService) {
+        mode = .remoteTerminal(remote)
+      } else {
+        mode = .failed(
+          "Terminal sessions open from their machine's project. Open this project on its machine to see it."
+        )
+      }
+      return
+    }
     let generation = beginActivationAttempt()
     let sessionStub = makeRosterSessionStub(chat: target.chat, lane: target.lane)
     let ownerIsActive = syncService.isActiveProject(target.project)
@@ -569,4 +633,9 @@ struct HubChatTarget: Identifiable, Equatable {
   var machineKey: String? = nil
   /// The chat the last run left open over the Hub.
   var isRestored = false
+  /// Optional terminal summary returned when starting a peer shell from the Hub.
+  var terminalSession: TerminalSessionSummary? = nil
+  /// True for a freshly created peer terminal whose roster row may not yet have
+  /// marked the project booted when the toast is tapped.
+  var allowsImmediateRemoteTerminal = false
 }

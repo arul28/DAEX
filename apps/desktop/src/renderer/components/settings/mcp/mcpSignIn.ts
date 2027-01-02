@@ -2,7 +2,7 @@
  * DAEX's browser sign-in for one registry server, from any surface: the
  * server's row, the Connect apps grid, a vendor's page, and the chat's
  * "<server> needs sign-in" chip. The sign-in runs on this computer; its token
- * goes to the account vault and so to every agent on every computer.
+ * is kept in the account vault under the connection’s computer selection.
  */
 
 import { useCallback, useState } from "react";
@@ -29,7 +29,7 @@ export async function signInToMcpServer(server: McpRegistryServer): Promise<McpS
   }
 }
 
-const SIGNED_IN = "New chats can use its tools, with every provider, on every computer.";
+const SIGNED_IN = "Sign-in saved. Your project and computer choices still apply.";
 
 /**
  * Which server waits on the browser, and the toast after. `signIn` defaults

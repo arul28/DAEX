@@ -1,5 +1,6 @@
 import type { ComponentType, ReactNode } from "react";
-import { Dialog } from "../ui/dialog";
+import { Dialog, type DialogAction } from "../ui/dialog";
+import type { NoticeTone } from "../ui/notice/noticeTones";
 
 export function LaneDialogShell({
   open,
@@ -9,12 +10,15 @@ export function LaneDialogShell({
   description,
   headerExtra,
   icon: Icon,
+  tone,
   width,
   height,
   busy = false,
   onCloseAutoFocus,
   children,
   footer,
+  footerStart,
+  actions,
   scrollBody = true,
   bodyPadding = true,
   preventAutoFocus = false,
@@ -27,12 +31,15 @@ export function LaneDialogShell({
   description?: string;
   headerExtra?: ReactNode;
   icon?: ComponentType<{ size?: number | string; className?: string }>;
+  tone?: NoticeTone;
   width?: number | string;
   height?: number | string;
   busy?: boolean;
   onCloseAutoFocus?: (event: Event) => void;
   children: ReactNode;
   footer?: ReactNode;
+  footerStart?: ReactNode;
+  actions?: DialogAction[];
   /**
    * When false, the body does not scroll — the child owns the only scrollport.
    * Default stays auto so existing dialogs keep their current layout.
@@ -54,6 +61,7 @@ export function LaneDialogShell({
       description={description}
       headerExtra={headerExtra}
       icon={Icon ? <Icon size={16} /> : undefined}
+      tone={tone}
       width={width ?? "min(720px, calc(100vw - 1rem))"}
       height={height}
       maxHeight="min(92dvh, calc(100vh - 1rem))"
@@ -61,6 +69,8 @@ export function LaneDialogShell({
       bodyPadding={bodyPadding}
       dismissible={!busy}
       footer={footer}
+      footerStart={footerStart}
+      actions={actions}
       onCloseAutoFocus={onCloseAutoFocus}
       preventAutoFocus={preventAutoFocus}
     >

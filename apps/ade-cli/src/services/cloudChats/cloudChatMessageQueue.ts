@@ -18,8 +18,7 @@
  * A message for an agent CLI is typed at the CLI's prompt through the same
  * path the Work input box uses (`typeIntoAgentCliWhenFree`): typed now when
  * the prompt is free, else held on this brain and typed at the CLI's next
- * free prompt. A sleep keeps the CLI's process, so it still runs after a
- * wake; after a cold restart the process is gone and the message fails.
+ * free prompt. After a cold restart the send resumes the saved CLI session.
  */
 
 import path from "node:path";
@@ -32,18 +31,25 @@ import {
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import {
   CHAT_QUEUE_JOURNAL_KEY,
+  cliBatchId,
+  cliSignInReceipt,
+  withDrainingJournal,
   deliverInOrder,
   readMessageJournal,
   writeMessageJournal,
   type MessageChannel,
 } from "../account/cloudLaunchMessages";
-import { SIGN_IN_WAIT_MS, waitForSignIn, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
+import { INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS, SIGN_IN_WAIT_MS, waitForSignIn, verifyCloudSendConnection, type CloudConnectionReaders, type SignInWaitDeps } from "../account/cloudLaunchSignInWait";
+import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { saveCloudFiles, withAttachmentPaths, type SavedCloudFile } from "./cloudAttachmentFiles";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isConnectionRoute, isOpenCodeConnectionModel, savedOpenCodeConnection } from "../../../../desktop/src/shared/connectionRoute";
+import { sameConsoleSelection, CLOUD_CONNECTION_MISMATCH } from "../../../../desktop/src/shared/cloudConnectionRoute";
 import { CLOUD_QUEUE_MESSAGE_ID_PATTERN } from "../../../../desktop/src/shared/adeCloud/chatQueue";
 import type { BotAskArgs, BotAskResult } from "../../../../desktop/src/shared/types/bots";
 import type { ExternalWakeDeliveryResult, ExternalWakeUndeliveredReason } from "../../../../desktop/src/main/services/chat/externalChats";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
+import { cloudFreezeRefusalError } from "../power/cloudDeleteFreeze";
 import type { HoldCloudWork } from "../power/cloudKeepAwake";
 import { chatRestoreSettled } from "./cloudChatRestore";
 import { applyPickedChatSettings, type ApplyChatSettings } from "./queuedChatSettings";
@@ -55,6 +61,14 @@ type Logger = {
 
 /** Chats whose messages go side by side. */
 const CHAT_PARALLEL = 4;
+
+function savedOpenCodeChatMatches(message: CloudComputerQueuedMessage, saved: Awaited<ReturnType<CloudConnectionReaders["chatRoute"]>>): boolean {
+  return !!saved && saved.provider === "opencode" && message.provider === "opencode" && !message.connectionPresetId
+    && !saved.presetId && !saved.credentialId && !saved.instanceId
+    && sameConsoleSelection(message.openCodeSelection, saved.openCodeSelection)
+    && saved.connectionKeyVersion === message.connectionKeyVersion && (saved.modelId ?? saved.model) === message.modelId
+    && !!(message.openCodeSelection || savedOpenCodeConnection(message.modelId, message.connectionKeyVersion));
+}
 /** A round that left messages runs again after these waits (then the next wake drains). */
 const RETRY_DELAYS_MS = [3_000, 10_000, 30_000, 2 * 60_000, 5 * 60_000] as const;
 
@@ -83,10 +97,8 @@ export type CloudChatQueueDeps = {
    * `wait` while this computer's launch still makes it.
    */
   restoreChat?: (message: CloudComputerQueuedMessage) => Promise<LocatedCloudChat | null>;
-  /** The chat's provider here; null when the chat is gone. */
-  chatProvider: (projectId: string, sessionId: string) => Promise<string | null>;
-  /** The chat's current model, for a message that names none: a free model needs no sign-in. */
-  chatModelId?: (projectId: string, sessionId: string) => Promise<string | null>;
+  /** Read the saved provider, model and sign-in route together after wake or restore. */
+  chatRoute: CloudConnectionReaders["chatRoute"];
   /** Resolves when the chat has no running turn (an event wait, never a poll); false at the wait's limit. */
   waitForChatIdle: (projectId: string, sessionId: string) => Promise<boolean>;
   sendChatMessage: (projectId: string, sessionId: string, message: { text: string; clientSendId: string; clientSubmittedAtMs?: number; attachments?: QueuedFile[]; compactFirst?: boolean }) => Promise<void>;
@@ -96,10 +108,12 @@ export type CloudChatQueueDeps = {
    * them. Left out, nothing is applied.
    */
   applyChatSettings?: ApplyChatSettings;
-  /** `cli`: a tracked agent CLI whose process runs here; `cli_ended`: its process is gone; else a chat. */
-  sessionKind?: (projectId: string, sessionId: string) => Promise<"chat" | "cli" | "cli_ended">;
+  /** `cli`: a tracked agent CLI, including one that needs resuming. */
+  sessionKind?: (projectId: string, sessionId: string) => Promise<"chat" | "cli">;
+  /** Verify a queued key selection even when the terminal process is already running. */
+  cliRoute?: CloudConnectionReaders["cliRoute"];
   /** Types the text at the CLI's prompt (`typeIntoAgentCliWhenFree` with `holdUntilFree`). */
-  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string }) => Promise<"delivered" | "held" | "deferred" | "ended">;
+  typeIntoCli?: (projectId: string, sessionId: string, message: { text: string; clientMessageId: string; onSignInSettled?: (submitted: boolean) => void }) => Promise<import("../../../../desktop/src/shared/types/sessions").AgentCliTypeOutcome>;
   /** The provider sign-in wait (`cloudLaunchSignInWait.ts`); left out, nothing waits. */
   signIn?: SignInWaitDeps;
   /**
@@ -141,8 +155,8 @@ export type CloudChatMessageQueue = {
 /** A file a queued message carries, downloaded here. */
 type QueuedFile = SavedCloudFile;
 
-/** The CLI's process is gone (a cold restart): nothing ADE types reaches it. */
-const CLI_ENDED_SENTENCE = `This CLI isn't running on its computer any more (the computer restarted), so ${BRAND.NAME} couldn't type the message. Open the CLI and send the message again.`;
+/** A runtime that could not resume the saved process left the message untyped. */
+const CLI_ENDED_SENTENCE = "The CLI stopped before it could receive the message. Open the CLI and send the message again.";
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -229,6 +243,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     const listedIds = new Set(messages.map((message) => message.messageId));
     const before = Object.keys(journal.claims).length;
     for (const id of Object.keys(journal.claims)) if (!listedIds.has(id)) delete journal.claims[id];
+    for (const id of Object.keys(journal.batches ?? {})) if (!listedIds.has(id)) delete journal.batches![id];
     journal.attempted = journal.attempted.filter((id) => listedIds.has(id));
     journal.sent = journal.sent.filter((id) => listedIds.has(id));
     if (Object.keys(journal.claims).length !== before) writeMessageJournal(journalFile, journal);
@@ -236,7 +251,13 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     logger.info("cloud.chat_queue_drain", { reason, listed: messages.length });
 
     const byChat = new Map<string, CloudComputerQueuedMessage[]>();
-    for (const message of messages) {
+    // Wakes and bot asks drain separately but still delimit user batches.
+    const boundaries = new Map<string, number>();
+    const segment = new Map<string, number>();
+    for (const message of [...messages].sort((a, b) => a.seq - b.seq)) {
+      const address = message.machineKey + "/" + message.chatId;
+      if (message.origin) boundaries.set(address, (boundaries.get(address) ?? 0) + 1);
+      segment.set(message.messageId, boundaries.get(address) ?? 0);
       // A scout's asks and remote child wakes keep their own order, apart from the person's messages to the same chat.
       const suffix = message.origin === "wake" && message.remoteWake
         ? "#wake"
@@ -373,7 +394,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
       };
       const targetSessionId = (where: { projectId: string; rootPath: string; chatId?: string }): string =>
         where.chatId?.trim() || sessionId;
-      let kind: "chat" | "cli" | "cli_ended" | undefined;
+      let kind: "chat" | "cli" | undefined;
       const kindOf = async (projectId: string, chatId: string) => {
         kind ??= deps.sessionKind ? await deps.sessionKind(projectId, chatId).catch(() => "chat" as const) : "chat";
         return kind;
@@ -393,14 +414,40 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           if ("wait" in where) return { kind: "stop" };
           const chatId = targetSessionId(where);
           const sessionKind = await kindOf(where.projectId, chatId);
-          if (sessionKind === "cli_ended") return { kind: "failed", error: CLI_ENDED_SENTENCE };
-          // A running CLI is signed in already; its own prompt waits for the turn.
+          // The PTY service handles resume, provider login and prompt readiness.
           if (sessionKind === "cli") return deps.typeIntoCli ? { kind: "go" } : { kind: "failed", error: `This computer's ${BRAND.NAME} can't type into a CLI. Update ${BRAND.NAME}, then send the message again.` };
-          const provider = message.provider ?? await deps.chatProvider(where.projectId, chatId).catch(() => null);
+          const saved = await deps.chatRoute(where.projectId, chatId).catch(() => null);
+          if (message.openCodeSelection || saved?.openCodeSelection || message.connectionKeyVersion !== undefined
+            || (saved?.provider === "opencode" && isOpenCodeConnectionModel(saved.modelId ?? saved.model))) {
+            return savedOpenCodeChatMatches(message, saved)
+              ? { kind: "go" } : { kind: "failed", error: CLOUD_CONNECTION_MISMATCH };
+          }
+          if (message.connectionPresetId || isConnectionRoute(saved?.presetId) || isConnectionRoute(message.settings?.presetId)) {
+            return message.connectionPresetId && saved?.presetId === message.connectionPresetId
+              ? { kind: "go" } : { kind: "failed", error: CLOUD_CONNECTION_MISMATCH };
+          }
+          const provider = message.provider ?? saved?.provider;
           if (!provider) return { kind: "failed", error: "This chat is not on its computer any more. Send the message again." };
-          if (!deps.signIn) return { kind: "go" };
-          const modelId = message.modelId ?? await deps.chatModelId?.(where.projectId, chatId).catch(() => null) ?? null;
+          // As at boot, Claude and Codex SDK chats must pass the host's API route check.
+          // Signing in to a subscription can never unblock that chat, but for Codex a
+          // bounded vault/login sync lets a freshly saved Cloud OPENAI_API_KEY land first.
+          if (!deps.signIn || provider === "claude") return { kind: "go" };
+          if (provider === "codex") {
+            if (deps.signIn.waitForProviderLoginSync) {
+              await holdFor("chat_message_sign_in", SIGN_IN_WAIT_MS, () => withTimeout(
+                deps.signIn!.waitForProviderLoginSync!("codex").catch((error: unknown) => {
+                  logger.warn("cloud.chat_queue_codex_sync_failed", { ...logMeta, error: errorText(error) });
+                }),
+                INITIAL_PROVIDER_LOGIN_SYNC_WAIT_MS,
+              ));
+            }
+            return { kind: "go" };
+          }
+          const modelId = message.modelId ?? saved?.modelId ?? null;
           const waited = await holdFor("chat_message_sign_in", SIGN_IN_WAIT_MS + 10 * 60_000, () => waitForSignIn(deps.signIn!, provider, {
+            route: saved?.provider === provider ? {
+              presetId: saved.presetId, credentialId: saved.credentialId, instanceId: saved.instanceId,
+            } : undefined,
             show: async (signIn) => {
               try {
                 await report(message.messageId, claimId, { claimId, state: "waiting_for_sign_in", sessionId, signIn });
@@ -431,20 +478,41 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
           if ((await kindOf(where.projectId, chatId)) === "cli") return true;
           return await deps.waitForChatIdle(where.projectId, chatId);
         },
-        send: async (message) => {
+        combineCli: (first, next) => kind === "cli" && !first.origin && !next.origin
+          && first.connectionPresetId === next.connectionPresetId
+          && sameConsoleSelection(first.openCodeSelection, next.openCodeSelection) && first.connectionKeyVersion === next.connectionKeyVersion
+          && (!first.connectionKeyVersion || (first.provider === next.provider && first.modelId === next.modelId))
+          && first.targetKind !== "chat" && next.targetKind !== "chat"
+          && segment.get(first.messageId) === segment.get(next.messageId),
+        send: async (message, batch) => {
           const where = await locate();
           if (!where || "wait" in where) throw new Error("This chat is not on its computer any more.");
           const chatId = targetSessionId(where);
-          const attachments = await downloadAttachments(api, where.rootPath, message.messageId, message.attachments ?? []);
           if ((await kindOf(where.projectId, chatId)) === "cli" && deps.typeIntoCli) {
+            const parts: string[] = [];
+            for (const row of batch) {
+              const files = await downloadAttachments(api, where.rootPath, row.messageId, row.attachments ?? []);
+              parts.push(withAttachmentPaths(row.text, files));
+            }
+            const freeze = cloudFreezeRefusalError();
+            if (freeze) throw freeze;
+            await verifyCloudSendConnection(deps, deps.signIn?.providerReady, message, where.projectId, chatId, true);
             const outcome = await deps.typeIntoCli(where.projectId, chatId, {
-              text: withAttachmentPaths(message.text, attachments),
-              clientMessageId: message.clientSendId || message.messageId,
+              text: parts.join("\n\n"),
+              clientMessageId: cliBatchId(batch, message.clientSendId || message.messageId),
+              onSignInSettled: cliSignInReceipt(journalFile, journal, batch, logger, () => { void requestDrain("cli_sign_in"); }),
             });
             if (outcome === "ended") throw new Error(CLI_ENDED_SENTENCE);
-            // Another runtime runs the CLI now: not typed, so a later round types it.
-            if (outcome === "deferred") throw Object.assign(new Error("The CLI is busy."), { code: "turn_in_flight" });
+            // No durable receipt yet. Keep this claim and batch together for the next drain.
+            if (outcome === "deferred" || outcome === "held_for_sign_in") throw Object.assign(new Error("The CLI is busy."), { code: "turn_in_flight" });
             return;
+          }
+          const attachments = await downloadAttachments(api, where.rootPath, message.messageId, message.attachments ?? []);
+          if (message.connectionPresetId || message.openCodeSelection || message.connectionKeyVersion !== undefined) {
+            const current = await deps.chatRoute(where.projectId, chatId);
+            if (!current || (current.presetId ?? undefined) !== message.connectionPresetId
+              || (message.connectionKeyVersion ? !savedOpenCodeChatMatches(message, current)
+                : !sameConsoleSelection(current.openCodeSelection, message.openCodeSelection))) throw new Error(CLOUD_CONNECTION_MISMATCH);
           }
           // "Compact first" goes with this send only; the rest are the chat's settings. A setting the chat
           // refuses must not lose the message (it goes on the chat's current settings), unless it changed
@@ -459,6 +527,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
             logEvent: "cloud.chat_queue_settings_failed",
             logMeta,
           });
+          await verifyCloudSendConnection(deps, deps.signIn?.providerReady, message, where.projectId, chatId, false);
           await deps.sendChatMessage(where.projectId, chatId, {
             text: message.text,
             clientSendId: message.clientSendId || message.messageId,
@@ -482,7 +551,8 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
         if (!finished) done = false;
       }
     };
-    await Promise.all(Array.from({ length: Math.min(CHAT_PARALLEL, chats.length) }, worker));
+    await withDrainingJournal(journalFile, journal, () =>
+      Promise.all(Array.from({ length: Math.min(CHAT_PARALLEL, chats.length) }, worker)));
     logger.info("cloud.chat_queue_drained", { reason, listed: messages.length, done });
     return { listed: messages.length, done };
   };
@@ -502,7 +572,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     logger.info("cloud.chat_queue_retry_scheduled", { attempt: retries, delayMs });
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      void drain("retry").catch((error: unknown) => logger.warn("cloud.chat_queue_drain_failed", { reason: "retry", error: errorText(error) }));
+      void requestDrain("retry");
     }, delayMs);
     retryTimer.unref?.();
   };
@@ -536,5 +606,7 @@ export function createCloudChatMessageQueue(deps: CloudChatQueueDeps): CloudChat
     return running;
   };
 
+  const requestDrain = (reason: string) => drain(reason).catch((error: unknown) =>
+    logger.warn("cloud.chat_queue_drain_failed", { reason, error: errorText(error) }));
   return { drain };
 }

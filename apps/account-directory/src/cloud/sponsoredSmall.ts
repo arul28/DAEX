@@ -122,7 +122,11 @@ type SmallWhy = "not_free" | "unreached" | "look" | "lapsed" | "no_yes" | "prici
 const SMALL_FREE_WHYS: ReadonlySet<SmallWhy> = new Set(["not_free", "unreached", "look"]);
 
 /** What `freeRuleCharges` reads of an account. */
-export type FreeRuleAccount = Pick<AccountRow, "plan" | "paid_plan" | "comp_plan" | "test_plan">;
+export type FreeRuleAccount = Pick<AccountRow, "plan" | "paid_plan" | "comp_plan" | "test_plan"> & {
+  free_github_hold?: string | null;
+  free_card_unlocked_at?: number | null;
+  stripe_subscription_id?: string | null;
+};
 
 /**
  * Whether the Free rule may charge Small: the account is on Free and shows

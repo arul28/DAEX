@@ -24,9 +24,9 @@ enum LaneComputerLink: Equatable {
 
 extension SyncService {
   /// `laneId` may name another machine's lane (`fleet|machine|lane`); anything
-  /// else is on the focused computer.
+  /// else is on the workspace owner.
   func laneComputerLink(_ laneId: String?) -> LaneComputerLink {
-    if let laneId, let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+    if let laneId, let remote = workParseRemoteLaneId(laneId), remote.machineKey != workspaceMachineKey {
       guard let machine = machineFleet?.machine(for: remote.machineKey) else {
         return machineFleet?.hasReadPairings == true ? .down : .coming
       }
@@ -47,18 +47,18 @@ func laneAllowsLiveActions(connectionState: RemoteConnectionState, laneStatus: S
 }
 
 /// Fleet-aware live-action check for a specific lane id. A remote lane on a
-/// live fleet machine stays actionable even while the focused machine is offline.
+/// live fleet machine stays actionable even while the workspace owner is offline.
 func laneAllowsLiveActions(
   laneId: String,
-  focusedConnectionState: RemoteConnectionState,
-  focusedLaneStatus: SyncDomainStatus,
-  focusedMachineKey: String?,
+  workspaceConnectionState: RemoteConnectionState,
+  workspaceLaneStatus: SyncDomainStatus,
+  workspaceMachineKey: String?,
   isFleetMachineLive: (String) -> Bool
 ) -> Bool {
-  if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+  if let remote = workParseRemoteLaneId(laneId), remote.machineKey != workspaceMachineKey {
     return isFleetMachineLive(remote.machineKey)
   }
-  return laneAllowsLiveActions(connectionState: focusedConnectionState, laneStatus: focusedLaneStatus)
+  return laneAllowsLiveActions(connectionState: workspaceConnectionState, laneStatus: workspaceLaneStatus)
 }
 
 func laneAllowsDiffInspection(

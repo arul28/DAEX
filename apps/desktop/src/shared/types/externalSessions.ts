@@ -1,29 +1,11 @@
 import { PROVIDER_DISPLAY_NAME } from "../providers";
 export type ExternalSessionProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  // ACP providers: discovered from their own on-disk stores.
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "antigravity"
-  // Local Devin chats, for Recently deleted only (`DELETED_CHAT_PROVIDERS`):
-  // DAEX has no reader for Devin's own store, so the import dialog does not
-  // list it, and a deleted Devin chat reopens from DAEX's kept transcript.
-  // Devin Cloud sessions live on Cognition's servers and are left out.
-  | "devin";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "antigravity" | "devin";
 
 /** Every provider the importer knows, in display order. */
 export const EXTERNAL_SESSION_PROVIDERS: readonly ExternalSessionProvider[] = [
   "claude",
   "codex",
-  "cursor",
   "droid",
   "opencode",
   "pi",
@@ -51,14 +33,13 @@ export const EXTERNAL_SESSION_PROVIDERS_WITH_MANAGED_STORE: ReadonlySet<External
 export const EXTERNAL_SESSION_PROVIDER_LABELS: Record<ExternalSessionProvider, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   opencode: "OpenCode",
   pi: "Pi",
   muse: PROVIDER_DISPLAY_NAME.muse,
   qwen: "Qwen",
   kimi: "Kimi",
-  grok: "Grok",
+  grok: "Grok Build",
   copilot: "Copilot",
   antigravity: "Antigravity",
   devin: "Devin",
@@ -114,13 +95,6 @@ export const EXTERNAL_SESSION_PROVIDER_CAPABILITIES: Record<ExternalSessionProvi
     fork: true,
     forkIntoDifferentCwd: true,
     importToChat: true,
-  },
-  cursor: {
-    resumeInPlace: true,
-    resumeInDifferentCwd: false,
-    fork: false,
-    forkIntoDifferentCwd: false,
-    importToChat: false,
   },
   droid: {
     resumeInPlace: true,

@@ -481,7 +481,7 @@ func syncReconnectFlapMessage(machineName: String, closeReason: String?, retryIn
   return "\(machineName) keeps closing the connection right after connecting\(reasonSuffix). Retrying in \(seconds) s."
 }
 
-/// One relay re-authorization loop, shared by the focused connection and the
+/// One relay re-authorization loop, shared by the project connection and the
 /// fleet's roster connections: refresh shortly before the lease expires,
 /// resend the exact same attempt after a transport miss (the host dedupes it),
 /// rebuild it when the host says the token went stale, and stop on an account

@@ -4,8 +4,8 @@ import { isUsageLimitFailureText } from "./usageLimitResumePresentation";
  * A provider failure that is the person's account, not a broken agent:
  *
  * - `plan`: the provider is signed in, but the plan does not include this
- *   (Kimi's "subscription does not have access to Kimi Code", Cursor's
- *   `plan_required`). Signing in again does not help.
+ *   (such as Kimi's "subscription does not have access to Kimi Code").
+ *   Signing in again does not help.
  * - `auth`: the sign-in is missing, expired or refused (a 401, an invalid
  *   token, "authentication failed" in any of the providers' languages).
  * - `model`: the provider does not serve this model for this account.
@@ -19,7 +19,7 @@ import { isUsageLimitFailureText } from "./usageLimitResumePresentation";
 export type ProviderAccountRefusal = "plan" | "auth" | "model";
 
 /**
- * Checked first: a plan refusal often also says "authentication required"
+ * A plan refusal often also says "authentication required"
  * and carries a 403 (Kimi's), and sending that person to sign in again is
  * the wrong fix.
  */
@@ -47,7 +47,9 @@ const PLAN_REFUSAL = new RegExp([
 
 /** A model the provider does not serve to this account. */
 const MODEL_REFUSAL = new RegExp([
-  String.raw`\bmodel_not_found\b`,
+  String.raw`\bmodel_(?:not_found|not_available|access_denied)\b`,
+  String.raw`\b(?:does not offer (?:the |this )?model|has no model|(?:do not|does not|don't|doesn't) have access to (?:the |this )?model)\b`,
+  String.raw`\bmodel\b[^\n]{0,60}\b(?:not available (?:for|on|to) (?:your|this)|not included in your|is not enabled for)\b`,
   String.raw`\bmodel\b[^\n]{0,80}\bis not supported when using\b`,
   String.raw`\b(?:unknown|invalid|unsupported) model\b`,
   String.raw`\bmodel\b[^\n]{0,60}\b(?:does not exist|not found|is not available for your)\b`,
@@ -83,8 +85,8 @@ export function classifyProviderAccountRefusal(
   if (!text.trim()) return null;
   // A usage limit often offers an upgrade too. It keeps its own card, its
   // reset time and its auto-resume, so it is never a plan refusal.
+  if (MODEL_REFUSAL.test(text) && !isUsageLimitFailureText(text)) return "model";
   if (PLAN_REFUSAL.test(text) && !isUsageLimitFailureText(text)) return "plan";
-  if (MODEL_REFUSAL.test(text)) return "model";
   if (AUTH_REFUSAL.test(text)) return "auth";
   return null;
 }

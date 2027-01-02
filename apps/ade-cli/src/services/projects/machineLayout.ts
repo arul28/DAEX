@@ -4,9 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { canonicalizePosixPath, pathsEqual, sameSocketEndpoint } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { isAdeRuntimeNamedPipePath } from "../../../../desktop/src/shared/adeRuntimeIpc";
-import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, chooseMachineHomeDirName, defaultHomeSpellings, isRealDirectory, isSameHomeAcrossRename, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, onForgetResolvedAdeDirs, resolveDefaultAdeHome } from "../../../../desktop/src/shared/adeDirNames";
+import { ADE_ALPHA_HOME_NAME, ADE_DIR_NAME, isSameHomeAcrossRename, LEGACY_ADE_ALPHA_HOME_NAME, LEGACY_ADE_DIR_NAME, onForgetResolvedAdeDirs, resolveDefaultAdeHome, resolveMachineAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 
-export { canonicalizePosixPath };
+export { canonicalizePosixPath, resolveMachineAdeDir };
 
 export type MachineAdeLayout = {
   adeDir: string;
@@ -64,52 +64,11 @@ export function resolveBotWorkspace(layout: Pick<MachineAdeLayout, "adeDir">, bo
   return path.join(resolveBotsWorkspacesRoot(layout), botId);
 }
 
-/**
- * The machine's DAEX home: `ADE_HOME` when set, else `~/.daex`, or `~/.ade`
- * until it moves (`adeDirNames.ts`).
- */
-export function resolveMachineAdeDir(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env.ADE_HOME?.trim();
-  if (explicit) return currentSpellingOfDefaultHome(path.resolve(explicit));
-  return resolveDefaultAdeHome(null);
-}
-
-/**
- * DAEX-WINDOW: an explicit home that names a default home under its old name
- * (`~/.ade`, `~/.ade-alpha`, as service definitions written before the move
- * say) is that home under its current name once it has moved. Every process
- * then spells the home one way, so paths derived from it (provider config
- * folders, which some providers hash into a key) agree. Delete when the
- * window ends. Remembered per path; forgotten with the resolved folders.
- */
-const currentSpellingMemo = new Map<string, string>();
 const CANONICAL_WINDOWS_PATH_MEMO_LIMIT = 256;
 const canonicalWindowsPathMemo = new Map<string, string>();
 onForgetResolvedAdeDirs(() => {
-  currentSpellingMemo.clear();
   canonicalWindowsPathMemo.clear();
 });
-
-function currentSpellingOfDefaultHome(explicit: string): string {
-  const home = os.homedir();
-  const memoKey = `${home}\0${explicit}`;
-  const remembered = currentSpellingMemo.get(memoKey);
-  if (remembered) return remembered;
-  let answer = explicit;
-  for (const channel of [null, "alpha"] as const) {
-    const [current, legacy] = defaultHomeSpellings(channel, home);
-    if (pathsEqual(explicit, legacy)) {
-      // The folder the default home resolves to (`chooseMachineHomeDirName`),
-      // not just any real `.daex`: one a failed move left beside a real
-      // `.ade` that holds the project list is not the home.
-      const moved = isRealDirectory(current) && chooseMachineHomeDirName(home, channel) === path.basename(current);
-      answer = moved ? current : explicit;
-      break;
-    }
-  }
-  currentSpellingMemo.set(memoKey, answer);
-  return answer;
-}
 
 /**
  * True only when machine state resolves to the user's default DAEX home

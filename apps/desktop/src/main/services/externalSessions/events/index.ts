@@ -21,7 +21,6 @@ import { claudeRecordsToEvents } from "./claude";
 import { codexRecordsToEvents } from "./codex";
 import { EnvelopeSink, type JsonlConverter } from "./common";
 import { copilotRecordsToEvents } from "./copilot";
-import { cursorRecordsToEvents, loadCursorStorePage } from "./cursor";
 import { grokRecordsToEvents } from "./grok";
 import { kimiRecordsToEvents } from "./kimi";
 import { museRecordsToEvents } from "./muse";
@@ -102,7 +101,6 @@ const JSONL_CONVERTERS: Partial<Record<ExternalSessionProvider, JsonlConverter>>
   droid: claudeRecordsToEvents,
   codex: codexRecordsToEvents,
   pi: piRecordsToEvents,
-  cursor: cursorRecordsToEvents,
   qwen: qwenRecordsToEvents,
   grok: grokRecordsToEvents,
   copilot: copilotRecordsToEvents,
@@ -151,16 +149,8 @@ export function jsonlSourceFor(provider: ExternalSessionProvider, record: Extern
     case "kimi":
       return sourcePath.toLowerCase().endsWith(".jsonl") ? sourcePath : inSessionFolder("agents", "main", "wire.jsonl");
     default:
-      // Cursor sessions known only through `store.db` have no JSONL; see
-      // `cursorStoreSourceFor`.
       return /\.jsonl(?:\.zst)?$/iu.test(sourcePath) ? sourcePath : null;
   }
-}
-
-/** A Cursor chat known only through its `store.db` (no agent transcript). */
-function cursorStoreSourceFor(record: ExternalSessionDiscoveryRecord | null): string | null {
-  const sourcePath = record?.sourcePath?.trim();
-  return sourcePath && path.basename(sourcePath) === "store.db" ? sourcePath : null;
 }
 
 type RawPage = {
@@ -318,7 +308,6 @@ export async function loadExternalSessionEvents(
   const fallbackBaseMs = record?.createdAt ?? record?.updatedAt ?? importedAt;
   const byteLimit = isImport ? MAX_IMPORT_TRANSCRIPT_BYTES : EXTERNAL_SESSION_PREVIEW_MAX_WINDOW_BYTES;
 
-  const cursorStorePath = args.provider === "cursor" ? cursorStoreSourceFor(record) : null;
   const antigravityStorePath = args.provider === "antigravity" ? record?.sourcePath?.trim() || null : null;
   let raw: RawPage | null = null;
   try {
@@ -336,15 +325,6 @@ export async function loadExternalSessionEvents(
     } else if (antigravityStorePath) {
       raw = loadAntigravityStorePage({
         file: antigravityStorePath,
-        options,
-        cursor,
-        maxEvents,
-        maxBytes: byteLimit,
-        fallbackBaseMs,
-      });
-    } else if (cursorStorePath) {
-      raw = loadCursorStorePage({
-        storePath: cursorStorePath,
         options,
         cursor,
         maxEvents,

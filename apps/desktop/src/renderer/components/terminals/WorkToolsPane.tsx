@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
-import { isChatToolType } from "../../lib/sessions";
 import { effectiveRuntimeBinding } from "../../lib/chatMachineRouting";
 import { isAddressedToThisDesktop } from "../../lib/desktopClient";
 import { registerIssueInPlaceHost, subscribeIssueToolRequests } from "../../lib/issueNavigation";
@@ -33,7 +32,7 @@ import {
   MIN_WORK_SIDEBAR_WIDTH_PCT,
   nextWorkSidebarWidthPctForKey,
 } from "./workSidebarSplitter";
-import type { WorkSidebarContextTarget } from "./workToolContextInsertion";
+import { workToolSessionId, type WorkSidebarContextTarget } from "./workToolContextInsertion";
 import {
   clearPendingGitDiffOpenRequest,
   clearPendingWorkToolRequest,
@@ -151,6 +150,8 @@ export function useWorkToolsPane({
     if (!workSidebarVisible) setWorkToolsMaximized(false);
   }, [workSidebarVisible]);
 
+  const panelSessionId = workToolSessionId(contextTarget, activeWorkSession);
+
   // Which tool the tools pane shows is per LANE, so it hangs off the lane this
   // page has resolved rather than off the project-wide work view state.
   const {
@@ -165,14 +166,13 @@ export function useWorkToolsPane({
   } = useWorkSidebarTool(
     activeLaneId,
     workToolsLanePin,
-    // The chat the pane's tools are attached to.
-    contextTarget?.kind === "chat" ? contextTarget.sessionId : null,
+    panelSessionId,
   );
 
   // The pane's chat starts driving a simulator or emulator on another
   // machine: its tab joins the open strip, behind the one on screen.
   useRemoteDeviceTabs({
-    session: contextTarget?.kind === "chat" ? activeWorkSession : null,
+    session: panelSessionId === activeWorkSession?.id ? activeWorkSession : null,
     // The person's open pane, also while another page is in front: a tab
     // added then is waiting for them when they come back.
     paneOpen: work.workSidebarOpen,
@@ -679,11 +679,7 @@ export function WorkToolsFrame({
             activeTool={workSidebarVisible ? workSidebarTool : null}
             closedTools={closedWorkTools}
             onToolEnded={noteWorkToolEnded}
-            // The chat you are reading. The card only shows sessions owned by
-            // it; a CLI session is not a chat, so its tools are held back too.
-            chatSessionId={activeSession && isChatToolType(activeSession.toolType)
-              ? activeSession.id
-              : null}
+            chatSessionId={workToolSessionId(contextTarget, activeSession)}
             sessionLaneId={activeSession?.laneId || null}
             runtimePin={runtimePin}
             onPick={setWorkSidebarTool}

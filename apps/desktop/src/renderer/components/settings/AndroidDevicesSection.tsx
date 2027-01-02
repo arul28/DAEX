@@ -384,6 +384,17 @@ function AndroidSdkPageBody({
                       How to fix
                     </a>
                   ) : null}
+                  {row.id === "sdk" && !running ? (
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-size="sm"
+                      onClick={() => void pickOwnSdk()}
+                      data-android-setup-use-mine=""
+                    >
+                      {sdk.found && plan && !requiredMissing ? "Use another…" : "Use mine…"}
+                    </button>
+                  ) : null}
                 </span>
               </div>
             </div>
@@ -505,6 +516,23 @@ function AndroidSdkPageBody({
     freeBytes !== null ? `${formatAndroidBytes(freeBytes)} free` : null,
   ].filter(Boolean).join(" · ");
 
+  const checkAgainButton = (
+    <button
+      type="button"
+      className="ade-modern-btn"
+      data-variant="ghost"
+      disabled={refreshing || setup.loading}
+      onClick={() => {
+        onRefresh();
+        setup.refresh();
+      }}
+      data-android-setup-refresh=""
+    >
+      <ArrowClockwise size={13} className={refreshing || setup.loading ? "animate-spin" : undefined} />
+      Check again
+    </button>
+  );
+
   return (
     <div className="ade-settings-stack" data-android-setup-card="">
       {!apiAvailable ? (
@@ -524,9 +552,20 @@ function AndroidSdkPageBody({
             fact="Could not read the Android SDK"
             sub={statusError.sentence}
             action={(
-              <button type="button" className="ade-modern-btn" onClick={onRefresh}>
-                Retry
-              </button>
+              <>
+                <button type="button" className="ade-modern-btn" onClick={onRefresh}>
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-variant="ghost"
+                  onClick={() => void pickOwnSdk()}
+                  data-android-setup-use-mine=""
+                >
+                  Use mine…
+                </button>
+              </>
             )}
           />
         </div>
@@ -557,45 +596,18 @@ function AndroidSdkPageBody({
             >
               {install.cancelling ? "Stopping…" : "Stop"}
             </button>
-          ) : (
-            <>
-              {showLeadInstall ? (
-                <button
-                  type="button"
-                  className="ade-modern-btn"
-                  data-tone="primary"
-                  disabled={!canInstall || setup.starting}
-                  onClick={() => setReviewing(true)}
-                  data-android-setup-install=""
-                >
-                  Review licences & install
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="ade-modern-btn"
-                data-variant="ghost"
-                onClick={() => void pickOwnSdk()}
-                data-android-setup-use-mine=""
-              >
-                {sdk.found && plan && !requiredMissing ? "Use another SDK…" : "Use mine…"}
-              </button>
-              <button
-                type="button"
-                className="ade-modern-btn"
-                data-variant="ghost"
-                disabled={refreshing || setup.loading}
-                onClick={() => {
-                  onRefresh();
-                  setup.refresh();
-                }}
-                data-android-setup-refresh=""
-              >
-                <ArrowClockwise size={13} className={refreshing || setup.loading ? "animate-spin" : undefined} />
-                Check again
-              </button>
-            </>
-          )}
+          ) : showLeadInstall ? (
+            <button
+              type="button"
+              className="ade-modern-btn"
+              data-tone="primary"
+              disabled={!canInstall || setup.starting}
+              onClick={() => setReviewing(true)}
+              data-android-setup-install=""
+            >
+              Review licences & install
+            </button>
+          ) : checkAgainButton}
         >
           {running && installLine ? (
             <div className="ade-dev-sdk-progress" data-android-setup-progress="" aria-live="polite">
@@ -723,7 +735,7 @@ function AndroidSdkPageBody({
       )}
 
       {status && !foldSdkIntoMore ? (
-        <ModernSection group="Android devices" title="What the emulator needs">
+        <ModernSection group="Android devices" title="What the emulator needs" actions={showLeadInstall && !running ? checkAgainButton : undefined}>
           {checklistContent}
         </ModernSection>
       ) : null}
@@ -737,8 +749,29 @@ function AndroidSdkPageBody({
             value={checkingReadySdk ? "Checking…" : moreSummary || undefined}
           >
             {checkingReadySdk ? (
-              <p className="ade-modern-muted">Checking SDK components on {machineLabel}…</p>
+              <ModernRows>
+                <ModernRow
+                  title="Android SDK"
+                  hint={`Checking SDK components on ${machineLabel}…`}
+                  control={!running ? (
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-size="sm"
+                      onClick={() => void pickOwnSdk()}
+                      data-android-setup-use-mine=""
+                    >
+                      {sdk.found ? "Use another…" : "Use mine…"}
+                    </button>
+                  ) : undefined}
+                />
+              </ModernRows>
             ) : checklistContent}
+            {showLeadInstall && !running ? (
+              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 10 }}>
+                {checkAgainButton}
+              </div>
+            ) : null}
           </SettingsMoreRow>
         </SettingsMore>
       ) : null}

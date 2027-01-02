@@ -414,7 +414,7 @@ final class AccountCloudStore: ObservableObject {
   func isBlockedByFreeCreditsGitHubHold(_ size: CloudStartSize) -> Bool {
     let isAccountBlocked = access.map { $0.readOnly || !$0.enabled } ?? false
     return !isAccountBlocked
-      && account?.needsGitHubForFreeCredits == true
+      && account?.hasActionableGitHubHoldForFreeCredits == true
       && startRefusal(size) != nil
   }
 
@@ -680,6 +680,8 @@ final class AccountCloudStore: ObservableObject {
   /// Reads one chat's held messages from the server.
   func reconcile(machineKey: String, chatId: String, using sync: SyncService) async {
     let generation = accountGeneration
+    let key = Self.chatKey(machineKey: machineKey, chatId: chatId)
+    let before = queued[key]
     guard let client = await sync.cloudServerClient() else { return }
     let messages: [CloudChatQueuedMessage]
     do {
@@ -692,7 +694,8 @@ final class AccountCloudStore: ObservableObject {
       accountCloudLog.notice("cloud_store read=queued_messages failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
       return
     }
-    guard generation == accountGeneration else { return }
+    // A send or cancellation that landed during this read takes precedence.
+    guard generation == accountGeneration, queued[key] == before else { return }
     applyQueuedRead(messages, machineKey: machineKey, chatId: chatId)
   }
 
@@ -806,7 +809,7 @@ final class AccountCloudStore: ObservableObject {
     } else {
       list.append(message)
     }
-    queued[key] = list
+    queued[key] = list.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
   }
 
   // MARK: Saved proof
@@ -1322,6 +1325,6 @@ enum CloudFreeGithubHoldSnapshot {
 /// sends) of an account the GitHub rule holds: the hold in the phone's words,
 /// instead of the server's "out of credits". Nil for every other refusal.
 func cloudFreeGithubHoldRefusal(code: String) -> String? {
-  guard code == "out_of_hours" || code == "free_github_hold" else { return nil }
+  guard code == "out_of_hours" || code == "free_github_hold" || code == "github_required" else { return nil }
   return CloudFreeGithubHoldSnapshot.current
 }

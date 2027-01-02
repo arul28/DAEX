@@ -17,6 +17,9 @@ export type AttachedTerminalShells = {
   titles: string[] | null;
 };
 
+/** How long the first read of a chat on another computer waits after the switch. */
+const REMOTE_FIRST_READ_DELAY_MS = 300;
+
 /**
  * The shells attached to one chat or CLI session.
  *
@@ -41,10 +44,11 @@ export function useAttachedTerminalShells(
     () => getWorkTerminalShellCount(owner),
     () => null,
   );
-  const [titles, setTitles] = useState<string[] | null>(null);
+  const [titlesState, setTitlesState] = useState<{ owner: string; titles: string[] } | null>(null);
   const pinRef = useRef(runtimePin);
   pinRef.current = runtimePin;
   const pinKey = runtimePin?.key ?? null;
+  const firstReadRef = useRef<{ chatKey: string; dueAt: number } | null>(null);
   const active = enabled && Boolean(owner);
 
   const [epoch, setEpoch] = useState(0);
@@ -64,31 +68,54 @@ export function useAttachedTerminalShells(
 
   useEffect(() => {
     if (!active || !owner) {
-      setTitles(null);
+      setTitlesState(null);
       return undefined;
     }
     const terminal = window.ade?.terminal;
     const pin = pinRef.current;
     if (!terminal?.list || !pin) return undefined;
     let cancelled = false;
-    void terminal.list({ chatSessionId: owner, limit: 20 }, pin)
-      .then((sessions) => {
-        if (cancelled) return;
-        setTitles(
-          sessions
-            .filter((session) => session.status === "running" || session.active)
-            .map((session) => session.title),
-        );
-      })
-      .catch(() => {
-        if (!cancelled) setTitles(null);
-      });
+    const readShells = () => {
+      void terminal.list({ chatSessionId: owner, limit: 20 }, pin)
+        .then((sessions) => {
+          if (cancelled) return;
+          setTitlesState({
+            owner,
+            titles: sessions
+              .filter((session) => session.status === "running" || session.active)
+              .map((session) => session.title),
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setTitlesState(null);
+        });
+    };
+    // Over the relay the first read of a chat waits, so it does not contend with
+    // `chat.openBundle` and never goes out for a chat the person only clicked
+    // through. The wait counts from the switch: a busy chat bumps `epoch` more
+    // often than the delay, and a new wait each time would never end.
+    if (pin.kind === "remote") {
+      const chatKey = `${pinKey}\u0000${owner}`;
+      if (firstReadRef.current?.chatKey !== chatKey) {
+        firstReadRef.current = { chatKey, dueAt: performance.now() + REMOTE_FIRST_READ_DELAY_MS };
+      }
+      const wait = firstReadRef.current.dueAt - performance.now();
+      if (wait > 0) {
+        const timer = window.setTimeout(readShells, wait);
+        return () => {
+          cancelled = true;
+          window.clearTimeout(timer);
+        };
+      }
+    }
+    readShells();
     return () => {
       cancelled = true;
     };
     // `panelCount`, `epoch` and `refreshKey` are triggers, not inputs.
   }, [active, epoch, owner, panelCount, pinKey, refreshKey]);
 
+  const titles = active && owner && titlesState?.owner === owner ? titlesState.titles : null;
   return { panelCount, titles };
 }
 

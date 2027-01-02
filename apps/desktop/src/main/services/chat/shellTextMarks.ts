@@ -150,7 +150,7 @@ function arithmeticAt(command: string, at: number): string {
 /** What runs its arguments as a command, so the lines of a here-document in them are one too. */
 const RUNS_ARGUMENTS = /^(?:eval|exec|env|sudo|doas|xargs|ssh|source|\.|(?:[\w./-]*\/)?(?:ba|z|da|k)?sh)$/u;
 
-/** Stands for the rest of a word that DAEX cannot know. `cursorSdkPolicy` refuses each word that has it before its end. */
+/** Stands for the rest of a word that DAEX cannot know. */
 const UNKNOWN_TEXT = "\u0000";
 
 const ANSI_LETTERS: Readonly<Record<string, string>> = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };

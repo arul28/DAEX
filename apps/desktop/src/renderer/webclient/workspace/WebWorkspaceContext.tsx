@@ -4,6 +4,7 @@ import type { AdeAccountForgottenMachine, AdeAccountMachine } from "../../../sha
 import type { BrowserAccountSnapshot } from "../account/client";
 import type { FederatedWebAdapter } from "../adapter/federated";
 import type {
+  WebMachineChoice,
   WebMachineSessionManager,
   WebMachineWorkspaceSnapshot,
 } from "./WebMachineSessionManager";
@@ -45,8 +46,9 @@ export type WebWorkspaceContextValue = {
   /**
    * Connect whichever route a merged machine row has — saved browser pairing
    * first, account adoption otherwise — and resolve its live target id.
+   * `choice`: from `activateChats`, which makes the machine the active one.
    */
-  connectMachineEntry(machine: WebMachineEntry): Promise<string>;
+  connectMachineEntry(machine: WebMachineEntry, choice?: WebMachineChoice): Promise<string>;
   /**
    * Drop a machine's cached project catalogs from this browser, under every key
    * the machine may be stored against (see `webMachineCatalogKeys`).

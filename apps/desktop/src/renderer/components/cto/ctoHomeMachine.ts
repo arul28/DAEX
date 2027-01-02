@@ -35,6 +35,7 @@ import type { RepositoryCopy } from "../../../shared/repositoryTab";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   CTO_HOME_SETTING_KEY,
+  ctoHomeCloudInstanceId,
   isCtoHomeMachineRecord,
   type CtoHomeMachineRecord,
 } from "../../../shared/ctoHomeMachine";
@@ -168,7 +169,7 @@ export async function readAccountCtoHome(
   }
 }
 
-/** Write the choice everywhere it is kept. Local first, so it sticks offline. */
+/** Personal choices stick offline. A Cloud choice waits for the account's check. */
 export async function persistCtoHome(args: {
   accountScope: string | null;
   /** The checkout's machine: it writes the choice under the repository's current address, as it proved it. */
@@ -176,13 +177,17 @@ export async function persistCtoHome(args: {
   localKey: string | null;
   record: CtoHomeMachineRecord;
 }): Promise<{ synced: boolean }> {
-  writeLocalCtoHome(args.localKey, args.record);
+  const cloud = Boolean(args.accountScope && ctoHomeCloudInstanceId(args.record));
+  if (!cloud) writeLocalCtoHome(args.localKey, args.record);
   if (!args.accountScope) return { synced: false };
   const cto = typeof window === "undefined" ? null : window.ade?.cto;
   if (cto?.setHomeMachine && args.pin && !isAccountAnsweredPin(args.pin)) {
     try {
-      return await cto.setHomeMachine({ record: args.record }, args.pin);
-    } catch {
+      const result = await cto.setHomeMachine({ record: args.record }, args.pin);
+      if (cloud && result.synced) writeLocalCtoHome(args.localKey, args.record);
+      return result;
+    } catch (error) {
+      if (cloud) throw error;
       return { synced: false };
     }
   }
@@ -190,6 +195,26 @@ export async function persistCtoHome(args: {
   // answers: this address only.
   const api = typeof window === "undefined" ? null : window.ade?.accountSettings;
   if (!api?.set) return { synced: false };
+  if (cloud) {
+    // Without a pinned CTO service, use the same registry check before the
+    // legacy home write. A refusal must leave the offline choice alone too.
+    const { BOT_SETTING_SCOPE, ctoBotIdFor, ctoHomeRecordToBotHome } = await import("../../../shared/botRegistry");
+    const { prepareBotRegistryRequest } = await import("../../../main/services/bots/botRegistryWrites");
+    const expectedAccountUserId = (await window.ade.account.status()).userId;
+    if (!expectedAccountUserId) return { synced: false };
+    const check = await prepareBotRegistryRequest(
+      { part: "home", botId: ctoBotIdFor(args.accountScope), value: ctoHomeRecordToBotHome(args.record) },
+      () => api.list({ scope: BOT_SETTING_SCOPE }),
+      async () => {
+        const answer = await window.ade.adeCloud?.accountCall?.({ call: "signIns" });
+        return answer?.ok ? answer.result : null;
+      },
+    );
+    if (!check.ok) throw new Error(check.message);
+    const result = await api.set({ scope: args.accountScope, key: CTO_HOME_SETTING_KEY, value: args.record, expectedAccountUserId });
+    if (result.ok) writeLocalCtoHome(args.localKey, args.record);
+    return { synced: result.ok };
+  }
   try {
     const result = await api.set({
       scope: args.accountScope,

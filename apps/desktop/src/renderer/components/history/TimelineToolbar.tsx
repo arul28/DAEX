@@ -18,7 +18,6 @@ import {
 } from "@phosphor-icons/react";
 import type { ExportHistoryResult, GitConflictState, LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAppStore } from "../../state/appStore";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import {
@@ -30,7 +29,6 @@ import {
   useAllMachineLanes,
 } from "../../state/laneMachineRouting";
 import { HistoryLanePicker, type HistoryLanePickerGroup } from "./HistoryLanePicker";
-import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
 import { useMachineLabelForMachine } from "../cloudLane/useMachineLabelForMachine";
 import { ADE_CLOUD_NAME, isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
@@ -667,11 +665,9 @@ function LaneGitActionsMenu({
   const [conflictState, setConflictState] = useState<GitConflictState | null>(null);
   const [notice, setNotice] = useAutoDismiss<string | null>(null, 3500);
   const [error, setError] = useAutoDismiss<string | null>(null, 5000);
-  const { computers } = useAdeCloudLaneComputers();
   const actions = buildHistoryLaneActions({
     hasLane: Boolean(laneId) && laneHasWorktree,
     conflictState,
-    onCloudLaneComputer: Boolean(laneId && cloudLaneComputerOfLane(pin, laneId, computers)),
   });
 
   const refreshConflictState = useCallback(async () => {

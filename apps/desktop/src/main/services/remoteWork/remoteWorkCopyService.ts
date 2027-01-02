@@ -1701,6 +1701,7 @@ export function createRemoteWorkCopyService(options: RemoteWorkCopyServiceOption
 
     prepare,
     prepareWithin,
+    describeCopyHead,
 
     release,
 

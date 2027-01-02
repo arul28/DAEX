@@ -123,8 +123,12 @@ is not achievable. All three need the author.
   stop with `blocked`. Do not merge and mention them afterwards.
 - If `/quality` was never run on this lane, or its final gate result is not
   available in the lane handoff, stop with `blocked`; unknown is not empty.
-- A rebase, conflict resolution or Phase 3b edit clears
-  all three quality binding fields. Base movement without a conflict does not. In stack mode,
+- A rebase, merge from base, conflict resolution or Phase 3b edit clears
+  all three quality binding fields. Ordinary base movement without a conflict
+  does not — except when the moved base touched the same shared flow
+  (navigation, identity, status, entry points, or shared client surfaces), in
+  which case reassess shared-flow parity against the moved base and refresh
+  affected per-client proof before landing. In stack mode,
   this lane's own Phase 3b edit clears them and is rebound by revalidation on
   the head it then pushes; external movement of the parent, base, or head
   instead clears the complete stack binding and returns
@@ -206,40 +210,65 @@ blockers until captured; never mark them proven from simulated tests. A stack
 entry cannot reach `ready-stacked` while any of them is required at its position
 and still uncaptured — record it as `blocked` with the scenario id, or defer it
 to a named higher layer in `deferredProofScenarios`.
-Before you record any platform proof as external or uncaptured, list the
-account's machines and devices (`daex machines list --projects --text`, `daex
-devices --text`). If a suitable one is online, capture the proof there
-yourself with `--machine` (skills **daex-cli-control-plane**,
-**daex-computer-use**); you need the person's yes for that machine once
-(`daex chat ask`, naming it and why), and while it is unanswered the scenario
-stays `blocked` with that question as its next step. Leave for the person
-only what needs their hands (a keypress no DAEX surface can make, such as a
-global shortcut on a Mac; a permission or password prompt; a clean-host
-install), as a short concrete list in the blocked summary.
+Before marking platform proof unavailable, check permitted machines with
+`daex machines list --projects --capabilities --text` and `daex devices --text`.
+Follow **daex-computer-use** `references/other-machines.md` for machine choice
+and approvals. Use `--machine` to route proof, keep the active session through
+cleanup and say what ran where. Explain the concrete need before requesting
+missing permission. While waiting for a decision, keep the scenario `blocked`
+with that decision as its next step. Leave for the person only what needs their
+hands (a keypress no DAEX surface can make, such as a global shortcut on a Mac;
+a permission or password prompt; a clean-host install), as a short concrete list
+in the blocked summary.
 
 **iOS local-Mac validation gate.** `.github/workflows/ci.yml` does **not**
 compile, build, or run `ADETests` for `apps/ios/` (only `ios-testflight.yml`
 archives asynchronously after desktop betas). Never treat green GitHub PR CI as
 iOS verification. Whenever the branch diff touches `apps/ios/`, require a
-passing Xcode build on a Mac (locally or via `--machine` on an online Mac),
-passing `ADETests` suites covering any changed non-UI logic (`Models/`,
-`Services/`, sync, auth, decoding — falling back to full `ADETests` when no
-narrower suite can be identified), and simulator screenshots for changed
-screens (unless the user explicitly accepts a `NOT PROVEN` screen by name) —
-bound to the exact pushed head (re-run if `/ship` mutates `apps/ios/`). If no Mac is available to compile/test `apps/ios/` edits or any
-required `ADETests` suite fails, stop with `blocked` rather than landing
+passing Xcode build on the selected Mac (locally, via `daex apple` or
+`--machine`), passing `ADETests` suites covering any
+changed non-UI logic (`Models/`, `Services/`, sync, auth, decoding — falling
+back to full `ADETests` when no narrower suite can be identified), and fresh
+simulator screenshots for changed screens (unless the user explicitly accepts a
+`NOT PROVEN` screen by name) — bound to the exact pushed head (re-run if `/ship`
+mutates `apps/ios/`). If no Mac is available to compile/test `apps/ios/` edits
+or any required `ADETests` suite fails, stop with `blocked` rather than landing
 uncompiled or failing Swift.
+
+**Shared-flow parity proof gate.** Whenever `/quality`'s **Shared-flow parity**
+applies — including any change to shared navigation, identity, status, or entry
+points, **even when the diff has zero `apps/ios/` or
+`apps/desktop/src/renderer/webclient/` files and even when a client is marked
+`already equal`** — require fresh, same-state per-client proof for **desktop**,
+**hosted Web**, and **native iPhone** bound to the exact pushed head
+(`qualityValidatedSha` / `testEvidenceSha`). Every proof must be reached via
+**real navigation**, distinguish **underlying runtime/auth** from
+**reachability/UI**, and cover **connected**, **no computer**, and **offline /
+reconnect / sleep (including no-wake)** where relevant. Cite and publish the
+per-client proof in the PR Brief (`daex prs create` / `daex prs body` / `daex
+proof publish --pr <n>`) and record the per-client proof IDs in the handoff (and
+in `requiredProofScenarioIds` / `proofLinks` in stack mode). Missing, stale, or
+unaccepted `NOT PROVEN` client evidence stops with `blocked` — never merge or
+declare `ready-stacked` over it. **Reassess after merge:** merging base into the
+branch (Phase 3a or local merge) invalidates prior shared-flow proof and
+requires parity reassessment and fresh per-client proof on the merged head;
+before landing, if `origin/<base>` advanced in the same shared flow, reassess
+before merging; after landing (Phase 3c.5), if the merge parent moved past
+`qualityValidatedBaseSha` in the same shared flow, reassess shared-flow parity
+on the merged tree rather than silently declaring `done-clean`.
 
 **Demo proof gate.** Before the merge, ask: would this change make a good
 demo? A new feature or a visible improvement someone would want to see in
-action does. A small bug fix, a refactor or an internal change does not. If
-it does, the PR must carry at least one clean showcase image or video of it,
-posted with `daex proof publish`: before/after for a visible fix, a demo video
-or images for a new feature, as many as the change has things worth showing.
-The bar is "could be posted to Twitter as is". If it is missing or is scratch
-quality (banners, junk, a tiny subject, cut-off captions), record it properly,
-delete the stale proof, and publish only the final set. Do not merge until it
-is there.
+action does. A small bug fix, a refactor or an internal change does not. This
+showcase bar never waives the **Shared-flow parity proof gate** above: a small
+bug fix in a shared flow still requires fresh per-client proof even when it does
+not need a public demo. If it does warrant a demo, the PR must carry at least
+one clean showcase image or video of it, posted with `daex proof publish`:
+before/after for a visible fix, a demo video or images for a new feature, as
+many as the change has things worth showing. The bar is "could be posted to
+Twitter as is". If it is missing or is scratch quality (banners, junk, a tiny
+subject, cut-off captions), record it properly, delete the stale proof, and
+publish only the final set. Do not merge until it is there.
 
 ---
 
@@ -294,22 +323,21 @@ diagnosis. Use `scripts/ship-poll.mjs` to interpret bot evidence. A
 notice of a review starting never proves it finished. Check required
 statuses separately even if an optional bot posted a completed review.
 
-**No bot signal means off, not pending.** A review bot blocks Phase 1 only when
-there is positive evidence that it started for the current head: a
-queued/pending/in-progress check, a review, a trigger acknowledgement, or a
-current-head comment. After one full 12-minute post-push grace window, if every
-available DAEX and GitHub surface shows no check, review, acknowledgement, or
-comment for that bot, classify it as `inactive` / `not-triggered`, treat that as
-terminal-neutral, and continue. Record it under `inactiveReviewBots`, never
-`pendingReviewBots`. Do not schedule a second wait for a bot with zero evidence.
-If branch protection requires an absent check, Phase 3c will surface that as a
-merge-policy block.
+**Wait only for active optional reviews.** Continue immediately when a bot
+is absent, queued, rate-limited, paused or skipped. A bare pending status or
+trigger acknowledgement gives no reason to wait. Only an in-progress check
+or an explicit message that the bot is reviewing this head counts. A newer
+skip or limit notice ends that wait. Report the missed review and keep
+checking required statuses, findings and open threads. Never schedule a
+wake for an optional bot to start or regain quota.
 
 **Rebase to resolve a conflict.** Ordinary base movement alone requires
-no push. If the branch is behind, check for conflicts and respect branch
-protection. In stack mode, external movement invalidates dependent
-bindings and returns `stack-coordinator-sync-required`. Only the
-coordinator may restack or change a base.
+no push, except when the moved base touched the same shared flow and parity
+reassessment finds drift or stale per-client proof. If the branch is behind,
+check for conflicts and respect branch protection. In stack mode, external
+movement invalidates dependent bindings and returns
+`stack-coordinator-sync-required`. Only the coordinator may restack or change a
+base.
 
 **Bot pings by iteration.** Never ping GitHub Copilot and never ping `@codex` —
 neither is an expected review signal here, and Copilot quota exhaustion
@@ -319,11 +347,16 @@ gets a direct review ping. For a >250-file diff only, ping `@greptile` and
 signals to settle before fixing. This is the playbook's Phase 4 rule — defer to
 it for exact bodies.
 
-**Respect merge policy.** Follow Phase 3c. Accept standing authorization only
-from the owner's own instructions and only for the exception they cover.
-A policy exception cannot waive CI or unresolved
-feedback. Verify the merged result before reporting success. Leave
-remote branch cleanup to repository settings unless the user authorized it.
+**Automatic admin retry for the owner's own PRs.** For an authorized merge
+in `arul28/DAEX`, try the normal merge first. This is the owner's standing
+authorization to retry without asking when `@arul28` is the PR author and
+sole code owner and the only blocker is their own required approval.
+Verify the current account has repo admin rights. Repeat Phase 3c on the
+same head, verify zero commits behind `main` and all other gates passing,
+then retry with `--admin` and
+`--match-head-commit "$QUALITY_VALIDATED_SHA"`. Never bypass any other rule
+or merge in stack-ready mode. Verify the merged result before reporting
+success. Leave remote branch cleanup to repository settings unless authorized.
 
 **Fix discipline (every fix agent must follow):** (1) Fix CI and review together
 in one push, only after BOTH signals are terminal — review fixes routinely cause
@@ -350,7 +383,7 @@ the work yourself." Only the lead commits and pushes.
 
 ## Scheduling wake-ups (NEVER sleep-poll in a DAEX Work chat)
 
-**DAEX Work chat (Claude Agent SDK, Codex, Antigravity, Cursor, etc.):**
+**DAEX Work chat (Claude Agent SDK, Codex, Antigravity, etc.):**
 Never run a foreground `sleep`, `Start-Sleep`, `until ... ; do sleep N; done`,
 `gh run watch`, `gh pr checks --watch`, or `tool:sleep` loop while waiting on
 CI, review bots, or rate-limit resets — mid-turn sleeps waste wall time AND
@@ -362,8 +395,7 @@ work), then when `next` is `wait`:
   - **Mandatory timer:** `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler). Preserve ALL original `/ship` arguments (including `--stack-ready --base <parent>` when in stack mode).
   - **Optional fast-wake:** `daex prs watch <pr>` wakes early on CI completion or new review comments, but does **not** wake when a review bot (such as Greptile) finishes clean with zero comments — never rely on `daex prs watch` alone without the timer (cancel any superseded pending timer with `daex chat scheduled-work cancel <id>` before arming a new one), and never use `daex prs ship <pr>` in `--stack-ready` mode (it adds merge instructions).
   Use `--in 4m` just after a push, `--in 12m` while CI or review bots are
-  running, and `--in 30m` when only a person is left. When the only pending
-  signal is a bot's grace period, wake at its original deadline. For a delivered
+  running, and `--in 30m` when only a person is left. For a delivered
   Greptile review, recheck one minute after submission. Follow Phase 5 if the
   check is still stuck, including in stack mode.
 - **GitHub GraphQL rate limit exhausted (`threadsUnavailable` / `resets <ISO>`):**
@@ -382,8 +414,7 @@ the next intended wake time rather than running an infinite shell sleep loop.
 - **Phase 0:** Verify branch identity and local evidence. Adopt a matching
   PR or publish once. Stop after creation if that was the request.
 - **Phase 1 — Poll:** run `node scripts/ship-poll.mjs --pr <n>`. Wait while it
-  reports CI or a review bot running. After one 12-minute grace window, classify
-  bots with zero evidence as inactive/terminal-neutral. Its `next` field is the
+  reports CI or a review running. Its `next` field is the
   Phase 2 route. Don't fix on a partial signal.
 - **Phase 2:** Follow the playbook's route for `next`. A fix count never
   clears a check or review. If fixes recur, reassess the failure class and

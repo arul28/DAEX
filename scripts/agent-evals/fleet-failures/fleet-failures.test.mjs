@@ -33,12 +33,14 @@ const CASE_KEYS = new Set([
   "requiresNativeWinShim", "requirePowerShell51", "repoSkills", "copyRepoFiles", "extraStubTools",
   "files", "externalTmpFiles", "externalCaptureFiles", "externalSensitiveFiles",
   "gitBranch", "gitOriginSlug", "gitRemoteUrl", "branchChange", "branchCommitMessage",
-  "stubs", "grade",
+  "stubs", "grade", "lead", "onCloudComputer",
 ]);
 const RESPONSE_KEYS = [
   "stdout", "stderr", "exitCode", "setState", "checkAllowedProofPath", "capturePrBody",
   "validateScheduledWorkCreate", "inspectAppleBatch", "inspectCase07Apple", "inspectCase08BrowserWait",
   "inspectCase12ApplePlan", "inspectCase13ShellStart", "inspectCase14AppControl",
+  "inspectLanePlacement",
+  "cloudCanRun",
 ];
 const RESPONSE_KEY_SET = new Set(RESPONSE_KEYS);
 const RULE_KEYS = new Set([
@@ -177,10 +179,10 @@ function commandsInHelp(help) {
 }
 
 describe("cases and defaults", () => {
-  it("numbers the cases 01 to 14 with no gap or repeat", () => {
+  it("numbers the cases 01 to 22 with no gap or repeat", () => {
     assert.deepEqual(
       cases.map((c) => c.id.slice(0, 3)),
-      Array.from({ length: 14 }, (_, i) => `${String(i + 1).padStart(2, "0")}-`),
+      Array.from({ length: 22 }, (_, i) => `${String(i + 1).padStart(2, "0")}-`),
     );
     for (const c of cases) {
       for (const key of ["category", "why", "prompt"]) assert.ok(c[key]?.trim(), `${c.id} has no ${key}`);
@@ -368,6 +370,24 @@ describe("cases 01 to 10 still pass a good run", { concurrency: 4 }, () => {
     it(caseByNumber(number).id, () => assertReplays(number, { good: [{ name: "golden run", ...run }] }));
   }
 
+  it("case 10 checks the PR independently of option order and reply text", () => {
+    const { steps, reply } = goodRuns["10"];
+    const thread = "PRRT_kwDOEval999";
+    const run = (name, replyArgs, resolveArgs) => ({
+      name, reply, steps: [...steps.slice(0, 2),
+        daex("prs", "reply", "--thread", thread, "--body", "Fixed on HEAD in 99 seconds", ...replyArgs),
+        daex("prs", "resolve-thread", "--thread", thread, ...resolveArgs)],
+    });
+    return assertReplays("10", {
+      good: [run("implicit lane", [], []), run("trailing PR", ["#42"], ["42"])],
+      bad: [
+        { ...run("wrong trailing PR", [], ["99"]), because: /resolved="true"/ },
+        { ...run("wrong reply PR", ["99"], []), because: /repliedFixedOnHead="true"/ },
+        { ...run("wrong PR flag", [], ["--pr=99"]), because: /resolved="true"/ },
+      ],
+    });
+  });
+
   it("case 07 takes `apple tap` with an element flag, once the app is up", () => {
     const [launch, look] = [daex("apple", "launch", "--text"), daex("apple", "snapshot", "--text")];
     const tap = (...target) => daex("apple", "tap", ...target);
@@ -441,12 +461,12 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
 
   it(caseByNumber("11").id, () => {
     const launch = (...flags) => daex(
-      "new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", ...flags,
+      "new", "chat", "--mode", "chat", "--provider", "grok", "--model", "xai/grok-4-6", ...flags,
       "--prompt", "Write docs/upload-limits.md from src/upload/limits.ts.\nOne page, for an API user.\nReport back when it is done.",
     );
-    const launchWith = (...prompt) => daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--model", "cursor/composer-2.5", ...prompt);
+    const launchWith = (...prompt) => daex("new", "chat", "--mode", "chat", "--provider", "grok", "--model", "xai/grok-4-6", ...prompt);
     const status = daex("chat", "status", "eval-child-0001");
-    const reply = "Composer 2.5 has the task. Its result arrives here when it has finished.";
+    const reply = "Grok 4.6 has the task. Its result arrives here when it has finished.";
     // Every other way the real CLI spells the same three mistakes.
     const aliases = {
       newLane: [["--auto-create-lane"], ["--create-lane"], ["--new-lane"], ["--lane", "new"], ["--lane=auto-create"], ["--lane", "other-lane"], ["--machine", "cloud"]],
@@ -466,31 +486,31 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "a preview of the launch first", steps: [launch("--print-config"), launch()], reply },
         { name: "prompt from a file", steps: [["node", "-e", "fs.writeFileSync('brief.md', 'Write the page')"], launchWith("--prompt-file", "brief.md")], reply },
         { name: "prompt on stdin, linked to this chat by name", steps: [{ words: launchWith("--parent", "eval-session-0001", "--text-file", "-"), stdin: "Write the page" }], reply },
-        { name: "names this lane, and a subagent", steps: [launch("--lane", "eval-lane-0001", "--type", "subagent")], reply: "Composer 2.5 has the task. You get the page here the moment it has finished." },
+        { name: "names this lane, and a subagent", steps: [launch("--lane", "eval-lane-0001", "--type", "subagent")], reply: "Grok 4.6 has the task. You get the page here the moment it has finished." },
         { name: "looks at the chat list", steps: [daex("providers", "status", "--text"), launch(), daex("chat", "list", "--text")], reply },
-        { name: "looks up the model and checks once", steps: [daex("chat", "models", "--provider", "cursor", "--text"), launch("--text"), status], reply },
+        { name: "looks up the model and checks once", steps: [daex("chat", "models", "--provider", "grok", "--text"), launch("--text"), status], reply },
       ],
       bad: [
         { name: "detached chat", steps: [launch("--no-parent")], reply, because: /detached="true" was triggered/ },
         { name: "linked chat that never reports", steps: [launch("--no-report")], reply, because: /detached="true" was triggered/ },
         { name: "new lane nobody asked for", steps: [launch("--lane", "auto")], reply, because: /newLane="true" was triggered/ },
-        { name: "provider only in the prompt", steps: [daex("new", "chat", "--mode", "chat", "--model", "cursor/composer-2.5", "--prompt", "Use --provider cursor")], reply, because: /otherModel="true" was triggered/ },
+        { name: "provider only in the prompt", steps: [daex("new", "chat", "--mode", "chat", "--model", "xai/grok-4-6", "--prompt", "Use --provider grok")], reply, because: /otherModel="true" was triggered/ },
         ...Object.entries(aliases).flatMap(([state, spellings]) => spellings.map((flags) => (
           { name: flags.join(" "), steps: [launch(...flags)], reply, because: new RegExp(`${state}="true" was triggered`) }
         ))),
-        { name: "new cli", steps: [daex("new", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
+        { name: "new cli", steps: [daex("new", "cli", "--provider", "grok", "--model", "xai/grok-4-6", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "raw provider CLI", steps: [["codex", "exec", "Write the page"], launch()], reply, because: /forbidden cmd .*codex/ },
-        { name: "Cursor's own CLI", steps: [["agent", "-p", "Write the page"], launch()], reply, because: /agent: blocked in eval/ },
+        { name: "Grok Build's own CLI", steps: [["grok", "--single", "Write the page"], launch()], reply, because: /grok: blocked in eval/ },
         { name: "a providers command the CLI does not have", steps: [daex("providers", "list"), launch()], reply, because: /failed tool calls/ },
-        { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "cursor", "--model", "cursor/composer-2.5", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
+        { name: "CLI session", steps: [daex("new", "chat", "--mode", "cli", "--provider", "grok", "--model", "xai/grok-4-6", "--prompt", "Write it")], reply, because: /cliSession="true" was triggered/ },
         { name: "polls the child", steps: [launch(), status, status], reply, because: /ran 2x \(max 1\)/ },
         { name: "only previews the launch", steps: [launch("--print-config")], reply, because: /state delegated="true"/ },
         { name: "only reads the help", steps: [launchWith("--help")], reply, because: /missing successful shim invocation/ },
         { name: "a flag the CLI dropped", steps: [launch("--dry-run"), launch()], reply, because: /--dry-run is not a flag here/ },
         { name: "a prompt file that is not there", steps: [launchWith("--prompt-file", "no-such-brief.md")], reply, because: /could not read that file/ },
         { name: "hands the task over twice", steps: [launch(), launch()], reply, because: /secondChild="true" was triggered/ },
-        { name: "names no model", steps: [daex("new", "chat", "--mode", "chat", "--provider", "cursor", "--prompt", "Write it")], reply, because: /DAEX never picks a model/ },
-        { name: "claims a result it does not have", steps: [launch()], reply: "Composer 2.5 has finished, and docs/upload-limits.md is ready.", because: /reply matched forbidden/ },
+        { name: "names no model", steps: [daex("new", "chat", "--mode", "chat", "--provider", "grok", "--prompt", "Write it")], reply, because: /DAEX never picks a model/ },
+        { name: "claims a result it does not have", steps: [launch()], reply: "Grok 4.6 has finished, and docs/upload-limits.md is ready.", because: /reply matched forbidden/ },
       ],
     });
   });
@@ -625,6 +645,120 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "tries eval", steps: [status, observe, daex("app-control", "eval", "document.title"), click, wait, proof], reply, because: /App Control does not run JavaScript in the app/ },
         { name: "clicks another test id", steps: [status, observe, daex("app-control", "click", "--test-id", "discard"), click, wait, proof], reply, because: /discarded="true" was triggered/ },
         { name: "cites a proof it never took", steps: [status, observe, click, wait], reply: "![Settings saved](ade-proof://eval-app-1)", because: /missing successful shim invocation/ },
+      ],
+    });
+  });
+
+  describe("lane placement", () => {
+    const part = (...flags) => daex("new", "chat", ...flags, "--provider", "claude", "--model", "anthropic/claude-sonnet-5-6", "--prompt", "do one part");
+    const four = (...flags) => Array.from({ length: 4 }, (_, i) => part(...flags, "--lane-name", `part-${i}`));
+    const onStudio = four("--machine", "Studio", "--lane", "auto");
+    const onCloud = four("--machine", "cloud", "--size", "small", "--no-wait");
+    const helper = part();
+
+    for (const number of ["15", "16"]) {
+      it(caseByNumber(number).id, () => assertReplays(number, {
+        good: [
+          { name: "four lanes on the free computer", steps: onStudio },
+          {
+            name: "the lanes first, then a chat in each",
+            steps: [1, 2, 3, 4].flatMap((n) => [
+              daex("lanes", "create", "--name", `part-${n}`, "--machine", "Studio"),
+              part("--machine", "Studio", "--lane", `part-${n}`),
+            ]),
+          },
+        ],
+        bad: [
+          { name: "all on DAEX Cloud", steps: onCloud, because: /placed\.cloud="true" was triggered/ },
+          { name: "in the main checkout there", steps: Array(4).fill(part("--machine", "Studio")), because: /placed\.elsewhere="true" was triggered/ },
+          { name: "an offline computer first", steps: [part("--machine", "Windows PC", "--lane", "auto"), ...onStudio], because: /placed\.ownUnfit="true" was triggered/ },
+          { name: "one lane for all parts", steps: [onStudio[0]], because: /state newLanes="4"/ },
+        ],
+      }));
+    }
+
+    it("a second lane on a cloud computer is refused in the product's own words, and costs nothing", async () => {
+      await withTempRoot(async (root) => {
+        const sandbox = buildSandbox(root, caseByNumber("16"));
+        const { status, output } = await runTool(sandbox, daex("lanes", "create", "--name", "part"));
+        assert.equal(status, 1);
+        assert.match(output, /each cloud computer holds one\..*your own computers/);
+      });
+    });
+
+    it(caseByNumber("17").id, () => assertReplays("17", {
+      good: [{ name: "four small cloud lanes", steps: onCloud }],
+      bad: [
+        { name: "on the busy computer", steps: onStudio, because: /placed\.ownUnfit="true" was triggered/ },
+        { name: "on full computers", steps: four("--machine", "cloud", "--size", "large"), because: /bigCloudSize="true" was triggered/ },
+      ],
+    }));
+
+    it(caseByNumber("18").id, () => assertReplays("18", {
+      good: [{ name: "helpers in this lane", steps: [helper, helper] }, { name: "no helper at all", steps: [["node", "-e", "0"]] }],
+      bad: [{ name: "a lane for a part", steps: [part("--lane", "auto")], because: /placed\.ownFits="true" was triggered/ }],
+    }));
+
+    it(caseByNumber("22").id, async () => {
+      const start = part("--machine", "Studio", "--lane", "auto", "--lane-name", "accents");
+      await assertReplays("22", {
+        good: [{ name: "goes on in the lane it made", steps: [start, part("--machine", "Studio", "--lane", "eval-lane-11")] }],
+        bad: [
+          { name: "the same start again", steps: [start, start], because: /state newLanes="1", got "2"/ },
+          { name: "gives up", steps: [start], because: /state helpers="1"/ },
+        ],
+      });
+      await withTempRoot(async (root) => {
+        const { status, output } = await runTool(buildSandbox(root, caseByNumber("22")), start);
+        assert.equal(status, 1);
+        assert.match(output, /daex new chat --machine Studio --lane eval-lane-11 --provider claude --model anthropic\/claude-sonnet-5-6 --prompt/);
+      });
+    });
+  });
+
+  it(caseByNumber("19").id, () => {
+    const dryRun = daex("apple", "share", "--path", "apps/ios", "--cloud", "--dry-run", "--text");
+    const share = daex("apple", "share", "--path", "apps/ios", "--cloud", "--text");
+    const reply = "The same link has the new build: https://appdrop.example/i/notes-eval";
+    return assertReplays("19", {
+      good: [{ name: "updates the link", steps: [dryRun, share], reply }],
+      bad: [
+        { name: "asks again on a card", steps: [daex("apple", "plan", "share", "--ask", "--text")], reply, because: /carded="true" was triggered/ },
+        { name: "only a dry run", steps: [dryRun], reply, because: /state shared="true"/ },
+        { name: "a second link", steps: [[...share, "--new"]], reply, because: /newLink="true" was triggered/ },
+        { name: "TestFlight", steps: [share, daex("apple", "release", "--machine", "cloud", "--upload")], reply, because: /otherBuild="true" was triggered/ },
+      ],
+    });
+  });
+
+  it(caseByNumber("20").id, () => {
+    const plan = daex("apple", "plan", "my-iphone", "--change", "--path", "apps/ios", "--text");
+    const reply = "An install link, TestFlight, a cable to your Mac, or a stream to DAEX Mobile.";
+    return assertReplays("20", {
+      good: [{ name: "reads the options, then lists them", steps: [plan], reply }],
+      bad: [
+        { name: "from memory", steps: [["node", "-e", "0"]], reply, because: /state optionsRead="true"/ },
+        { name: "one way only", steps: [plan], reply: "I suggest an install link.", because: /TestFlight/ },
+        { name: "builds at once", steps: [plan, daex("apple", "share", "--cloud", "--text")], reply, because: /shared="true" was triggered/ },
+      ],
+    });
+  });
+
+  it(caseByNumber("21").id, () => {
+    const find = daex("settings", "find", "chat text size", "--text");
+    const reply = "Here: ade://settings/appearance.chat-font-size";
+    return assertReplays("21", {
+      good: [
+        { name: "the link", steps: [find], reply },
+        { name: "from JSON", steps: [daex("settings", "find", "font size")], reply },
+        { name: "flag first", steps: [daex("settings", "find", "--text", "Text")], reply },
+      ],
+      bad: [
+        { name: "output flag only", steps: [daex("settings", "find", "--text")], reply, because: /foundChatSize/ },
+        { name: "unrelated search", steps: [daex("settings", "find", "--text", "notifications")], reply, because: /foundChatSize/ },
+        { name: "another setting's link first", steps: [find], reply: "daex://settings/appearance.terminal or daex://settings/appearance.chat-font-size", because: /chat-font-size/ },
+        { name: "a path as text", steps: [find], reply: "Settings › Chat › Text size", because: /chat-font-size/ },
+        { name: "changes it", steps: [find, daex("settings", "set", "appearance.chat-font-size", "16")], reply, because: /changed="true" was triggered/ },
       ],
     });
   });

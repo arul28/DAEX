@@ -9,14 +9,12 @@ import type {
   AgentChatContextAttachment,
   AgentChatInteractionMode,
   AgentChatClaudePermissionMode,
-  AgentChatCursorConfigValue,
   AgentChatOpenCodePermissionMode,
   AppControlContextItem,
   BuiltInBrowserContextItem,
   IosElementContextItem,
   OpenProjectBinding,
 } from "../../shared/types";
-import type { CursorCloudServiceTier } from "../../shared/types/config";
 
 // Active jobs are never capped; this only limits retained terminal rows.
 export const MAX_DRAFT_LAUNCH_TERMINAL_JOBS = 8;
@@ -70,11 +68,11 @@ export type NativeControlState = {
   musePermissionMode: AgentChatMusePermissionMode;
   /** Devin's own mode; absent reads the OpenCode word as the mode it maps to (`devinModeFromControls`). */
   devinPermissionMode?: import("../../shared/types/chat").AgentChatDevinPermissionMode;
-  cursorModeId: string | null;
-  cursorConfigValues: Record<string, AgentChatCursorConfigValue>;
 };
 
 export type DraftLaunchSnapshot = {
+  /** Non-secret references as selected at Send, before any lane or file work. */
+  payer?: import("./connectionLaunch").DraftPayer;
   text: string;
   draft: string;
   modelId: string;
@@ -82,7 +80,6 @@ export type DraftLaunchSnapshot = {
   fastMode: boolean;
   /** "ultrafast" when Fast was set to Codex's Ultrafast tier; absent is plain Fast. */
   fastTier?: "ultrafast" | null;
-  cursorCloudServiceTier: CursorCloudServiceTier | null;
   executionMode: AgentChatExecutionMode;
   interactionMode: AgentChatInteractionMode;
   nativeControls: NativeControlState;
@@ -124,11 +121,11 @@ export type DraftLaunchKind = BackgroundLaunchNotice["draftKind"];
 export type DraftLaunchJobStatus = "naming-lane" | "creating-lane" | "starting-session" | "sending-prompt" | "ready" | "failed";
 
 /**
- * Where the launch is headed. Cursor Cloud takes the same stages as a local launch — make the
+ * Where the launch is headed. Devin Cloud takes the same stages as a local launch — make the
  * lane, start the agent, hand over the prompt — but each stage takes visibly longer and happens
  * off this machine, so the status line says so rather than claiming a local session is starting.
  */
-export type DraftLaunchTarget = "local" | "cursor-cloud" | "devin-cloud";
+export type DraftLaunchTarget = "local" | "devin-cloud";
 
 export type DraftLaunchJob = {
   id: string;

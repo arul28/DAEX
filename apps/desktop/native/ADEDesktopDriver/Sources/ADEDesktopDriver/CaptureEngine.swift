@@ -364,15 +364,13 @@ final class CaptureEngine {
             }
         }
         let content = try shareableContent(deadline: deadline)
-        if let windowId, let window = content.windows.first(where: { $0.windowID == windowId }) {
-            let filter = SCContentFilter(desktopIndependentWindow: window)
-            return (filter, Int(window.frame.width), Int(window.frame.height), false)
-        }
-        // A window capture with no display to fall back to (App Control records
-        // one app window, not a lane display). A window that is not listed yet
-        // is a race worth retrying; one that closed is not, and the retry
-        // budget runs out on it.
-        if let windowId, displayId == 0 {
+        if let windowId {
+            if let window = content.windows.first(where: { $0.windowID == windowId }) {
+                let filter = SCContentFilter(desktopIndependentWindow: window)
+                return (filter, Int(window.frame.width), Int(window.frame.height), false)
+            }
+            // A requested window capture must never silently fall through to
+            // the full lane display when the window is missing or closed.
             throw CaptureError.noSurface("Window \(windowId) is not available to ScreenCaptureKit. It may have closed.")
         }
         if displayId != 0, let display = content.displays.first(where: { $0.displayID == displayId }) {
@@ -547,13 +545,22 @@ final class CaptureEngine {
         windowId: CGWindowID?,
         configuration: SCStreamConfiguration,
         sink: CaptureFrameSink,
-        label: String
+        label: String,
+        deadline: Date? = nil
     ) throws -> SCStream {
         var attempt = 0
         var lastError: Error = CaptureError.failed("\(label) never started.")
+        if Self.budgetSpent(deadline) {
+            throw CaptureError.failed("ScreenCaptureKit did not answer the \(label) start request in time.")
+        }
         while true {
             do {
-                let (contentFilter, _, _, _) = try filter(displayId: displayId, windowId: windowId, bypassCache: attempt > 0)
+                let (contentFilter, _, _, _) = try filter(
+                    displayId: displayId,
+                    windowId: windowId,
+                    deadline: deadline,
+                    bypassCache: attempt > 0
+                )
                 let stream = SCStream(filter: contentFilter, configuration: configuration, delegate: sink)
                 do {
                     try stream.addStreamOutput(
@@ -580,7 +587,10 @@ final class CaptureEngine {
                     // interrupted every other stream in the process.
                     if givenUp, error == nil { stream.stopCapture { _ in } }
                 }
-                RunLoopPump.wait(until: { settled.isSet || stoppedWhileStarting.value != nil }, timeout: 10)
+                RunLoopPump.wait(
+                    until: { settled.isSet || stoppedWhileStarting.value != nil },
+                    timeout: Self.waitWithin(10, deadline)
+                )
                 if !settled.isSet, let stopError = stoppedWhileStarting.value {
                     // The stream stopped before its start answered. Given up on
                     // the same way as a start that never answers, but at once.
@@ -611,20 +621,26 @@ final class CaptureEngine {
                 return stream
             } catch {
                 lastError = error
-                guard attempt < Self.startBackoffs.count, Self.isRetryableStartFailure(error) else { break }
+                guard attempt < Self.startBackoffs.count,
+                      !Self.budgetSpent(deadline),
+                      Self.isRetryableStartFailure(error)
+                else { break }
                 let delay = Self.startBackoffs[attempt]
+                if let deadline, deadline.timeIntervalSinceNow <= delay { break }
                 log("\(label) start failed (\(Self.describe(error))); retrying in \(Int(delay * 1000))ms")
                 // Pumped, not slept: the main thread is still answering every
                 // other lane's requests while this one backs off.
-                RunLoopPump.wait(until: { false }, timeout: delay)
+                RunLoopPump.wait(until: { false }, timeout: Self.waitWithin(delay, deadline))
+                if Self.budgetSpent(deadline) { break }
                 attempt += 1
             }
         }
         if case CaptureError.noSurface(let message) = lastError {
             throw CaptureError.noSurface(message)
         }
+        let tries = attempt == 0 ? "1 attempt" : "\(attempt + 1) attempts"
         throw CaptureError.failed(
-            "\(label) could not start after \(attempt + 1) attempts: \(Self.describe(lastError))"
+            "\(label) could not start after \(tries): \(Self.describe(lastError))"
         )
     }
 
@@ -801,9 +817,12 @@ final class CaptureEngine {
             windowId: windowId,
             configuration: configuration,
             sink: sink,
-            label: "screenshot"
+            label: "screenshot",
+            deadline: deadline
         )
-        RunLoopPump.wait(until: { captured.value != nil || streamFailure.value != nil }, timeout: Self.waitWithin(10, deadline))
+        if captured.value == nil && streamFailure.value == nil && !Self.budgetSpent(deadline) {
+            RunLoopPump.wait(until: { captured.value != nil || streamFailure.value != nil }, timeout: Self.waitWithin(10, deadline))
+        }
         stream.stopCapture { _ in }
         if let image = captured.value { return image }
         if let error = streamFailure.value { throw error }

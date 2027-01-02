@@ -12,16 +12,35 @@
  * only where a probe exists — a button that always answers "this provider does
  * not support verification" teaches people to stop pressing buttons.
  */
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus } from "@phosphor-icons/react";
 import { COLORS, MONO_FONT, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
 import { ProviderPanel } from "../../providerSectionPrimitives";
 import { confirmDialog } from "../../../ui/dialog";
+import { Banner } from "../../../ui/notice/Banner";
 import { ProviderErrorRow, SourceBadge } from "../providerUi";
 import {
   DEFAULT_API_CREDENTIAL_ID,
+  nativeKeyProvider,
   type ApiCredentialSummary,
 } from "../../../../../shared/types/apiCredentials";
+import { useThisMachineKeyRead } from "../../../../state/accountProjectListStore";
+import {
+  AddApiKeyButton,
+  ApiKeyAccountCard,
+  ApiKeySuggestionCard,
+  EnvironmentKeyCard,
+  ExtraKeyCards,
+  useApiKeySheet,
+  useKeySuggestion,
+} from "../accounts/ApiKeyAccountCard";
+import { signInMachineWords } from "../signInSheetParts";
+import {
+  CLOUD_COMPUTER_PLACE,
+  useAccountProviderKeys,
+  useKeyPlace,
+  type KeyPlace,
+} from "./useAccountProviderKeys";
 import type { SettingsProviderId } from "../types";
 import { AddApiKeySheet, type ApiKeyDraft } from "./AddApiKeySheet";
 import { useApiCredentials } from "./useApiCredentials";
@@ -48,6 +67,8 @@ export type ProviderApiKeysPanelProps = {
   onAfterSave?: (draft: ApiKeyDraft) => Promise<void>;
   /** Run after a successful delete, for the same reason. */
   onAfterRemove?: (credential: ApiCredentialSummary) => Promise<void>;
+  /** Run after an account-backed native key (such as xAI for Grok Build) is saved, updated, or deleted. */
+  onAccountKeyChanged?: () => void;
 };
 
 const READ_ONLY_LINE = `Managed outside ${BRAND.NAME} — clear the env/config value to remove.`;
@@ -101,7 +122,7 @@ function KeyRow({
           <code style={{ fontSize: 10, fontFamily: MONO_FONT, color: COLORS.textSecondary }}>{envVar}</code>
         ) : null}
         {credential.maskedTail ? (
-          <code style={{ fontSize: 10, fontFamily: MONO_FONT, color: COLORS.textDim, marginLeft: "auto" }}>
+          <code data-ph-mask="" data-streamer-private="" style={{ fontSize: 10, fontFamily: MONO_FONT, color: COLORS.textDim, marginLeft: "auto" }}>
             {credential.maskedTail}
           </code>
         ) : null}
@@ -135,7 +156,7 @@ function KeyRow({
             {credential.models.length} model{credential.models.length === 1 ? "" : "s"}
           </span>
         ) : null}
-        {editable ? null : (
+        {credential.source === "store" ? null : (
           <span style={{ fontSize: 10, fontFamily: SANS_FONT, color: COLORS.textMuted }}>{READ_ONLY_LINE}</span>
         )}
 
@@ -188,7 +209,103 @@ function KeyRow({
   );
 }
 
-export function ProviderApiKeysPanel({
+/**
+ * Account-backed xAI API key card for Grok Build on a computer's Settings page:
+ * shows the saved key, its computer scope, rejection/test/replace controls,
+ * cross-computer suggestion ("Use here"), environment key fallback, and opens
+ * the full account API key sheet (`ProviderApiKeySheet`).
+ */
+function GrokAccountApiKeyPanel({ onChanged }: { onChanged?: () => void }) {
+  const { pin, isThisMachine, machineName, machineId, isCloudComputer } = useSettingsMachineScope();
+  const pagePlace = useKeyPlace();
+  const thisKey = useThisMachineKeyRead(isThisMachine && !isCloudComputer && !pagePlace.whereKey).machineKey;
+  const place = useMemo<KeyPlace>(
+    () => (isCloudComputer
+      ? CLOUD_COMPUTER_PLACE
+      : { kind: "computer", whereKey: pagePlace.whereKey ?? (isThisMachine ? thisKey : null) }),
+    [isCloudComputer, isThisMachine, pagePlace.whereKey, thisKey],
+  );
+  const keys = useAccountProviderKeys({ provider: "grok", pin, place });
+  const where = signInMachineWords(isThisMachine, machineName);
+  const sheet = useApiKeySheet(keys, where, () => onChanged?.());
+  const suggestion = useKeySuggestion(keys, "grok", machineId);
+  const envKey = keys.environment[0] ?? null;
+  const active = Boolean(
+    keys.saved?.here
+      && !keys.saved.rejectedAt
+      && (isCloudComputer ? keys.saved.useForCloudChats : keys.saved.useWhenSignedOut),
+  );
+
+  return (
+    <ProviderPanel
+      title={keys.spec.name}
+      bodyStyle={{ gap: 10 }}
+      actions={isCloudComputer ? null : <AddApiKeyButton keys={keys} offered={suggestion.shown} onOpen={sheet.open} />}
+    >
+      {keys.error ? (
+        <Banner layout="inline" model={{
+          id: "grok-key-read",
+          tone: "warning",
+          title: keys.error,
+          actions: [
+            keys.cloudReplacementId || keys.personalCloudAccess
+              ? { label: "Cloud key settings", variant: "secondary", onClick: sheet.replace }
+              : { label: "Try again", variant: "secondary", onClick: () => void keys.reload() },
+          ],
+        }} />
+      ) : null}
+      {(keys.saved?.here || (!keys.loading && envKey) || keys.extra.length > 0 || suggestion.shown) ? (
+        <div className="ade-pv-signcards">
+          <ApiKeyAccountCard
+            keys={keys}
+            inUse={active}
+            onSelect={null}
+            onManage={sheet.open}
+            onReplace={sheet.replace}
+          />
+          {!keys.saved?.here && !keys.loading && envKey ? (
+            <EnvironmentKeyCard
+              name={keys.spec.name}
+              envVar={envKey.envVar ?? (isCloudComputer ? null : "XAI_API_KEY")}
+              tail={envKey.maskedTail ?? null}
+              inUse={!isCloudComputer}
+              detectedOnCloud={isCloudComputer}
+            />
+          ) : null}
+          <ExtraKeyCards keys={keys} placeName={where} onChanged={onChanged} />
+          {suggestion.shown ? (
+            <ApiKeySuggestionCard
+              keys={keys}
+              onDismiss={suggestion.dismiss}
+              placeName={where}
+              onManage={sheet.open}
+              onAdded={onChanged}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      {keys.loading ? (
+        <p className="ade-pv-signcard-note" role="status">Checking for a saved key…</p>
+      ) : !keys.error && !keys.saved?.here && !envKey && !suggestion.shown ? (
+        <p className="ade-pv-signcard-note">
+          {isCloudComputer
+            ? `Manage your ${keys.spec.name} for all cloud computers under ${BRAND.CLOUD_NAME}.`
+            : `Add an ${keys.spec.name} to run Grok Build chats and terminals when signed out. Bills your ${keys.spec.billing}.`}
+        </p>
+      ) : null}
+      {sheet.element}
+    </ProviderPanel>
+  );
+}
+
+export function ProviderApiKeysPanel(props: ProviderApiKeysPanelProps) {
+  if (nativeKeyProvider(props.provider) === "xai") {
+    return <GrokAccountApiKeyPanel onChanged={props.onAccountKeyChanged} />;
+  }
+  return <LegacyProviderApiKeysPanel {...props} />;
+}
+
+function LegacyProviderApiKeysPanel({
   provider,
   providerLabel,
   additionalProviders,
@@ -210,6 +327,52 @@ export function ProviderApiKeysPanel({
   const [sheet, setSheet] = useState<{ existing: ApiCredentialSummary | null } | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
   const [verify, setVerify] = useState<Record<string, { busy: boolean; message: string | null; ok: boolean | null }>>({});
+  const verifySeqRef = useRef<Record<string, number>>({});
+  const prevCredentialFingerprintsRef = useRef<Map<string, string>>(new Map());
+
+  const clearVerify = useCallback((...ids: string[]) => {
+    const unique = ids.filter(Boolean);
+    if (unique.length === 0) return;
+    for (const id of unique) {
+      verifySeqRef.current[id] = (verifySeqRef.current[id] ?? 0) + 1;
+    }
+    setVerify((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of unique) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    const nextMap = new Map<string, string>();
+    for (const credential of credentials) {
+      const id = `${credential.provider}#${credential.credentialId}`;
+      const fingerprint = [
+        credential.source,
+        credential.maskedTail ?? "",
+        credential.updatedAt ?? "",
+        credential.baseUrl ?? "",
+        credential.label,
+      ].join("|");
+      nextMap.set(id, fingerprint);
+    }
+    const prevMap = prevCredentialFingerprintsRef.current;
+    const staleIds: string[] = [];
+    for (const [id, prevFingerprint] of prevMap) {
+      if (nextMap.get(id) !== prevFingerprint) staleIds.push(id);
+    }
+    for (const id of nextMap.keys()) {
+      if (!prevMap.has(id)) staleIds.push(id);
+    }
+    prevCredentialFingerprintsRef.current = nextMap;
+    if (staleIds.length > 0) clearVerify(...staleIds);
+  }, [clearVerify, credentials]);
 
   const hasDefaultStoreRow = credentials.some(
     (row) => row.source === "store"
@@ -243,12 +406,16 @@ export function ProviderApiKeysPanel({
         ...(draft.models.length ? { models: draft.models } : {}),
       });
     }
+    clearVerify(
+      `${writeProvider}#${credentialId ?? DEFAULT_API_CREDENTIAL_ID}`,
+      ...(existing ? [`${existing.provider}#${existing.credentialId}`] : []),
+    );
     await onAfterSave?.(draft);
     await reload();
     refreshAccountKeys();
     setSheet(null);
     setWriteError(null);
-  }, [hasDefaultStoreRow, onAfterSave, pin, refreshAccountKeys, reload, sheet, spec, store]);
+  }, [clearVerify, hasDefaultStoreRow, onAfterSave, pin, refreshAccountKeys, reload, sheet, spec, store]);
 
   const onDelete = useCallback(async (credential: ApiCredentialSummary) => {
     const ok = await confirmDialog({
@@ -264,6 +431,7 @@ export function ProviderApiKeysPanel({
       } else {
         await remove(credential.provider, credential.credentialId);
       }
+      clearVerify(`${credential.provider}#${credential.credentialId}`);
       await onAfterRemove?.(credential);
       await reload();
       refreshAccountKeys();
@@ -271,15 +439,19 @@ export function ProviderApiKeysPanel({
     } catch (err) {
       setWriteError(providerActionMessage(err, "That key change did not go through."));
     }
-  }, [onAfterRemove, pin, refreshAccountKeys, reload, remove, spec.legacyDefaultSlot]);
+  }, [clearVerify, onAfterRemove, pin, refreshAccountKeys, reload, remove, spec.legacyDefaultSlot]);
 
   const onVerify = useCallback(async (credential: ApiCredentialSummary) => {
     const id = `${credential.provider}#${credential.credentialId}`;
+    const seq = (verifySeqRef.current[id] ?? 0) + 1;
+    verifySeqRef.current[id] = seq;
     setVerify((prev) => ({ ...prev, [id]: { busy: true, message: null, ok: null } }));
     try {
       const result = await window.ade.ai.verifyApiKey(credential.provider, pin);
+      if (verifySeqRef.current[id] !== seq) return;
       setVerify((prev) => ({ ...prev, [id]: { busy: false, message: result.message, ok: result.ok } }));
     } catch (err) {
+      if (verifySeqRef.current[id] !== seq) return;
       setVerify((prev) => ({
         ...prev,
         [id]: { busy: false, message: providerActionMessage(err, "This key could not be checked."), ok: false },

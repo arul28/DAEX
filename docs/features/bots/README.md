@@ -11,6 +11,15 @@ one when the person asks it to in that chat.
 A scout is not a lane or a subagent. Those are throwaway work for one task; a
 scout stays until the person deletes it, and only the person can.
 
+A Scout on the person's own computer follows Chat: it uses the same sign-in as
+an interactive chat there. A Cloud Scout needs a route that does not use a Claude
+or ChatGPT/Codex subscription, which means an Anthropic or OpenAI API key, Bedrock,
+Vertex AI, a custom provider or another provider's model. On DAEX Cloud a
+subscription runs only in a CLI session, and a Scout is never a CLI session
+([Claude and Codex subscriptions on DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only)).
+Chats and CLI sessions a Scout starts follow the computer they run on
+([Models and sign-ins](../automations/guardrails.md#models-and-sign-ins)).
+
 The code name is `bot`/`bots`: types, files, IPC channels, routes, setting
 keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 `BRAND.BOTS_NAME`, `BOTS_TAB_LABEL`, `BOT_NOUN` and `BOTS_NOUN` (Swift:
@@ -133,8 +142,10 @@ before scouts, which is a person's general computer); the push relay holds
 the scout's `bots.deleted.<id>` tombstone and no live scout's `bots.home.<id>`
 names that computer (`POST /directory/scouts/release-facts`, read-only,
 directory secret); and it rests with every lane's work saved, or it never
-joined the account, and it is not in a move, an update or a server job. One that
-joined and has no current save is kept. The delete is the person's own
+joined the account and its own ended launch says that nobody used it, and it is not in a move, an update or a server job. One that
+joined and has no current save is kept. One that never joined and may hold work
+is no Scout's any more after one try: it stays in the person's list, and one email
+tells them. The delete is the person's own
 (`DELETE /cloud/instances/:id` logic, `deleteComputerAsAsked`), reason
 `bot_deleted`, with `onlyIfRestedAt` from that rest, or under a claim
 (`idle_deleting_at`) for one that never joined. So billing, backups and the
@@ -422,7 +433,7 @@ decide. Lane, Git, PR and test commands are refused with the scout's way (start
 a lane in the project with `createLane`).
 
 Every scout runs on the CTO's providers (`CTO_LIVE_REDIRECT_PROVIDERS`:
-Claude, Codex, Cursor, OpenCode, Copilot and Antigravity, the ones whose chat takes a new
+Claude, Codex, OpenCode, Copilot and Antigravity, the ones whose chat takes a new
 message mid-turn), wherever it runs: a project's CTO in its project runtime
 and every scout in the bots scope alike. OpenCode in the bots scope was
 checked live on 2026-12-03: the scope admits a scout's own commands only by
@@ -832,10 +843,11 @@ side and nothing polls, so a reload, reconnect or replay draws the same rows.
   DAEX MCP may only list, show, read the status of and ask scouts, at any
   access level.
 
-## Changing a scout's brain
+## Changing a scout's model
 
-The settings page, `updateBot` and `daex scouts brain` do the same three
-writes: the `brain` row, the identity's `modelPreferences` (`updateIdentity`)
+In a scout's settings, **General** opens on **Model**, with the look below it. The
+settings page, `updateBot` and `daex scouts model` do the same three writes
+(`daex scouts brain` is the older name and still works): the `brain` row, the identity's `modelPreferences` (`updateIdentity`)
 and the live chat (`chat.updateSession`). The model is checked against the
 home's own model list first, and a model the scout can't run on where it runs
 (`botBrainRefusal`) is refused with nothing changed.
@@ -851,13 +863,13 @@ home's own model list first, and a model the scout can't run on where it runs
   computer's models (its machine pin), DAEX Cloud lists the account server's
   `GET /cloud/models`, which needs no computer. The pick is the `brain` row,
   written with the scout's other rows. A DAEX Cloud home that rests or is not
-  made yet keeps the picker in Settings › Brain too (row only, nothing woken),
-  and `daex scouts brain` saves the row when the home doesn't answer, checked
+  made yet keeps the picker in the scout's settings, General › Model, too (row only, nothing woken),
+  and `daex scouts model` saves the row when the home doesn't answer, checked
   against this build's models. The computer's bots scope starts the scout's
   chat on `bot.brain` (`botScope.ts` `host`) and applies a newer row on a
   registry change (`syncBrain`), so the first turn runs on the pick.
 - **Gap:** a project's CTO reads its model from the identity's
-  `modelPreferences` only, not the `brain` row. A brain change made away from
+  `modelPreferences` only, not the `brain` row. A model change made away from
   its home saves the row but leaves the CTO on its old model until it is
   changed on the home itself.
 

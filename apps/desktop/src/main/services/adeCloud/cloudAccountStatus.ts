@@ -91,8 +91,8 @@ export type CloudStatusComputer = {
   name: string | null;
   machineKey: string | null;
   lane: { id: string; name: string; projectOrigin: string | null } | null;
-  /** The chat or CLI session that borrowed it; absent on any other computer. `title` is null for a chat this DAEX and the saved chats don't have. */
-  borrowedBy?: { chatId: string; title: string | null };
+  /** The lane, chat or CLI session that borrowed it; absent on any other computer. `title` is null for a chat this DAEX and the saved chats don't have. */
+  borrowedBy?: { chatId: string; title: string | null } | { laneId: string; title: null };
   /** The size it runs at (offered for new lanes or not), or null at one the catalog doesn't list. */
   size: { id: CloudSizeId; label: string } | null;
   /** "Large · full computer · 4 CPU · 8 GB", "Standard · 4 CPU · 16 GB", else what the computer is. */
@@ -375,7 +375,8 @@ export function buildCloudAccountStatus(input: {
   const macOffer = offer && ad != null && !(ad > 0 && ad < offer.creditMilliPerMinute)
     ? { ...offer, adCreditMilliPerMinute: undefined } : offer;
   const borrowedBy = (box: CloudMachine): Pick<CloudStatusComputer, "borrowedBy"> =>
-    box.runnerChatId ? { borrowedBy: { chatId: box.runnerChatId, title: input.chatTitle?.(box.runnerChatId) ?? null } } : {};
+    box.runnerLaneId ? { borrowedBy: { laneId: box.runnerLaneId, title: null } }
+    : box.runnerChatId ? { borrowedBy: { chatId: box.runnerChatId, title: input.chatTitle?.(box.runnerChatId) ?? null } } : {};
   const lanes: CloudStatusComputer[] = (result.machines as CloudLaneMachine[]).map((box) => {
     if (box.os === "mac") {
       const phase = cloudMacPhaseOf(box.mac, box.status);

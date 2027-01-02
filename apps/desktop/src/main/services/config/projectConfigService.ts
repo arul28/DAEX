@@ -1,3 +1,4 @@
+import { isBotId } from "../../../shared/types/bots";
 import { normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { isIanaTimeZone, parseAutomationCloudTarget } from "../../../shared/automationCloud";
 import { PR_POLL_SECONDS } from "../../../shared/adeCloud/projectSettings";
@@ -329,7 +330,7 @@ function coerceAiChatConfig(value: unknown): AiConfig["chat"] {
   if (!isRecord(value)) return undefined;
   const chat: NonNullable<AiConfig["chat"]> = {};
   const chatProvider = asString(value.defaultProvider)?.trim();
-  if (chatProvider === "codex" || chatProvider === "claude" || chatProvider === "cursor" || chatProvider === "opencode" || chatProvider === "last_used") {
+  if (chatProvider === "codex" || chatProvider === "claude" || chatProvider === "opencode" || chatProvider === "last_used") {
     chat.defaultProvider = chatProvider;
   }
   const approvalPolicy = asString(value.defaultApprovalPolicy)?.trim();
@@ -350,7 +351,7 @@ function coerceAiChatConfig(value: unknown): AiConfig["chat"] {
   if (codexPromptSuggestionsEnabled != null) chat.codexPromptSuggestionsEnabled = codexPromptSuggestionsEnabled;
   const smartDecisionsEnabled = asBool(value.smartDecisionsEnabled);
   if (smartDecisionsEnabled != null) chat.smartDecisionsEnabled = smartDecisionsEnabled;
-  for (const key of ["smartChatStatusEnabled", "smartSettleNudgeEnabled", "smartPaletteEnabled", "smartLaneEmojiEnabled", "smartPlainTerminalsEnabled", "jevZenCreditEnabled"] as const) {
+  for (const key of ["smartChatStatusEnabled", "smartSettleNudgeEnabled", "smartPaletteEnabled", "smartLaneEmojiEnabled", "smartPlainTerminalsEnabled"] as const) {
     const enabled = asBool(value[key]);
     if (enabled != null) chat[key] = enabled;
   }
@@ -536,6 +537,8 @@ function coerceModelConfig(value: unknown): ModelConfig | undefined {
   return {
     ...(asString(value.provider)?.trim() ? { provider: asString(value.provider)!.trim() as ModelConfig["provider"] } : {}),
     modelId,
+    ...(asString(value.presetId)?.trim() ? { presetId: asString(value.presetId)!.trim() } : {}),
+    ...(asString(value.credentialId)?.trim() ? { credentialId: asString(value.credentialId)!.trim() } : {}),
     ...(asString(value.thinkingLevel)?.trim()
       ? { thinkingLevel: asString(value.thinkingLevel)!.trim() as ModelConfig["thinkingLevel"] }
       : asString(legacyOrchestratorModel?.thinkingLevel)?.trim()
@@ -796,9 +799,6 @@ function coerceAutomationPermissionConfig(value: unknown): AutomationPermissionC
         ...(asString(value.providers.codex)?.trim()
           ? { codex: asString(value.providers.codex)!.trim() as NonNullable<AutomationPermissionConfig["providers"]>["codex"] }
           : {}),
-        ...(asString(value.providers.cursor)?.trim()
-          ? { cursor: asString(value.providers.cursor)!.trim() as NonNullable<AutomationPermissionConfig["providers"]>["cursor"] }
-          : {}),
         ...(asString(value.providers.opencode)?.trim()
           ? { opencode: asString(value.providers.opencode)!.trim() as NonNullable<AutomationPermissionConfig["providers"]>["opencode"] }
           : {}),
@@ -1018,6 +1018,7 @@ function coerceAutomationRule(value: unknown): ConfigAutomationRule | null {
   if (origin != null) out.origin = origin;
   if (scope != null) out.scope = scope;
   if (originRequest) out.originRequest = originRequest;
+  if (isBotId(value.botId)) out.botId = value.botId;
   if (savedBy != null) out.savedBy = savedBy;
   if (oneShot != null) out.oneShot = oneShot;
   if (maxRuns != null) out.maxRuns = maxRuns;
@@ -1604,7 +1605,7 @@ function coerceAiConfig(value: unknown): AiConfig | undefined {
     if (providersRaw) {
       const providers: NonNullable<NonNullable<AiConfig["permissions"]>["providers"]> = {};
       const providerMode = (
-        key: "claude" | "codex" | "cursor" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot",
+        key: "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot",
       ) => {
         const mode = asString(providersRaw[key])?.trim();
         // "auto" belongs here: it is a member of `AgentChatPermissionMode` and
@@ -1619,7 +1620,6 @@ function coerceAiConfig(value: unknown): AiConfig | undefined {
       };
       providerMode("claude");
       providerMode("codex");
-      providerMode("cursor");
       providerMode("droid");
       providerMode("opencode");
       providerMode("pi");
@@ -2554,6 +2554,7 @@ function resolveEffectiveConfig(shared: ProjectConfigFile, local: ProjectConfigF
       // `origin`, which reads as the user's own rule.
       origin: entry.origin ?? "user",
       ...(entry.scope ? { scope: entry.scope } : {}),
+      ...(isBotId(entry.botId) ? { botId: entry.botId } : {}),
       ...(entry.originRequest?.trim() ? { originRequest: entry.originRequest.trim() } : {}),
       ...(entry.savedBy === "person" || entry.savedBy === "agent" ? { savedBy: entry.savedBy } : {}),
       ...(entry.oneShot === true ? { oneShot: true } : {}),

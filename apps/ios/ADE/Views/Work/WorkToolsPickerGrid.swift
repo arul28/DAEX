@@ -347,6 +347,8 @@ struct WorkDrawerDeviceHeaderBar: View {
           sessionId: sessionId,
           laneId: laneId,
           agentActivity: agentActivity,
+          // Full screen opens the live device: without one there is none to take over.
+          deviceLive: showExpand,
           deviceLabel: deviceLabel,
           remoteDevices: remoteDevices,
           resolvedTarget: resolvedTarget,
@@ -559,7 +561,7 @@ struct WorkToolsPickerGridView: View {
     .accessibilityIdentifier("WorkToolsGrid")
   }
 
-  /// Displays the chat's primary machine once above the grid instead of repeating
+  /// Displays the chat's workspace owner once above the grid instead of repeating
   /// `"your computer"` in the footer of every card. Per-card footers only appear
   /// when a tool targets a *different* machine (e.g. Mac Studio on a Windows chat)
   /// or DAEX Cloud, or for semantic badges like PR state.
@@ -745,7 +747,7 @@ struct WorkToolsPickerGridView: View {
 
   private func footerBadge(for tab: WorkUnifiedToolTab, stream: WorkNowLiveStreamItem?) -> WorkToolTileFooter? {
     // Only show a machine footer when the tool runs on a DIFFERENT host than the
-    // chat's primary machine (e.g. Mac Studio on a Windows chat, or DAEX Cloud),
+    // chat's workspace owner (e.g. Mac Studio on a Windows chat, or DAEX Cloud),
     // so every card doesn't redundantly repeat "your computer".
     func externalHost(_ candidate: String?) -> WorkToolTileFooter? {
       guard let candidate = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !candidate.isEmpty else {

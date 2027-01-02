@@ -45,6 +45,9 @@ const STATE_TEXT: Record<string, string> = {
   computer_deleted: "computer deleted",
 };
 
+/** An archived lane is only that: its computer went with the archive. */
+const stateText = (lane: Row): string => (str(lane.archivedAt) ? "archived" : STATE_TEXT[str(lane.state)] ?? str(lane.state));
+
 /** "2 commits, 4 files not pushed (saved Nov 18)". */
 function backupText(backup: unknown): string {
   if (!isRecord(backup)) return "";
@@ -64,10 +67,10 @@ function laneCells(lane: Row): string[] {
   return [
     str(lane.name) || str(lane.laneId),
     // A Mac says its own state (stopped, waiting for a Mac), never asleep.
-    computer && isRecord(computer.mac) && str(computer.mac.label) ? str(computer.mac.label).toLowerCase() : STATE_TEXT[str(lane.state)] ?? str(lane.state),
+    computer && isRecord(computer.mac) && str(computer.mac.label) ? str(computer.mac.label).toLowerCase() : stateText(lane),
     computer ? str(computer.sizeLabel) : "",
     plural(chats, "chat"),
-    [due, deleted ? str(deleted.sentence) : "", backupText(lane.backup)].filter(Boolean).join(" · "),
+    [due, deleted && !str(lane.archivedAt) ? str(deleted.sentence) : "", backupText(lane.backup)].filter(Boolean).join(" · "),
   ];
 }
 
@@ -93,7 +96,7 @@ export function formatCloudLanes(value: unknown): string {
       lines.push(...table(list.map(laneCells)));
       lines.push("");
     }
-    const gone = lanes.filter((lane) => lane.state === "computer_deleted").length;
+    const gone = lanes.filter((lane) => lane.state === "computer_deleted" && !str(lane.archivedAt)).length;
     if (gone) lines.push(`${plural(gone, "lane")} with a deleted computer: the lane and its chats stay, and its next message makes a new computer for it.`);
     lines.push(
       "Next: daex cloud lanes show <lane> · delete <lane> · free <lane> (keep it for later, no computer) · start <lane> · keep <lane> (stop a cleanup)",
@@ -112,7 +115,7 @@ export function formatCloudLane(value: unknown): string {
   const deleted = isRecord(lane.deleted) ? lane.deleted : null;
   const facts: Array<[string, string]> = [
     ["Lane", `${str(lane.name)} (${str(lane.laneId)})`],
-    ["State", STATE_TEXT[str(lane.state)] ?? str(lane.state)],
+    ["State", str(lane.archivedAt) ? `archived ${day(lane.archivedAt)}` : stateText(lane)],
     ["Branch", str(lane.branch) || "unknown"],
     ["Project", str(lane.projectOrigin) || "unknown"],
   ];

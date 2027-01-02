@@ -5,7 +5,6 @@ import {
   createAgentChatService,
   createDynamicOpenCodeModelDescriptor,
   createService,
-  cursorModelsListMock,
   fs,
   mapPermissionToCodex,
   mockState,
@@ -90,12 +89,7 @@ describe("createAgentChatService", () => {
     };
 
     it("delivers the status mechanics to a project chat, and not the board rule", async () => {
-      // The note/ask mechanics ride the shared ADE guidance block, so every
-      // provider gets them. The board rule deliberately does NOT: that block is
-      // emitted whole inside the Cursor SDK prompt's hard 3 KB budget, which
-      // already sits at ~100% and truncates from the END, so a line here cost
-      // that prompt its subagent routing contract and its project rules. The
-      // rule lives in the ade-cli-control-plane skill instead.
+      // Shared guidance carries the commands. The CLI skill explains board rules.
       const { service } = createService();
       const session = await service.createSession({
         laneId: "lane-1",
@@ -124,26 +118,6 @@ describe("createAgentChatService", () => {
       expect(first.split("daex chat note").length - 1).toBeLessThanOrEqual(1);
       expect(first).not.toContain("Work board is derived");
       expect(first).not.toContain("Work-board column is derived");
-    });
-
-    it("still delivers the status mechanics per turn to a provider whose harness is not resent", async () => {
-      // Cursor has no persistent instruction channel AND no per-turn harness,
-      // so for it the lane guidance is the only delivery path — the Droid
-      // dedupe must not reach it.
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2.5",
-        modelId: "cursor/composer-2.5",
-      });
-
-      await service.sendMessage({ sessionId: session.id, text: "first" }, { awaitDispatch: true });
-      await vi.waitFor(() => { expect(mockState.cursorSdkSendCalls.length).toBeGreaterThan(0); });
-      const first = JSON.stringify(mockState.cursorSdkSendCalls[0]);
-      expect(first).toContain("daex chat note");
-      expect(first).toContain("daex chat ask");
     });
 
     it("keeps a durable marker for a plan card the user already answered", async () => {
@@ -1320,88 +1294,6 @@ describe("createAgentChatService", () => {
       });
       const turnStartRequest = mockState.codexRequestPayloads.find((payload) => payload.method === "turn/start");
       expect((turnStartRequest?.params as { serviceTier?: unknown } | undefined)?.serviceTier).toBe("fast");
-    });
-
-    it("handles /fast commands for Cursor models advertised as fast in the model catalog", async () => {
-      process.env.CURSOR_API_KEY = "crsr_test";
-      cursorModelsListMock.mockResolvedValue([
-        {
-          id: "composer-2.5",
-          displayName: "Composer 2.5",
-          parameters: [
-            {
-              id: "speed",
-              displayName: "Speed",
-              values: [{ value: "fast", displayName: "Fast" }],
-            },
-          ],
-        },
-      ]);
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      });
-      await service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2.5",
-        modelId: "cursor/composer-2.5",
-      });
-
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "/fast on",
-      }, { awaitDispatch: true });
-
-      expect(mockState.cursorSdkSendCalls).toHaveLength(0);
-      expect((await service.getSessionSummary(session.id))?.fastMode).toBe(true);
-      expect(readPersistedChatState(session.id).fastMode).toBe(true);
-      expect(events.some((event) =>
-        event.event.type === "system_notice"
-        && event.event.message === "Fast mode is on."
-      )).toBe(true);
-    });
-
-    it("passes standard Cursor SDK params when the standard tier is selected", async () => {
-      process.env.CURSOR_API_KEY = "crsr_test";
-      cursorModelsListMock.mockResolvedValue([
-        {
-          id: "composer-2.5",
-          displayName: "Composer 2.5",
-          parameters: [
-            {
-              id: "speed",
-              displayName: "Speed",
-              values: [
-                { value: "standard", displayName: "Standard" },
-                { value: "fast", displayName: "Fast" },
-              ],
-            },
-          ],
-        },
-      ]);
-      const { service } = createService();
-      await service.getModelCatalog({ mode: "force", refreshProvider: "cursor" });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2.5",
-        modelId: "cursor/composer-2.5",
-        cursorCloudServiceTier: "standard",
-      });
-
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Use standard Cursor tier.",
-      }, { awaitDispatch: true });
-
-      expect(mockState.cursorSdkAcquireCalls.at(-1)).toEqual(expect.objectContaining({
-        modelParams: [{ id: "speed", value: "standard" }],
-      }));
-      expect(mockState.cursorSdkSendCalls.at(-1)).toEqual(expect.objectContaining({
-        modelParams: [{ id: "speed", value: "standard" }],
-      }));
     });
 
     it("keeps the new login's catalog when a previous build finishes last", async () => {

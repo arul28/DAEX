@@ -519,7 +519,7 @@ private struct AccountStartOnPreview: View {
           StartOnCandidate(accountMachineKey: "mk-tower", fleetKey: nil, name: "Linux tower", kind: .offline, isMain: false, lastSeenAt: 0, isLive: false, canWake: true, lastSeen: "12 minutes ago"),
           StartOnCandidate(accountMachineKey: "mk-old", fleetKey: nil, name: "Old iMac", kind: .offline, isMain: false, lastSeenAt: 0, isLive: false, lastSeen: "3 weeks ago"),
         ],
-        focusedKey: "studio",
+        workspaceLinkKey: "studio",
         connect: { _ in nil },
         copy: { _ in nil }
       ),

@@ -3,10 +3,10 @@ import { githubRepoRefFromRemoteUrl } from "../../../shared/githubRemote";
 import { showToast } from "../app/toast/toastStore";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import { BRAND } from "../../../shared/brand";
-import { borrowedRunnersWarningForLanes, readBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
-import { borrowedLead } from "../cloudLane/borrowedLead";
+import { archiveLane } from "../cloudLane/archiveLane";
 import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
-import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
+import { openLaneDelete } from "../lanes/laneDelete/LaneDeleteDialog";
+import { cloudLaneDeleteTarget } from "../lanes/laneDelete/laneDeleteTargets";
 import { adeCloudLaneComputersNow } from "../../state/adeCloudLaneIndex";
 import { laneTabPath } from "../../lib/laneNavigation";
 
@@ -26,9 +26,7 @@ export type HistoryLaneActionId =
   | "copy_pr_link"
   | "rename_lane"
   | "archive_lane"
-  | "delete_cloud_lane"
-  | "delete_lane_worktree"
-  | "delete_lane_branch"
+  | "delete_lane"
   | "merge_upstream"
   | "rebase_upstream"
   | "rebase_continue"
@@ -81,7 +79,7 @@ const laneActionGroups: Array<{
   {
     id: "lane",
     label: "Lane",
-    actionIds: ["rename_lane", "archive_lane", "delete_cloud_lane", "delete_lane_worktree", "delete_lane_branch"],
+    actionIds: ["rename_lane", "archive_lane", "delete_lane"],
   },
   {
     id: "integrate",
@@ -118,8 +116,6 @@ export function buildHistoryLaneActions(args: {
   conflictState?: GitConflictState | null;
   /** False when the project has no GitHub remote (hides dead-end GitHub links). */
   hasGithubOrigin?: boolean;
-  /** The lane has its own DAEX Cloud computer: one delete removes both. */
-  onCloudLaneComputer?: boolean;
 }): HistoryLaneAction[] {
   const disabled = !args.hasLane;
   const disabledReason = disabled ? "Select a lane first" : undefined;
@@ -266,29 +262,12 @@ export function buildHistoryLaneActions(args: {
       description: "Hide this lane without deleting its worktree",
       destructive: true,
     }),
-    ...(args.onCloudLaneComputer
-      ? [
-          laneAction({
-            id: "delete_cloud_lane",
-            label: "Delete lane",
-            description: `Remove the lane and its ${BRAND.CLOUD_NAME} computer`,
-            destructive: true,
-          }),
-        ]
-      : [
-          laneAction({
-            id: "delete_lane_worktree",
-            label: "Delete lane worktree",
-            description: `Remove the ${BRAND.NAME} lane and worktree, keep the local branch`,
-            destructive: true,
-          }),
-          laneAction({
-            id: "delete_lane_branch",
-            label: "Delete lane + branch",
-            description: `Remove the ${BRAND.NAME} lane, worktree, and local branch`,
-            destructive: true,
-          }),
-        ]),
+    laneAction({
+      id: "delete_lane",
+      label: "Delete lane",
+      description: "Choose what goes with it",
+      destructive: true,
+    }),
     laneAction({
       id: "merge_upstream",
       label: "Merge base",
@@ -367,14 +346,13 @@ async function promptOrCancel(title: string, fallback: string): Promise<string |
   return trimmed ? trimmed : null;
 }
 
-/** `borrowed`: the sentence that names borrowed computers. It goes under the question, never into the title. */
 async function promptConfirmOrCancel(
   text: string,
   expected: string,
-  { borrowed, ...options }: HistoryConfirmOptions & { borrowed?: string | null } = {},
+  options: HistoryConfirmOptions = {},
 ): Promise<boolean> {
   const { title, message } = splitQuestion(text);
-  const value = await promptDialog({ title, message: borrowedLead(borrowed, message), placeholder: expected, ...options });
+  const value = await promptDialog({ title, message, placeholder: expected, ...options });
   return value?.trim() === expected;
 }
 
@@ -540,52 +518,25 @@ export async function runHistoryLaneAction(args: {
         if (!await confirmOrCancel(`Archive ${currentName}? The worktree and branch stay on disk.`)) {
           return;
         }
-        await window.ade.lanes.archive({ laneId }, pin);
+        await archiveLane(laneId, pin);
         onNotice?.("Archived lane");
         onComplete?.();
         return;
       }
-      case "delete_cloud_lane": {
-        const computer = cloudLaneComputerOfLane(pin, laneId, adeCloudLaneComputersNow());
-        if (!computer) {
-          onError?.(`${BRAND.NAME} couldn't find this lane's ${BRAND.CLOUD_NAME} computer. Try again in a moment.`);
-          return;
-        }
-        // It asks, checks for work that isn't on GitHub, and says how it went.
-        await deleteCloudLaneWithCheck({ instanceId: computer.instanceId, laneName: laneLabel, askFirst: true, onDeleted: onComplete });
-        return;
-      }
-      case "delete_lane_worktree": {
-        const currentName = laneName?.trim() || "this lane";
-        if (!(await readBorrowersOnce(pin))) return;
-        const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
-        if (!await promptConfirmOrCancel(
-          `Delete ${currentName}'s ${BRAND.NAME} lane and worktree? Type delete to confirm. The local branch stays.`,
-          "delete",
-          { confirmLabel: "Delete", destructive: true, borrowed: runnerWarning },
-        )) {
-          return;
-        }
-        await window.ade.lanes.delete({ laneId, deleteBranch: false, force: false }, pin);
-        onNotice?.("Deleted lane worktree");
-        onComplete?.();
-        return;
-      }
-      case "delete_lane_branch": {
-        const remote = await window.ade.git.getOriginRemote({ laneId }, pin);
-        const branch = remote.branch?.trim() || "";
-        const expected = branch || "delete";
-        if (!(await readBorrowersOnce(pin))) return;
-        const runnerWarning = borrowedRunnersWarningForLanes([laneId], "lane");
-        const message = branch
-          ? `Delete this ${BRAND.NAME} lane, worktree, and local branch "${branch}"? Type ${branch} to confirm.`
-          : `Delete this ${BRAND.NAME} lane, worktree, and local branch? Type delete to confirm.`;
-        if (!await promptConfirmOrCancel(message, expected, { confirmLabel: "Delete", destructive: true, borrowed: runnerWarning })) {
-          return;
-        }
-        await window.ade.lanes.delete({ laneId, deleteBranch: true, force: false }, pin);
-        onNotice?.("Deleted lane and local branch");
-        onComplete?.();
+      case "delete_lane": {
+        const branch = await window.ade.git.getOriginRemote({ laneId }, pin).then((remote) => remote.branch?.trim() || null, () => null);
+        const cloud = cloudLaneComputerOfLane(pin, laneId, adeCloudLaneComputersNow());
+        const [outcome] = await openLaneDelete({
+          targets: [cloud ? cloudLaneDeleteTarget({ instanceId: cloud.instanceId, laneName: laneLabel }) : {
+            key: laneId,
+            laneId,
+            laneName: laneLabel,
+            branchRef: branch,
+            place: { kind: "local", pin },
+            usedBy: null,
+          }],
+        }) ?? [];
+        if (outcome?.deleted) onComplete?.();
         return;
       }
       case "merge_upstream":

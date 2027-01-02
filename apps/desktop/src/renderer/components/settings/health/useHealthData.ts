@@ -15,7 +15,7 @@ import { BRAND } from "../../../../shared/brand";
 
 export type StorageData = {
   snapshot: StorageSnapshot | null;
-  pressureState: DiskPressureSnapshot["state"] | undefined;
+  pressure: DiskPressureSnapshot | null;
   laneIdByKey: Map<string, string>;
   archivedAtByKey: Map<string, string | null>;
   policy: LaneCleanupConfig;
@@ -54,7 +54,7 @@ const LANE_SIZING_REFRESH_MS = 3_000;
 function emptyStorage(loading: boolean): StorageData {
   return {
     snapshot: null,
-    pressureState: undefined,
+    pressure: null,
     laneIdByKey: new Map(),
     archivedAtByKey: new Map(),
     policy: EMPTY_POLICY,
@@ -137,7 +137,7 @@ export function useHealthData(
       }
       setStorage((current) => ({
         snapshot: snap,
-        pressureState: pressure?.state,
+        pressure,
         laneIdByKey: ids,
         archivedAtByKey: archivedAt,
         // The brain reads older hour keys into these day keys (`coerceLaneCleanupConfig`).

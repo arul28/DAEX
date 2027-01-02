@@ -1,9 +1,10 @@
+import { removeCopilotPlugin } from "../mcp/copilotGuidanceCleanup";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { AdeDb, RemoteSettleTupleChange } from "../state/kvDb";
+import { laneAcceptsSessionsSql } from "../lanes/leadLaneSessions";
 import type { Logger } from "../logging/logger";
 import { deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
-import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
 import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
@@ -52,6 +53,7 @@ import {
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
 import { AdeExpectedError } from "../../../shared/expectedError";
+import { isCopilotGithubUserId } from "../../../shared/types/copilotAccounts";
 import {
   normalizeSessionLeadConfig,
   parseSessionLeadConfigJson,
@@ -74,6 +76,8 @@ import {
 import { isSettleTupleSettled, isWakingSessionError } from "../../../shared/sessionCanonicalState";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { isRouteHomeId } from "../../../shared/cliLaunch";
+import { parseOpenCodeSelection } from "../../../shared/connectionPreferences";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
 import { readHistoryFileSync } from "../storage/historyCompression";
 import { resolveChatTranscriptReadPath } from "../storage/legacyChatTranscripts";
 import {
@@ -145,6 +149,12 @@ type ClaudeSessionRow = {
   createdAt: string;
   updatedAt: string;
 };
+
+// A dead PTY has no sign-in hold to release. Leave every other attention owner intact.
+const CLEAR_STALE_SIGN_IN_SQL = `
+  attention_requested_at = case when attention_source = 'sign_in' then null else attention_requested_at end,
+  attention_message = case when attention_source = 'sign_in' then null else attention_message end,
+  attention_source = nullif(attention_source, 'sign_in')`;
 
 export const STALE_RUNNING_SESSION_FRESH_ACTIVITY_GRACE_MS = 2 * 60 * 1000;
 
@@ -233,7 +243,6 @@ const CLAUDE_SESSION_COLUMNS = `
 function isResumeProvider(value: unknown): value is TerminalResumeProvider {
   return value === "claude"
     || value === "codex"
-    || value === "cursor"
     || value === "droid"
     || value === "opencode"
     || value === "pi"
@@ -252,6 +261,7 @@ function normalizeAttentionSource(value: unknown): SessionAttentionSource | null
     || value === "linear"
     || value === "turn_end_question"
     || value === "cli_prompt"
+    || value === "sign_in"
     ? value
     : null;
 }
@@ -321,8 +331,32 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
     return fromRoot || null;
   };
   const instanceId = identityField("instanceId");
-  const presetId = identityField("presetId");
+  // Retain a refusal on corrupt billing metadata. Removing the identity
+  // would reopen the terminal under the machine's own sign-in.
+  const original = launchRecord.presetId ?? record.presetId;
+  const inconsistentRoute = (launchRecord.presetId != null && record.presetId != null && launchRecord.presetId !== record.presetId)
+    || (typeof original === "string" && isConnectionRoute(original) && (
+      original !== original.trim() || (launchRecord.model != null && launchRecord.model !== model)
+      || launchRecord.instanceId != null || record.instanceId != null
+      || launchRecord.credentialId != null || record.credentialId != null || launchRecord.routeHomeId
+    ));
+  const presetId = inconsistentRoute ? "connection.invalid" : identityField("presetId");
   const credentialId = identityField("credentialId");
+  const choices = [launchRecord.openCodeSelection, record.openCodeSelection]
+    .filter(value => value !== undefined).map(parseOpenCodeSelection);
+  const versions = [launchRecord.connectionKeyVersion, record.connectionKeyVersion].filter(value => value !== undefined);
+  const choice = choices[0];
+  const version = versions[0];
+  const openCodeIdentity = {
+    ...(choices.length ? { openCodeSelection: choice && choices.every(other =>
+      other?.id === choice.id && other.source === choice.source && other.keyVersion === choice.keyVersion) ? choice : null } : {}),
+    ...(versions.length ? { connectionKeyVersion: typeof version === "string" && /^[A-Za-z0-9._:+/=~-]{1,256}$/.test(version)
+      && versions.every(other => other === version) ? version : "" } : {}),
+  };
+  // Keep a damaged ID as zero. Without it, a resume would use the default account.
+  const githubUserId = provider !== "copilot" || launchRecord.githubUserId === undefined
+    ? undefined
+    : isCopilotGithubUserId(launchRecord.githubUserId) ? launchRecord.githubUserId : 0;
   // Only the folder-name shape: the id becomes a path on resume.
   const routeHomeId = !instanceId && !presetId && !credentialId
     && isRouteHomeId(launchRecord.routeHomeId)
@@ -362,6 +396,9 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(instanceId ? { instanceId } : {}),
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),
+      ...openCodeIdentity,
+      ...((provider === "antigravity" || provider === "copilot" || provider === "grok") && launchRecord.disableAutomaticApiKey === true ? { disableAutomaticApiKey: true } : {}),
+      ...(githubUserId !== undefined ? { githubUserId } : {}),
       ...(routeHomeId ? { routeHomeId } : {}),
     },
     ...(importedFromProvider && importedFromTargetId && importedFromMode
@@ -379,12 +416,13 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
     ...(instanceId ? { instanceId } : {}),
     ...(presetId ? { presetId } : {}),
     ...(credentialId ? { credentialId } : {}),
+    ...openCodeIdentity,
     ...normalizeSpawnLineage(record),
   };
 }
 
 /** Who launched a CLI session, and as what. Stored with the session's metadata. */
-type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind">;
+type SessionSpawnLineage = Pick<TerminalResumeMetadata, "orchestrationParentSessionId" | "launchedBySessionId" | "spawnKind"> & { reportingTakenOver?: boolean };
 
 /**
  * The spawn lineage in a stored metadata record, whether or not the record is
@@ -409,7 +447,24 @@ function normalizeSpawnLineage(raw: unknown): SessionSpawnLineage {
     ...(orchestrationParentSessionId ? { orchestrationParentSessionId } : {}),
     ...(launchedBySessionId ? { launchedBySessionId } : {}),
     ...(spawnKind ? { spawnKind } : {}),
+    ...(spawnKind === "peer" && record.reportingTakenOver === true ? { reportingTakenOver: true } : {}),
   };
+}
+
+/** Decode terminal metadata the same way for live rows and Recently deleted. */
+export function readStoredSessionMetadata(json: string | null): {
+  resumeMetadata: TerminalResumeMetadata | null;
+  lineage: SessionSpawnLineage;
+} {
+  if (json) {
+    try {
+      const stored = JSON.parse(json) as unknown;
+      return { resumeMetadata: normalizeResumeMetadata(stored), lineage: normalizeSpawnLineage(stored) };
+    } catch {
+      // A damaged record can still be opened as a fresh terminal.
+    }
+  }
+  return { resumeMetadata: null, lineage: {} };
 }
 
 /**
@@ -560,7 +615,9 @@ export function createSessionService({
   onRemoteSettleWrite,
   onChatSettled,
   listSubagentLinks,
+  activeWatchSessionIds,
 }: {
+  activeWatchSessionIds?: () => readonly string[];
   db: AdeDb;
   /** Optional: the delete cascade's best-effort PR-link purge and the clean-stop owner scan report through it. */
   logger?: Logger;
@@ -813,7 +870,7 @@ export function createSessionService({
     // stopped/ended back to running, so the Work tab keeps showing the frozen
     // ClosedCliSessionSurface even though the PTY is live and streaming output
     // that remote clients receive.
-    if (changed > 0) emitChanged({ sessionId: trimmed, reason: "meta-updated" });
+    if (changed > 0) emitStatusChanged(trimmed);
     return changed > 0;
   };
 
@@ -991,6 +1048,16 @@ export function createSessionService({
     }
   };
 
+  const emitStatusChanged = (sessionId: string): void => {
+    emitChanged({ sessionId, reason: "meta-updated" });
+    if (!changeListeners.size) return;
+    const child = db.get<{ laneId: string }>(
+      "select s.lane_id as laneId from session_spawn_lineage sl join terminal_sessions s on s.id = sl.session_id where sl.session_id = ? and sl.spawn_kind = 'subagent'",
+      [sessionId],
+    );
+    if (child) emitAncestorSubagentCountChanges(sessionId, child.laneId);
+  };
+
   const runtimeStateFromStatus = (status: TerminalSessionStatus): TerminalRuntimeState => {
     if (status === "running") return "running";
     if (status === "disposed") return "killed";
@@ -1004,7 +1071,6 @@ export function createSessionService({
       "shell",
       "claude",
       "codex",
-      "cursor-cli",
       "droid",
       "opencode",
       "pi",
@@ -1136,17 +1202,7 @@ export function createSessionService({
       normalizeToolType(row.toolType),
       row.resumeCommand ?? null,
     );
-    let resumeMetadata: TerminalResumeMetadata | null = null;
-    let lineage: SessionSpawnLineage = {};
-    if (row.resumeMetadataJson) {
-      try {
-        const stored = JSON.parse(row.resumeMetadataJson) as unknown;
-        resumeMetadata = normalizeResumeMetadata(stored);
-        lineage = normalizeSpawnLineage(stored);
-      } catch {
-        resumeMetadata = null;
-      }
-    }
+    const { resumeMetadata, lineage } = readStoredSessionMetadata(row.resumeMetadataJson);
     return withoutLeadSettleAndSnooze({
       ...summaryRow,
       tracked: row.tracked === 1,
@@ -1191,8 +1247,8 @@ export function createSessionService({
       // Read from the stored record, not the resume metadata: a CLI ADE
       // cannot resume (Devin) still has the parent that launched it.
       ...(isTrackedAgentCliToolType(toolType) ? lineage : {}),
-      // A CLI has no takeover: a peer was started as one.
-      ...(isTrackedAgentCliToolType(toolType) && lineage.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
+      // Older CLI peers were launched without reporting.
+      ...(isTrackedAgentCliToolType(toolType) && lineage.spawnKind === "peer" ? { reportingTakenOver: lineage.reportingTakenOver === true } : {}),
     });
   };
 
@@ -1370,15 +1426,54 @@ export function createSessionService({
       [leadSessionId],
     ).map((row) => row.id);
 
-  const countSettledNestedSubagents = (parentIds: readonly string[]): Map<string, number> => {
+  const quietSubagentSql = (a: string) => `
+    coalesce(${a}.settle_override, '') != 'active'
+    and ${a}.attention_requested_at is null
+    and coalesce(${a}.attention_source, '') != 'provider_structured'
+    and not (${isLeadSql(a)})`;
+
+  // Scheduled work is persisted in kv. Keep this subquery uncorrelated so
+  // SQLite builds the pending session set once per statement.
+  const finishedSubagentSql = (a: string) => `
+    ${a}.status in ('completed', 'detached')
+    and ${a}.last_turn_failed_at is null
+    and coalesce(${a}.pinned, 0) = 0
+    and ${a}.snoozed_until is null
+    and ${a}.id not in (select value from json_each(?))
+    and ${a}.id not in (
+      select session_id from pull_request_chat_watches where stopped_at is null and session_id is not null
+    )
+    and ${a}.id not in (
+      select session_id from chat_event_waits
+      where status in ('waiting', 'ready', 'delivering') and session_id is not null
+    )
+    and ${a}.id not in (
+      select json_extract(job.value, '$.sessionId')
+      from kv, json_each(case when json_valid(kv.value) then kv.value end, '$.schedules') job
+      where kv.key = 'agent-chat:scheduled-work:v1'
+        and job.type = 'object'
+        and json_extract(job.value, '$.status') in ('scheduled', 'paused', 'fired')
+        and json_extract(job.value, '$.sessionId') is not null
+    )`;
+  const protectedIds = () => JSON.stringify(activeWatchSessionIds?.() ?? []);
+  type Counts = Pick<TerminalSessionSummary, "settledSubagentCount" | "rolledUpSubagentCount">;
+  const countNestedSubagents = (parentIds: readonly string[], activeIds: string | null): Map<string, Counts> => {
     const uniqueIds = [...new Set(parentIds.map((id) => id.trim()).filter(Boolean))];
-    const counts = new Map<string, number>();
+    const counts = new Map<string, Counts>();
     if (!uniqueIds.length) return counts;
     const nowIsoStr = new Date().toISOString();
     const placeholders = uniqueIds.map(() => "?").join(", ");
-    const rows = db.all<{ parentId: string; settledCount: number }>(
+    // Legacy clients only understand settled children. Keep the extra wait
+    // queries and finished-child traversal entirely out of their SQL.
+    const finished = activeIds === null ? null : finishedSubagentSql("c");
+    const eligibleChild = finished ? `(c.settled_at is not null or (${finished}))` : "c.settled_at is not null";
+    const totals = finished
+      ? `sum(case when rollup_kind = 1 then 1 else 0 end) as settledCount,
+          sum(case when rollup_kind = 2 then 1 else 0 end) as finishedCount`
+      : "count(distinct session_id) as settledCount";
+    const rows = db.all<{ parentId: string; settledCount: number; finishedCount?: number }>(
       `
-        with recursive descendants(root_id, session_id, lane_id, is_chat, is_lead, root_quiet, parent_quiet, is_settled_quiet, path, depth) as (
+        with recursive descendants(root_id, session_id, lane_id, is_chat, is_lead, root_quiet, parent_quiet, rollup_kind, path, depth) as (
           select
             s.id,
             s.id,
@@ -1443,12 +1538,9 @@ export function createSessionService({
               else 0
             end,
             case
-              when c.settled_at is not null
-                and coalesce(c.settle_override, '') != 'active'
-                and c.attention_requested_at is null
-                and coalesce(c.attention_source, '') != 'provider_structured'
-                and not (${isLeadSql("c")})
-              then 1
+              when not (${quietSubagentSql("c")}) then 0
+              when c.settled_at is not null then 1
+              ${finished ? `when ${finished} then 2` : ""}
               else 0
             end,
             d.path || c.id || ',',
@@ -1468,24 +1560,21 @@ export function createSessionService({
             and d.depth < 8
             and not (
               (d.parent_quiet = 1 or d.root_quiet = 1)
-              and (
-                c.settled_at is null
-                or ${isLeadSql("c")}
-                or coalesce(c.settle_override, '') = 'active'
-                or c.attention_requested_at is not null
-                or coalesce(c.attention_source, '') = 'provider_structured'
-              )
+              and not (${eligibleChild} and ${quietSubagentSql("c")})
             )
         )
-        select root_id as parentId, count(distinct session_id) as settledCount
+        select root_id as parentId, ${totals}
         from descendants
-        where depth > 0 and is_settled_quiet = 1
+        where depth > 0 and rollup_kind != 0
         group by root_id
       `,
-      [nowIsoStr, nowIsoStr, ...uniqueIds, nowIsoStr],
+      [nowIsoStr, nowIsoStr, ...uniqueIds, nowIsoStr, ...(activeIds === null ? [] : [activeIds, activeIds])],
     );
     for (const row of rows) {
-      if (row.settledCount > 0) counts.set(row.parentId, row.settledCount);
+      counts.set(row.parentId, {
+        ...(row.settledCount ? { settledSubagentCount: row.settledCount } : {}),
+        ...(row.finishedCount ? { rolledUpSubagentCount: row.finishedCount } : {}),
+      });
     }
     return counts;
   };
@@ -1504,11 +1593,8 @@ export function createSessionService({
     db.all<{ id: string }>("select session_id as id from session_spawn_lineage where is_hidden = 1")
       .map((row) => row.id);
 
-  const SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL = `not (
-    coalesce(s.settle_override, '') != 'active'
-    and s.attention_requested_at is null
-    and coalesce(s.attention_source, '') != 'provider_structured'
-    and not (${isLeadSql("s")})
+  const QUIET_NESTED_SUBAGENT_SQL = `(
+    ${quietSubagentSql("s")}
     and exists (
       select 1
       from session_spawn_lineage sl
@@ -1524,6 +1610,11 @@ export function createSessionService({
     )
   )`;
 
+  const FINISHED_NESTED_SUBAGENT_SQL = `(
+    s.settled_at is null and ${finishedSubagentSql("s")}
+    and ${QUIET_NESTED_SUBAGENT_SQL}
+  )`;
+
   const list = ({
     laneId,
     status,
@@ -1534,6 +1625,7 @@ export function createSessionService({
     openOnly,
     settledLimit,
     excludeSettledSubagents,
+    rollUpFinishedSubagents,
     settledOnly,
     settledBefore,
     workPage,
@@ -1544,6 +1636,7 @@ export function createSessionService({
     const normalizedSettledBefore = normalizeSettledCursor(settledBefore);
     const trimmedChatSessionId = typeof chatSessionId === "string" ? chatSessionId.trim() : "";
     const rollUpSettledSubagents = excludeSettledSubagents === true && !laneId && !trimmedChatSessionId;
+    const activeIds = rollUpSettledSubagents && rollUpFinishedSubagents === true ? protectedIds() : null;
     const excludeHiddenChatsInSql = !trimmedChatSessionId
       && (rollUpSettledSubagents || settledOnly === true || Boolean(normalizedSettledBefore));
 
@@ -1564,6 +1657,16 @@ export function createSessionService({
     if (includeArchived === false) where.push("s.archived_at is null");
     if (openOnly) where.push("s.ended_at is null");
     if (excludeHiddenChatsInSql) where.push(HIDDEN_CHAT_EXCLUSION_SQL);
+    if (activeIds !== null) {
+      where.push(`not (
+        coalesce(s.tool_type, '') = 'shell' and s.status = 'disposed'
+        and s.chat_session_id is not null and trim(s.chat_session_id) != ''
+        and coalesce(s.pinned, 0) = 0 and s.attention_requested_at is null
+        and coalesce(s.attention_source, '') != 'provider_structured'
+      )`);
+      where.push(`not ${FINISHED_NESTED_SUBAGENT_SQL}`);
+      params.push(activeIds);
+    }
 
     const buildSettledCursorWhere = (): { clauses: string[]; values: (string | number | null)[] } => {
       if (!normalizedSettledBefore) return { clauses: [], values: [] };
@@ -1639,7 +1742,7 @@ export function createSessionService({
     const settledExtraWhere = (extraWhere: string[]): string[] => [
       ...extraWhere,
       `s.settled_at is not null and not (${isLeadSql("s")})`,
-      ...(rollUpSettledSubagents ? [SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL] : []),
+      ...(rollUpSettledSubagents ? [`not ${QUIET_NESTED_SUBAGENT_SQL}`] : []),
       ...settledCursorFilter.clauses,
     ];
     const settledExtraParams = (extraParams: (string | number | null)[]): (string | number | null)[] => [
@@ -1697,11 +1800,11 @@ export function createSessionService({
 
     const attachSettledSubagentCounts = (summaries: TerminalSessionSummary[]): TerminalSessionSummary[] => {
       if (!rollUpSettledSubagents || summaries.length === 0) return summaries;
-      const counts = countSettledNestedSubagents(summaries.map((session) => session.id));
+      const counts = countNestedSubagents(summaries.map((session) => session.id), activeIds);
       if (counts.size === 0) return summaries;
       return summaries.map((session) => {
         const count = counts.get(session.id);
-        return count ? { ...session, settledSubagentCount: count } : session;
+        return count ? { ...session, ...count } : session;
       });
     };
 
@@ -1711,12 +1814,13 @@ export function createSessionService({
       // Walk the creation index instead, so settling, typing or deleting the
       // cursor row between requests cannot move the page boundary.
       if (!workPage || typeof workPage !== "object" || Array.isArray(workPage)
+        || (workPage.rescueParents !== undefined && typeof workPage.rescueParents !== "boolean")
         || !rollUpSettledSubagents || includeArchived !== false || openOnly || status
         || normalizedToolTypes.length || settledOnly || settledBefore || settledLimit != null) {
         throw new Error("Work history requires an unfiltered, non-archived Work list.");
       }
       const before = workPage.before;
-      const clauses = [`(s.settled_at is null or ${SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL})`];
+      const clauses = [`(s.settled_at is null or not ${QUIET_NESTED_SUBAGENT_SQL})`];
       const values: string[] = [];
       if (before !== undefined) {
         if (!before || typeof before.startedAt !== "string" || !before.startedAt.trim()
@@ -2254,8 +2358,7 @@ export function createSessionService({
     db.run("delete from terminal_sessions where id = ?", [trimmed]);
     db.run("delete from session_spawn_lineage where session_id = ?", [trimmed]);
     statusNoteUpdatedAtById.delete(trimmed);
-    // A Cursor terminal's private MCP plugin folder, outside the lane.
-    removeCursorMcpPlugin(trimmed);
+    removeCopilotPlugin(trimmed);
     // Reap the lifecycle token with its row. ADE has been bitten before by a
     // local table with no reaper, and every other session-keyed side table is
     // already cascaded here.
@@ -2276,7 +2379,7 @@ export function createSessionService({
     return true;
   };
 
-  const agentShells = createAgentShellCleanup({ db, deleteSession });
+  const agentShells = createAgentShellCleanup({ db, deleteSession, archiveSession });
 
   const settledAtMs = (sessionId: string): number | null => {
     const row = db.get<{ settledAt: string | null }>(
@@ -2338,7 +2441,13 @@ export function createSessionService({
     listHiddenChatIds,
     listIndexedSubagentIds,
     listOpenCrewIds,
-    countSettledNestedSubagents,
+    countSettledNestedSubagents(parentIds: readonly string[]) {
+      const settled = new Map<string, number>();
+      for (const [id, counts] of countNestedSubagents(parentIds, null)) {
+        if (counts.settledSubagentCount) settled.set(id, counts.settledSubagentCount);
+      }
+      return settled;
+    },
 
     upsertClaudeSessionPointer(args: {
       sessionId: string;
@@ -2540,6 +2649,7 @@ export function createSessionService({
     reconcileStaleRunningSessions({
       endedAt,
       status,
+      isRestingChat,
       excludeToolTypes,
       liveOwnerPids,
       liveOwnerIdentities,
@@ -2563,6 +2673,7 @@ export function createSessionService({
     }: {
       endedAt?: string;
       status?: TerminalSessionStatus;
+      isRestingChat?: (row: { id: string; lastActivityAt: string }) => boolean;
       excludeToolTypes?: string[];
       liveOwnerPids?: Set<number>;
       liveOwnerIdentities?: Array<{ pid: number; startedAt: string }>;
@@ -2667,7 +2778,8 @@ export function createSessionService({
         ? Math.max(0, freshActivityGraceMs)
         : 0;
       const endedAtMs = endedAt ? Date.parse(endedAt) : NaN;
-      const cutoffMs = (Number.isFinite(endedAtMs) ? endedAtMs : Date.now()) - graceMs;
+      const nowMs = Number.isFinite(endedAtMs) ? endedAtMs : Date.now();
+      const cutoffMs = nowMs - graceMs;
       const activityCutoff = graceMs > 0 && Number.isFinite(cutoffMs)
         ? new Date(cutoffMs).toISOString()
         : null;
@@ -2705,19 +2817,29 @@ export function createSessionService({
       const clauses = [exclusionClause, ownerGuardClause, activityClause];
       const whereSql = `status = 'running'${clauses.map((clause) => clause.sql).join("")}`;
       const params = clauses.flatMap((clause) => clause.params);
-      const rows = db.all<{ id: string }>(
-        `select id from terminal_sessions where ${whereSql}`,
+      const rows = db.all<{ id: string; toolType: string | null; resumeCommand: string | null; lastActivityAt: string }>(
+        `select id, tool_type as toolType, resume_command as resumeCommand,
+          coalesce(last_output_at, started_at) as lastActivityAt from terminal_sessions where ${whereSql}`,
         params,
       );
       if (!rows.length) return 0;
 
       const finalEndedAt = endedAt ?? new Date().toISOString();
       const finalStatus = status ?? "detached";
+      const restingIds = status == null ? rows.filter((row) =>
+        Date.parse(row.lastActivityAt) < nowMs - RESTART_RESUME_MAX_AGE_MS
+        && isChatToolType(inferToolTypeFromResumeCommand(normalizeToolType(row.toolType), row.resumeCommand))
+        && isRestingChat?.(row) === true,
+      ).map((row) => row.id) : [];
+      const statusSql = restingIds.length
+        ? "case when id in (select value from json_each(?)) then 'completed' else ? end"
+        : "?";
       db.run(
-        `update terminal_sessions set ended_at = ?, exit_code = ?, status = ?, pty_id = null where ${whereSql}`,
+        `update terminal_sessions set ended_at = ?, exit_code = ?, status = ${statusSql}, pty_id = null, ${CLEAR_STALE_SIGN_IN_SQL} where ${whereSql}`,
         [
           finalEndedAt,
           null,
+          ...(restingIds.length ? [JSON.stringify(restingIds)] : []),
           finalStatus,
           ...params,
         ],
@@ -2731,7 +2853,7 @@ export function createSessionService({
       for (const row of rows) {
         if (typeof row.id === "string" && row.id.trim().length) {
           if (reconcileFailed) wakeSnoozedRow(row.id, "error", { errorAt: finalEndedAt });
-          emitChanged({ sessionId: row.id, reason: "meta-updated" });
+          emitStatusChanged(row.id);
         }
       }
       return rows.length;
@@ -2810,13 +2932,13 @@ export function createSessionService({
           ? normalizeIsoTimestamp(row.lastActivityAt) ?? nowIso
           : options.endedAt ?? nowIso;
         const changed = db.runChanged(
-          `update terminal_sessions set ended_at = ?, exit_code = null, status = ?, pty_id = null
+          `update terminal_sessions set ended_at = ?, exit_code = null, status = ?, pty_id = null, ${CLEAR_STALE_SIGN_IN_SQL}
             where id = ? and status = 'running' and (${ownerSql})`,
           [endedAt, status, row.id, ...ownerParams],
         );
         if (changed <= 0) continue;
         result[status === "completed" ? "completed" : "detached"] += 1;
-        emitChanged({ sessionId: row.id, reason: "meta-updated" });
+        emitStatusChanged(row.id);
       }
       return result;
     },
@@ -2827,12 +2949,8 @@ export function createSessionService({
      * Runs at every start and rescan, so rows from older builds that share
      * this database are cleaned too.
      *
-     * Only owners the registry does not list. A listed owner is a crash, not a
-     * clean stop: `stop()` removes its row on the way out, so its rows are
-     * untidy data. `reconcileStaleRunningSessions` closes those `detached`
-     * (the state a crash leaves) and restart recovery resumes them; deciding
-     * from an old last output that such work is stale would skip a chat that
-     * was cut off seconds ago.
+     * A clean stop removes the owner from the registry. Listed owners stay
+     * with crash reconciliation, which applies the same chat age threshold.
      *
      * The owner's stop time is not known, so each row ends at its own last
      * output. A chat whose last output is older than the restart resume
@@ -2847,7 +2965,7 @@ export function createSessionService({
       const localRows = listRunningRowsWrittenHere();
       if (!localRows.length) return { detached: 0, completed: 0 };
       // An owner the registry still lists crashed; `reconcileStaleRunningSessions`
-      // closes its rows `detached`, and restart recovery resumes them.
+      // keeps recent chats eligible for restart recovery.
       const knownOwnerKeys = new Set(
         registry.listKnownProcessIdentities().map((identity) => ownerIdentityKey(identity.pid, identity.startedAt)),
       );
@@ -2897,10 +3015,13 @@ export function createSessionService({
       return rows.map(mapRow) as TerminalSessionSummary[];
     },
 
-    get(sessionId: string): TerminalSessionDetail | null {
-      const row = db.get<SessionRow>(
+    get(sessionId: string, options?: { rollUpFinishedSubagents: boolean }): TerminalSessionDetail | null {
+      const row = db.get<SessionRow & { indexedSpawnKind: string | null; hasChildren: number }>(
         `
-          select ${SESSION_COLUMNS}
+          select ${SESSION_COLUMNS},
+            (select spawn_kind from session_spawn_lineage where session_id = s.id) as indexedSpawnKind,
+            exists(select 1 from session_spawn_lineage where orchestration_parent_session_id = s.id
+              and spawn_kind = 'subagent') as hasChildren
           from terminal_sessions s
           join lanes l on l.id = s.lane_id
           where s.id = ?
@@ -2909,11 +3030,28 @@ export function createSessionService({
         [sessionId]
       );
       if (!row) return null;
-      const mapped = mapRow(row) as TerminalSessionDetail;
-      const toolType = mapped.toolType?.trim().toLowerCase() ?? "";
-      if (toolType === "cursor" || toolType.endsWith("-chat")) {
-        const settledCount = countSettledNestedSubagents([mapped.id]).get(mapped.id);
-        if (settledCount) mapped.settledSubagentCount = settledCount;
+      const { indexedSpawnKind, hasChildren, ...sessionRow } = row;
+      const mapped = mapRow(sessionRow) as TerminalSessionDetail;
+      // Chat lineage lives in the index until chat projection runs.
+      // Detail reads support both badge fields. Rescued rows inherit the list capability.
+      const includeFinished = options?.rollUpFinishedSubagents ?? true;
+      const candidate = includeFinished && !mapped.settledAt && (mapped.status === "completed" || mapped.status === "detached")
+        && (mapped.spawnKind ?? indexedSpawnKind) === "subagent";
+      const parent = hasChildren && isChatToolType(mapped.toolType);
+      if (!candidate && !parent) return mapped;
+      const activeIds = includeFinished ? protectedIds() : null;
+      if (candidate && db.get(
+        `select 1 from terminal_sessions s where s.id = ? and ${FINISHED_NESTED_SUBAGENT_SQL}`, [sessionId, activeIds],
+      )) mapped.rolledUpSubagent = true;
+      if (parent) {
+        const counts = countNestedSubagents([mapped.id], activeIds).get(mapped.id);
+        Object.assign(mapped, counts);
+        // Unversioned detail patches reach both generations of client. Only a
+        // mixed subtree can have settled descendants behind a finished child.
+        if (!options && counts?.rolledUpSubagentCount && counts.settledSubagentCount) {
+          mapped.compactSettledSubagentCount = counts.settledSubagentCount;
+          mapped.settledSubagentCount = countNestedSubagents([mapped.id], null).get(mapped.id)?.settledSubagentCount;
+        }
       }
       return mapped;
     },
@@ -2934,6 +3072,44 @@ export function createSessionService({
         [trimmedId, trimmedId],
       );
       return row ? mapRow(row) as TerminalSessionSummary : null;
+    },
+
+    // A Cloud change must not start a turn of its own while it waits for
+    // the agent to go idle. Keep the note through a CLI restart.
+    queueCliNote(id: string, note: string): void {
+      const key = `tracked-cli.note.${id}`;
+      db.setJson(key, [db.getJson<string>(key), note].filter(Boolean).join("\n").slice(-8192));
+    },
+    cliNote(id: string): string | null {
+      return db.getJson<string>(`tracked-cli.note.${id}`) ?? null;
+    },
+    clearCliNote(id: string, sent: string): void {
+      const key = `tracked-cli.note.${id}`;
+      if (db.getJson<string>(key) === sent) db.setJson(key, null);
+    },
+
+    // Unlike a resume-target backfill this replaces lineage, including on
+    // CLIs without resumable metadata. Keep the parent index in step.
+    setCliLineage(sessionId: string, lineage: SessionSpawnLineage): void {
+      const row = this.get(sessionId);
+      if (!row?.tracked || !isTrackedAgentCliToolType(row.toolType)) throw new Error("Expected a tracked CLI session.");
+      // The public projection hides unsupported providers and unknown launch
+      // fields. Patch the stored object in place. JSON Merge Patch removes
+      // keys set to null, including a takeover cleared by promotion.
+      const parent = lineage.orchestrationParentSessionId ?? null;
+      const kind = parent ? lineage.spawnKind ?? null : null;
+      const patch = {
+        orchestrationParentSessionId: parent,
+        launchedBySessionId: null,
+        spawnKind: kind,
+        reportingTakenOver: kind === "peer" && lineage.reportingTakenOver === true ? true : null,
+      };
+      db.run(
+        "update terminal_sessions set resume_metadata_json = json_patch(case when json_valid(resume_metadata_json) then resume_metadata_json else '{}' end, ?) where id = ?",
+        [JSON.stringify(patch), sessionId],
+      );
+      upsertSpawnLineage([{ sessionId, ...lineage }]);
+      emitChanged({ sessionId, reason: "meta-updated" });
     },
 
     updateMeta(args: UpdateSessionMetaArgs): TerminalSessionSummary | null {
@@ -2959,12 +3135,10 @@ export function createSessionService({
         params.push(args.manuallyNamed ? 1 : 0);
       }
 
-      if (typeof args.laneId === "string") {
-        const nextLaneId = args.laneId.trim();
-        if (nextLaneId.length) {
-          sets.push("lane_id = ?");
-          params.push(nextLaneId);
-        }
+      const nextLaneId = typeof args.laneId === "string" ? args.laneId.trim() : "";
+      if (nextLaneId) {
+        sets.push("lane_id = ?");
+        params.push(nextLaneId);
       }
 
       if (args.title !== undefined) {
@@ -3020,7 +3194,16 @@ export function createSessionService({
 
       if (sets.length) {
         params.push(sessionId);
-        db.run(`update terminal_sessions set ${sets.join(", ")} where id = ?`, params);
+        const update = `update terminal_sessions set ${sets.join(", ")} where id = ?`;
+        if (nextLaneId) {
+          const moved = db.runChanged(`${update} and (lane_id = ? or ${laneAcceptsSessionsSql})`, [...params, nextLaneId, nextLaneId]);
+          if (!moved) {
+            if (!currentSession) return null;
+            throw new AdeExpectedError("That lane is being deleted or is gone. Choose another lane.", "user");
+          }
+        } else {
+          db.run(update, params);
+        }
         emitChanged({ sessionId, reason: "meta-updated" });
         if (
           typeof args.pinned === "boolean"
@@ -3095,13 +3278,14 @@ export function createSessionService({
       const normalizedGoal = typeof goal === "string" && goal.trim().length
         ? goal.trim()
         : null;
-      db.run(
+      const inserted = db.runChanged(
         `
           insert into terminal_sessions(
             id, lane_id, pty_id, tracked, title, started_at, ended_at, exit_code, transcript_path,
             head_sha_start, head_sha_end, status, last_output_preview, last_output_at, summary, tool_type, resume_command, resume_metadata_json, chat_session_id, owner_pid, owner_process_started_at, goal,
             pinned, settled_at, settle_override, snoozed_until, snoozed_at
-          ) values (?, ?, ?, ?, ?, ?, ?, null, ?, null, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) select ?, ?, ?, ?, ?, ?, ?, null, ?, null, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          where ${laneAcceptsSessionsSql}
         `,
         [
           sessionId,
@@ -3129,8 +3313,10 @@ export function createSessionService({
           importedHistory ? (importedHistory.settledAt ? "settled" : "active") : null,
           importedHistory?.snoozedUntil ?? null,
           importedHistory?.snoozedUntil ? lastActivityAt ?? startedAt : null,
+          laneId,
         ]
       );
+      if (!inserted) throw new AdeExpectedError("That lane is being deleted or is gone. Choose another lane.", "user");
       const createdLineage = normalizeSpawnLineage(resumeMetadata);
       const isChatCreated = normalizedToolType === "cursor" || Boolean(normalizedToolType?.endsWith("-chat"));
       if (!isChatCreated || createdLineage.orchestrationParentSessionId || createdLineage.spawnKind) {
@@ -3145,6 +3331,14 @@ export function createSessionService({
         spawnLineageBackfillComplete = false;
       }
       emitChanged({ sessionId, reason: "created" });
+    },
+
+    /** A shell can wait for sign-in long before the CLI starts writing its session. */
+    markCliLaunchStarted(sessionId: string, ptyId: string, startedAt: string): void {
+      if (db.runChanged(
+        "update terminal_sessions set started_at = ? where id = ? and pty_id = ? and status = 'running'",
+        [startedAt, sessionId, ptyId],
+      )) emitChanged({ sessionId, reason: "meta-updated" });
     },
 
     /** Initial import only. A historical preview is not new activity or a wake. */
@@ -3237,7 +3431,7 @@ export function createSessionService({
       // Resuming a stopped CLI session lands here (ptyService.create →
       // reattach). The renderer needs to know so it can swap the closed
       // snapshot surface for the live TerminalView pointed at the new ptyId.
-      emitChanged({ sessionId, reason: "meta-updated" });
+      emitStatusChanged(sessionId);
       return this.get(sessionId);
     },
 
@@ -3291,7 +3485,7 @@ export function createSessionService({
                where id = ? and status = 'detached'`,
               [preview, now, trimmed],
             );
-            if (repaired > 0) emitChanged({ sessionId: trimmed, reason: "meta-updated" });
+            if (repaired > 0) emitStatusChanged(trimmed);
           }
         }
         return;
@@ -3429,9 +3623,20 @@ export function createSessionService({
       const next = nextMetadata
         ? buildTrackedCliResumeCommand(nextMetadata)
         : normalizeResumeCommand(resumeCommand, preferredToolType);
+      if (!nextMetadata) {
+        // An unrecognized resume hint cannot replace opaque launch metadata.
+        db.run("update terminal_sessions set resume_command = ? where id = ?", [next, sessionId]);
+        return;
+      }
+      // A hint updates the target. Preserve opaque fields from the same
+      // provider, but never carry them across a provider change.
+      const metadata = serializeResumeMetadata(nextMetadata, sessionSpawnLineage(currentSession));
       db.run(
-        "update terminal_sessions set resume_command = ?, resume_metadata_json = ? where id = ?",
-        [next, serializeResumeMetadata(nextMetadata, sessionSpawnLineage(currentSession)), sessionId],
+        `update terminal_sessions set resume_command = ?, resume_metadata_json = case
+           when not json_valid(resume_metadata_json) then ?
+           when json_extract(resume_metadata_json, '$.provider') = ? then json_patch(resume_metadata_json, ?)
+           else ? end where id = ?`,
+        [next, metadata, nextMetadata.provider, metadata, metadata, sessionId],
       );
     },
 
@@ -3466,7 +3671,7 @@ export function createSessionService({
       // above, which it covers): a clean exit changed the row as much as a
       // failed one, and another machine's lists only hear about a session's
       // state through this event. No row, no event.
-      if (changed > 0) emitChanged({ sessionId, reason: "meta-updated" });
+      if (changed > 0) emitStatusChanged(sessionId);
     },
 
     archiveSession,
@@ -3811,7 +4016,8 @@ export function createSessionService({
      */
     clearStaleLeadDrawings(runsHere: (sessionId: string) => boolean): number {
       const rows = db.all<{ id: string; leadJson: string }>(
-        "select id, lead_json as leadJson from terminal_sessions where lead_json like '%\"generating\":true%'",
+        `select id, lead_json as leadJson from terminal_sessions
+          where lead_json is not null and lead_json like '%"generating":true%'`,
       );
       let cleared = 0;
       for (const row of rows) {

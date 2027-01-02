@@ -32,7 +32,7 @@ import { RuleCloudField } from "./RuleCloudField";
 import { automationCloudProblem } from "../../../../shared/automationCloud";
 import { StepStack } from "./StepStack";
 import { TestRunButton, type TestKind } from "./TestRunControls";
-import { applyStepsToDraft, draftToSteps, laneComesFromEvent, readLaneMode, type WorkflowStep } from "./draftBridge";
+import { applyStepsToDraft, clearAutomationKey, draftToSteps, laneComesFromEvent, readLaneMode, type WorkflowStep } from "./draftBridge";
 
 export function Section({
   icon: Icon,
@@ -129,8 +129,8 @@ export function RuleBuilder({
   onTest,
   onRunNow,
   onIngressChanged,
-  cursorCloudConnected = false,
   runtimePin = null,
+  cloudHome = false,
   machineField = null,
   saveBlockedReason = null,
   saving,
@@ -155,11 +155,11 @@ export function RuleBuilder({
   onIngressChanged?: () => void;
   /** The machine the rule runs on; null = the tab's machine. */
   runtimePin?: OpenProjectBinding | null;
+  cloudHome?: boolean;
   /** "Runs on [machine]" row, rendered with the trigger. */
   machineField?: ReactNode;
   /** Save stays disabled with this reason (e.g. no machine chosen yet). */
   saveBlockedReason?: string | null;
-  cursorCloudConnected?: boolean;
   saving: boolean;
   /** Why Test is unavailable now (a new automation that is not saved yet). */
   testBlockedReason?: string | null;
@@ -200,7 +200,7 @@ export function RuleBuilder({
     let nextDraft: AutomationRuleDraft = { ...draft, execution: next };
     if (laneComesFromEvent((next as { laneMode?: string }).laneMode)) {
       // The lane comes from the event; strip per-step lane overrides.
-      nextDraft = applyStepsToDraft(nextDraft, draftToSteps(nextDraft));
+      nextDraft = applyStepsToDraft(nextDraft, draftToSteps(nextDraft), cloudHome);
     }
     setDraft(nextDraft);
   };
@@ -232,7 +232,7 @@ export function RuleBuilder({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [primaryTrigger.type]);
 
-  const setSteps = (next: WorkflowStep[]) => setDraft(applyStepsToDraft(draft, next));
+  const setSteps = (next: WorkflowStep[]) => setDraft(applyStepsToDraft(draft, next, cloudHome));
 
   const errors = issues.filter((i) => i.level === "error");
   const warnings = issues.filter((i) => i.level === "warning");
@@ -344,7 +344,8 @@ export function RuleBuilder({
                 } else {
                   delete next.cloud;
                 }
-                setDraft({ ...draft, execution: next });
+                const moving = !cloudHome && Boolean(current.cloud) !== Boolean(next.cloud);
+                setDraft({ ...(moving ? clearAutomationKey(draft) : draft), execution: next });
               }}
             />
             <TriggerCard
@@ -352,7 +353,6 @@ export function RuleBuilder({
               ingressStatus={ingressStatus}
               onChange={setTrigger}
               onIngressChanged={onIngressChanged}
-              cursorCloudConnected={cursorCloudConnected}
               runtimePin={runtimePin}
               agentPrompt={steps.find((step) => step.kind === "agent-session")?.prompt ?? null}
               onUsePrompt={(prompt) => {
@@ -405,7 +405,11 @@ export function RuleBuilder({
             title="Workflow"
             hint={`${steps.length} step${steps.length === 1 ? "" : "s"} — runs top to bottom`}
           >
-            <StepStack steps={steps} triggerType={primaryTrigger.type} suites={suites} runtimePin={runtimePin} onChange={setSteps} />
+            <StepStack
+              steps={steps} triggerType={primaryTrigger.type} suites={suites} runtimePin={runtimePin}
+              agentOnCloud={draft.execution?.kind === "agent-session" && (cloudHome || Boolean(draft.execution.cloud))}
+              onChange={setSteps}
+            />
           </Section>
         </div>
       </div>

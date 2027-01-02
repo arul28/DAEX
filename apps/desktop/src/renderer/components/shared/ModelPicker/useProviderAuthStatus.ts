@@ -77,7 +77,6 @@ const ACP_PICKER_FAMILIES = [
 const RUNTIME_PICKER_FAMILIES = [
   { provider: "claude", family: "anthropic" },
   { provider: "codex", family: "openai" },
-  { provider: "cursor", family: "cursor" },
   { provider: "droid", family: "factory" },
   { provider: "muse", family: "muse" },
   { provider: "pi", family: "pi" },
@@ -141,7 +140,6 @@ export function familiesFromStatus(
   const out: AuthStatusMap = {};
   out.anthropic = isClaudeOk(status.availableProviders?.claude) ? "ok" : "unauthed";
   out.openai = status.availableProviders?.codex === true ? "ok" : "unauthed";
-  out.cursor = status.availableProviders?.cursor === true ? "ok" : "unauthed";
   out.factory = status.availableProviders?.droid === true ? "ok" : "unauthed";
   // Muse is optional on the wire (an older host has no arm for it), so a host
   // that never reported it leaves the rail unprobed rather than signed out.

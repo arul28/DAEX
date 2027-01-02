@@ -223,20 +223,20 @@ struct LaneMachineChip: Equatable {
 
 /// The machine of every lane in a list that spans machines, by lane id.
 struct LaneMachineChips: Equatable {
-  var focused: LaneMachineChip?
-  var focusedMachineKey: String?
+  var projectLink: LaneMachineChip?
+  var workspaceMachineKey: String?
   var byMachineKey: [String: LaneMachineChip] = [:]
   /// By lane id: the first shown row of each computer that is dialed again.
   var reconnectNotes: [String: LaneReconnectNote] = [:]
 
-  static let none = LaneMachineChips(focused: nil)
+  static let none = LaneMachineChips(projectLink: nil)
 
   /// Nil when the list shows one machine only.
   func chip(forLaneId laneId: String) -> LaneMachineChip? {
     guard !byMachineKey.isEmpty else { return nil }
-    guard let remote = workParseRemoteLaneId(laneId) else { return focused }
+    guard let remote = workParseRemoteLaneId(laneId) else { return projectLink }
     // Another checkout on the open computer is on that computer too.
-    return byMachineKey[remote.machineKey] ?? (remote.machineKey == focusedMachineKey ? focused : nil)
+    return byMachineKey[remote.machineKey] ?? (remote.machineKey == workspaceMachineKey ? projectLink : nil)
   }
 }
 
@@ -244,8 +244,10 @@ struct LaneMachineChips: Equatable {
 /// something. It stands once per computer.
 struct LaneReconnectNote: Equatable {
   let updatedAt: Date?
+  var offline = false
 
   func text(now: Date) -> String {
+    if offline { return "Offline" }
     guard let updatedAt else { return "Reconnecting… · not updated yet" }
     return "Reconnecting… · updated \(cloudAgo(updatedAt.timeIntervalSince1970 * 1000, now: now))"
   }

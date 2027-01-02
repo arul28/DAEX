@@ -19,14 +19,16 @@
  * server's own persistent grant.
  */
 import { approvalAgentName, attachAgentCard, buildMcpElicitationAgentCard } from "../../../shared/agentCard";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { readRecord } from "../../../shared/guards";
+import { ownQuestionValue, QUESTION_SKIPPED_FOR_REPLY_ANSWER } from "../../../shared/pendingInputAnswers";
 import type { PendingInputQuestion, PendingInputRequest, PendingInputSource } from "../../../shared/types";
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;
 }
 
-function enumOptions(property: Record<string, unknown>): Array<{ label: string; value: string; description?: string }> {
+function enumChoices(property: Record<string, unknown>): Array<{ label: string; value: string | boolean | number; description?: string }> {
   const directValues = Array.isArray(property.enum) ? property.enum : [];
   const directLabels = Array.isArray(property.enumNames) ? property.enumNames : [];
   if (directValues.length) {
@@ -34,35 +36,34 @@ function enumOptions(property: Record<string, unknown>): Array<{ label: string; 
       if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return [];
       return [{
         label: readString(directLabels[index]) ?? String(value),
-        value: String(value),
+        value,
       }];
     });
   }
 
   const itemSchema = readRecord(property.items);
-  const alternatives = Array.isArray(property.oneOf)
-    ? property.oneOf
-    : Array.isArray(itemSchema?.anyOf)
-      ? itemSchema.anyOf
-      : Array.isArray(itemSchema?.oneOf)
-        ? itemSchema.oneOf
-        : null;
+  const alternatives = [property.oneOf, property.anyOf, itemSchema?.anyOf, itemSchema?.oneOf].find(Array.isArray);
   if (alternatives) {
     return alternatives.flatMap((entry) => {
       const option = readRecord(entry);
       const value = option?.const;
       if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") return [];
       const description = readString(option?.description);
-      return [{ label: readString(option?.title) ?? String(value), value: String(value), ...(description ? { description } : {}) }];
+      return [{ label: readString(option?.title) ?? String(value), value, ...(description ? { description } : {}) }];
     });
   }
 
   const itemValues = Array.isArray(itemSchema?.enum) ? itemSchema.enum : [];
   return itemValues.flatMap((value) => (
     typeof value === "string" || typeof value === "number" || typeof value === "boolean"
-      ? [{ label: String(value), value: String(value) }]
+      ? [{ label: String(value), value }]
       : []
   ));
+}
+
+// Card values travel as strings. Retain the schema literals for delivery.
+function enumOptions(property: Record<string, unknown>) {
+  return enumChoices(property).map((option) => ({ ...option, value: String(option.value) }));
 }
 
 function mcpElicitationOffersPersist(meta: unknown, scope: "session" | "always"): boolean {
@@ -166,23 +167,62 @@ export function mcpElicitationQuestions(
 }
 
 function coerceMcpElicitationValue(value: string, property: Record<string, unknown> | null): unknown {
-  if (property?.type === "boolean") return value.toLowerCase() === "true";
+  const text = value.trim();
+  if (property?.type === "boolean") {
+    if (/^(true|false)$/i.test(text)) return text.toLowerCase() === "true";
+    throw new AdeExpectedError("Choose Yes or No before submitting.", "user");
+  }
   if (property?.type === "integer") {
-    const parsed = Number.parseInt(value, 10);
-    return Number.isFinite(parsed) ? parsed : value;
+    const parsed = Number(text);
+    if (/^[+-]?\d+$/.test(text) && Number.isSafeInteger(parsed)) return parsed;
+    throw new AdeExpectedError("Enter a whole number within the supported range.", "user");
   }
   if (property?.type === "number") {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : value;
+    const parsed = Number(text);
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text) && Number.isFinite(parsed)) return parsed;
+    throw new AdeExpectedError("Enter a valid decimal number.", "user");
   }
   if (property?.type === "object" || property?.type === "array") {
     try {
-      return JSON.parse(value);
+      const parsed: unknown = JSON.parse(value);
+      if (property.type === "array" ? Array.isArray(parsed) : readRecord(parsed)) return parsed;
     } catch {
-      return value;
+      // Parse errors may quote private input.
     }
+    throw new AdeExpectedError("Enter a valid JSON value of the requested type.", "user");
   }
   return value;
+}
+
+// Keep exact option values and free text (including passwords). A placeholder
+// from a lone reply is never a field value, even for an optional Other field.
+function fieldValues(raw: string | string[] | null | undefined): string[] {
+  if (raw == null) return [];
+  const values = Array.isArray(raw) ? raw : [raw];
+  const present = values.filter((value) => {
+    if (typeof value !== "string") throw new AdeExpectedError("Enter a valid answer for this field.", "user");
+    return value.trim() !== "";
+  });
+  if (!present.some((value) => value.trim() === QUESTION_SKIPPED_FOR_REPLY_ANSWER)) return present;
+  if (present.some((value) => value.trim() !== QUESTION_SKIPPED_FOR_REPLY_ANSWER)) {
+    throw new AdeExpectedError("Answer the skipped question directly before submitting.", "user");
+  }
+  return [];
+}
+
+// A JSON array can contain native values. Only strings need text conversion.
+function freeformArrayItem(item: unknown, schema: Record<string, unknown> | null): unknown {
+  if (typeof item === "string") {
+    if (!fieldValues(item).length) throw new AdeExpectedError("Provide a value for each item.", "user");
+    return coerceMcpElicitationValue(item, schema);
+  }
+  const type = schema?.type;
+  if (!type || (type === "integer" && Number.isSafeInteger(item))
+    || (type === "number" && Number.isFinite(item))
+    || (type === "boolean" && typeof item === "boolean")
+    || (type === "object" && readRecord(item))
+    || (type === "array" && Array.isArray(item))) return item;
+  throw new AdeExpectedError("Enter a valid value of the requested type for each item.", "user");
 }
 
 export function mcpElicitationContent(
@@ -195,54 +235,60 @@ export function mcpElicitationContent(
   const companions = otherCompanionFields(schemaValue, formOptions);
   const otherFieldOf = new Map([...companions].map(([otherId, baseId]) => [baseId, otherId]));
   const entries = Object.entries(properties).filter(([id]) => !companions.has(id));
-  const content: Record<string, unknown> = {};
-  // A field with an "Other" companion takes only its own option values; any
-  // other answer is the person's own text, which belongs in the companion.
-  const routeOther = (id: string, property: Record<string, unknown> | null, values: string[]): string[] => {
-    const otherId = otherFieldOf.get(id);
-    if (!otherId || !property) return values;
-    const allowed = new Set(enumOptions(property).map((option) => option.value));
-    const own = values.filter((value) => !allowed.has(value));
-    if (own.length) content[otherId] = own.join(", ");
-    return values.filter((value) => allowed.has(value));
-  };
+  const content: Record<string, unknown> = Object.create(null);
+  const [note] = entries.length === 1 ? fieldValues(responseText) : [];
   for (const [id, propertyValue] of entries) {
-    const raw = answers?.[id];
     const property = readRecord(propertyValue);
-    if (property?.type === "array") {
-      const values = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : null;
-      if (values) {
-        const itemSchema = readRecord(property.items);
-        const trimmed = values.map((value) => value.trim()).filter((value) => value.length > 0);
-        content[id] = routeOther(id, property, trimmed).map((value) => coerceMcpElicitationValue(value, itemSchema));
-      }
-      continue;
-    }
-    if (otherFieldOf.has(id)) {
-      // A pick and typed text arrive together (`[option, text]`): the text goes
-      // to the companion and the pick stays, so neither is lost.
-      const values = (Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [])
-        .map((value) => value.trim())
-        .filter((value) => value.length > 0);
-      const kept = routeOther(id, property, values).at(-1);
-      if (kept !== undefined) content[id] = coerceMcpElicitationValue(kept, property);
-      continue;
-    }
-    const value = Array.isArray(raw) ? raw.at(-1) : raw;
-    if (typeof value !== "string") continue;
-    content[id] = coerceMcpElicitationValue(value, property);
-  }
-  if (entries.length === 1 && Object.keys(content).length === 0 && responseText?.trim()) {
-    const [id, propertyValue] = entries[0]!;
-    const property = readRecord(propertyValue);
-    const [kept] = routeOther(id, property, [responseText.trim()]);
-    if (kept !== undefined) content[id] = coerceMcpElicitationValue(kept, property);
-  } else if (entries.length === 1 && responseText?.trim()) {
-    // A pick in the answers and a typed note beside it (the iPhone card sends
-    // them apart): the note is the field's "Other" text, so neither is lost.
-    const [id] = entries[0]!;
+    if (!property) continue;
+    const multiple = property.type === "array";
+    const choices = enumChoices(property);
+    const allowed = new Map(choices.map(({ value }) => [String(value), value]));
     const otherId = otherFieldOf.get(id);
-    if (otherId && content[otherId] === undefined) content[otherId] = responseText.trim();
+    const raw = ownQuestionValue(answers, id);
+    let values = fieldValues(raw);
+
+    // A separate note can supply a lone freeform field or a folded Other answer.
+    // It cannot supply a missing structured choice or replace a keyed answer.
+    if (otherId) {
+      const other = fieldValues(ownQuestionValue(answers, otherId));
+      if (note && !values.includes(note) && !other.includes(note)) {
+        if (raw === undefined && !other.length) values.push(note);
+        else if (values.length || other.length) other.push(note);
+      }
+      other.push(...values.filter((value) => !allowed.has(value)));
+      if (other.length) content[otherId] = other.join(", ");
+      values = values.filter((value) => allowed.has(value));
+    } else if (note && !values.includes(note)) {
+      if (raw !== undefined || allowed.size || property.type === "boolean") {
+        throw new AdeExpectedError("Answer the question directly without an additional note.", "user");
+      }
+      // Text-only clients can send a complete JSON array or one freeform item.
+      if (multiple && note.trimStart().startsWith("[")) {
+        const items = coerceMcpElicitationValue(note, property);
+        if (!Array.isArray(items) || !items.length) continue;
+        const itemSchema = readRecord(property.items);
+        content[id] = items.map((item: unknown) => freeformArrayItem(item, itemSchema));
+        continue;
+      }
+      values.push(note);
+    }
+
+    if (!values.length) continue;
+    if (!multiple && values.length > 1) throw new AdeExpectedError("Provide only one answer for this field.", "user");
+    if (allowed.size && values.some((value) => !allowed.has(value))) {
+      throw new AdeExpectedError("Choose only the listed options for this field.", "user");
+    }
+    const valueSchema = multiple ? readRecord(property.items) : property;
+    const convert = (value: string) => valueSchema?.type
+      ? coerceMcpElicitationValue(value, valueSchema)
+      : allowed.get(value) ?? value;
+    content[id] = multiple ? values.map(convert) : convert(values[0]!);
+  }
+  for (const id of requiredFields(schemaValue)) {
+    const otherId = otherFieldOf.get(id);
+    if (content[id] === undefined && (!otherId || content[otherId] === undefined)) {
+      throw new AdeExpectedError("Answer every required question before submitting.", "user");
+    }
   }
   return content;
 }
@@ -306,9 +352,11 @@ export function buildMcpElicitationCard(input: McpElicitationRequestInput): McpE
   const serverName = readString(input.serverName) ?? "MCP server";
   const mode = readString(input.mode) ?? "form";
   const url = readString(input.url);
-  const schema = readRecord(input.requestedSchema);
+  // Link and tool approval requests have no form to validate, even when
+  // the provider includes a schema in the envelope.
+  const schema = !input.approvalOnly && isMcpElicitationFormMode(mode) ? readRecord(input.requestedSchema) : null;
   const formOptions = { foldOtherFields: input.foldOtherFields === true };
-  const questions = !input.approvalOnly && isMcpElicitationFormMode(mode) ? mcpElicitationQuestions(schema, formOptions) : [];
+  const questions = mcpElicitationQuestions(schema, formOptions);
   const message = readString(input.message)
     ?? (mode === "url" ? `Open the ${serverName} authorization link?` : `${serverName} is requesting input.`);
   // A link the card cannot offer as a button (an app without one) is still readable in the text.

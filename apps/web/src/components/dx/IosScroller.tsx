@@ -23,7 +23,7 @@ const markTile = "grid h-11 w-11 place-items-center rounded-[13px]";
 const CARDS: Card[] = [
   {
     title: "Preview live on a Cloud iPhone",
-    line: "Instant Fast Refresh from Windows, Linux, or any browser — zero Mac or Xcode.",
+    line: "Instant Fast Refresh from Windows, Linux, or any browser, with no Mac or Xcode.",
     tint: "linear-gradient(160deg, #1d2457 0%, #141533 60%, #0f0f24 100%)",
     media: (active) => (
       <div className="h-full w-full overflow-hidden rounded-[clamp(10px,1.2vw,16px)] bg-[#0a1020] ring-1 ring-white/[0.12] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.85)]">
@@ -48,7 +48,7 @@ const CARDS: Card[] = [
   },
   {
     title: "Compiled automatically underneath",
-    line: "No Cloud Mac to manage, no Xcode setup, no EAS fees. DAEX builds & signs for free.",
+    line: "No Cloud Mac to manage, no Xcode setup, no EAS fees. DAEX builds and signs for free.",
     tint: "linear-gradient(160deg, #2c1f62 0%, #1a1238 60%, #120d26 100%)",
     media: (active) => (
       <div className="h-full w-full overflow-hidden rounded-[clamp(10px,1.2vw,16px)] bg-[#0b0919] ring-1 ring-white/[0.12] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.85)]">
@@ -72,7 +72,7 @@ const CARDS: Card[] = [
   },
   {
     title: "Ship straight to TestFlight",
-    line: "Connect Apple ID once; ask from chat and your build goes to testers for $0.",
+    line: "Connect App Store Connect once; ask from chat and your build goes to testers for $0.",
     tint: "radial-gradient(120% 90% at 90% -10%, rgba(251,146,60,0.28), transparent 60%), linear-gradient(160deg, #2c1b4d 0%, #17112b 60%, #100d1f 100%)",
     media: () => <AppStoreConnectPipeline />,
     mark: <TestFlightIcon className="h-11 w-11 drop-shadow-[0_8px_14px_rgba(22,104,242,0.35)]" />,
@@ -281,7 +281,7 @@ export function IosScroller({ bare, className }: { bare?: boolean; className?: s
                   <div className="min-[1140px]:shrink-0">
                     <h2 className="scroll-mt-28 text-[clamp(30px,3.4vw,48px)] font-semibold leading-[1.03] tracking-[-0.04em] text-[color:var(--dx-ink)] [text-wrap:balance]">
                       <span className="sm:block">Build and ship iOS apps</span>{" "}
-                      <span className="dx-accent sm:block">without a Mac — free</span>
+                      <span className="dx-accent sm:block">without a Mac, free</span>
                     </h2>
                     <p className="dx-lead dx-balance mt-3.5 text-[color:var(--dx-ink-2)] md:hidden">No Mac, no Xcode, no Expo fees. Work from any computer and ship straight to TestFlight.</p>
                   </div>

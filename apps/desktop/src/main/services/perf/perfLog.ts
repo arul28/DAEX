@@ -1,7 +1,6 @@
 import { appendFileSync, mkdirSync, existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { resolveMachineAdeDir } from "../../../shared/adeDirNames";
 
 /**
  * The single source of truth for event kinds: the type is derived from this
@@ -78,7 +77,7 @@ export function initPerfRunFromEnv(): PerfRunConfig | null {
   if (active) return active;
   const runId = readEnvRunId();
   if (!runId) return null;
-  const dir = join(resolveDefaultAdeHome(null, homedir()), "perf-runs", runId);
+  const dir = join(resolveMachineAdeDir(), "perf-runs", runId);
   ensureDir(dir);
   active = {
     runId,

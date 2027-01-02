@@ -367,7 +367,7 @@ final class CtoStore: ObservableObject {
   // MARK: Capabilities (an older host hides the control)
 
   /// CTO calls go to the CTO's home machine, so ask that machine (not the
-  /// focused one) whether it runs them. Unknown while it is offline: hidden.
+  /// workspace owner) whether it runs them. Unknown while it is offline: hidden.
   private func homeSupports(_ action: String) -> Bool {
     isFixture || sync?.ctoHomeSupportsAction(action) == true
   }
@@ -1191,13 +1191,8 @@ final class CtoStore: ObservableObject {
       await rebindAfterHomeChange()
       return "The CTO moved to another home. Check its chain there, then save again."
     }
-    let input = chain.map { chain in
-      AgentChatFallbackChainInput(
-        steps: chain.steps.map { AgentChatFallbackStepInput(modelId: $0.modelId, reasoningEffort: $0.reasoningEffort, account: $0.account) },
-        end: chain.end,
-        returnWhenReset: chain.returnWhenReset,
-        triggers: fallbackChainView?.supportedTriggers == nil ? nil : chain.triggers.map(\.rawValue)
-      )
+    let input = chain.flatMap {
+      AgentChatFallbackChainInput($0, sendsTriggers: fallbackChainView?.supportedTriggers != nil)
     }
     let generation = homeGeneration
     let home = sync.ctoHomeMachineKey

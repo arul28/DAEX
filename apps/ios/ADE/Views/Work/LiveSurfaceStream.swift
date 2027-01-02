@@ -409,7 +409,7 @@ final class LiveSurfaceModel: ObservableObject {
     // Changes only: a view that draws again must not cut a wait short.
     let connected: AnyPublisher<Bool, Never>
     if workParseRemoteLaneId(laneId) != nil, let fleet = service.machineFleet {
-      // A different machine can reconnect without any change to the focused socket.
+      // A different machine can reconnect without any change to the project socket.
       connected = service.$connectionState.combineLatest(fleet.$machines)
         .receive(on: DispatchQueue.main)
         .map { [weak service] _ in

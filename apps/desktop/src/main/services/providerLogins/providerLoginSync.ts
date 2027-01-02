@@ -1,3 +1,4 @@
+import { retireCodexCopies } from "./providerLoginCodexAccounts";
 /**
  * The sign-in sync service in the brain (P5). It carries the person's
  * provider sign-ins between their computers through the account vault:
@@ -7,18 +8,16 @@
  *   switched its sign-ins on.
  * - Apply (`providerLoginApplyPass.ts`): a cloud computer writes the sign-in
  *   the account picked for each provider. A person's own computer takes it
- *   down only where it has no sign-in of its own (B14-9); never Claude, never
- *   a GitHub credential, never over a local sign-in.
+ *   down only where it has no sign-in of its own (B14-9); never Claude, Codex,
+ *   Antigravity or a GitHub credential, never over a local sign-in.
  * - The gate (`providerLoginGate.ts`): a cloud computer checks the copy
  *   before a turn, with a short wait when it is about to expire.
  * - Renewal (`providerLoginTakeover.ts`): the owner computer renews ahead of
  *   expiry; when it is off, a cloud computer takes the renewal over, and the
  *   origin writes the newer copy back when it wakes.
- * - The person's reads (`providerLoginAllow.ts`): the OS keyring (Antigravity) and
- *   Copilot's GitHub CLI login.
+ * - Copilot's GitHub CLI login (`providerLoginGhCli.ts`).
  * - Which computers have an account (`providerLoginWhere.ts`, its actions in
- *   `providerLoginWhereActions.ts`), and the Codex accounts besides the base
- *   login (`providerLoginCodexAccounts.ts`).
+ *   `providerLoginWhereActions.ts`).
  * - The person's writes (`providerLoginWrites.ts`) and the status
  *   (`providerLoginStatus.ts`).
  * - The ticks (`providerLoginAccess.ts`): the service rides the vault and
@@ -33,7 +32,6 @@
 
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import {
-  isClaudePassAccountId,
   type ProviderLoginGateOptions,
   type ProviderLoginGateOutcome,
   type ProviderLoginProvider,
@@ -44,15 +42,13 @@ import { PROVIDER_LOGIN_VAULT_KIND } from "./providerLoginPayload";
 import { onProviderLoginChanged } from "../ai/providerLoginChanged";
 import { withTimeout } from "../shared/withTimeout";
 import { createAccess } from "./providerLoginAccess";
-import { createAllow } from "./providerLoginAllow";
 import { createApplyPass } from "./providerLoginApplyPass";
 import { createCapture } from "./providerLoginCapture";
 import { PROVIDER_LOGIN_CARRY } from "./providerLoginCarry";
 import { setCopilotCarriedToken } from "./providerLoginCopilotEnv";
-import { createCodexAccounts } from "./providerLoginCodexAccounts";
 import { createGate } from "./providerLoginGate";
-import { installProviderLoginGate, installSharedSignOut, notifyProviderLoginPass } from "./providerLoginHooks";
-import { removeProviderLoginState } from "./providerLoginState";
+import { installProviderLoginGate, notifyProviderLoginPass } from "./providerLoginHooks";
+import { clearProviderLoginState } from "./providerLoginState";
 import { createStatus } from "./providerLoginStatus";
 import { OFF_MESSAGES, SHORT_WAIT_GATE_LIMIT_MS, createSyncShared, isSavedKeySource, type ProviderLoginSyncDeps, type SyncJobs } from "./providerLoginSyncShared";
 import { createTakeover } from "./providerLoginTakeover";
@@ -81,10 +77,8 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
   const apply = createApplyPass(s);
   const { gate } = createGate(s);
   const takeover = createTakeover(s);
-  const allow = createAllow(s);
   const access = createAccess(s);
   const where = createWhere(s);
-  const codexAccounts = deps.codexAccounts && !deps.cloudComputer ? createCodexAccounts(s) : null;
   // The jobs call each other only when they run, never while they are built.
   const jobs: SyncJobs = {
     ...capture,
@@ -98,9 +92,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     appliedSourceOf: apply.appliedSourceOf,
     ...takeover,
     ...where.jobs,
-    codexAccounts,
-    keychainStatus: allow.keychainStatus,
-    ghCliStatus: allow.ghCliStatus,
     leaveTicks: access.leaveTicks,
     refreshAccess: access.refreshAccess,
     nextAccessRead: access.nextAccessRead,
@@ -123,29 +114,18 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     }
   }
 
-  /**
-   * The gate on a person's own computer: nothing runs unless a copy the turn
-   * uses is about to end and can be renewed here, or the turn runs on a
-   * Claude pass account (the pass check registered by installClaudePassSync
-   * gives its token to this computer before the first turn after a start).
-   */
+  /** Only wait on an own computer when a carried sign-in needs renewal. */
   function ownComputerGate() {
     const baseEnds = (provider: string): boolean => {
       const copy = takeover.expiringCopy(provider) ?? takeover.takeoverCopy(provider);
       return Boolean(copy && takeover.takeoverHow(copy.entry.provider, copy.entry.source));
     };
-    const extraEnds = (provider: string, instanceId?: string | null): boolean =>
-      provider === "codex" && instanceId !== "codex" && Boolean(codexAccounts?.expiring(instanceId).length);
     const onBase = (provider: string, instanceId?: string | null): boolean => !instanceId || instanceId === provider;
-    // The sync's own part is "ok" for it; the registered Claude checks run after.
-    const onClaudePass = (provider: string, instanceId?: string | null): boolean => provider === "claude" && isClaudePassAccountId(instanceId);
     return Object.assign(async (provider: string, options?: ProviderLoginGateOptions): Promise<ProviderLoginGateOutcome> => {
-      if (extraEnds(provider, options?.instanceId)) await withTimeout(codexAccounts!.ensureFresh(options?.instanceId), SHORT_WAIT_GATE_LIMIT_MS);
       return onBase(provider, options?.instanceId) && baseEnds(provider) ? await gate(provider, options) : { result: "ok" };
     }, {
-      applies: (provider: string, options?: ProviderLoginGateOptions) => onClaudePass(provider, options?.instanceId)
-        || (Boolean(ticks.length)
-          && (extraEnds(provider, options?.instanceId) || (onBase(provider, options?.instanceId) && baseEnds(provider)))),
+      applies: (provider: string, options?: ProviderLoginGateOptions) => Boolean(ticks.length)
+        && onBase(provider, options?.instanceId) && baseEnds(provider),
     });
   }
 
@@ -153,10 +133,14 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     /**
      * Hear sign-ins on this computer and check the account's ADE Cloud answer
      * once. The vault and settings ticks are joined only while that answer is
-     * "ready" (`refreshAccess`). Does nothing when capture can never run here.
+     * "ready" (`refreshAccess`). Local retirement still runs with capture off.
      */
     start(): void {
-      if (deps.staticOff || releases.length) return;
+      if (deps.staticOff) {
+        void pass();
+        return;
+      }
+      if (releases.length) return;
       releases.push(onProviderLoginChanged((provider) => {
         if (!ticks.length) return;
         const row = PROVIDER_LOGIN_CARRY.find((entry) => entry.provider === provider);
@@ -174,8 +158,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
       // An own computer's turn waits only when its copy of a sign-in is about to end.
       installProviderLoginGate(deps.cloudComputer ? gate : ownComputerGate());
       releases.push(() => installProviderLoginGate(null));
-      installSharedSignOut(whereActions.signOutHere);
-      releases.push(() => installSharedSignOut(null));
       void refreshAccess();
     },
     stop(): void {
@@ -190,9 +172,6 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     setOnComputer: whereActions.setOnComputer,
     chooseComputers: whereActions.chooseComputers,
     signOutEverywhere: whereActions.signOutEverywhere,
-    allowKeychain: allow.allowKeychain,
-    antigravityAllowedAccount: allow.antigravityAllowedAccount,
-    onLocalSignIn: allow.onLocalSignIn,
     pass,
     status,
     /**
@@ -239,8 +218,8 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     forgetAccount(): void {
       // An apply in flight for this account stops before its next write, and
       // on a cloud computer the account's sign-ins leave with the account.
+      const remaining = retireCodexCopies(s, true);
       apply.forgetApplied();
-      void codexAccounts?.forgetOthers(null);
       bundleMemos.clear();
       localStates.clear();
       // The next account's settings are pulled again before a turn applies its sign-in.
@@ -255,7 +234,7 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
         captureOff: "signed_out",
       });
       try {
-        removeProviderLoginState(deps.adeDir);
+        clearProviderLoginState(deps.adeDir, remaining);
       } catch (error) {
         // Nothing secret is in it; the next account's load starts it over anyway.
         deps.logger.warn("provider_login.state_remove_failed", { code: (error as NodeJS.ErrnoException)?.code ?? null });

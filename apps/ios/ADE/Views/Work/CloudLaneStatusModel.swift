@@ -100,13 +100,14 @@ func cloudBorrowedPower(
   return .asleep
 }
 
-/// One sentence explaining why a borrowed computer is attached to this chat.
-func cloudBorrowedWhyLine(isMac: Bool, chatRunsOnCloudComputer: Bool) -> String {
+/// One sentence explaining why a borrowed computer is attached to this chat or lane.
+func cloudBorrowedWhyLine(isMac: Bool, chatRunsOnCloudComputer: Bool, laneOwned: Bool = false) -> String {
   if chatRunsOnCloudComputer {
-    // The same system is never borrowed, so the chat's own computer is the other one.
+    // The same system is never borrowed, so the owner's own computer is the other one.
+    let owner = laneOwned ? "lane" : "chat"
     return isMac
-      ? "This chat runs on its Linux computer and borrowed this one for Mac work. Each has its own price."
-      : "This chat runs on its Mac and borrowed this one for Linux work. Each has its own price."
+      ? "This \(owner) runs on its Linux computer and borrowed this one for Mac work. Each has its own price."
+      : "This \(owner) runs on its Mac and borrowed this one for Linux work. Each has its own price."
   }
   return "The agent runs on your machine and uses this computer for its tools."
 }
@@ -239,7 +240,7 @@ func cloudLaneStatusModel(
   job: CloudLaneStatusLine? = nil,
   setup: String? = nil,
   timeText: (Double) -> String,
-  /// The sheet sits in a chat (not a CLI session): a next message there can bring the price with ads.
+  /// The sheet sits in a chat or tracked agent CLI: a next message there can bring the price with ads.
   inChat: Bool = false,
   /// True when inspecting a chat's borrowed runner computer rather than a lane's own computer.
   isBorrowed: Bool = false,

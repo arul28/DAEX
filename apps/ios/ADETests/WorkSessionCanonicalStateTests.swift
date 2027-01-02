@@ -499,12 +499,6 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
       ("Claude interaction mode", makeChatSummary(status: "active", awaitingInput: false, provider: "claude", interactionMode: "plan"), true),
       ("Claude permission posture", makeChatSummary(status: "active", awaitingInput: false, provider: "claude", interactionMode: "default", permissionMode: "plan"), false),
       ("Codex accepted mode", makeChatSummary(status: "active", awaitingInput: false, provider: "codex", codexEffectiveCollaborationMode: "plan"), true),
-      ("Cursor current mode id", makeChatSummary(status: "active", awaitingInput: false, provider: "cursor", cursorModeId: "plan"), true),
-      ("Cursor explicit plan id wins over snapshot", makeChatSummary(status: "active", awaitingInput: false, provider: "cursor", cursorModeSnapshot: .object(["currentModeId": .string("agent")]), cursorModeId: "plan"), true),
-      ("Cursor current snapshot", makeChatSummary(status: "active", awaitingInput: false, provider: "cursor", cursorModeSnapshot: cursorSnapshotPlan), true),
-      ("Cursor snapshot mode id is exact", makeChatSummary(status: "active", awaitingInput: false, provider: "cursor", cursorModeSnapshot: cursorSnapshotNonCanonical), false),
-      ("Cursor explicit agent id suppresses stale plan snapshot", makeChatSummary(status: "active", awaitingInput: false, provider: "cursor", cursorModeSnapshot: cursorSnapshotPlan, cursorModeId: "agent"), false),
-      ("Cursor explicit clear suppresses stale plan snapshot", makeChatSummary(status: "active", awaitingInput: false, provider: "cursor", cursorModeSnapshot: cursorSnapshotPlan, cursorModeIdWasCleared: true), false),
       ("Droid interaction mode", makeChatSummary(status: "active", awaitingInput: false, provider: "droid", interactionMode: "plan"), true),
       ("Droid read-only permission", makeChatSummary(status: "active", awaitingInput: false, provider: "droid", droidPermissionMode: "read-only"), false),
       ("OpenCode native permission mode", makeChatSummary(status: "active", awaitingInput: false, provider: "opencode", opencodePermissionMode: "plan"), true),
@@ -776,9 +770,6 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
     codexEffectiveCollaborationMode: String? = nil,
     opencodePermissionMode: String? = nil,
     droidPermissionMode: String? = nil,
-    cursorModeSnapshot: RemoteJSONValue? = nil,
-    cursorModeId: String? = nil,
-    cursorModeIdWasCleared: Bool? = nil,
     copilotPermissionMode: String? = nil,
     acpConfigSnapshot: RemoteJSONValue? = nil,
     acpConfigSnapshotWasCleared: Bool? = nil
@@ -805,10 +796,6 @@ final class WorkSessionCanonicalStateTests: XCTestCase {
       codexEffectiveCollaborationMode: codexEffectiveCollaborationMode,
       opencodePermissionMode: opencodePermissionMode,
       droidPermissionMode: droidPermissionMode,
-      cursorModeSnapshot: cursorModeSnapshot,
-      cursorModeId: cursorModeId,
-      cursorModeIdWasCleared: cursorModeIdWasCleared,
-      cursorConfigValues: nil,
       acpConfigSnapshot: acpConfigSnapshot,
       acpConfigSnapshotWasCleared: acpConfigSnapshotWasCleared,
       identityKey: nil,
@@ -1467,11 +1454,11 @@ extension WorkSessionCanonicalStateTests {
     let sessions = [
       row("chat"),
       row("claude", shellOf: "chat"),
-      row("cursor", toolType: "cursor", shellOf: "chat"),
+      row("codex", toolType: "codex-chat", shellOf: "chat"),
       row("shell", toolType: "shell", shellOf: "chat"),
       row("remote-shell", toolType: "shell", shellOf: "remote:device-1:chat-9"),
     ]
-    XCTAssertEqual(topLevelIds(sessions), ["chat", "claude", "cursor"])
+    XCTAssertEqual(topLevelIds(sessions), ["chat", "claude", "codex"])
   }
 
   func testAShellThatAsksLeavesOnlyAQuietChat() {
@@ -1487,14 +1474,14 @@ extension WorkSessionCanonicalStateTests {
     let quiet = [row("root", configure: settled), row("child", under: "root")] + shells
     XCTAssertEqual(topLevelIds(quiet), ["root", "asking"])
     let awake = [row("root"), row("child", under: "root")] + shells
-    XCTAssertEqual(topLevelIds(awake), ["root"])
+    XCTAssertEqual(topLevelIds(awake), ["root", "asking"])
     let drawer = workAttachedShellGroupsByParentId(
       sessions: awake,
       nestedChildToRootParentId: rootById(awake),
       chatSummaries: [:],
       now: now
     ).groupsByParentId["root"]
-    XCTAssertEqual(drawer?.children.map(\.id), ["asking", "calm"])
-    XCTAssertEqual(drawer?.status, .needsYou)
+    XCTAssertEqual(drawer?.children.map(\.id), ["calm"])
+    XCTAssertEqual(drawer?.status, WorkNestedStatus.none)
   }
 }

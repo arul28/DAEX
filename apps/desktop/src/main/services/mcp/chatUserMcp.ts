@@ -8,9 +8,9 @@
  */
 
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
-import { carriesMcpSignIn, sameMcpServerTarget, sameMcpServerUrl } from "../../../shared/mcpRegistry";
+import { carriesMcpSignIn, sameMcpServerTarget, type McpServerTarget } from "../../../shared/mcpRegistry";
 import type { NativeMcpBlock } from "../chat/mcpRegistryLaunch";
-import { claudeProjectServerUrls, isRecord, providerLoadedMcpServers, providerOwnMcpServerNames } from "./mcpProviderConfigScan";
+import { isRecord, providerLoadedMcpServers, providerOwnMcpServerNames } from "./mcpProviderConfigScan";
 import {
   claudeNativeServers,
   claudeUserServersForLaunch,
@@ -73,10 +73,8 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     const left = new Set<string>();
     const names = Object.keys(registry);
     if (!names.length) return left;
-    const ownNames = providerOwnMcpServerNames(target.provider, { cwd: target.cwd });
     const where = { cwd: target.cwd, ...(target.env ? { env: target.env } : {}), projectRoots: [args.projectRoot] };
-    let projectServerUrls: string[] | null = null;
-    const projectUrls = () => (projectServerUrls ??= claudeProjectServerUrls(where));
+    const ownNames = providerOwnMcpServerNames(target.provider, where);
     // A copy that does not start is no twin: one this launch keeps out, or one
     // the person turned off in the provider's own config. The same list the
     // launch keeps out, so a project's own server of a switched-off name, which
@@ -84,19 +82,18 @@ export function createChatUserMcp(args: { projectRoot: string; logger?: Logger |
     const notStarted = new Set(nativeServers({ ...target, env: target.env ?? process.env })
       .filter((own) => own.blocked || own.disabled).map((own) => own.name));
     const loaded = providerLoadedMcpServers(target.provider, where).filter((own) => !notStarted.has(own.name));
+    if (!loaded.length && !ownNames.size) return left;
+    const definitions = new Map<string, McpServerTarget>(Object.entries(registry).map(([name, server]) => [
+      name, server.type === "stdio" ? { transport: server.type, command: server.command, args: server.args ?? [] }
+        : { transport: server.type, url: server.url },
+    ]));
     for (const [name, server] of Object.entries(registry)) {
-      // Claude's launch replaces the user's copy (same name, or same URL under
-      // another name) with a signed-in registry server, so that one is not
-      // left to the user's signed-out copy (`claudeUserServersForLaunch`). A
-      // project `.mcp.json` copy is never replaced, so that one still wins.
-      if (
-        target.provider === "claude" && server.type !== "stdio" && carriesMcpSignIn(server.headers)
-        && !projectUrls().some((url) => sameMcpServerUrl(url, server.url))
-      ) continue;
-      const twin = loaded.some((own) => own.name !== name && sameMcpServerTarget(own, {
-        transport: server.type,
-        ...(server.type === "stdio" ? { command: server.command, args: server.args ?? [] } : { url: server.url }),
-      }));
+      // A provider's config at the same endpoint is no substitute for a
+      // selected login. An uncredentialed single copy can still be deduped.
+      const targetServer = definitions.get(name)!;
+      const keyed = server.type === "stdio" ? Object.keys(server.env ?? {}).length > 0 : carriesMcpSignIn(server.headers);
+      if (keyed || names.some((other) => other !== name && sameMcpServerTarget(targetServer, definitions.get(other)!))) continue;
+      const twin = loaded.some((own) => own.name !== name && sameMcpServerTarget(own, targetServer));
       if (ownNames.has(name) || twin) left.add(name);
     }
     return left;

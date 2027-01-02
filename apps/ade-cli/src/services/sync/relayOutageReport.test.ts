@@ -1,3 +1,9 @@
+import * as capture from "../../../../desktop/src/shared/sentry/capture";
+import os from "node:os";
+import { EventEmitter } from "node:events";
+import { WebSocket } from "ws";
+import type { SyncCloudRelayStore } from "./syncCloudRelayStore";
+import { createSyncTunnelClientService } from "./syncTunnelClientService";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_ADE_TUNNEL_RELAY_URL } from "../../../../desktop/src/shared/accountDirectory";
 import { createRelayOutageReporter, type RelayOutageReport } from "./relayOutageReport";
@@ -58,7 +64,7 @@ describe("relay outage report", () => {
     // Still down past the hourly cap: the same outage never reports twice.
     down(90 * MINUTE);
     expect(reports).toEqual([
-      { outageMs: 5 * MINUTE, closeCode: 1006, failureKind: "closed", relayHost: "custom" },
+      { phase: "close", outageMs: 5 * MINUTE, closeCode: 1006, failureKind: "closed", relayHost: "custom" },
     ]);
   });
 
@@ -117,6 +123,10 @@ describe("relay outage report", () => {
   it.each([
     ["Relay control upgrade failed with HTTP 503: {\"error\":\"EOVERLOADED\"}", null, "http_503"],
     ["Unexpected server response: 502", null, "http_502"],
+    ["Relay control closed (1011): HTTP 401 EPRIVATE", 1011, "closed"],
+    ["connect EPRIVATE", null, "other"],
+    ["relay control socket connect timed out", null, "timeout"],
+    ["self signed certificate", null, "tls"],
     ["Relay control closed (1011): ESHUTDOWN in progress", 1011, "closed"],
     ["Relay control upgrade failed with HTTP 0: EBUSY", null, "other"],
     ["connect ECONNREFUSED 203.0.113.7:443", null, "ECONNREFUSED"],
@@ -172,5 +182,104 @@ describe("relay outage report", () => {
     vi.setSystemTime(Date.now() + 2 * MINUTE);
     down(4 * MINUTE);
     expect(reports).toEqual([]);
+  });
+});
+
+describe("sustained relay outage attribution", () => {
+  it.each(["claim", "socket", "liveness"])("reports one %s failure after a healthy socket and resets on recovery", async (phase) => {
+    vi.useFakeTimers();
+    class Control extends EventEmitter {
+      readyState: number = WebSocket.CONNECTING;
+      open() { this.readyState = WebSocket.OPEN; this.emit("open"); }
+      ping() {}
+      send() {}
+      terminate() { this.close(); }
+      close() {
+        this.readyState = WebSocket.CLOSED;
+        this.emit("close", 1006, Buffer.from("private-marker"));
+      }
+    }
+    const sockets: Control[] = [];
+    const originalFetch = globalThis.fetch;
+    let failing = false;
+    let origin = "https://private.invalid";
+    globalThis.fetch = async () => new Response(null, { status: failing ? 503 : 204 });
+    const network = vi.spyOn(os, "networkInterfaces").mockReturnValue({
+      test: [{ internal: false, family: "IPv4", address: "192.0.2.1", netmask: "", mac: "", cidr: null }],
+    });
+    const report = vi.spyOn(capture, "captureProblem").mockImplementation(() => { throw new Error("offline"); });
+    const warn = vi.fn();
+    const service = createSyncTunnelClientService({
+      logger: { warn },
+      getSyncPort: () => 8787,
+      accountStatusPollMs: 5_000,
+      configStore: {
+        getRelayUrl: () => origin,
+        getMachineIdentity: () => ({ machineKey: "machine-1", secret: "b".repeat(48) }),
+      } as unknown as SyncCloudRelayStore,
+      controlPingIntervalMs: 100,
+      controlPongDeadlineMs: 100,
+      reconnectBackoffMs: () => phase === "claim" ? 30_000 : 360_000,
+      createWebSocket: () => {
+        const socket = new Control();
+        sockets.push(socket);
+        return socket as unknown as WebSocket;
+      },
+    });
+    try {
+      await service.start();
+      sockets[0]!.open();
+      // A new relay needs a fresh claim. A socket error alone must not
+      // start the clock until the socket actually closes.
+      if (phase === "claim") {
+        // A deliberate stop clears outage time. Only the failed claims
+        // after the restart can start it again.
+        await service.stop();
+        origin = "https://other-private.invalid";
+        failing = true;
+        await service.start();
+        expect(warn).toHaveBeenCalledWith("sync_tunnel.claim_failed", expect.objectContaining({
+          phase: "claim", failureClass: "http_503", retryBucket: "initial",
+        }));
+      } else if (phase === "liveness") {
+        await vi.advanceTimersByTimeAsync(200);
+        expect(warn).toHaveBeenCalledWith("sync_tunnel.control_pong_timeout");
+        expect(service.getStatus().lastControlError).toContain("Relay control closed");
+      } else {
+        sockets[0]!.emit("error", new Error("read ECONNRESET private-marker"));
+        expect(warn).toHaveBeenCalledWith("sync_tunnel.control_error", expect.objectContaining({
+          phase: "socket", failureClass: "ECONNRESET",
+        }));
+        expect(report).not.toHaveBeenCalled();
+        sockets[0]!.close();
+      }
+      await vi.advanceTimersByTimeAsync(295_000);
+      expect(report).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(report).toHaveBeenCalledOnce();
+      const context = report.mock.calls[0]?.[1];
+      expect(context?.level).toBe("warning");
+      expect(context?.fingerprint).toEqual(["sync_tunnel.relay_outage"]);
+      expect(context?.tags).toMatchObject({
+        "relay.phase": phase,
+        "relay.failure": phase === "claim" ? "http_503" : phase === "socket" ? "ECONNRESET" : "liveness",
+        "relay.retry": phase === "claim" ? "6_plus" : "1_2",
+        "relay.recovery": "reconnect",
+        "relay.host": "custom",
+      });
+      expect(JSON.stringify(context)).not.toMatch(/private|machine-1/);
+      failing = false;
+      await vi.advanceTimersByTimeAsync(phase === "claim" ? 25_000 : 55_000);
+      expect(sockets).toHaveLength(2);
+      sockets[1]!.open();
+      expect(service.getStatus()).toMatchObject({ connected: true, controlFailingSinceMs: null });
+      expect(report).toHaveBeenCalledOnce();
+    } finally {
+      await service.stop();
+      globalThis.fetch = originalFetch;
+      network.mockRestore();
+      report.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

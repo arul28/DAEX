@@ -61,19 +61,33 @@ func makeWorkTimelinePresentation(
   visibleCount: Int,
   assistantPreviewCache: WorkAssistantPreviewCache,
   streamingAssistantMessageId: String?,
+  lead: WorkLeadConversation? = nil,
   /// Finished turns the reader opened (`turn-fold:<turnId>` card expansion).
   /// Every other finished turn folds into one "Worked for …" row.
   expandedTurnIds: Set<String> = [],
   /// The per-turn tool and file lists the fold rows count.
   toolActivity: WorkTurnToolActivityIndex? = nil,
-  windowStart: WorkTimelineWindowStart? = nil
+  windowStart: WorkTimelineWindowStart? = nil,
+  previous: WorkTimelinePresentation? = nil
 ) -> WorkTimelinePresentation {
-  let timeline = workApplyingTurnFolds(timeline, expandedTurnIds: expandedTurnIds, toolActivity: toolActivity)
-  let visibleCount = max(visibleCount, windowStart?.visibleCount(in: timeline) ?? 0)
+  let timeline = lead?.rows(in: timeline, toolActivity: toolActivity)
+    ?? workApplyingTurnFolds(timeline, expandedTurnIds: expandedTurnIds, toolActivity: toolActivity)
+  // Older history keeps the same tail. Grow the window after filtering the
+  // conversation, before building previews and measuring row revisions, so a
+  // prepend never has to fold the entire Lead and build its rows twice.
+  var visibleCount = max(visibleCount, windowStart?.visibleCount(in: timeline) ?? 0)
+  if let previous, timeline.count > previous.timelineCount,
+     previous.timelineFirstId != nil, previous.timelineLastId != nil,
+     previous.timelineLastId == timeline.last?.id, previous.timelineFirstId != timeline.first?.id {
+    visibleCount = workTimelineVisibleCountAfterHistoryPrepend(
+      currentVisibleCount: visibleCount, prependedCount: timeline.count - previous.timelineCount
+    )
+  }
   let rawVisibleEntries = visibleWorkTimelineEntries(from: timeline, visibleCount: visibleCount)
   let visibleEntries = workTimelineEntriesWithAssistantPreviews(
     rawVisibleEntries,
-    cache: assistantPreviewCache
+    cache: assistantPreviewCache,
+    streamingAssistantMessageId: streamingAssistantMessageId
   )
   let renderEntries = workTimelineRenderEntries(
     from: visibleEntries,
@@ -284,6 +298,7 @@ private func workCombineTimelineEntryRowSignature(_ timelineEntry: WorkTimelineE
     // already in this hash. Its shape is enough to separate two previews of
     // the same message — no need to hash the rendered text, which is
     // O(message) on every refresh.
+    hasher.combine(preview.offersRefresh)
     hasher.combine(preview.totalLineCount)
     hasher.combine(preview.usesMonospacedRendering)
   }
@@ -317,12 +332,12 @@ private func workTimelineCombineMessageTextSignature(_ message: WorkChatMessage,
 
 /// Attach each visible assistant message's preview.
 ///
-/// Assistant answers render whole, so a preview is a pure function of the
-/// message: there is no budget to resolve, no anchor to pick, and no floor to
-/// carry.
+/// Recompute at the end of streaming so an incomplete action marker
+/// becomes ordinary visible text even if the last token did not change.
 private func workTimelineEntriesWithAssistantPreviews(
   _ entries: [WorkTimelineEntry],
-  cache: WorkAssistantPreviewCache
+  cache: WorkAssistantPreviewCache,
+  streamingAssistantMessageId: String?
 ) -> [WorkTimelineEntry] {
   var visibleAssistantMessageIds = Set<String>()
   let hydratedEntries = entries.map { entry -> WorkTimelineEntry in
@@ -331,7 +346,7 @@ private func workTimelineEntriesWithAssistantPreviews(
     else { return entry }
 
     visibleAssistantMessageIds.insert(message.id)
-    message.assistantPreview = cache.preview(for: message)
+    message.assistantPreview = cache.preview(for: message, streaming: message.id == streamingAssistantMessageId)
     return WorkTimelineEntry(
       id: entry.id,
       timestamp: entry.timestamp,
@@ -543,7 +558,9 @@ func workTimelineRenderEntries(
       continue
     }
 
-    let preview = message.assistantPreview ?? workAssistantMessagePreview(message.markdown)
+    let preview = message.assistantPreview ?? workAssistantMessagePreview(
+      message.markdown, streaming: message.id == streamingAssistantMessageId
+    )
     let shownReplyTo = workShouldShowReplyToIndicator(in: entries, at: entryIndex, replyTo: message.replyTo)
       ? message.replyTo
       : nil
@@ -552,8 +569,16 @@ func workTimelineRenderEntries(
       || message.id == splitAssistantMessageId
       || preview.totalCharacterCount >= workAssistantSplitCharacterThreshold
     )
-    guard shouldSplitAssistantMessage else {
+    // The completed reply owns one refresh button, even for the newest
+    // message, which is normally rendered one markdown block per row.
+    let showRefresh = preview.offersRefresh && message.id == splitAssistantMessageId
+      && message.id != streamingAssistantMessageId
+    guard shouldSplitAssistantMessage, !showRefresh else {
       var updatedMessage = message
+      if preview.offersRefresh {
+        updatedMessage.assistantPreview = preview
+        updatedMessage.assistantPreview?.offersRefresh = showRefresh
+      }
       updatedMessage.replyTo = shownReplyTo
       let updatedEntry = WorkTimelineEntry(
         id: entry.id,

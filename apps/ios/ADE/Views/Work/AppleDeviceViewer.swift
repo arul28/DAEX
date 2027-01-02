@@ -475,7 +475,7 @@ struct AppleDeviceViewer: View {
   /// suppresses an empty black handset silhouette while connecting, off, or failed.
   private var hasRenderedPicture: Bool {
     #if DEBUG
-    if preview != nil { return true }
+    if preview != nil { return !model.starting }
     #endif
     return model.hasRenderedPicture
   }
@@ -540,7 +540,7 @@ struct AppleDeviceViewer: View {
     .accessibilityHint(controlling ? "" : (menuOpen ? "Double-tap to close stream controls." : "Double-tap to open stream controls."))
     .accessibilityAddTraits(controlling ? .allowsDirectInteraction : .isButton)
     .accessibilityAction { if !controlling { menuOpen.toggle() } }
-    .accessibilityAction(named: "Take over") { takeOver() }
+    .accessibilityAction(named: LiveStageDeviceOrbBuilder.controlTitle(deviceNoun: "simulator", agentDriving: agentDriving)) { takeOver() }
   }
 
   /// The layer, laid out at the picture's own (unturned) size and turned
@@ -673,13 +673,15 @@ struct AppleDeviceViewer: View {
 
   @ViewBuilder
   private var stagePlaceholder: some View {
-    if model.starting {
-      DeviceStagePlaceholder(
-        symbol: appleDeviceFamilySymbol(model.status?.device?.family),
-        title: "Starting \(deviceName)…",
-        detail: "The screen appears once it boots.",
-        busy: true,
-        aspect: drawnAspect ?? 0.46
+    // One branch, so its clock runs on from the boot into the video.
+    if model.starting || (!model.deviceOff && model.health.isDialing) {
+      DeviceBootView(
+        family: model.status?.device?.family,
+        name: deviceName,
+        subtitle: [appleRuntimeLabel(model.status?.device?.runtime), model.machineName].compactMap { $0 }.joined(separator: " · "),
+        step: model.starting ? .booting : .streaming,
+        streamingLabel: model.health.phase == .reconnecting ? "Reconnecting video" : "Connecting video",
+        slowNote: "The first boot of a simulator can take a minute."
       )
     } else if model.deviceOff {
       let unavailable = model.status?.unavailable
@@ -696,14 +698,10 @@ struct AppleDeviceViewer: View {
         aspect: drawnAspect ?? 0.46
       )
     } else if let message = model.overlayMessage {
-      let busy = model.health.phase == .connecting
-        || model.health.phase == .requestingTicket
-        || model.health.phase == .reconnecting
       DeviceStagePlaceholder(
         symbol: appleDeviceFamilySymbol(model.status?.device?.family),
-        title: busy ? message : "Couldn't reach \(deviceName)",
-        detail: busy ? nil : message,
-        busy: busy,
+        title: "Couldn't reach \(deviceName)",
+        detail: message,
         actionTitle: model.health.offersReconnect ? "Try again" : nil,
         actionSymbol: model.health.offersReconnect ? "arrow.clockwise" : nil,
         actionIdentifier: "AppleViewer.Reconnect",
@@ -744,6 +742,14 @@ struct AppleDeviceViewer: View {
     )
   }
 
+  /// An agent uses the simulator now: this chat's in its turn, or another chat's.
+  private var agentDriving: Bool {
+    if hold.isWaiting { return true }
+    guard let owner = model.status?.owner else { return false }
+    return appleDeviceForeignOwner(owner, viewerChatSessionId: chatSessionId) != nil
+      || LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true
+  }
+
   private var orbHero: LiveStageOrbHero {
     LiveStageDeviceOrbBuilder.hero(
       deviceNoun: "simulator",
@@ -757,6 +763,7 @@ struct AppleDeviceViewer: View {
       controlling: controlling,
       heldByAgent: hold.isHeld,
       agentWaiting: hold.isWaiting,
+      agentDriving: agentDriving,
       holdReason: hold.reason,
       controlBlocker: model.controlBlocker,
       onStart: { Task { await model.startDevice() } },
@@ -1062,6 +1069,8 @@ struct AppleDeviceViewer: View {
 struct AppleDeviceViewerPreview {
   var status: AppleDeviceStatus
   var mode: AppleDeviceViewerMode
+  /// The simulator is still booting.
+  var starting = false
   var speed = AppleViewerSpeed(fps: 60, kbps: 1840, rttMs: 38, tapToFrameMs: 142, skipped: 0)
 }
 

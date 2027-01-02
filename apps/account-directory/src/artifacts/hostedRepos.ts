@@ -4,11 +4,11 @@ import { tip, upstreamUrl } from "./gitProxy";
 import { changeHostedDeletion, createHostedProject, hostedDailyLimitReached, reserveHostedProject, readAccountProjectsCursor, readProject } from "../accountProjects/store";
 import { captureArtifactsEvent, type CloudWaitUntil } from "../cloud/analytics";
 import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
-import { settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
-import { fail, json } from "../cloud/http";
+import { freePlanGithubOf, settleFreePlanGithub, isUnverifiedFreeAccount } from "../cloud/freePlanGithub";
+import { fail, json, tooManyRequests } from "../cloud/http";
 import { utcDay } from "../cloud/plans";
 import { readCloudSettings } from "../cloud/settings";
-import { accountRules, loadAccount, planIdOf, reportCloudFailure, type CloudEnv } from "../cloud/store";
+import { accountRules, loadAccount, planIdOf, reportCloudFailure, takeRequest, type CloudEnv } from "../cloud/store";
 import { unverifiedLimit } from "../cloud/unverifiedBackstop";
 import { artifacts, artifactsGitHost, deleteRepository, remoteUrl } from "./binding";
 import { CREATION_GRACE_MS, FIRST_COMMIT, GRACE_MS, validHostedRequestId, type HostedAction, type HostedStatus } from "./contract";
@@ -65,9 +65,17 @@ async function create(request: Request, env: CloudEnv, userId: string, body: Rec
   if (previous) return previous;
   let account = await loadAccount(env, userId, now);
   if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
-  if (accountRules(account) === "free" && (account.free_refused_at != null || account.free_github_hold != null ||
-    (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open"))) {
-    return fail("verification_required", "Connect GitHub or add a card before creating a project.", 403);
+  if (accountRules(account) === "free") {
+    if (account.free_refused_at != null) {
+      return fail("verification_required", "This computer already used another account's free credits. Pick a paid plan or use another computer to create a project.", 403);
+    }
+    if (account.free_github_hold != null && (account.free_github_hold === "github_used" || await isUnverifiedFreeAccount(env, account))) {
+      const hold = await freePlanGithubOf(env, account, "project");
+      return fail("verification_required", hold.sentence ?? "Connect GitHub or add a card before creating a project.", 403);
+    }
+    if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+      return fail("verification_required", "Connect GitHub or add a card before creating a project.", 403);
+    }
   }
   const limit = await unverifiedLimit(env, request, account, "hosted_create", now, waitUntil);
   if (limit.refusal) return limit.refusal;
@@ -184,6 +192,9 @@ export async function handleHosted(request: Request, env: CloudEnv, userId: stri
   }
   if (!artifacts(env) || env.ARTIFACTS_NAMESPACE !== row.namespace) return unavailable();
   if (action === "publish-direct") {
+    if (!await takeRequest(env, userId, "hosted_publish", now)) {
+      return tooManyRequests("Too many publish requests from this account in the last hour. Try again later.");
+    }
     if (row.state === "pending_delete" || !await env.DB.prepare(`select 1 from account_projects
       where user_id = ? and id = ? and host in ('daex','github.com') and removed_at is null`).bind(userId, id).first()) {
       return fail("publish_conflict", "Only active DAEX projects can be published.", 409);

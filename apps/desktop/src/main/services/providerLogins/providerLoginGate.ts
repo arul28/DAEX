@@ -77,13 +77,7 @@ export function createGate(s: SyncShared) {
     };
     const gated = PROVIDER_LOGIN_CARRY.some((row) => row.provider === providerId && row.carry === "carried")
       || SAVED_KEYS.some((spec) => spec.providers.includes(providerId as ProviderLoginProvider));
-    if (!gated) {
-      // Claude's pass check (a registered check, after this gate) reads the vault and settings:
-      // pull both bounded by GATE_MAX_AGE_MS so wake-ups and recent pass changes land first.
-      const pulled = pullAccount();
-      if (pulled) await withTimeout(pulled, GATE_LIMIT_MS);
-      return { result: "ok" };
-    }
+    if (!gated) return { result: "ok" };
     const started = now();
     const limit = <T>(promise: Promise<T> | undefined, budgetMs = GATE_LIMIT_MS): Promise<T | "timeout" | undefined> => {
       if (!promise) return Promise.resolve(undefined);

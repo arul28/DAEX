@@ -8,7 +8,7 @@
 import { freeSmallWayOut } from "./adPrice";
 import type { CloudHoursState } from "./contract";
 import type { GravityEnv } from "./gravity";
-import { sendCloudEmail } from "./email";
+import { OPEN_CLOUD_SETTINGS_URL, OPEN_WEB_APP_URL, sendCloudEmail } from "./email";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { phoneAccess } from "./phones";
 import { allowancePercentUsed, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
@@ -105,11 +105,19 @@ export async function warnHours(env: CloudEnv, account: AccountRow, state: Cloud
     return false;
   });
   const text = phoneOn ? warning.phone : warning.text;
+  const badge = state === "zero"
+    ? { label: "OUT OF CREDITS", tone: "red" as const }
+    : state === "warn95"
+      ? { label: "LOW CREDITS", tone: "amber" as const }
+      : { label: "CREDITS", tone: "violet" as const };
   const sent = await sendCloudEmail(env, {
     userId: account.user_id,
     subject: warning.subject,
     text: smallFree ? text.small : smallWithAds ? text.ads : text.all,
     percentUsed: percent,
+    badge,
+    action: { label: state === "zero" ? "Add credits or upgrade" : "Manage credits & plan", url: OPEN_CLOUD_SETTINGS_URL },
+    secondary: { label: "Open DAEX in browser", url: OPEN_WEB_APP_URL },
     kind: `credits_${state}`,
     // Every try at this warning is one email, also when Resend took one and its answer was lost. The next warning is another.
     idempotencyKey: `credits-${state}/${(await sha256Hex(`${account.user_id}:${reachedAt}`)).slice(0, 32)}`,

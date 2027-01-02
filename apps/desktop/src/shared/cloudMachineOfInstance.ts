@@ -77,7 +77,13 @@ export function cloudMachineOfInstance(instance: CloudInstance, catalog: CloudCa
     ...(instance.os === "mac" ? { os: "mac" as const, mac: instance.mac ?? null } : {}),
     ...(instance.unsupported?.length ? { unsupported: [...instance.unsupported] } : {}),
     ...(instance.botId ? { botId: instance.botId } : {}),
-    ...(instance.runnerChatId ? { runnerChatId: instance.runnerChatId, runnerProjectOrigin: instance.runnerProjectOrigin ?? null } : {}),
+    ...(instance.runnerLaneId
+      ? { runnerLaneId: instance.runnerLaneId }
+      : instance.runnerChatId ? { runnerChatId: instance.runnerChatId } : {}),
+    ...(instance.runnerBusy ? { runnerBusy: true } : {}),
+    ...(instance.runnerLaneId || instance.runnerChatId
+      ? { runnerProjectOrigin: instance.runnerProjectOrigin ?? null, runnerGeneration: instance.runnerGeneration }
+      : {}),
     ...(instance.runnerChatInstanceIds ? { runnerChatInstanceIds: instance.runnerChatInstanceIds } : {}),
     ...(lane ? { lane } : {}),
     replacesInstanceId: instance.metadata.ade_moved_from ?? instance.metadata.ade_copied_from ?? null,

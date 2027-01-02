@@ -1,10 +1,9 @@
-import { createElement, type ComponentType } from "react";
+import { type ComponentType } from "react";
 import type {
   AiSettingsStatus,
   CloudAgent,
   CloudAgentProvider,
   CloudAgentStatus,
-  CursorCloudFleetEvent,
 } from "../../../../shared/types";
 import { DevinMark } from "../../shared/DevinMark";
 import { BRAND } from "../../../../shared/brand";
@@ -19,51 +18,10 @@ export type CloudAgentScope = "project" | "everywhere";
 
 type MarkComponent = ComponentType<{ size: number; className?: string }>;
 
-const CURSOR_SVG_PATH =
-  "M22.106 5.68L12.5.135a.998.998 0 00-.998 0L1.893 5.68a.84.84 0 00-.419.726v11.186c0 .3.16.577.42.727l9.607 5.547a.999.999 0 00.998 0l9.608-5.547a.84.84 0 00.42-.727V6.407a.84.84 0 00-.42-.726zm-.603 1.176L12.228 22.92c-.063.108-.228.064-.228-.061V12.34a.59.59 0 00-.295-.51l-9.11-5.26c-.107-.062-.063-.228.062-.228h18.55c.264 0 .428.286.296.514z";
-
-// Inline SVG mark (identical to `@lobehub/icons-static-svg/icons/cursor.svg`) so
-// TopBar does not pull the `@lobehub/icons` runtime into desktop `app-boot`.
-const CursorMark: MarkComponent = ({ size, className }) =>
-  createElement(
-    "svg",
-    {
-      fill: "currentColor",
-      fillRule: "evenodd",
-      height: size,
-      width: size,
-      viewBox: "0 0 24 24",
-      className,
-      style: { flex: "none", lineHeight: 1 },
-      "aria-hidden": true,
-    },
-    createElement("path", { d: CURSOR_SVG_PATH }),
-  );
-const CursorAvatarMark: MarkComponent = ({ size, className }) =>
-  createElement(
-    "span",
-    {
-      className,
-      style: {
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        width: size,
-        height: size,
-        borderRadius: "50%",
-        backgroundColor: "#000",
-        color: "#fff",
-        flex: "none",
-      },
-      "aria-hidden": true,
-    },
-    createElement(CursorMark, { size: Math.round(size * 0.65) }),
-  );
 
 export type CloudProviderBrand = {
   provider: CloudAgentProvider;
   name: string;
-  /** Short noun for one agent: "session" on Devin, "agent" on Cursor. */
   noun: string;
   /** Brand accent, used sparingly: the header tile and the launch button. */
   accent: string;
@@ -111,34 +69,6 @@ export const CLOUD_PROVIDER_BRANDS: Record<CloudAgentProvider, CloudProviderBran
     // The panel rides the Devin CLI's own login (`devin acp --cloud`), so a
     // signed-in CLI is all it needs.
     isConnected: (status) => status.providerConnections?.devin?.authAvailable === true,
-  },
-  cursor: {
-    provider: "cursor",
-    name: "Cursor Cloud",
-    noun: "agent",
-    accent: "#A78BFA",
-    webHome: "https://cursor.com/agents",
-    webHomeLabel: "cursor.com/agents",
-    Mark: CursorMark,
-    tileMarkScale: 0.5,
-    // The bare mark, not the avatar: the avatar draws its own rounded tile
-    // and inset, which made the glyph read smaller than Linear's mark in the
-    // same 20px control.
-    barMark: { Icon: CursorMark, size: 15 },
-    menuMark: { Icon: CursorAvatarMark, size: 12 },
-    quickViewTitle: "Cursor Cloud agents",
-    connectTitle: "Connect Cursor",
-    loginCommand: null,
-    settingsLabel: "Cursor",
-    isConnected: (status) => status.providerConnections?.cursor?.authAvailable === true,
-    // Relay-driven: the same event that wakes the fleet rows.
-    subscribeFinished: (onFinished) => {
-      if (typeof window.ade?.ai?.onCursorCloudFleetEvent !== "function") return null;
-      return window.ade.ai.onCursorCloudFleetEvent((event: CursorCloudFleetEvent) => {
-        if (!event?.agentId) return;
-        if (String(event.status ?? "").toLowerCase() === "finished") onFinished();
-      });
-    },
   },
 };
 
@@ -246,7 +176,7 @@ export const STATUS_TONE: Record<CloudAgentStatus, { dot: string; text: string; 
 
 /**
  * A model as a short label. With a known list (Devin's versions) an unknown id
- * is an internal codename and shows nothing; without one (Cursor) the id is
+ * is an internal codename and shows nothing; without one the id is
  * already readable.
  */
 export function modelLabel(model: string | null | undefined, options: Array<{ value: string; label: string }>): string | null {

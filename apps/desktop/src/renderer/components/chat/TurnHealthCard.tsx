@@ -57,7 +57,7 @@ function receiptLabel(action: AgentChatTurnRecoveryAction, agent: string): strin
     case "nudge":
       return "Nudge sent";
     case "retry_same_runtime":
-      return "Retried in this thread";
+      return "Retried in this chat";
   }
 }
 

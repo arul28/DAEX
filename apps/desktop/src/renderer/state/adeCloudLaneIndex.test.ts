@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CloudMachine } from "../../shared/adeCloud";
 import { ADE_CLOUD_MACHINE_ID } from "../../shared/adeCloudMachine";
+import type { ComputerRead, SignInComputer } from "../components/settings/providers/computers/computerSignInsModel";
 
 const LANES_KEY = "ade.cloudLaneComputers.v1";
 const COMPUTERS_KEY = "ade.cloudComputerIds.v1";
@@ -32,6 +33,7 @@ async function openWindow() {
   await settle();
   return {
     laneNames: () => index.adeCloudLaneComputersNow().map((computer) => computer.laneName),
+    runners: () => index.adeCloudRunnersNow(),
     note: index.noteCloudLaneMachines,
     readAccountMachines: machines.refreshCloudMachines,
     isCloudComputer: (instanceId: string) => index.isAdeCloudComputer({ hostname: instanceId }),
@@ -139,6 +141,60 @@ describe("the ADE Cloud lane index across accounts", () => {
 // before the account computer list loads, while keeping ADE_CLOUD_MACHINE_ID
 // selectable as a new-lane destination.
 describe("cross-machine DAEX Cloud fold predicates", () => {
+  it("routes Claude links for Cloud aliases, saved chats and live lane computers to one Cloud tab", async () => {
+    const page = await openWindow();
+    const { settingsRouteFor } = await import("../components/settings/settingsManifest");
+    const { settingsRouteFor: sharedRoute } = await import("../../shared/settingsManifest");
+    const { replaceCloudConnectionTargets } = await import("./cloudSavedChats");
+    const cloudRoute = "/settings?tab=agents&on=cloud#ai-provider-claude";
+    const provider = "agents.provider.claude";
+    for (const id of ["cloud", "ade-cloud", ADE_CLOUD_MACHINE_ID, "cloud-saved:mk-a", "cloud-saved:mk-a#checkout:two"]) {
+      expect(sharedRoute(provider, id)).toBe(cloudRoute);
+    }
+    page.note([laneMachine("a", "Cloud lane")]);
+    replaceCloudConnectionTargets([["relay", "mk-a"]]);
+    try {
+      for (const id of ["mk-a", "relay", "relay#checkout:two"]) {
+        expect(settingsRouteFor(provider, id)).toBe(cloudRoute);
+      }
+      expect(settingsRouteFor(provider, "studio")).toBe("/settings?tab=agents&on=studio#ai-provider-claude");
+      expect(settingsRouteFor("agents.provider.codex", "relay")).toBe("/settings?tab=agents&on=cloud#ai-provider-codex");
+      expect(settingsRouteFor("agents.provider.codex", "studio")).toBe("/settings?tab=agents&on=studio#ai-provider-codex");
+      expect(settingsRouteFor("agents.provider.grok", "relay")).toBe("/settings?tab=agents&machine=relay#ai-provider-grok");
+    } finally {
+      replaceCloudConnectionTargets([]);
+    }
+  });
+
+  it.each(["relay", "mk-new"])("holds a plain Claude link to %s until the selected computer identifies itself", async (id) => {
+    const page = await openWindow();
+    const { settingsRouteFor } = await import("../components/settings/settingsManifest");
+    const { providerComputerRoute } = await import("../components/settings/providers/providerPageModel");
+    const link = new URL(settingsRouteFor("agents.provider.claude", id), "https://example.test");
+    const target: SignInComputer = {
+      id: "relay", machineKey: "mk-new", name: "New computer", kind: "own", online: true, lastSeenAt: null, platform: "unknown",
+    };
+    const listed = [target, { ...target, id: "other", machineKey: "mk-other" }];
+    const reads = new Map<string, ComputerRead>(listed.map(({ id }) => [id, { state: "loading" }]));
+    const route = () => providerComputerRoute(link.searchParams.get("on"), "other", listed, reads);
+    const identify = (cloudComputer: boolean) => reads.set(target.id, {
+      state: "ok", instances: [],
+      status: {
+        thisComputer: { capture: "on", reason: null, message: null, label: null, lastPassAt: null, cloudComputer },
+        cloud: { enabled: true, inUse: {} }, providers: [], signIns: [], applied: null,
+      },
+    });
+
+    expect(page.laneNames()).toEqual([]);
+    expect(route()).toMatchObject({ view: "checking", picked: target, fallback: null });
+    identify(true);
+    expect(route()).toMatchObject({ view: "cloud", picked: null, fallback: "cloud", computers: [listed[1]] });
+
+    // An own computer is ready as soon as it answers, even while another is pending.
+    identify(false);
+    expect(route()).toMatchObject({ view: "machine", picked: target });
+  });
+
   it.each([
     {
       label: "relay connection target registered via replaceCloudConnectionTargets before the index loads",
@@ -294,6 +350,14 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     expect(parseCloudMentions("ignore @cloud:macos and @cloud:linuxes")).toEqual([]);
     const [xl] = parseCloudMentions("run on @cloud:linux?size=x-large now");
     expect(xl).toMatchObject({ os: "linux", size: "xlarge" });
+    const [shape] = parseCloudMentions("Offload relevant work to @cloud:linux?size=vm-8x32.\n");
+    expect(shape).toMatchObject({ os: "linux", size: "vm-8x32", token: "@cloud:linux?size=vm-8x32" });
+    expect(formatCloudMentionToken(shape!)).toBe(shape!.token);
+    const expanded = buildCloudMentionDetail(shape!);
+    expect(expanded.hint).toContain("--os linux --size vm-8x32");
+    expect(expanded.hint).toContain("--os linux --shape vm-8x32");
+    expect(cloudRunnerSpecFor("app", "linux", shape!.size)).toMatchObject({ ok: true, size: "vm-8x32" });
+    expect(cloudRunnerSpecFor("android", "linux", "c-4x16")).toMatchObject({ ok: false });
     const [bad] = parseCloudMentions("run on @cloud:linux?size=huge now");
     expect(bad).toMatchObject({ os: "linux", size: "auto", ignoredSize: "huge" });
     expect(formatCloudMentionToken(bad!)).toBe("@cloud:linux?size=huge");
@@ -309,5 +373,137 @@ describe("cross-machine DAEX Cloud fold predicates", () => {
     expect(devicesSubcommand(["use", "app@cloud", "--os", "--size", "medium"])).toMatchObject({ os: "", size: "medium" });
     expect(cloudRunnerSpecFor("ios", "mac", null)).toEqual({ ok: true, kind: "runner", os: "mac", size: null });
     expect(cloudRunnerSpecFor("android", null, null)).toEqual({ ok: true, kind: "runner", os: "linux", size: "large" });
+  });
+
+  it("keeps lane-owned runners separate from legacy chats, uses the newest generation, and picks one active runner without its own Cloud computer", async () => {
+    let page = await openWindow();
+    const index = await import("./adeCloudLaneIndex");
+    const base = {
+      type: "box" as const,
+      cpu: 4,
+      memoryGb: 8,
+      diskGb: 8,
+      shapeId: "4x8" as const,
+      hoursRate: 1,
+      status: "running",
+      runnerProjectOrigin: "github.com/acme/app",
+    };
+    page.note([
+      { ...base, instanceId: "lane-old", machineKey: "mk-lane-old", name: "DAEX Cloud", state: "running", runnerLaneId: "lane-a", runnerGeneration: 1 },
+      { ...base, instanceId: "lane-linux", machineKey: "mk-lane-linux", name: "DAEX Cloud", state: "running", runnerLaneId: "lane-a", runnerGeneration: 2 },
+      { ...base, instanceId: "lane-mac", machineKey: "mk-lane-mac", name: "DAEX Cloud Mac", os: "mac", state: "stopped", runnerLaneId: "lane-a", runnerGeneration: 2 },
+      { ...base, instanceId: "chat-legacy", machineKey: "mk-legacy", name: "DAEX Cloud", state: "running", runnerChatId: "chat-a", runnerGeneration: 2 },
+      { ...base, instanceId: "lane-other", machineKey: "mk-other", name: "DAEX Cloud", state: "running", runnerLaneId: "lane-b", runnerGeneration: 2 },
+    ] as never);
+
+    // One owner, never both fields; the old generation is not exposed beside the replacement.
+    expect(page.runners().map((runner) => [runner.instanceId, runner.chatId, runner.laneId, runner.runnerGeneration])).toEqual([
+      ["chat-legacy", "chat-a", null, 2],
+      ["lane-linux", null, "lane-a", 2],
+      ["lane-mac", null, "lane-a", 2],
+      ["lane-other", null, "lane-b", 2],
+    ]);
+    // A lane runner is never a legacy chat's property.
+    expect(index.cloudRunnersForChat("chat-a").map((runner) => runner.instanceId)).toEqual(["chat-legacy"]);
+    expect(index.cloudRunnersForChat("lane-a")).toEqual([]);
+    expect(index.cloudRunnersForLanes(["lane-a"]).map((runner) => runner.instanceId)).toEqual(["lane-linux", "lane-mac"]);
+
+    // A candidate for this session combines its legacy chat runner with its real lane's runner.
+    expect(index.cloudRunnersForSession("chat-a", "lane-a").map((runner) => runner.instanceId)).toEqual(["lane-linux", "chat-legacy", "lane-mac"]);
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: "lane-a" })?.instanceId).toBe("lane-linux");
+    // Prefer the runner this session used most recently; own Cloud computer excludes runners entirely.
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: "lane-a", recentMachineKeys: ["mk-legacy"] })?.instanceId).toBe("chat-legacy");
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: "lane-a", ownCloudInstanceId: "inst-own-cloud" })).toBeNull();
+    // Legacy chat fallback without a lane; personal chats pass no lane and see only their own chat runner.
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-a", laneId: null })?.instanceId).toBe("chat-legacy");
+    expect(index.activeCloudRunnerForSession({ chatId: "chat-personal", laneId: null })).toBeNull();
+
+    // The saved copy keeps owner and generation, never restores awake state, and stays isolated per account.
+    page = await openWindow();
+    expect(page.runners().map((runner) => [runner.instanceId, runner.chatId, runner.laneId, runner.runnerGeneration, runner.state])).toEqual([
+      ["chat-legacy", "chat-a", null, 2, "stopped"],
+      ["lane-linux", null, "lane-a", 2, "stopped"],
+      ["lane-mac", null, "lane-a", 2, "stopped"],
+      ["lane-other", null, "lane-b", 2, "stopped"],
+    ]);
+  }, 60_000);
+
+  it("tracks scout botId in cloud inventory and matches server event-wake credit eligibility", async () => {
+    const page = await openWindow();
+    const index = await import("./adeCloudLaneIndex");
+    const { cloudCatalogOf } = await import("../../shared/adeCloud");
+    const { cloudEventWakeOutOfCredits } = await import("../../shared/cloudLaneLaunch");
+    page.note([{
+      instanceId: "scout-box-1",
+      machineKey: "mk-scout-1",
+      botId: "bot-1",
+      state: "stopped",
+      status: "stopped",
+      type: "box",
+      resources: { cpu: 2, memoryGb: 4, diskGb: 20 },
+    } as unknown as CloudMachine]);
+    expect(index.adeCloudCloudComputersNow().find((c) => c.instanceId === "scout-box-1")?.botId).toBe("bot-1");
+    expect(index.cloudLaneIndexFresh()).toBe(true);
+
+    const nowMs = 1_700_000_000_000;
+    const baseCatalog = cloudCatalogOf(null);
+    const freeCatalog = {
+      ...baseCatalog,
+      sizes: [{ id: "c-2x4", offered: true, type: "default" as const, tier: "small" as const, label: "Small", cpu: 2, memoryGb: 4, multiplierMilli: 500, adMultiplierMilli: 0 }],
+    };
+    const freeBase = {
+      plan: "free",
+      rules: "free",
+      hours: { state: "zero", leftMilli: 0, includedMilli: 5000, usedMilli: 5000 },
+      catalog: freeCatalog,
+      pricing: {
+        creditScale: 10,
+        ads: { available: true, on: true, startsOn: false, noticeSeen: true, discountPct: 20, windowMinutes: 60 },
+        computers: [{ instanceId: "scout-box-1", now: "full", reason: "not_in_use", adUntil: null, rateMilli: 500, otherRateMilli: 0 }],
+        phone: null,
+      },
+    } as never;
+    // Free Small with ads ON and 0 credits: blocked without a live ad proof (both via per-computer price and catalog fallback),
+    // allowed with a live proof, blocked after expiry.
+    expect(cloudEventWakeOutOfCredits(freeBase, { instanceId: "scout-box-1", sizeId: "small", nowMs })).toBe(true);
+    expect(cloudEventWakeOutOfCredits(freeBase, { instanceId: "unlisted-box", sizeId: "small", nowMs })).toBe(true);
+    const liveProofAccount = {
+      ...(freeBase as object),
+      pricing: {
+        ...(freeBase as { pricing: object }).pricing,
+        computers: [{ instanceId: "scout-box-1", now: "ad", reason: null, adUntil: nowMs + 60_000, rateMilli: 0, otherRateMilli: 500 }],
+      },
+    } as never;
+    expect(cloudEventWakeOutOfCredits(liveProofAccount, { instanceId: "scout-box-1", sizeId: "small", nowMs })).toBe(false);
+    const expiredProofAccount = {
+      ...(freeBase as object),
+      pricing: {
+        ...(freeBase as { pricing: object }).pricing,
+        computers: [{ instanceId: "scout-box-1", now: "ad", reason: null, adUntil: nowMs - 1, rateMilli: 0, otherRateMilli: 500 }],
+      },
+    } as never;
+    expect(cloudEventWakeOutOfCredits(expiredProofAccount, { instanceId: "scout-box-1", sizeId: "small", nowMs })).toBe(true);
+    // Paid Small with 0 full rate keeps waking at 0 credits without an ad proof (via catalog fallback).
+    const paidSmallAccount = {
+      plan: "paid",
+      rules: "paid",
+      hours: { state: "zero", leftMilli: 0, includedMilli: 50000, usedMilli: 50000 },
+      catalog: {
+        ...baseCatalog,
+        sizes: [{ id: "c-2x4", offered: true, type: "default" as const, tier: "small" as const, label: "Small", cpu: 2, memoryGb: 4, multiplierMilli: 0, adMultiplierMilli: 0 }],
+      },
+    } as never;
+    expect(cloudEventWakeOutOfCredits(paidSmallAccount, { instanceId: "scout-box-2", sizeId: "small", nowMs })).toBe(false);
+
+    // Forgetting an unloaded scout notifies subscribers and matches machineKey case-insensitively.
+    let notified = 0;
+    const unsub = index.subscribeAdeCloudLaneComputers(() => { notified += 1; });
+    try {
+      index.forgetCloudLaneComputer("unloaded-scout", "MK-Case-Key");
+      expect(notified).toBe(1);
+      expect(index.isForgottenAdeCloudComputer({ machineKey: "mk-case-key" })).toBe(true);
+    } finally {
+      unsub();
+    }
   });
 });

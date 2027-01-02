@@ -56,7 +56,7 @@ struct CloudIphoneStatus: Decodable, Equatable {
   struct Toolchain: Decodable, Equatable {
     let xcode: String?
     let sdk: String?
-    /// A build runs before any phone starts, so a failed build costs no phone minutes.
+    /// A build runs before any phone starts, at the phone's price.
     let buildsBeforePhone: Bool
     /// Build tools its hosts were found without lately (`metal`).
     let lacks: [String]
@@ -109,6 +109,26 @@ struct CloudIphoneStatus: Decodable, Equatable {
     }
   }
 
+  /// The build or test job the brain runs now, on the phone or on a build runner before one is up.
+  struct Build: Decodable, Equatable {
+    /// `app_run`, `tests_run`, `app_control`…
+    let tool: String
+    /// Fixed as the answer is read, so a later read elsewhere never moves it.
+    let startedAt: Date
+    let line: String?
+    let logLink: String?
+
+    private enum CodingKeys: String, CodingKey { case tool, seconds, line, logLink }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      tool = c.lenient(String.self, forKey: .tool) ?? ""
+      startedAt = Date().addingTimeInterval(-max(0, c.lenient(Double.self, forKey: .seconds) ?? 0))
+      line = c.lenient(String.self, forKey: .line)
+      logLink = c.lenient(String.self, forKey: .logLink)
+    }
+  }
+
   let access: String
   let minutes: Minutes?
   let phone: Phone?
@@ -132,14 +152,18 @@ struct CloudIphoneStatus: Decodable, Equatable {
   let chatUse: ChatUse?
   /// When this brain last sent the live phone a call (ms): the idle clock runs from it.
   let lastActivityAt: Double?
+  /// Nil with none running, or from an older brain.
+  let build: Build?
 
   var isOn: Bool { access == "on" }
   var isStarting: Bool { phone?.state == "starting" }
   var isReady: Bool { phone?.state == "ready" }
+  /// A build runs on a build runner before any phone is up: it uses credits, and the boot screen shows it.
+  var isBuildingBeforePhone: Bool { build != nil && !isReady && !isStarting }
 
   private enum CodingKeys: String, CodingKey {
     case access, minutes, phone, capabilities, supported, reason, chatSessionId
-    case abilities, lacks, toolchains, recent, chatUse, lastActivityAt
+    case abilities, lacks, toolchains, recent, chatUse, lastActivityAt, build
   }
 
   init(from decoder: Decoder) throws {
@@ -158,6 +182,7 @@ struct CloudIphoneStatus: Decodable, Equatable {
     recent = c.lossyList(Use.self, forKey: .recent)
     chatUse = c.lenient(ChatUse.self, forKey: .chatUse)
     lastActivityAt = c.lenient(Double.self, forKey: .lastActivityAt)
+    build = c.lenient(Build.self, forKey: .build)
   }
 
   #if DEBUG
@@ -178,6 +203,7 @@ struct CloudIphoneStatus: Decodable, Equatable {
     recent = []
     chatUse = nil
     lastActivityAt = nil
+    build = nil
   }
   #endif
 }

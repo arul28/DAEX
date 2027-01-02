@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { MCP_APP_LIMITS, type McpAppDocument } from "../../../shared/mcpApp";
 
 /**
@@ -56,6 +57,7 @@ export type McpAppStore = {
 };
 
 export function createMcpAppStore(args: {
+  projectRoot: string;
   rootDir: string;
   onError?: (event: string, detail: Record<string, unknown>) => void;
 }): McpAppStore {
@@ -63,6 +65,11 @@ export function createMcpAppStore(args: {
   const report = (event: string, error: unknown, detail: Record<string, unknown> = {}) =>
     args.onError?.(event, { ...detail, error: error instanceof Error ? error.message : String(error) });
   const dirFor = (sessionId: string) => path.join(rootDir, sessionFolderName(sessionId));
+  const removeFolder = (dir: string) => {
+    if (!isAtOwnPlace(args.projectRoot, dir)) return false;
+    fs.rmSync(dir, { recursive: true, force: true });
+    return true;
+  };
   const recordPath = (sessionId: string, itemId: string) => path.join(dirFor(sessionId), `app-${sha(itemId)}.json`);
   const docPath = (sessionId: string, docHash: string) => path.join(dirFor(sessionId), `doc-${docHash}.html`);
 
@@ -170,7 +177,7 @@ export function createMcpAppStore(args: {
     },
     deleteSession(sessionId) {
       try {
-        fs.rmSync(dirFor(sessionId), { recursive: true, force: true });
+        removeFolder(dirFor(sessionId));
       } catch (error) {
         report("agent_chat.mcp_app_store_delete_failed", error, { sessionId });
       }
@@ -191,8 +198,7 @@ export function createMcpAppStore(args: {
         try {
           const stat = fs.statSync(dir);
           if (!stat.isDirectory() || stat.mtimeMs > cutoff || isKnownSession(name)) continue;
-          fs.rmSync(dir, { recursive: true, force: true });
-          removed += 1;
+          if (removeFolder(dir)) removed += 1;
         } catch (error) {
           report("agent_chat.mcp_app_store_sweep_failed", error, { sessionId: name });
         }

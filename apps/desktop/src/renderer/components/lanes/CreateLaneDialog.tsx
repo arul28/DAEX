@@ -42,6 +42,7 @@ import type { LaneMachineOption } from "./laneMachines";
 import { ComposerPopover, LaneCloudSizeChip, LaneMachineChip, LaneTemplateChip } from "./createLaneComposerChips";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
 import type { CloudSizeId, CloudTier } from "../../../shared/cloudTiers";
+import type { CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import type { CloudComputerOs, CloudMacOffer } from "../../../shared/cloudMac";
 import { LaneStartBranchField, LaneStartOnSwitch } from "./LaneStartPicker";
@@ -96,6 +97,8 @@ export type CreateLaneAdeCloud = {
   onChooseTier: (tier: CloudSizeId) => void;
   /** The account's words. */
   words: CloudUnitWords;
+  priced: { view: CloudAdsView | null } | null;
+  hoursLeftMilli: number | null;
   /** The DAEX Cloud Mac offer, or null: nothing about a Mac shows. */
   macOffer: CloudMacOffer | null;
   os: CloudComputerOs;
@@ -504,8 +507,8 @@ export function CreateLaneDialog({
                 <button
                   type="button"
                   className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-base transition hover:bg-fg/[0.08] focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent disabled:opacity-45 ${suggestedEmoji && !selectedEmoji ? "text-fg/40" : "text-fg"}`}
-                  aria-label={selectedEmoji ? `Change lane emoji, current ${selectedEmoji}` : suggestedEmoji ? `Accept Jev's suggested emoji ${suggestedEmoji} and open picker` : "Choose lane emoji"}
-                  title={suggestedEmoji && !selectedEmoji ? "Suggested by Jev · click to accept and choose" : "Choose lane emoji"}
+                  aria-label={selectedEmoji ? `Change lane emoji, current ${selectedEmoji}` : suggestedEmoji ? `Accept suggested emoji ${suggestedEmoji} and open picker` : "Choose lane emoji"}
+                  title={suggestedEmoji && !selectedEmoji ? "Suggested emoji · click to accept and choose" : "Choose lane emoji"}
                   onClick={() => {
                     if (suggestedEmoji && !selectedEmoji) onAcceptSuggestedEmoji?.();
                   }}
@@ -783,6 +786,9 @@ export function CreateLaneDialog({
                   tierId={adeCloud.tierId}
                   onChoose={adeCloud.onChooseTier}
                   words={adeCloud.words}
+                  priced={adeCloud.priced}
+                  fullPrice={!adeCloud.fixed}
+                  hoursLeftMilli={adeCloud.hoursLeftMilli}
                   macOffer={adeCloud.macOffer}
                   os={adeCloud.os}
                   onChooseOs={adeCloud.onChooseOs}

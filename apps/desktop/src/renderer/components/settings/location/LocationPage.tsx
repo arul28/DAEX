@@ -1,6 +1,7 @@
 import React from "react";
 import { ArrowClockwise, CheckCircle, Robot } from "@phosphor-icons/react";
-import { SettingsLead, SettingsMore, SettingsMoreRow } from "../primitives";
+import { SettingsLead, SettingsMore, SettingsMoreRow, SettingsSubPageHeader } from "../primitives";
+import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { SkyWindow } from "../art/SettingsSky";
 import { ProjectHealthArt, type ProjectHealthArtState } from "../art/ProjectHealthArt";
 import { ProjectCopyScopeProvider } from "../ProjectCopyScope";
@@ -34,6 +35,7 @@ import { BRAND } from "../../../../shared/brand";
  * `ProjectLocationSection` says so for a project on another computer.
  */
 export function LocationPage() {
+  const { name: openProject } = useCurrentProject();
   const { pin, isThisMachine, machineName } = useSettingsMachineScope();
   const pinKey = pin?.key ?? null;
   const data = useHealthData(pin, isThisMachine, { report: true });
@@ -84,6 +86,7 @@ export function LocationPage() {
 
   return (
     <div className="ade-settings-stack">
+      <SettingsSubPageHeader title={openProject ?? "This project"} backLabel="Back to Your projects" />
       <div id="project-health" data-settings-anchor="project-health" className="ade-loc-health">
         <SettingsLead
           tone="blue"
@@ -209,8 +212,10 @@ export function LocationPage() {
  * list of its copies.
  */
 export function LocationAccountRows({ page }: { page: SettingsMachinePage | null }) {
+  const { name: openProject } = useCurrentProject();
   return (
     <div className="ade-settings-stack">
+      <SettingsSubPageHeader title={openProject ?? "This project"} backLabel="Back to Your projects" />
       {page ? <ProjectCopyScopeProvider page={page}><ProjectNameSection /></ProjectCopyScopeProvider> : null}
       <ProjectCopiesSection />
     </div>

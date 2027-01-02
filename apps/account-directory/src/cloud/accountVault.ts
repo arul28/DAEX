@@ -7,7 +7,7 @@ import {
   type CloudAgentAlwaysAllowRule,
   type CloudAgentAlwaysAllowScope,
 } from "./contract";
-import { sendCloudEmail } from "./email";
+import { OPEN_WEB_APP_URL, sendCloudEmail } from "./email";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 import { ACCOUNT_TOKEN_STALE_CODE, MACHINE_KEY_HEADER, requestMachineKey } from "../machineGrants";
 
@@ -183,7 +183,7 @@ export function storedAgentsOf(raw: unknown): Record<string, unknown> | null {
 
 /** One vault row as the relay returns it. `value` is null for a tombstone or a row the relay can't open. */
 /** `updatedAt` is the row's revision. `refreshOwner`: the device that renews a rotating grant (rotatingCredentialOwner.ts). */
-export type VaultRecord = { scope: string; kind: string; key: string; value: string | null; updatedAt: string; refreshOwner?: string | null; deleted?: boolean; withheld?: boolean };
+export type VaultRecord = { where?: unknown; keyRevision?: string; scope: string; kind: string; key: string; value: string | null; updatedAt: string; refreshOwner?: string | null; deleted?: boolean; withheld?: boolean };
 /** One live key with no value (`GET vault/keys`). */
 export type VaultKeyRecord = { scope: string; kind: string; key: string; updatedAt: string };
 /** `no_route`: a relay from before the narrow reads (it answers 404), so the caller reads the old way. */
@@ -212,7 +212,7 @@ async function relayGet(env: RelayEnv, authorization: string, path: string, even
 }
 
 /** How the relay's vault knows a DAEX Cloud reader, and one that understands `withheld` (`vaultCaller` in the push relay). */
-const FOR_CLOUD_HEADERS = { "x-ade-machine-kind": "cloud", "x-ade-vault-where": "1" } as const;
+export const FOR_CLOUD_HEADERS = { "x-ade-machine-kind": "cloud", "x-ade-vault-where": "1" } as const;
 
 /** `scope`: the scope that was read, for a row that does not name it (the older readers never needed it). */
 function vaultRecordOf(raw: unknown, scope?: string): VaultRecord | null {
@@ -225,6 +225,8 @@ function vaultRecordOf(raw: unknown, scope?: string): VaultRecord | null {
     kind: item.kind,
     key: item.key,
     value: typeof item.value === "string" ? item.value : null,
+    ...(item.where ? { where: item.where } : {}),
+    ...(typeof item.keyRevision === "string" ? { keyRevision: item.keyRevision } : {}),
     updatedAt: typeof item.updatedAt === "string" ? item.updatedAt : "",
     refreshOwner: typeof item.refreshOwner === "string" && item.refreshOwner.trim() ? item.refreshOwner.trim() : null,
     ...(item.deleted === true ? { deleted: true } : {}),
@@ -554,5 +556,14 @@ export async function notifyAccount(env: RelayEnv, userId: string, note: { title
       reportCloudFailure("cloud.notify_failed", { error: error instanceof Error ? error.name : "unknown" });
     }
   }
-  if (note.email) await sendCloudEmail(env, { userId, subject: note.title, text: note.body });
+  if (note.email) {
+    await sendCloudEmail(env, {
+      userId,
+      kind: "automation_notice",
+      badge: { label: "AUTOMATION", tone: "amber" },
+      subject: note.title,
+      text: note.body,
+      action: { label: "Open DAEX", url: OPEN_WEB_APP_URL },
+    });
+  }
 }

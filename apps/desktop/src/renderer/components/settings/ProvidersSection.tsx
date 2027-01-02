@@ -14,10 +14,9 @@ import type {
   AiProviderSignInCheck,
   AiSettingsStatus,
   ProjectConfigSnapshot,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
 } from "../../../shared/types";
-import type { OpenCodeProviderAuthMethods } from "../../../shared/types/config";
+import type { OpenCodeAccountActionResult, OpenCodeProviderAuthMethods } from "../../../shared/types/config";
+import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { toggleDisabledProvider } from "../../../shared/providerEnablement";
 import { LOCAL_PROVIDER_LABELS, type LocalProviderFamily } from "../../../shared/modelRegistry";
 import { AdeCloudEntry, EverywhereGrid, ProviderGrid, providerSummary } from "./providers/ProviderList";
@@ -34,9 +33,9 @@ import { CustomProvidersSection } from "./harnesses/CustomProvidersSection";
 import { setUsageHeaderVisible, useUsageHeaderPreferences } from "../usage/usageHeaderPreferences";
 import { availableProviderDescriptors, providerDescriptor } from "./providers/descriptors";
 import { useProviderAccountCounts } from "./providers/accounts/useProviderInstances";
+import { MachineFirstProviderPage, MachineProviderBody } from "./providers/MachineFirstProviderPage";
 import { ProviderDetailPage, type ProviderComputerPart } from "./providers/ProviderDetailPage";
-import { ProviderDetailsBody, ProviderSignInControls } from "./providers/ProviderDetails";
-import type { CursorSignInOutcome } from "./providers/ProviderSignInSheet";
+import { ProviderCatalogBody, ProviderDetailsBody, ProviderSignInControls } from "./providers/ProviderDetails";
 import { CliSignInSheet, agentCliSignInSupported } from "./providers/CliSignInSheet";
 import { TerminalSignInSheet } from "./providers/TerminalSignInSheet";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
@@ -45,11 +44,11 @@ import { useSettingsProjectPin, withProjectSettingsBound } from "./ProjectCopySc
 import { PROJECT_AI_CONFIG_ACTION, isMachineScopePin, machineScopeActionAllowed } from "../../../shared/machineScope";
 import { AdeCloudProvidersView } from "./providers/cloud/AdeCloudProvidersView";
 import { MachineRouted, MachineUnavailableNotice, machineSectionAvailable, useSettingsMachinePage } from "./SettingsMachinesNav";
+import { signInMachineWords } from "./providers/signInSheetParts";
 import { useHasActiveSignIn } from "./providers/signInTransport";
 import { useProviderComputers } from "./providers/computers/providerComputers";
 import { useAcpDiagnostics } from "./providers/useAcpDiagnostics";
 import {
-  apiKeyProviderLabel,
   apiKeySourcesOf,
   apiKeyStoreNoticeOf,
   buildLocalProviderDrafts,
@@ -68,6 +67,7 @@ import type { LocalProviderDraft, ProvidersViewContext, SettingsProviderId } fro
 import { requirePin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { useProjectPageShown } from "../../lib/projectPageShown";
+import { isMachineFirstPageProvider } from "./providers/providerPageModel";
 import { BRAND } from "../../../shared/brand";
 
 const PROVIDER_STATUS_FAILED = `${BRAND.NAME} couldn't read the provider status.`;
@@ -82,7 +82,7 @@ type ProvidersSectionProps = {
 };
 
 /** What another computer's part of a provider's page draws (`ProviderOnComputer`). */
-const PART_VIEW = { details: ProviderDetailsBody, signin: ProviderSignInControls } as const;
+const PART_VIEW = { machine: MachineProviderBody, details: ProviderDetailsBody, signin: ProviderSignInControls, catalog: ProviderCatalogBody } as const;
 
 function toastActionError(title: string, err: unknown): void {
   showToast({ tone: "error", title, message: plainErrorText(err, "That didn't work.") });
@@ -96,7 +96,11 @@ function toastActionError(title: string, err: unknown): void {
  */
 export function ProvidersSection(props: ProvidersSectionProps = {}) {
   const place = useProvidersPlace();
-  if (place === "ade-cloud") return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
+  const machineFirstProvider = isMachineFirstPageProvider(props.providerParam) ? props.providerParam : null;
+  if (place === "ade-cloud" && !machineFirstProvider) return <AdeCloudProvidersView providerParam={props.providerParam ?? null} onProviderChange={props.onProviderChange} />;
+  if (machineFirstProvider) {
+    return <MachineFirstProviderPage key={machineFirstProvider} provider={machineFirstProvider} OnComputer={ProviderOnComputer} InScope={ProviderCatalogInScope} />;
+  }
   return <MachineProvidersSection {...props} />;
 }
 
@@ -120,6 +124,11 @@ function ProviderOnComputer({ providerId, machine, part }: { providerId: string;
       <MachineProvidersSection providerParam={providerId} part={part} />
     </MachineRouted>
   );
+}
+
+/** The model providers inside OpenCode on the computer whose scope is already set: an awake cloud computer's row. */
+function ProviderCatalogInScope({ providerId }: { providerId: string }) {
+  return <MachineProvidersSection providerParam={providerId} part="catalog" />;
 }
 
 /**
@@ -185,9 +194,9 @@ function MachineProvidersSection({
   const [customModelSlugs, setCustomModelSlugs] = useState("");
   const [savingAdvanced, setSavingAdvanced] = useState(false);
   const [statusLoadError, setStatusLoadError] = useState<string | null>(null);
-  const [cursorAuth, setCursorAuth] = useState<CursorSdkAuthStatus | null>(null);
-  const [cursorLoginBusy, setCursorLoginBusy] = useState(false);
-  const [cursorLoginUrl, setCursorLoginUrl] = useState<string | null>(null);
+  const [] = useState<null>(null);
+  const [] = useState(false);
+  const [] = useState<string | null>(null);
   const [savingDisabledFor, setSavingDisabledFor] = useState<SettingsProviderId | null>(null);
   const { acpDiagnostics, acpDiagnosticsBusy, acpDoctorBusy, acpDiagnosticsError, loadAcpDiagnostics, runAcpDoctor } = useAcpDiagnostics(pin);
   /** The sign-in sheet the tiles and the terminal fallbacks open: the headless CLI login, or a terminal. */
@@ -275,18 +284,7 @@ function MachineProvidersSection({
       (next) => setStoredProviders(next.map((entry) => entry.trim().toLowerCase()).filter(Boolean)),
       reportError,
     );
-    const cursorRead = window.ade.ai.cursorAuthStatus(pinRef.current).then(
-      (next) => {
-        if (!next) return;
-        setCursorAuth(next);
-        if (next.loginInProgress) {
-          setCursorLoginBusy(true);
-          if (next.loginUrl) setCursorLoginUrl(next.loginUrl);
-        }
-      },
-      () => undefined,
-    );
-    const [nextStatus, nextProjectConfig] = await Promise.all([statusRead, configRead, keysRead, cursorRead]);
+    const [nextStatus, nextProjectConfig] = await Promise.all([statusRead, configRead, keysRead]);
     if (nextStatus && nextProjectConfig && editingLocalProvider == null && savingLocalProvider == null) {
       setLocalProviderDrafts(buildLocalProviderDrafts(nextProjectConfig, nextStatus));
     }
@@ -351,27 +349,6 @@ function MachineProvidersSection({
     seenRevisionRef.current = detailsRevision;
     void refreshStatusRef.current({ force: true, silent: true });
   }, [detailsRevision]);
-  useEffect(() => {
-    const unsubscribe = window.ade.ai.onCursorAuthStatus((event: CursorSdkAuthEvent) => {
-      if (event.url) setCursorLoginUrl(event.url);
-      if (event.state === "pending") setCursorLoginBusy(true);
-      if (event.state === "success" || event.state === "error" || event.state === "cancelled" || event.state === "logged-out") {
-        setCursorLoginBusy(false);
-        if (event.state === "success" || event.state === "logged-out" || event.state === "cancelled") {
-          setCursorLoginUrl(null);
-        }
-        // Cursor's sign-in says nothing about OpenCode's providers, so this
-        // reads the saved logins again and leaves OpenCode's server alone;
-        // only Cursor's rows in the chat model lists are read again.
-        void refreshStatusRef.current({ force: true, silent: true, refreshProvider: "cursor" });
-      }
-      if (event.state === "error" && event.error) showToast({ tone: "error", title: "Cursor sign-in failed", message: event.error });
-      if (event.state === "success") {
-        showToast({ tone: "success", title: event.email ? `Signed in as ${event.email}` : "Signed in with Cursor" });
-      }
-    }, pinRef.current);
-    return unsubscribe;
-  }, [pinKey]);
 
   useEffect(() => {
     // A convenience refresh when this machine's chats change model state.
@@ -453,38 +430,37 @@ function MachineProvidersSection({
     [openCodeCatalog, providerSearch],
   );
 
-  const { provider: detailProvider, signInVia: detailSignInVia } = useOpenCodeProviderDetail(
-    detailProviderId,
-    openCodeCatalog,
-  );
+  const detailProvider = useOpenCodeProviderDetail(detailProviderId, openCodeCatalog);
   const openProviderDetail = useCallback((id: string) => {
     // Always use the unified provider modal (OAuth + API key), including Kimi.
     setDetailProviderId(id);
   }, []);
 
-  const deleteApiKey = useCallback(async (provider: string, options?: { alsoOpenCode?: boolean }) => {
-    try {
-      if (options?.alsoOpenCode) {
-        const result = await window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pinRef.current);
-        if (!result.ok) {
-          throw new Error(result.error || "OpenCode could not remove the provider key.");
-        }
-      }
-      await window.ade.ai.deleteApiKey(provider, pinRef.current);
-      invalidateAiDiscoveryCache();
-      showToast({ tone: "success", title: `${apiKeyProviderLabel(provider)} disconnected` });
-      setVerificationByProvider((prev) => {
-        const next = { ...prev };
-        delete next[provider];
-        return next;
-      });
-      await refreshStatus({ force: true, refreshOpenCodeInventory: true });
-    } catch (err) {
-      toastActionError("Couldn't disconnect", err);
-      // Re-throw so nested modals (detail overlay) can show the failure in-dialog.
-      throw err instanceof Error ? err : new Error(String(err));
-    }
-  }, [refreshStatus]);
+  /** A key change inside OpenCode. A computer too old for it says so, and nothing changes there. */
+  const changeOpenCodeKey = useCallback(async (change: () => Promise<OpenCodeAccountActionResult>, failure: string) => {
+    const result = await change().catch((err: unknown) => {
+      if (!isUnsupportedAdeActionError(err)) throw err;
+      throw new Error(`Update ${BRAND.NAME} on ${signInMachineWords(isThisMachine, machineName)} to change this. Nothing was changed.`);
+    });
+    if (!result.ok) throw new Error(result.error || failure);
+  }, [isThisMachine, machineName]);
+
+  // The provider's sheet shows how these two went. A toast would cover its buttons.
+  const deleteApiKey = useCallback(async (provider: string) => {
+    // This also removes the saved key, after it checks that no session uses
+    // it. `ai.deleteApiKey` skips that check, so it is never the way around an old computer.
+    await changeOpenCodeKey(
+      () => window.ade.ai.clearOpencodeProviderKey({ providerId: provider }, pinRef.current),
+      "OpenCode could not remove the provider key.",
+    );
+    invalidateAiDiscoveryCache();
+    setVerificationByProvider((prev) => {
+      const next = { ...prev };
+      delete next[provider];
+      return next;
+    });
+    await refreshStatus({ force: true, refreshOpenCodeInventory: true });
+  }, [changeOpenCodeKey, refreshStatus]);
 
   const verifyApiKey = useCallback(async (provider: string) => {
     setVerifyingProvider(provider);
@@ -499,94 +475,11 @@ function MachineProvidersSection({
       invalidateAiDiscoveryCache();
       await refreshStatus({ force: true, refreshOpenCodeInventory: true });
       setVerificationByProvider((prev) => ({ ...prev, [provider]: result }));
-      if (result.ok) {
-        showToast({ tone: "success", title: `${provider} connection verified` });
-      } else {
-        showToast({ tone: "error", title: `${provider} verification failed`, message: result.message || undefined });
-      }
-    } catch (err) {
-      toastActionError("Couldn't verify the key", err);
     } finally {
       setVerifyingProvider(null);
     }
   }, [refreshStatus]);
 
-  const loginWithCursor = useCallback(async (): Promise<CursorSignInOutcome> => {
-    setCursorLoginBusy(true);
-    try {
-      const result = await window.ade.ai.cursorAuthLogin(pinRef.current);
-      if (!result.ok) {
-        showToast({ tone: "error", title: "Cursor sign-in failed", message: result.error || undefined });
-        return { ok: false, error: result.error || "Cursor sign-in failed." };
-      }
-      setVerifyingProvider("cursor");
-      invalidateAiDiscoveryCache();
-      // The key check is Cursor's sign-in check: it asks Cursor itself.
-      const verification = await window.ade.ai.verifyApiKey("cursor", pinRef.current);
-      invalidateAiDiscoveryCache();
-      await refreshStatus({ force: true, refreshProvider: "cursor" });
-      setVerificationByProvider((prev) => ({ ...prev, cursor: verification }));
-      setSignInChecks((prev) => ({
-        ...prev,
-        cursor: {
-          provider: "cursor",
-          state: verification.ok ? "signed-in" : "unknown",
-          reason: verification.ok ? null : verification.message || null,
-          account: result.email ?? null,
-          checkedAt: verification.verifiedAt,
-        },
-      }));
-      if (verification.ok) {
-        showToast({ tone: "success", title: result.email ? `Signed in as ${result.email}` : "Cursor connection verified" });
-        setCursorLoginUrl(null);
-        return { ok: true, email: result.email ?? null };
-      }
-      showToast({ tone: "error", title: "Cursor verification failed", message: verification.message || undefined });
-      return { ok: false, error: verification.message || "Cursor verification failed." };
-    } catch (err) {
-      const message = plainErrorText(err, `${BRAND.NAME} couldn't sign in to Cursor.`);
-      showToast({ tone: "error", title: "Cursor sign-in failed", message });
-      return { ok: false, error: message };
-    } finally {
-      setCursorLoginBusy(false);
-      setVerifyingProvider(null);
-    }
-  }, [refreshStatus]);
-
-  const logoutCursor = useCallback(async () => {
-    try {
-      const result = await window.ade.ai.cursorAuthLogout(pinRef.current);
-      if (!result.ok) {
-        showToast({ tone: "error", title: "Cursor sign-out failed", message: result.error || undefined });
-        return;
-      }
-      invalidateAiDiscoveryCache();
-      await refreshStatus({ force: true, refreshProvider: "cursor" });
-      setVerificationByProvider((prev) => {
-        const next = { ...prev };
-        delete next.cursor;
-        return next;
-      });
-      setSignInChecks((prev) => {
-        const next = { ...prev };
-        delete next.cursor;
-        return next;
-      });
-      showToast({ tone: "success", title: "Signed out of Cursor" });
-    } catch (err) {
-      toastActionError("Couldn't sign out of Cursor", err);
-    }
-  }, [refreshStatus]);
-
-  const cancelCursorLogin = useCallback(async () => {
-    try {
-      await window.ade.ai.cursorAuthCancel(pinRef.current);
-    } catch (err) {
-      toastActionError("Couldn't cancel Cursor sign-in", err);
-    } finally {
-      setCursorLoginBusy(false);
-    }
-  }, []);
 
   const handleRefreshCatalog = useCallback(async () => {
     setRefreshingCatalog(true);
@@ -600,25 +493,16 @@ function MachineProvidersSection({
     }
   }, [refreshStatus]);
 
-  const handleSubscriptionConnected = useCallback(async (providerId: string, providerName: string) => {
-    const before = status?.availableModelIds?.length ?? 0;
+  /** After an account inside OpenCode changed. It shows nothing by itself: the sheet says what changed. */
+  const refreshOpenCodeAccounts = useCallback(async () => {
     // OpenCode's own sign-in check asks its server for the provider list again
     // on the page's machine (what the inventory refresh here did), drops the
     // renderer's caches, and records the verdict; the read after it is fresh.
     const check = await checkProviderSignIn("opencode", pinRef.current);
     setSignInChecks((prev) => ({ ...prev, opencode: check }));
-    const next = await refreshStatus({ force: true });
+    await refreshStatus({ force: true, silent: true });
     void loadAuthMethods();
-    const after = next?.availableModelIds?.length ?? before;
-    const modelCount =
-      next?.opencodeProviders?.find((p) => p.id === providerId)?.modelCount
-      ?? Math.max(0, after - before);
-    showToast({
-      tone: "success",
-      title: `${providerName} connected`,
-      message: `${modelCount} model${modelCount === 1 ? "" : "s"} added`,
-    });
-  }, [status?.availableModelIds, refreshStatus, loadAuthMethods]);
+  }, [refreshStatus, loadAuthMethods]);
 
   const saveCustomModelSlugs = useCallback(async () => {
     const slugs = customModelSlugs.split(",").map((s) => s.trim()).filter(Boolean);
@@ -628,7 +512,7 @@ function MachineProvidersSection({
         customModelSlugs: slugs,
       }, requirePin(projectPin)));
       invalidateAiDiscoveryCache();
-      showToast({ tone: "success", title: "Custom model slugs saved" });
+      showToast({ tone: "success", title: "Custom models saved" });
       await refreshStatus({ force: true, refreshOpenCodeInventory: true });
     } catch (err) {
       toastActionError("Couldn't save custom model slugs", err);
@@ -782,9 +666,6 @@ function MachineProvidersSection({
     hasKeyFor,
     verificationByProvider,
     verifyingProvider,
-    cursorAuth,
-    cursorLoginBusy,
-    cursorLoginUrl,
     authMethods,
     authMethodsError,
     openCodeCatalog,
@@ -813,9 +694,7 @@ function MachineProvidersSection({
       setError: (message) => { if (message) showToast({ tone: "error", title: "Something went wrong", message }); },
       deleteApiKey,
       verifyApiKey,
-      loginWithCursor,
-      logoutCursor,
-      cancelCursorLogin,
+
       setProviderSearch,
       refreshCatalog: handleRefreshCatalog,
       openOpenCodeProviderDetail: openProviderDetail,
@@ -833,11 +712,10 @@ function MachineProvidersSection({
     },
   }), [
     projectConfigLoaded, projectPin, machineName,
-    apiKeySources, authMethods, authMethodsError, beginEditingLocalRuntime, cancelCursorLogin,
-    cancelEditingLocalRuntime, connectedOpenCodeProviders, cursorAuth, cursorLoginBusy,
-    cursorLoginUrl, customModelSlugs, deleteApiKey,
+    apiKeySources, authMethods, authMethodsError, beginEditingLocalRuntime,
+    cancelEditingLocalRuntime, connectedOpenCodeProviders, customModelSlugs, deleteApiKey,
     editingLocalProvider, handleRefreshCatalog, hasKeyFor, isInitialCheckInFlight,
-    loadAuthMethods, loading, localProviderDrafts, localRuntimes, loginWithCursor, logoutCursor,
+    loadAuthMethods, loading, localProviderDrafts, localRuntimes,
     openCodeCatalog, openProviderDetail, popularOpenCodeProviders,
     projectConfigSnapshot, providerSearch, refreshStatus, refreshingCatalog,
     saveCustomModelSlugs, saveLocalProvider, savingAdvanced,
@@ -851,7 +729,7 @@ function MachineProvidersSection({
 
   const descriptors = useMemo(() => availableProviderDescriptors(), []);
   const selectedDescriptor = selectedProviderId
-    ? descriptors.find((descriptor) => descriptor.id === selectedProviderId) ?? null
+    ? availableProviderDescriptors().find((descriptor) => descriptor.id === selectedProviderId) ?? null
     : null;
 
   // An ACP provider's CLI facts are read by the computer's panel on its page
@@ -969,29 +847,29 @@ function MachineProvidersSection({
       {detailProvider ? (
         <OpenCodeProviderDetailModal
           provider={detailProvider}
-          signInVia={detailSignInVia}
           keySource={apiKeySources.get(detailProvider.id)
             ?? (storedProviders.includes(detailProvider.id) ? "store" : detailProvider.credentialSource)}
           verification={verificationByProvider[detailProvider.id]}
           verifying={verifyingProvider === detailProvider.id}
           authMethodsError={authMethodsError}
           onClose={() => setDetailProviderId(null)}
-          onConnected={() => void handleSubscriptionConnected(detailProvider.id, detailProvider.name)}
+          onAccountsChanged={() => void refreshOpenCodeAccounts()}
           onRetryAuthMethods={() => void loadAuthMethods()}
           onSaveKey={async (key) => {
-            const result = await window.ade.ai.setOpencodeProviderKey({ providerId: detailProvider.id, key }, pin);
-            if (!result.ok) throw new Error(result.error || "OpenCode rejected the provider key.");
+            await changeOpenCodeKey(
+              () => window.ade.ai.setOpencodeProviderKey({ providerId: detailProvider.id, key }, pin),
+              "OpenCode rejected the provider key.",
+            );
             invalidateAiDiscoveryCache();
             setVerificationByProvider((prev) => {
               const next = { ...prev };
               delete next[detailProvider.id];
               return next;
             });
-            showToast({ tone: "success", title: `${detailProvider.name} key saved` });
             await refreshStatus({ force: true, refreshOpenCodeInventory: true });
           }}
           onDeleteKey={async () => {
-            await deleteApiKey(detailProvider.id, { alsoOpenCode: true });
+            await deleteApiKey(detailProvider.id);
           }}
           onVerifyKey={async () => {
             await verifyApiKey(detailProvider.id);

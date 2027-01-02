@@ -10,7 +10,6 @@
  * never heard of instead of dropping it.
  */
 import {
-  autoStartWindowType,
   providerInstanceHasAccount,
   type ProviderInstance,
   type ProviderInstanceProvider,
@@ -171,25 +170,6 @@ export function accountUsageLine(
 }
 
 /**
- * True when ADE can auto-start this provider's window and the provider reports
- * that window at all.
- *
- * The toggle is about that window specifically, so a provider ADE has no opener
- * for, or a plan with no such window, must not be offered a control that could
- * never do anything — an inert switch is a promise the product does not keep.
- */
-export function providerOffersAutoStart(
-  snapshot: UsageSnapshot | null,
-  provider: ProviderInstanceProvider,
-): boolean {
-  const windowType = autoStartWindowType(provider);
-  if (!windowType) return false;
-  return (snapshot?.windows ?? []).some(
-    (window) => window.provider === provider && window.windowType === windowType,
-  );
-}
-
-/**
  * True when the account's saved login no longer works.
  *
  * `instance.signedIn` only says the config home still names an email, and the
@@ -203,6 +183,11 @@ export function accountSignedOut(
 ): boolean {
   if (!instance.signedIn || instance.loginBroken === true) return true;
   return usageAccountFor(snapshot, provider, instance)?.login === "signed_out";
+}
+
+/** Works with a key or a token that was set outside DAEX, and has no account of its own. */
+export function providerInstanceUsesOutsideLogin(instance: ProviderInstance): boolean {
+  return !providerInstanceHasAccount(instance) && (instance.apiKeyLogin === true || instance.environmentLogin === true);
 }
 
 /** `email · plan`, whichever halves exist, or the not-signed-in sentence. */

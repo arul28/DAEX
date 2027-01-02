@@ -1,10 +1,13 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { classifyRemoteUpdateTransportFailure } from "../../../desktop/src/shared/fetchTransportFailure";
 import { downloadReleaseAsset } from "./releaseAssets";
 
 const cleanups: Array<() => Promise<unknown> | void> = [];
@@ -56,7 +59,58 @@ async function download(answers: Answer[]) {
   };
 }
 
+// Only the redirected HTTPS hop fails. The original URL and any subsequent
+// successful download still go through the local server.
+async function downloadWithProxyErrors(errors: Error[], ...recovery: Answer[]) {
+  const redirect = send(302, "", { location: "https://assets.invalid/signed" });
+  const get = vi.spyOn(https, "get").mockImplementation(() => {
+    const request = new EventEmitter();
+    const error = errors.shift();
+    queueMicrotask(() => request.emit("error", error));
+    return request as http.ClientRequest;
+  });
+  try {
+    return await download([...errors.map(() => redirect), ...recovery]);
+  } finally {
+    get.mockRestore();
+  }
+}
+
 describe("downloadReleaseAsset", () => {
+  it("restarts at the original URL after a proxy tunnel timeout and preserves the last error on exhaustion", async () => {
+    const timeout = () => Object.assign(new Error("Connection to establish proxy tunnel timed out after 30000ms"), {
+      code: "ERR_PROXY_TUNNEL", proxyTunnelTimeout: 30_000,
+    });
+    expect(classifyRemoteUpdateTransportFailure(timeout())).toBeNull();
+    const recovered = await downloadWithProxyErrors([timeout()], send(302, "", { location: "/fresh" }), send(200, "runtime"));
+    expect(recovered.requested).toEqual(["/asset", "/asset", "/fresh"]);
+    expect(recovered).toMatchObject({ error: null, content: "runtime", files: ["asset.bin"], filesWhileWaiting: [[]] });
+    expect(recovered.waits[0]).toBeGreaterThanOrEqual(1_000);
+    expect(recovered.waits[0]).toBeLessThanOrEqual(1_250);
+
+    const last = timeout();
+    const failed = await downloadWithProxyErrors([timeout(), timeout(), last]);
+    expect(failed.error).toBe(last);
+    expect(failed.requested).toHaveLength(3);
+    expect(failed.waits).toHaveLength(2);
+    expect(failed.files).toEqual([]);
+  });
+
+  it("does not retry proxy refusals, malformed timeouts or certificate failures", async () => {
+    for (const details of [
+      { statusCode: 407, proxyTunnelTimeout: 30_000 }, { statusCode: 403 }, { statusCode: 502 },
+      { status: 407, proxyTunnelTimeout: 30_000 },
+      ...[undefined, 0, -1, NaN, Infinity, "30000"].map((proxyTunnelTimeout) => ({ proxyTunnelTimeout })),
+      { code: "ERR_TLS_CERT_ALTNAME_INVALID", proxyTunnelTimeout: 30_000 },
+    ]) {
+      const error = Object.assign(new Error("connection failed"), { code: "ERR_PROXY_TUNNEL" }, details);
+      const result = await downloadWithProxyErrors([error]);
+      expect(result.error).toBe(error);
+      expect(result.waits).toEqual([]);
+      expect(result.requested).toEqual(["/asset"]);
+    }
+  });
+
   it("tries a failing server three times, backing off or waiting as long as it asks, and starts each try from the original URL", async () => {
     const redirect = send(302, "", { location: "/signed" });
     const recovered = await download([

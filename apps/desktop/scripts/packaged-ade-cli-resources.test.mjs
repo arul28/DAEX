@@ -64,7 +64,6 @@ test("reports every missing runtime-critical ADE CLI payload", () => {
       "watchdogCheck.cjs",
       "bootstrap.cjs",
       "ptyHostWorker.cjs",
-      "cursorSdkWorker.cjs",
       "droidSdkWorker.cjs",
       "copilotSdkWorker.cjs",
       "piSdkWorker.cjs",

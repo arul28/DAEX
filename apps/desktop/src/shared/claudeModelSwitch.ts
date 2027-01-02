@@ -32,7 +32,7 @@ export function claudeModelSwitchAdditionalContext(args: ClaudeModelSwitchArgs):
   const request = requested
     ? ` The user requested ${requested}.`
     : "";
-  return `${inherited}${request} Continue from the existing thread; do not restart completed work.`;
+  return `${inherited}${request} Continue from the existing chat; do not restart completed work.`;
 }
 
 function stringField(record: Record<string, unknown>, ...keys: string[]): string | null {

@@ -8,6 +8,7 @@ import {
 } from "../../desktop/src/shared/terminalWatch";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { adeActionAccess } from "../../desktop/src/shared/adeActionAccess";
 import { handleAgentLedgerRpc } from "./services/usage/agentLedgerRpc";
 import { BotCallError, readBotsCallParams, type BotHostRouter } from "./services/bots/botHostRouter";
 import { BOTS_SUBSCRIBE_CHAT_EVENTS_METHOD, BOTS_UNSUBSCRIBE_CHAT_EVENTS_METHOD, subscribeBotChatEvents } from "./services/bots/botChatEventRpc";
@@ -16,7 +17,8 @@ import { botsCallRefusal, botsScreenStopRefusal, type BotsCallCaller } from "../
 import { runBotsRemoteCommand, type BotsSyncHost } from "./services/sync/botRemoteCommands";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/src/shared/types/bots";
 import { recordMachinesForgotten } from "../../desktop/src/main/services/remoteRuntime/machinesForgottenMarker";
-import { readGitOriginUrl as readCheckoutOriginUrl } from "../../desktop/src/main/services/projects/recentProjectSummary";
+import { checkoutDigest, isCheckoutListRead } from "../../desktop/src/shared/expectedCheckout";
+import { readGitOriginUrl as readCheckoutOriginUrl, readGitOriginUrlAsync } from "../../desktop/src/main/services/projects/recentProjectSummary";
 import { repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import type { BrainKeepAwakeService } from "./services/power/brainKeepAwakeService";
@@ -28,7 +30,7 @@ import { resolveCurrentCliEntry } from "./lib/cliDelegation";
 import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { createProjectCopyService } from "./services/projects/projectCopyService";
 import { COPY_ACTIONS, projectSyncOptions } from "../../desktop/src/shared/projectCopyPlan";
-import { withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
+import { withDeadline, withTimeout } from "../../desktop/src/main/services/shared/withTimeout";
 import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
@@ -37,7 +39,7 @@ import { conditionalActionResult } from "./conditionalActionResult";
 import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../desktop/src/shared/conditionalActionResult";
 import { BACKGROUND_JOB_PARAM, backgroundJobFingerprint, createBackgroundActionJobs } from "./backgroundActionJobs";
 import { runClientRequest } from "../../desktop/src/main/services/runtime/callerScope";
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -136,6 +138,7 @@ import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatSto
 import { assertStorageAnswering, whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { PROJECT_NOT_REGISTERED_CODE } from "./services/projects/projectRegistrationRefusal";
 import { addProjectFolder } from "./services/projects/renamedFolder";
+import { withScopeSnapshot } from "./services/projects/scopeSnapshot";
 import { ProjectScopeRegistry, type ProjectScope } from "./services/projects/projectScope";
 import type { AdeRuntime } from "./bootstrap";
 import type { SessionToolUseDesktopKind, SessionToolUseTool } from "../../desktop/src/shared/sessionToolUse";
@@ -233,6 +236,7 @@ import { RUNTIME_COMPAT_LEVEL } from "../../desktop/src/shared/adeRuntimeProtoco
 import {
   REMOTE_CALLER_PARAM,
   EXPECTED_REPOSITORY_PARAM,
+  EXPECTED_CHECKOUT_PARAM,
   foreignCallerSessionId,
   isAgentRemoteClientName,
   isRemoteBrainCallerClientName,
@@ -246,6 +250,8 @@ import {
 import { errorMessage } from "./services/account/machineBridge";
 import { DEVICE_PLACE_CLOUD_LINUX, DEVICE_PLACE_CLOUD_MAC, machinePlace } from "../../desktop/src/shared/devicePicks";
 import { devicePickKindOfAction, devicePickReasonOfAction, isDevicePickDomain } from "../../desktop/src/main/services/devicePicks/devicePickActions";
+import { resolveCloudRunnerLaneForChat } from "../../desktop/src/main/services/adeCloud/cloudRunnerLaneResolver";
+import { runnerSetupKey } from "../../desktop/src/main/services/adeCloud/runnerSetupKey";
 import { isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import {
   assessMachineLoad,
@@ -274,7 +280,7 @@ import {
   readMachineCallScope,
   remoteActionResult,
 } from "./services/account/agentRemoteRpc";
-import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
+import { canonicalGitOriginUrl, gitRemoteIdentity, peerGitRemoteIdentity, resolveGithubSshAliasUrl } from "../../desktop/src/main/services/github/githubSshAlias";
 import { containmentPlatformOf, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
@@ -749,11 +755,15 @@ type BootedRuntimeSources = {
 async function mapBootedProjectRuntimes<T>(
   sources: BootedRuntimeSources,
   read: (runtime: AdeRuntime, record: ProjectRecord) => T | Promise<T>,
+  access: "snapshot" | "retain" | AbortSignal,
 ): Promise<T[]> {
   const answers = await Promise.all(
     sources.projectRegistry.list({ skipOrigins: true }).map(async (record) => {
-      const scope = await sources.scopeRegistry.getIfBooted(record.projectId)?.catch(() => null);
-      return scope ? [await read(scope.runtime, record)] : [];
+      const collect = async (until?: AbortSignal) => {
+        const scope = await sources.scopeRegistry.getIfBooted(record.projectId, until)?.catch(() => null);
+        return scope ? [await read(scope.runtime, record)] : [];
+      };
+      return access === "snapshot" ? withScopeSnapshot(collect) : collect(access === "retain" ? undefined : access);
     }),
   );
   return answers.flat();
@@ -787,7 +797,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   // (it can queue behind a Git read), or the project reads below wait with it.
   const botsRuntime = args.botsScope ? await withTimeout(args.botsScope.bootedRuntime(), SCOUTS_ACTIVITY_READ_MS) : null;
   const parts: RuntimeActivityCounts[] = [
-    ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime)),
+    ...await mapBootedProjectRuntimes(args, (runtime) => summarizeRuntimeActivity(runtime), "snapshot"),
     typeof args.personalChatScope.activitySummary === "function"
       ? await args.personalChatScope.activitySummary()
       : { activeAgentTurns: 0, activeWorkSessions: 0 },
@@ -899,7 +909,7 @@ export async function readMachineBusyFacts(args: BootedRuntimeSources & {
   logger?: { warn(event: string, data?: Record<string, unknown>): void } | null;
 }): Promise<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> {
   const parts: Array<Pick<CloudBusyFacts, "chats" | "terminals" | "laneSetups" | "watchedTerminals">> = [
-    ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime)),
+    ...await mapBootedProjectRuntimes(args, (runtime) => readRuntimeBusyFacts(runtime), "snapshot"),
     typeof args.personalChatScope.busyFacts === "function"
       ? await args.personalChatScope.busyFacts()
       : { chats: [], terminals: [] },
@@ -989,7 +999,7 @@ export async function readMachineNextScheduledWakeAt(args: BootedRuntimeSources 
     : null;
   const bots = args.botsScope ? await args.botsScope.bootedRuntime().catch(() => null) : null;
   const all = [
-    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt, args.strict))).flat(),
+    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt, args.strict), "snapshot")).flat(),
     ...(personal ? await scheduledWakeTimesOf(personal, args.minAt, args.strict) : []),
     ...(bots ? await scheduledWakeTimesOf(bots, args.minAt, args.strict) : []),
   ];
@@ -1006,7 +1016,7 @@ export async function readMachineActivePrWatches(args: BootedRuntimeSources): Pr
   /** A project's watches could not be read: the list is then unknown, not complete. */
   failed: boolean;
 }> {
-  const parts = await mapBootedProjectRuntimes(args, (runtime) => readRuntimePrWatchSnapshots(runtime));
+  const parts = await mapBootedProjectRuntimes(args, (runtime) => readRuntimePrWatchSnapshots(runtime), "snapshot");
   return { watches: parts.flatMap((part) => part.watches), failed: parts.some((part) => part.failed) };
 }
 
@@ -1060,7 +1070,7 @@ export async function rearmMachineTimersAfterWake(args: BootedRuntimeSources & {
     ? args.botsScope.bootedRuntime().catch(() => null).then((runtime) => (runtime ? rearm(runtime) : undefined))
     : undefined;
   await Promise.all([
-    mapBootedProjectRuntimes(args, rearm).catch(() => []),
+    mapBootedProjectRuntimes(args, rearm, "retain").catch(() => []),
     personal,
     bots,
   ]);
@@ -1075,7 +1085,7 @@ export async function readMachineUpdateImpact(args: BootedRuntimeSources & {
   readContinueAfterRestart?: () => boolean;
 }): Promise<RuntimeUpdateImpact> {
   const parts: RuntimeUpdateImpact[] = [
-    ...await mapBootedProjectRuntimes(args, (runtime, record) => summarizeRuntimeUpdateImpact(runtime, record)),
+    ...await mapBootedProjectRuntimes(args, (runtime, record) => summarizeRuntimeUpdateImpact(runtime, record), "snapshot"),
     typeof args.personalChatScope.updateImpact === "function"
       ? await args.personalChatScope.updateImpact()
       : { chats: [], cliSessions: 0, terminals: 0 },
@@ -1101,6 +1111,7 @@ const RUNTIME_METHODS = new Set([
   "chats.foreignMachine",
   "chats.browserHandoff",
   "machines.call",
+  "machines.workspaceSync",
   "machines.list",
   "machines.deliverWake",
   "machines.cloneForAgent",
@@ -1230,6 +1241,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function safeParams(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
+}
+
+/** CLI launches without a parent slot still inherit the caller's permission ceiling. */
+function launchesCli(method: string, params: Record<string, unknown>, action: Record<string, unknown> | null): boolean {
+  return method === "pty.create" || params.name === "spawn_agent"
+    || (action?.domain === "pty" && action.action === "create")
+    || (action?.domain === "chat" && (action.action === "startLaunch" || action.action === "launchCli"));
 }
 
 /** Which sign-in an account action belongs to, for the sign-in funnel. */
@@ -2196,6 +2214,11 @@ function remoteWorkCallKind(
   const call = params.arguments;
   if (!isRecord(call.args) || !isRecord(call.args.remoteWork)) return null;
   if (call.domain === "pty" && call.action === "create") return "shell";
+  // `daex devices` probes every peer. A read can name an existing work copy
+  // even when all its devices are off. Skip it before both the in-flight
+  // activity mark and the chat's persistent remote device selection.
+  if (typeof call.domain !== "string" || typeof call.action !== "string") return null;
+  if (adeActionAccess(call.domain, call.action) === "read") return null;
   if (call.domain === "ios_simulator") return "simulator";
   if (call.domain === "android_emulator") return "android";
   if (call.domain === "mac_desktop") return "desktop";
@@ -2639,7 +2662,13 @@ export function createMultiProjectRpcRequestHandler(
   const stopProjectForRemoval = async (projectId: ProjectId): Promise<void> => {
     const rootPath = projectRegistry.get(projectId)?.rootPath ?? null;
     // Nothing will re-adopt a removed project's devices, so they stop.
-    await scopeRegistry.dispose(projectId, "unregister");
+    // Bound only the wait for teardown. A late completion must never resume
+    // folder deletion after the caller has already seen a timeout.
+    await withDeadline(scopeRegistry.dispose(projectId, "unregister"), 60_000, () =>
+      new Error("The project is still closing. Try removing it again in a moment."));
+    if (scopeRegistry.getIfBooted(projectId, "peek") || scopeRegistry.hasPendingDisposal(projectId)) {
+      throw new Error("The project reopened while closing. Close it before trying again.");
+    }
     // The stop just saved its open CLIs to reopen; a removed project keeps none.
     if (rootPath) forgetCliSessionsToReopen(rootPath);
     handlers.delete(projectId);
@@ -2825,8 +2854,10 @@ export function createMultiProjectRpcRequestHandler(
     const pending = (async () => {
       const scope = await scopeFor(projectId, requestedBy);
       const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
+      const localDesktopSocket = options.localProjectSocket && !options.peerDeviceId;
       const handler = createAdeRpcRequestHandler({
-        localProjectSocket: options.localProjectSocket && !options.peerDeviceId && !scope.machineScope,
+        localDesktopSocket,
+        localProjectSocket: localDesktopSocket && !scope.machineScope,
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
       });
@@ -2917,6 +2948,20 @@ export function createMultiProjectRpcRequestHandler(
     );
   };
 
+  // The project id is path-derived. A different checkout can take that path
+  // during recovery, and a repository scope key loses ports and path case.
+  const assertExpectedCheckout = async (projectId: ProjectId, expected: unknown): Promise<void> => {
+    const mismatch = () => new JsonRpcError(JsonRpcErrorCode.invalidParams, "Could not confirm the pinned project checkout.");
+    if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected)) throw mismatch();
+    const record = projectRegistry.list({ skipOrigins: true }).find((row) => row.projectId === projectId);
+    if (!record) throw mismatch();
+    // Neither projects.list nor the saved origin proves what is on disk now.
+    const raw = await readGitOriginUrlAsync(record.rootPath, { fresh: true });
+    if (!raw) throw mismatch();
+    const origin = await resolveGithubSshAliasUrl(raw) ?? canonicalGitOriginUrl(raw);
+    if (!origin || checkoutDigest(projectId, record.rootPath, origin) !== expected) throw mismatch();
+  };
+
   /** A field of this request's remote claim (calling chat, wake token, remote watch grant). */
   const claimField = (
     params: Record<string, unknown>,
@@ -3005,16 +3050,16 @@ export function createMultiProjectRpcRequestHandler(
   ): Promise<ProjectId | null> => {
     for (const record of orderedProjectRecords(preferredProjectId)) {
       try {
-        const booted = record.projectId === preferredProjectId
-          ? scopeRegistry.get(record.projectId)
-          : scopeRegistry.getIfBooted(record.projectId);
-        if (booted) {
+        const liveMatch = await withScopeSnapshot(async (until) => {
+          const booted = record.projectId === preferredProjectId
+            ? scopeRegistry.get(record.projectId)
+            : scopeRegistry.getIfBooted(record.projectId, until);
+          if (!booted) return null;
           const scope = await booted;
-          if (isProjectBackedChatToolType(scope.runtime.sessionService.get(sessionId)?.toolType)) {
-            return record.projectId;
-          }
-          continue;
-        }
+          return isProjectBackedChatToolType(scope.runtime.sessionService.get(sessionId)?.toolType);
+        });
+        if (liveMatch) return record.projectId;
+        if (liveMatch === false) continue;
         // A refused project's database is not read here, on the brain's thread.
         if (scopeRegistry.isOpenBlocked(record.projectId)) continue;
         if (isProjectBackedChatToolType(readSessionToolTypeFromDisk(record.rootPath, sessionId))) {
@@ -3188,8 +3233,8 @@ export function createMultiProjectRpcRequestHandler(
         }
         if (globalSearch && kinds.every((kind) => kind === "project")) return null;
         // Even the preferred project may be cold when searching from Home.
-        const cold = globalSearch ? !scopeRegistry.getIfReady(record.projectId)
-          : !isPreferred && !scopeRegistry.getIfBooted(record.projectId);
+        const cold = globalSearch ? !scopeRegistry.getIfReady(record.projectId, "peek")
+          : !isPreferred && !scopeRegistry.getIfBooted(record.projectId, "peek");
         if (cold) {
           if (source === "live") return null;
           await yieldToEventLoop();
@@ -3616,8 +3661,7 @@ export function createMultiProjectRpcRequestHandler(
    * whenever a second brain held the port. With no ready scope, the caller
    * answers with the machine's state.
    */
-  const resolveReadySyncServiceForRead = () =>
-    scopeRegistry.resolveReadySyncScope?.()?.runtime.syncService ?? null;
+  const readySyncScope = (until: AbortSignal) => scopeRegistry.resolveReadySyncScope?.(until);
 
   // Status is a recovery control: if a project scope is already alive, use it
   // without re-entering host activation (which may be timed out or backed off).
@@ -3631,21 +3675,21 @@ export function createMultiProjectRpcRequestHandler(
   const machineWideSyncService = <T extends { getHostService?: () => unknown } | null>(service: T): T | null =>
     service && options.holdsProjectlessSyncHostLease?.() && !service.getHostService?.() ? null : service;
 
-  const resolveRecoverySyncService = async (params: Record<string, unknown>) => {
+  const resolveRecoverySyncService = async (params: Record<string, unknown>, until: AbortSignal) => {
     const requestedProjectId = requestedSyncProjectId(params);
     const targetProjectId = requestedProjectId
       ?? scopeRegistry.getActiveSyncHostProjectId?.()
       ?? scopeRegistry.getMostRecentFailingSyncHostProjectId?.();
     // A known target answers only from its own ready scope. A missing target
     // scope must never redirect a destructive action.
-    const targetService = targetProjectId
-      ? scopeRegistry.getIfReady?.(targetProjectId)?.runtime.syncService ?? null
-      : resolveReadySyncServiceForRead();
+    const targetScope = targetProjectId
+      ? scopeRegistry.getIfReady?.(targetProjectId, until)
+      : readySyncScope(until);
     // Status describes the machine, so it follows the same rule as the PIN and
     // devices below, whether or not the caller named a project (the desktop
     // always does): otherwise one panel mixes a viewer's role with this
     // machine's pairing code.
-    const syncService = machineWideSyncService(targetService);
+    const syncService = machineWideSyncService(targetScope?.runtime.syncService ?? null);
     if (syncService) await applyPendingLanePresence();
     return syncService;
   };
@@ -3782,14 +3826,14 @@ export function createMultiProjectRpcRequestHandler(
     machineFallback: (controls: ProjectlessSyncControls) => TFallback | Promise<TFallback>,
     /** A per-project setting (the runtime name): read from the scope even when it is a viewer. */
     projectScoped = false,
-  ): Promise<TFallback | TService> => {
+  ): Promise<TFallback | TService> => withScopeSnapshot(async (until) => {
     const hostProjectId = scopeRegistry.getActiveSyncHostProjectId?.()
       ?? scopeRegistry.getMostRecentFailingSyncHostProjectId?.()
       ?? scopeRegistry.getRequestedSyncHostProjectId?.();
     const readySyncService = hostProjectId
-      ? scopeRegistry.getIfReady?.(hostProjectId)?.runtime.syncService ?? null
+      ? scopeRegistry.getIfReady?.(hostProjectId, until)?.runtime.syncService ?? null
       : null;
-    const scopeSyncService = readySyncService ?? resolveReadySyncServiceForRead();
+    const scopeSyncService = readySyncService ?? readySyncScope(until)?.runtime.syncService ?? null;
     const runningSyncService = projectScoped ? scopeSyncService : machineWideSyncService(scopeSyncService);
     if (runningSyncService) {
       await applyPendingLanePresence();
@@ -3798,7 +3842,7 @@ export function createMultiProjectRpcRequestHandler(
     const controls = options.projectlessSyncControls;
     if (controls) return await machineFallback(controls);
     throw syncServiceUnavailable();
-  };
+  });
 
   const getAccountDirectoryHealth = (): SyncAccountDirectoryHealth => {
     try {
@@ -4167,11 +4211,15 @@ export function createMultiProjectRpcRequestHandler(
           // `remoteWork.bundleBase64` unpacks unpushed local commits into the
           // work copy when `HEAD` is not on `origin` yet.
           remoteWorkGitBundle: true,
+          workspaceSync: 1,
           // `machine.health` returns compact, privacy-safe CPU/memory/build load.
           machineHealth: true,
           // A call naming `EXPECTED_REPOSITORY_PARAM` runs only in a checkout
           // this machine proves is that repository (a rename).
           expectedRepositoryCheck: true,
+          expectedCheckoutCheck: true,
+          // SSH clients have no sync hello. Mirror its connectionRoutes feature.
+          connectionRoutes: true,
           // `chat.sendMessage` drops a repeat of a `clientSendId` it has seen.
           // A client retries a send of unknown outcome only against this.
           clientSendDedupe: true,
@@ -5683,13 +5731,24 @@ export function createMultiProjectRpcRequestHandler(
       return await service.acceptRemoteWake(params.payload);
     }
 
+    if (method === "machines.workspaceSync") {
+      const actor = callerChatSessionId();
+      if (!actor || options.peerDeviceId) return { version: 0 };
+      const chats = options.crossScopeChats;
+      const scope = chats?.findChat ? await chats.findChat(actor) : (await chats?.locateChat(actor, { boot: false }))?.scope;
+      return { version: scope?.kind === "project" ? 1 : 0 };
+    }
     if (method === "machines.call" || method === "machines.list") {
       /** The open project runtime with this session's row (a chat or a tracked CLI session). Never boots one. */
       const locateSessionRuntime = async (sessionId: string): Promise<AdeRuntime | null> => {
         for (const record of projectRegistry.list({ skipOrigins: true })) {
-          const booted = scopeRegistry.getIfBooted(record.projectId);
-          const scope = booted ? await booted.catch(() => null) : null;
-          if (scope?.runtime.sessionService.get(sessionId)) return scope.runtime;
+          const runtime = await withScopeSnapshot(async (until) => {
+            const scope = await scopeRegistry.getIfBooted(record.projectId, until)?.catch(() => null);
+            if (!scope?.runtime.sessionService.get(sessionId)) return null;
+            if (scopeRegistry.retainIfCurrent?.(record.projectId, scope) === false) return null;
+            return scope.runtime;
+          });
+          if (runtime) return runtime;
         }
         return null;
       };
@@ -5699,7 +5758,7 @@ export function createMultiProjectRpcRequestHandler(
        * Looks in every scope open here (projects, personal chats, scouts) and
        * never boots one.
        */
-      const deletableCopyOwner = async (laneId: string | null, requester: string | null): Promise<string> => {
+      const deletableCopyOwner = async (laneId: string | null, requester: string | null, until: AbortSignal): Promise<string> => {
         if (!laneId) {
           throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Name the code to delete by its id: remote-work-<id>.");
         }
@@ -5708,7 +5767,7 @@ export function createMultiProjectRpcRequestHandler(
           options.botsScopeRuntime?.bootedRuntime().catch(() => null) ?? null,
         ]);
         const runtimes = [
-          ...await mapBootedProjectRuntimes({ projectRegistry, scopeRegistry }, (runtime) => runtime),
+          ...await mapBootedProjectRuntimes({ projectRegistry, scopeRegistry }, (runtime) => runtime, until),
           ...others.filter((runtime): runtime is AdeRuntime => runtime != null),
         ];
         for (const runtime of runtimes) {
@@ -5808,7 +5867,15 @@ export function createMultiProjectRpcRequestHandler(
       // that machine needs no say in who is above whom here, and its record
       // of the copy is the one cleared after.
       const copyDelete = remoteWorkCopyDeleteRequest(forwardMethod, forwardParams);
-      const callerChat = copyDelete ? await deletableCopyOwner(copyDelete.laneId, requester) : requester;
+      // Keep the ownership scan alive until the authorized chat takes
+      // its own claim. No other project needs to outlive the scan.
+      const { callerChat, initialLocation } = await withScopeSnapshot(async (until) => {
+        const callerChat = copyDelete ? await deletableCopyOwner(copyDelete.laneId, requester, until) : requester;
+        const initialLocation = callerChat
+          ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
+          : null;
+        return { callerChat, initialLocation };
+      });
       if (copyDelete) {
         forwardParams = {
           name: "release_remote_work_copy",
@@ -5817,10 +5884,13 @@ export function createMultiProjectRpcRequestHandler(
       }
       // Device work waits for the person's pick, kept with the chat: its project is opened to read it.
       const work = callerChat ? forwardedDeviceWork(forwardMethod, forwardParams) : null;
-      let located = callerChat
-        ? await options.crossScopeChats?.locateChat(callerChat, { boot: false }).catch(() => null) ?? null
-        : null;
-      if (work && callerChat && !located && options.crossScopeChats) {
+      let located = initialLocation;
+      const actionNeedsScope = forwardMethod === "ade/actions/call" && (
+        forwardParams.name === "work_copy_file" || forwardParams.name === "find_remote_work_copy"
+        || forwardParams.name === "release_remote_work_copy" || (isRecord(forwardParams.arguments)
+          && isRecord(forwardParams.arguments.args) && isRecord(forwardParams.arguments.args.remoteWork))
+      );
+      if ((work || actionNeedsScope) && callerChat && !located && options.crossScopeChats) {
         const hint = await options.crossScopeChats.findChat?.(callerChat).catch(() => null) ?? null;
         if (hint) {
           located = await options.crossScopeChats.locateChat(callerChat, { boot: true, hint }).catch(() => null) ?? null;
@@ -5836,7 +5906,6 @@ export function createMultiProjectRpcRequestHandler(
           throw new JsonRpcError(JsonRpcErrorCode.policyDenied, humanHoldActiveMessage(hold), humanHoldActiveData(hold));
         }
       }
-      const loadDeviceWorkFor = async () => (await import("../../desktop/src/main/services/adeActions/registry")).deviceWorkFor;
       // Where iPhone, Android and Mac app work runs is the person's pick: an
       // agent's work on another computer waits for it (`services/devicePicks`).
       // Fail closed when the chat's project/picks cannot be loaded.
@@ -5887,6 +5956,7 @@ export function createMultiProjectRpcRequestHandler(
             target: target.ownRunner ? (target.onMac ? DEVICE_PLACE_CLOUD_MAC : DEVICE_PLACE_CLOUD_LINUX) : machinePlace(target.machineKey),
             targetLabel: target.ownRunner ? undefined : target.machineName,
             why: devicePickReasonOfAction(work.action),
+            peerAction: work.action,
             approved: target.ownRunner,
             alwaysAllowed: eligibleForAutoChecks ? autoAllowChecks : null,
           });
@@ -6468,7 +6538,7 @@ export function createMultiProjectRpcRequestHandler(
             return await runUnwatchGroups(remoteUnwatchRepoOwnerGroups, () => scope);
           }
         }
-        const answer = await bridge.call({
+        const outbound: MachineCallRequest = {
           machine,
           scope: effectiveScope,
           method: forwardMethod,
@@ -6492,12 +6562,108 @@ export function createMultiProjectRpcRequestHandler(
           onWakeProgress: (progress) => notifier?.("machines/wakeProgress", progress),
           onSend: onBridgeSend,
           ...(authorizeDeviceWork ? { authorize: authorizeDeviceWork } : {}),
+        };
+        const actionArgs = isRecord(forwardedAction?.args) ? forwardedAction.args : null;
+        const source = isRecord(actionArgs?.remoteWork) ? actionArgs.remoteWork : null;
+        if (source?.workspace || (forwardParams.name === "work_copy_file" && isRecord(forwardParams.arguments) && forwardParams.arguments.op === "workspace")) {
+          throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "The source brain selects the workspace.");
+        }
+        let flush: (() => Promise<void>) | undefined;
+        let trackShell: ((id: string) => void) | undefined;
+        const fileRequest = forwardMethod === "ade/actions/call" && typeof forwardParams.name === "string"
+          && ["work_copy_file", "find_remote_work_copy", "release_remote_work_copy"].includes(forwardParams.name)
+          && isRecord(forwardParams.arguments) ? forwardParams.arguments : null;
+        const readDevice = forwardedAction?.domain === "ios_simulator"
+          && (forwardedAction.action === "getStatus" || forwardedAction.action === "deviceList");
+        // Strip every caller-supplied spelling of the binding before picking
+        // a checkout. Status reads carry no remoteWork or setup request.
+        if (fileRequest) {
+          delete fileRequest.workspaceId;
+          if (isRecord(fileRequest.remoteWork)) delete fileRequest.remoteWork.workspaceId;
+        }
+        if (source) delete source.workspaceId;
+        if (actionArgs) delete actionArgs.workspaceId;
+        if (forwardedAction) delete forwardedAction.workspaceId;
+        const laneId = (source || fileRequest || readDevice) && callerChat && located?.scope?.kind === "project"
+          ? await resolveCloudRunnerLaneForChat(located.runtime, callerChat, located.scope.kind) : null;
+        if (laneId && located) {
+          const { sourceWorkspaceId } = await import("./services/account/workspaceSource");
+          const id = sourceWorkspaceId(laneId, located.runtime.laneService.getLaneWorktreePath(laneId));
+          outbound.workspaceId = id;
+          if (source) source.workspaceId = id;
+          if (fileRequest) fileRequest.workspaceId = id;
+          if (readDevice && forwardedAction && !source && !actionArgs?.laneId && !actionArgs?.remoteWorkFolder) {
+            forwardedAction.args = { ...actionArgs, workspaceId: id };
+          }
+        }
+        if (source?.workspaceSync === true) {
+          const actor = callerChat;
+          const runtime = located?.runtime;
+          if (!actor || !runtime || !laneId) {
+            throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "Two-way sync needs an active project session and lane.");
+          }
+          const root = runtime.laneService.getLaneWorktreePath(laneId);
+          if (source.sourceRootDigest !== undefined
+            && source.sourceRootDigest !== createHash("sha256").update(fs.realpathSync.native(root)).digest("hex")) {
+            throw new JsonRpcError(JsonRpcErrorCode.policyDenied, "The requested folder differs from this session's lane. Run from the lane or explicitly select the app folder.");
+          }
+          delete source.sourceRootDigest;
+          // An arbitrary project can host an isolated folder, but its Git
+          // checkout and setup template may belong to a different repository.
+          if (effectiveScope.kind === "anyProject") {
+            delete source.head;
+            delete source.branch;
+            delete source.fetchRef;
+          }
+          const valid = () => {
+            try {
+              return runtime.sessionService.get(actor)?.laneId === laneId && runtime.laneService.getLaneWorktreePath(laneId) === root;
+            } catch {
+              return false; // Project disposed or lane removed while the follower was idle.
+            }
+          };
+          const warn = (message: string) => runtime.logger.warn("workspace.sync_pending", { laneId, message });
+          outbound.prepareWorkspace = async ({ machineKey, projectId, runner }) => {
+            const { prepareSourceWorkspace } = await import("./services/account/workspaceSource");
+            const prepared = await prepareSourceWorkspace({
+              bridge, root, owner: laneId, remoteWork: source, setup: runner, valid, warn,
+              setupKey: runner ? runnerSetupKey(runtime, laneId) : undefined,
+              call: { machine: machineKey, scope: { kind: "project", selector: projectId }, caller: outbound.caller, timeoutMs: outbound.timeoutMs },
+            });
+            flush = prepared.flush;
+            trackShell = prepared.trackShell;
+            return prepared.binding;
+          };
+        }
+        const answer = await bridge.call(outbound);
+        // An asynchronous shell returns at creation. Its final read, not
+        // creation, must make all generated output visible to the caller.
+        const started = remoteWorkKind === "shell" && trackShell ? remoteWorkCreatedTerminalId(answer.result) : null;
+        if (started && trackShell) {
+          trackShell(started);
+          flush = undefined;
+        }
+        if (forwardedTerminalAction === "read" && callerChat && typeof forwardedTerminalArgs.terminalId === "string") {
+          const state = remoteActionResult(answer.result);
+          const id = forwardedTerminalArgs.terminalId;
+          if (state && typeof state.status === "string" && state.status !== "running") {
+            flush = async () => {
+              const { flushFinishedWorkspaceShell } = await import("./services/account/workspaceSource");
+              await flushFinishedWorkspaceShell(bridge, answer.machine.machineKey, callerChat, id);
+            };
+          }
+        }
+        // No failure after dispatch can turn a completed command into a retry.
+        if (flush) await flush().catch((error: unknown) => {
+          const warning = errorMessage(error);
+          machineProjectLogger.warn("workspace.sync_after_command_failed", { error: warning });
+          const result = remoteActionResult(answer.result);
+          if (result) result.workspaceSyncWarning = warning;
         });
         // Bookkeeping for the chat's views: the call already ran there, so a
         // failure here is logged and never turns it into a failed call.
         const workCopyLaneId = remoteWorkKind ? remoteWorkCopyLaneId(answer.result) : null;
-        // An Android, Desktop or App Control status read with no copy there
-        // yet names no device, screen or session, so it is not work there.
+        // Android, Desktop and App Control must confirm which work copy they drove.
         const workedThere = Boolean(callerChat && remoteWorkKind && (remoteWorkKind === "shell" || remoteWorkKind === "simulator" || workCopyLaneId));
         settleRemoteUse(workedThere);
         if (callerChat && remoteWorkKind && workedThere) {
@@ -6953,18 +7119,9 @@ export function createMultiProjectRpcRequestHandler(
             }
           }
         }
-        let error: unknown = caught;
-        // The computer the person picked is gone or off: they are asked for another one.
-        const lost = isRecord(caught) && (caught.code === "machine_not_found" || caught.code === "machine_offline");
-        if (work && callerChat && located && lost) {
-          const kind = devicePickKindOfAction(work.domain, work.action, true);
-          if (kind) {
-            const deviceWorkFor = await loadDeviceWorkFor();
-            error = await deviceWorkFor(located.runtime).picks.askInstead({
-              kind, chatSessionId: callerChat, laneId: null, target: machinePlace(machine), named: machine, why: devicePickReasonOfAction(work.action),
-            }).catch((failed: unknown) => failed) ?? caught;
-          }
-        }
+        // Return the actual failure. Only the caller knows whether the
+        // person permitted alternatives or required this exact machine.
+        const error = caught;
         const code = isRecord(error) && typeof error.code === "string" ? error.code : null;
         throw new JsonRpcError(
           JsonRpcErrorCode.invalidRequest,
@@ -7024,14 +7181,15 @@ export function createMultiProjectRpcRequestHandler(
       for (const record of projectRegistry.list({ skipOrigins: true })) {
         // One project at a time, yielding between them, so a long registry never holds the brain's loop.
         await new Promise<void>((resolve) => setImmediate(resolve));
-        const running = await scopeRegistry.getIfBooted(record.projectId)?.catch(() => null);
-        // A refused project's database is not read here, on the brain's thread.
-        if (!running && scopeRegistry.isOpenBlocked(record.projectId)) continue;
-        const deleted = running
-          ? await running.runtime?.agentChatService?.findDeletedChat?.(sessionId).catch(() => null)
-          : readDeletedChatOnDisk(record.rootPath, sessionId, (error) => {
+        const deleted = await withScopeSnapshot(async (until) => {
+          const running = await scopeRegistry.getIfBooted(record.projectId, until)?.catch(() => null);
+          if (running) return await running.runtime?.agentChatService?.findDeletedChat?.(sessionId).catch(() => null);
+          // A refused project's database is not read here, on the brain's thread.
+          if (scopeRegistry.isOpenBlocked(record.projectId)) return null;
+          return readDeletedChatOnDisk(record.rootPath, sessionId, (error) => {
             machineProjectLogger.warn("chats.locate_deleted_read_failed", { projectId: record.projectId, error: error instanceof Error ? error.message : String(error) });
           });
+        });
         if (deleted) return { ...deleted, projectId: record.projectId, projectName: record.displayName };
       }
       deletedChatMisses.set(sessionId, Date.now());
@@ -7065,8 +7223,10 @@ export function createMultiProjectRpcRequestHandler(
         machineProjectLogger.warn("chats.locate_archived_read_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
         return null;
       };
-      const booted = await scopeRegistry.getIfBooted(scope.projectId)?.catch(archivedReadFailed);
-      const summary = await booted?.runtime?.agentChatService?.getSessionSummary?.(sessionId).catch(archivedReadFailed);
+      const summary = await withScopeSnapshot(async (until) => {
+        const booted = await scopeRegistry.getIfBooted(scope.projectId, until)?.catch(archivedReadFailed);
+        return await booted?.runtime?.agentChatService?.getSessionSummary?.(sessionId).catch(archivedReadFailed);
+      });
       return {
         found: true,
         ...(summary?.archivedAt ? { archived: true } : {}),
@@ -7577,12 +7737,14 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "sync.getStatus") {
-      const syncService = await resolveRecoverySyncService(params);
-      if (!syncService) return getMachineOnlySyncStatus();
-      return await syncService.getStatus({
-        includeTransferReadiness: params.includeTransferReadiness === true,
-        forceTransferReadiness: params.forceTransferReadiness === true,
-        awaitTransferReadiness: params.awaitTransferReadiness === true,
+      return await withScopeSnapshot(async (until, holdUntil) => {
+        const syncService = await resolveRecoverySyncService(params, until);
+        if (!syncService) return getMachineOnlySyncStatus();
+        return await syncService.getStatus({
+          includeTransferReadiness: params.includeTransferReadiness === true,
+          forceTransferReadiness: params.forceTransferReadiness === true,
+          awaitTransferReadiness: params.awaitTransferReadiness === true,
+        }, holdUntil);
       });
     }
 
@@ -7604,11 +7766,13 @@ export function createMultiProjectRpcRequestHandler(
       const hostScope = await scopeRegistry.resolveActiveSyncHost();
       // A viewer beside the projectless lease does not speak for the machine.
       const hostSyncService = machineWideSyncService(hostScope?.runtime.syncService ?? null);
-      const syncService = hostSyncService ?? await resolveRecoverySyncService(params);
       return await checkHostReachability({
-        getStatus: async () => syncService
-          ? await syncService.getStatus({ includeTransferReadiness: false })
-          : getMachineOnlySyncStatus(),
+        getStatus: () => withScopeSnapshot(async (until) => {
+          const syncService = hostSyncService ?? await resolveRecoverySyncService(params, until);
+          return syncService
+            ? await syncService.getStatus({ includeTransferReadiness: false })
+            : getMachineOnlySyncStatus();
+        }),
         runSelfProbe: hostSyncService ? () => hostSyncService.runSelfProbe() : null,
         accountSignedIn: accountAuthService.getStatus().signedIn === true,
         // Only the machine's own host publishes Tailscale; a recovery service does not.
@@ -7801,7 +7965,7 @@ export function createMultiProjectRpcRequestHandler(
       if (!countedAsDesktop) return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
       const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
       const sources: IdleMemorySources | null = sharedScopes
-        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }
+        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady("peek") : []).map((scope) => scope.runtime) }
         : null;
       return noteDesktopQuitting(sources);
     }
@@ -7882,6 +8046,13 @@ export function createMultiProjectRpcRequestHandler(
       ? actionEnvelope.action
       : null;
     const actionArgs = actionEnvelope ? safeParams(actionEnvelope.args) : {};
+    const expectedCheckout = params[EXPECTED_CHECKOUT_PARAM];
+    if (expectedCheckout !== undefined) {
+      if (!isCheckoutListRead(actionDomain, actionName) || params[BACKGROUND_JOB_PARAM] != null) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Checkout verification requires a project list read.");
+      }
+      await assertExpectedCheckout(projectId, expectedCheckout);
+    }
 
     if (foreignCaller && actionDomain === "chat" && actionName === "armWait" && actionArgs.callerSessionId != null) {
       if (actionArgs.callerSessionId !== claimField(params, "chatSessionId")) {
@@ -7954,7 +8125,7 @@ export function createMultiProjectRpcRequestHandler(
     // A caller in another project is unknown there and would read as `ask`,
     // so record its real level first.
     const reconfiguresChat = actionDomain === "chat" && actionName === "updateSession";
-    if (!foreignCaller && (parentSlot || reconfiguresChat)) {
+    if (!foreignCaller && (parentSlot || reconfiguresChat || launchesCli(method, forwardedParams, actionEnvelope))) {
       const callerChat = callerChatSessionId();
       if (callerChat) {
         // A miss only lowers the new chat's ceiling to `ask`; the call goes on.
@@ -8025,10 +8196,13 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     const entry = await handlerFor(projectId);
+    // Opening a cold project and reading its lists may each take seconds.
+    if (expectedCheckout !== undefined) await assertExpectedCheckout(projectId, expectedCheckout);
     let result = await entry.handler({
       ...request,
       params: forwardedParams,
     });
+    if (expectedCheckout !== undefined) await assertExpectedCheckout(projectId, expectedCheckout);
     // When a remote caller sends `terminal.unwatch` with `grantId`/`watchId` (and
     // the preferred project has no match) OR selector-less ("unwatch all"), sweep
     // already-booted project runtimes on this machine unless caller scoped `projectOnly`.
@@ -8091,7 +8265,7 @@ export function createMultiProjectRpcRequestHandler(
       // Only a brain whose scopes outlive this connection has memory to give back.
       const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
       const sources: IdleMemorySources | null = sharedScopes
-        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }
+        ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady("peek") : []).map((scope) => scope.runtime) }
         : null;
       if (countedAsDesktop) {
         countedAsDesktop = false;

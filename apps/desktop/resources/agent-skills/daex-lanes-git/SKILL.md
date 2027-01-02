@@ -5,12 +5,13 @@ description: "Create, inspect, sync, commit, push, archive or rebase DAEX lanes 
 
 # DAEX lanes and git
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## Lanes
 
 Lanes are DAEX-managed git worktrees and branches. Work in your current lane.
-Create a lane only when the user asks for one. When they do:
+Create one when the user asks, or for a helper that needs separate code. Which
+computer it goes on: daex-cli-control-plane, **Where a new lane goes**.
 
 | Situation | Command |
 |---|---|
@@ -66,7 +67,8 @@ daex lanes rename-branch <lane> feature/v1.6.0_eng-12_fix-login
 A branch that was pushed, tracks a remote or has a PR cannot be renamed.
 
 `archive` is destructive to a user's workspace: it retires the lane and its
-worktree, taking any uncommitted work in it with them. Archive a lane only when
+worktree, taking any uncommitted work in it with them. A DAEX Cloud lane's work
+is saved first and comes back with the lane. Archive a lane only when
 the user asked for cleanup, or a workflow that owns lane lifecycle requires it.
 Archived lanes are listed by `daex archive list --kind lane --text`. The user
 restores or deletes them in Settings → Deleted & Archived; see the `daex-cli-control-plane`

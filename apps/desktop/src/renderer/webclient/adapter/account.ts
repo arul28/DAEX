@@ -30,9 +30,15 @@ export function browserAccountStatus(snapshot: BrowserAccountSnapshot): AdeAccou
   };
 }
 
-function machinesResult(snapshot: BrowserAccountSnapshot): AdeAccountMachinesResult {
+function machinesResult(
+  snapshot: Awaited<ReturnType<BrowserAccountClient["loadMachines"]>>,
+): AdeAccountMachinesResult {
   switch (snapshot.state) {
     case "signed_in":
+      // Not "ok": the shared cache would take the last list for a new one. The list stays for its names.
+      if (snapshot.machinesUnconfirmed) {
+        return { state: "unavailable", machines: snapshot.machines, message: snapshot.message };
+      }
       return { state: "ok", machines: snapshot.machines, message: snapshot.message };
     case "signed_out":
       return { state: "signed_out", machines: [], message: snapshot.message };
@@ -85,7 +91,7 @@ export function createAccountNamespace(
     promoOffer: async (code: string) => await lookUpPromoOffer(accountClient.getDirectoryBaseUrl(), code),
     signOut: async () => browserAccountStatus(await accountClient.signOut()),
     // This browser's own account session deletes the account, then signs out.
-    deleteAccount: async () => browserAccountStatus(await accountClient.deleteAccount()),
+    deleteAccount: async (expectedUserId) => browserAccountStatus(await accountClient.deleteAccount(expectedUserId)),
     listMachines: async () => machinesResult(await accountClient.loadMachines()),
     renameMachine: async (machineKey: string, customName: string | null) =>
       await accountClient.renameMachine(machineKey, customName),

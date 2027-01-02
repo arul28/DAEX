@@ -121,6 +121,7 @@ export type AcpLoadPolicy = "resume_preferred" | "load_only" | "never";
 // ── Behavior signatures ──────────────────────────────────────────────────────
 
 export type AcpSpawnPlan = {
+  cliDir?: string;
   command: string;
   args: string[];
   env: NodeJS.ProcessEnv;
@@ -134,6 +135,9 @@ export type AcpSpawnPlan = {
 };
 
 export type AcpSpawnContext = {
+  /** Private agy data for a chat explicitly bound to the Gemini credential. */
+  geminiKeyDir?: string;
+  antigravityGoogle?: true;
   /** Absolute path of ADE's pinned agent entry (or the dev/test override). */
   binaryPath: string;
   /**
@@ -208,7 +212,7 @@ export type AcpReasoningEffortOption = {
    * Turn an effort the user picked into the agent's value. `null` out means
    * the agent has no such level, and ADE sends nothing.
    */
-  readonly toAgentValue: (effort: string) => string | null;
+  readonly toAgentValue: (effort: string, option?: AcpSessionConfigOption) => string | null;
   /**
    * The agent's own value that clears a session-scoped effort (Qwen's
    * `default`). ADE sends it for every clear, also when the session does not
@@ -799,6 +803,7 @@ export type AcpSubagentTranscript = (args: {
  * it names nothing this reader serves.
  */
 export type AcpStoredSubagentTranscript = (args: {
+  cliDir?: string;
   subagentId: string;
   /** Parent ACP session id when known (lets Antigravity verify swarm workers via `members.json`). */
   parentSessionId?: string | null;
@@ -995,6 +1000,7 @@ export type AcpDialectBase = {
    * agent's evidence cannot be read; the turn is then judged as usual.
    */
   readonly turnOutcome?: (args: {
+    cliDir?: string;
     sessionId: string;
     /** The spawn env, for an agent whose log lives under a configurable home (`KIMI_CODE_HOME`). */
     env?: NodeJS.ProcessEnv;
@@ -1030,6 +1036,7 @@ export type AcpDialectBase = {
    * that ADE learns of outside ACP. Created once per runtime.
    */
   readonly backgroundWork?: (args: {
+    cliDir?: string;
     sessionId: string;
     emit: (events: AcpBackgroundEvent[]) => void;
   }) => AcpBackgroundWork;
@@ -1116,12 +1123,12 @@ export type AcpDialectBase = {
    */
   readonly rewind?: AcpRewind;
 
-  /**
-   * Read the goal's status back from the agent (`AcpGoalStatus`). Absent: the
-   * goal card shows what DAEX sent. The profile's `goals.status` row says
-   * `reported` exactly when this is present.
-   */
+  /** Read the goal on demand, or consume its state directly from a session notification. */
   readonly goalStatus?: AcpGoalStatus;
+  readonly goalNotification?: {
+    readonly method: string;
+    readonly read: (params: unknown) => AcpGoalReading | undefined;
+  };
 
   /**
    * Pause, resume and clear the goal at once, during a turn too

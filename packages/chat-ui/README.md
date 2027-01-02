@@ -213,7 +213,9 @@ offers an action the client cannot perform.
 
 `<DaexChat>` renders question and plan cards in the transcript, a queue strip
 when `thread.queue.list()` exists, and a usage-limit notice when the thread
-reports resume controls. A client may omit any of these optional methods; the
+reports resume controls. For Codex, the notice hides the option to continue
+on another account even when an older runtime suggests one.
+A client may omit any of these optional methods; the
 corresponding controls are hidden or read-only. Failed queue and account reads
 show an error and retry rather than presenting a false empty list.
 

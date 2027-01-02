@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState, type CSSProperties, type ReactNode } from "react";
 import {
   ArrowClockwise,
+  ArrowsLeftRight,
   CaretRight,
   ChatCircleDots,
   CircleNotch,
+  Warning,
+  WarningCircle,
 } from "@phosphor-icons/react";
 import type {
   AgentChatContinuityRecoveryResult,
@@ -14,8 +17,10 @@ import { BRAND } from "../../../shared/brand";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { chatApiPin, requireChatPin } from "./chatMachinePin";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { Banner } from "../ui/notice";
+import { SmartTooltip } from "../ui/SmartTooltip";
 import { QUIET_LINE_ICON_CLASS, QUIET_LINE_TEXT_CLASS } from "./quietLineStyle";
+import "./providerSignInSlot.css";
+import "./cloudChatRecovery.css";
 
 /**
  * Window event the Work surface already listens for to switch the active chat
@@ -44,8 +49,8 @@ function QuietLine({
   children,
   testId,
 }: {
-  icon: React.ReactNode;
-  children: React.ReactNode;
+  icon: ReactNode;
+  children: ReactNode;
   testId: string;
 }) {
   return (
@@ -113,25 +118,36 @@ function useAutoRecoveryPending(detail: AgentChatNoticeDetail): boolean {
   return detail.autoRecovery === "pending" && !expired;
 }
 
-function failureCopy(reason: RecoveryFailureReason, isScout: boolean, switchedToHistory: boolean): string {
+function failureCopy(reason: RecoveryFailureReason, isScout: boolean, switchedToHistory: boolean, canSwitchModel: boolean): string {
+  const orSwitch = canSwitchModel ? ", or switch to another provider's model" : "";
   switch (reason) {
     case "not_required":
       return isScout ? `This ${BRAND.BOT_NOUN} is already reconnected.` : "This chat is already reconnected.";
     case "unsupported_provider":
       return isScout
-        ? "This AI provider can't be reconnected automatically. Start a fresh thread to continue."
-        : "This AI provider can't be reconnected automatically. Start a new chat to continue.";
+        ? `This AI provider can't be reconnected automatically. Start a fresh chat${orSwitch}.`
+        : `This AI provider can't be reconnected automatically. Start a new chat${orSwitch}.`;
     case "transient":
       return "That didn't work either. Wait a moment and try again.";
     default:
       if (switchedToHistory) {
         return isScout
-          ? "Couldn't reach the original thread. Reconnect from history or start a fresh thread."
-          : "Couldn't reach the original thread. Reconnect from history or start a new chat.";
+          ? "Couldn't reach the original chat. Reconnect from history or start a fresh chat."
+          : "Couldn't reach the original chat. Reconnect from history or start a new chat.";
       }
       return isScout
-        ? "That didn't work either. Start a fresh thread to keep going."
-        : "That didn't work either. Start a new chat to keep going.";
+        ? `That didn't work either. Start a fresh chat${orSwitch}.`
+        : `That didn't work either. Start a new chat${orSwitch}.`;
+  }
+}
+
+/** Only `thread_missing` means the provider looked and found nothing; `unknown` may be the same. */
+function reasonCopy(reason: AgentChatNoticeDetail["reason"], isScout: boolean): string {
+  if (isScout) return "Your conversation and notes are safe.";
+  switch (reason) {
+    case "thread_missing": return "Its original session wasn't found. Your messages are saved.";
+    case "unknown": return "Its original session may be gone. Your messages are saved.";
+    default: return "Your messages and files are safe.";
   }
 }
 
@@ -139,7 +155,8 @@ function failureCopy(reason: RecoveryFailureReason, isScout: boolean, switchedTo
  * A lost provider thread is ADE's problem, not the user's. ADE rebuilds it
  * from its own copy by itself, so the usual story is two quiet lines:
  * "Reconnecting…", then "Reconnected". The user only sees a choice when that
- * did not work, and then one recommended button.
+ * did not work: one strip, drawn like the composer's (`CloudWaysStrip`), with
+ * the recommended way first.
  */
 export function ChatContinuityRecoveryCard({
   detail,
@@ -147,6 +164,7 @@ export function ChatContinuityRecoveryCard({
   turnActive,
   isScout = false,
   onRecoverContinuity,
+  onSwitchModel,
 }: {
   detail: AgentChatNoticeDetail;
   sessionId: string | null;
@@ -156,7 +174,10 @@ export function ChatContinuityRecoveryCard({
   onRecoverContinuity?: (
     args: AgentChatRecoverContinuityArgs,
   ) => Promise<AgentChatContinuityRecoveryResult>;
+  /** Opens the model picker: a model from another provider doesn't need the lost session. */
+  onSwitchModel?: () => void;
 }) {
+  const id = useId();
   const [pendingMode, setPendingMode] = useState<RecoverMode | null>(null);
   // Why the last action didn't work. A thrown error's wire text stays out.
   const [failure, setFailure] = useState<{ reason: RecoveryFailureReason; mode: RecoverMode } | null>(null);
@@ -244,45 +265,84 @@ export function ChatContinuityRecoveryCard({
   const tryAgainMode: RecoverMode = detail.reason === "thread_missing" || escalatedToHistory
     ? "recover_from_history"
     : "retry_original";
-  const primaryLabel = pendingMode === tryAgainMode
-    ? "Reconnecting…"
-    : escalatedToHistory
-      ? "Reconnect from history"
-      : "Try again";
+  const fromHistory = tryAgainMode === "recover_from_history";
   const blocked = pendingMode !== null || turnActive || !sessionId;
+  const ways: Array<{ id: string; label: string; hint: string; icon: ReactNode; busy: boolean; opensDialog?: boolean; run: () => void }> = [
+    {
+      id: "reconnect",
+      label: pendingMode === tryAgainMode ? "Reconnecting…" : fromHistory ? "Reconnect from history" : "Try again",
+      hint: fromHistory ? "Rebuilds the session from this chat's saved messages." : "Tries the original session again.",
+      icon: <ArrowClockwise aria-hidden />,
+      busy: pendingMode === tryAgainMode,
+      run: () => { void runRecovery(tryAgainMode); },
+    },
+    ...(onSwitchModel ? [{
+      id: "model",
+      label: "Switch model",
+      hint: "Choose a model from another provider to continue in this chat.",
+      icon: <ArrowsLeftRight aria-hidden />,
+      busy: false,
+      opensDialog: true,
+      run: onSwitchModel,
+    }] : []),
+    {
+      id: "new-chat",
+      label: isScout ? "Start fresh chat" : "Start a new chat",
+      hint: isScout ? "Starts over with a fresh session." : "Opens a new chat. This one stays here.",
+      icon: <ChatCircleDots aria-hidden />,
+      busy: pendingMode === "start_new_chat",
+      run: () => { void runRecovery("start_new_chat"); },
+    },
+  ];
   return (
-    <Banner
-      layout="inline"
-      style={{ marginTop: 12 }}
-      testId="continuity-recovery-card"
-      model={{
-        id: "chat-continuity-recovery",
-        tone: "warning",
-        title: isScout ? `Couldn't reconnect this ${BRAND.BOT_NOUN}` : "Couldn't reconnect this chat",
-        detail: isScout ? "Your conversation and notes are safe." : "Your messages and files are safe.",
-        busy: pendingMode !== null,
-        ...(failure ? { error: failureCopy(failure.reason, isScout, escalatedToHistory && failure.mode === "retry_original") } : {}),
-        actions: [
-          {
-            label: primaryLabel,
-            variant: "solid",
-            busy: pendingMode === tryAgainMode,
-            disabled: blocked,
-            onClick: () => {
-              void runRecovery(tryAgainMode);
-            },
-          },
-          {
-            label: isScout ? "Start fresh thread" : "Start a new chat",
-            variant: "secondary",
-            busy: pendingMode === "start_new_chat",
-            disabled: blocked,
-            onClick: () => {
-              void runRecovery("start_new_chat");
-            },
-          },
-        ],
-      }}
-    />
+    <section
+      className="ade-psi-strip ade-cws"
+      style={{ "--psi-accent": "var(--kit-warn)", marginTop: 12 } as CSSProperties}
+      aria-labelledby={`${id}-title`}
+      aria-busy={pendingMode !== null || undefined}
+      data-testid="continuity-recovery-card"
+    >
+      <div className="ade-cws-in" data-few={ways.length <= 2 || undefined}>
+        <span className="ade-psi-logo ade-cws-logo" aria-hidden>
+          <Warning size={13} weight="fill" className="text-[var(--kit-warn)]" />
+        </span>
+        <div className="ade-cws-words">
+          <p role="status">
+            <span id={`${id}-title`} className="ade-cws-title">
+              {isScout ? `Couldn't reconnect this ${BRAND.BOT_NOUN}` : "Couldn't reconnect this chat"}
+            </span>
+            {/* Not `ade-cws-why`: a narrow pane still has to say the messages are safe. */}
+            <span className="text-[var(--kit-text-2)]"> · {reasonCopy(detail.reason, isScout)}</span>
+          </p>
+        </div>
+        <div className="ade-cws-ways">
+          {ways.map((way, index) => (
+            <SmartTooltip key={way.id} content={{ label: way.label, description: way.hint }} wrapperClassName="flex shrink-0">
+              <button
+                type="button"
+                className="ade-psi-action aria-disabled:cursor-default aria-disabled:opacity-60"
+                data-primary={index === 0 || undefined}
+                data-testid={`continuity-recovery-${way.id}`}
+                aria-describedby={`${id}-${way.id}`}
+                aria-haspopup={way.opensDialog ? "dialog" : undefined}
+                // Not `disabled`: waiting keeps the keyboard's place.
+                aria-disabled={blocked || undefined}
+                onClick={() => { if (!blocked) way.run(); }}
+              >
+                {way.busy ? <CircleNotch weight="bold" className="ade-cws-spin" aria-hidden /> : way.icon}
+                {way.label}
+                <span id={`${id}-${way.id}`} hidden>{way.hint}</span>
+              </button>
+            </SmartTooltip>
+          ))}
+        </div>
+        {failure ? (
+          <p role="alert" className="ade-cws-error">
+            <WarningCircle weight="fill" aria-hidden />
+            <span>{failureCopy(failure.reason, isScout, escalatedToHistory && failure.mode === "retry_original", Boolean(onSwitchModel))}</span>
+          </p>
+        ) : null}
+      </div>
+    </section>
   );
 }

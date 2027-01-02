@@ -1,3 +1,4 @@
+import { reportDesktopFailure } from "../../../shared/desktopOperationFailure";
 import { ipcMain } from "electron";
 import { IPC } from "../../../shared/ipc";
 import type {
@@ -110,7 +111,8 @@ export function registerGithubAccountAppIpc(args: {
 
   handle(IPC.githubStartAccountAppSignIn, async (input?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> => {
     const mode = input?.mode === "auto" || input?.mode === "install" || input?.mode === "authorize" ? input.mode : undefined;
-    const answer = await client.startSignIn({ mode });
+    const pickAccount = input?.pickAccount === true;
+    const answer = await client.startSignIn({ mode, ...(pickAccount ? { pickAccount: true } : {}) });
     if (!answer.ok) {
       args.logger.info("github.account_app_sign_in_not_started", { error: answer.error });
       return { ok: false, error: answer.error, message: answer.message };
@@ -123,6 +125,7 @@ export function registerGithubAccountAppIpc(args: {
       authorizeHost = "";
     }
     if (authorizeHost !== "github.com") {
+      reportDesktopFailure(["github_login", "invalid_url"]);
       args.logger.warn("github.account_app_sign_in_bad_url", {});
       return { ok: false, error: "unavailable", message: null };
     }

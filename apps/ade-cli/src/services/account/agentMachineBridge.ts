@@ -163,6 +163,10 @@ export type MachineCallRequest = {
   method: string;
   params?: Record<string, unknown>;
   caller: RemoteCallerClaim;
+  /** Canonical id from the verified local lane, never a caller-supplied id. */
+  workspaceId?: string;
+  /** A local hook, after authorization and target selection, before forwarding any command. */
+  prepareWorkspace?: (target: { machineKey: string; projectId: string; runner: boolean }) => Promise<Record<string, unknown>>;
   /**
    * The chat that owns the work now, when the target knows it by another id: a
    * terminal watch a Lead armed keeps the Lead's id there after the Lead
@@ -797,6 +801,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     origin: string | null,
     caller: RemoteCallerClaim,
     aliases: boolean,
+    workspaceId?: string,
   ): Promise<RemoteProjectRecord> => {
     const chat = caller.chatSessionId;
     if (!origin || !chat) return picked;
@@ -804,7 +809,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     const candidates = records.filter((record) =>
       record.exists !== false && !isLinkedWorktree(record) && holdsRepositoryVia(record, origin, aliases));
     if (candidates.length < 2) return picked;
-    const key = `${machine.machineKey}\u0000${origin}\u0000${chat}`;
+    const key = `${machine.machineKey}\u0000${origin}\u0000${workspaceId ? "workspace:" + workspaceId : chat}`;
     const kept = candidates.find((record) => record.projectId === checkoutPicks.get(key));
     if (kept) {
       rememberCheckoutPick(key, kept.projectId);
@@ -814,7 +819,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     try {
       const answer = await pool.request(machine, entry, "find_remote_work_copy", "ade/actions/call", {
         name: "find_remote_work_copy",
-        arguments: {},
+        arguments: workspaceId ? { workspaceId } : {},
         projectId: picked.projectId,
         [REMOTE_CALLER_PARAM]: caller,
       }, 8_000);
@@ -969,6 +974,7 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
           ? params.arguments.remoteWork
           : null)
       : null;
+    if (outgoingRemoteWork?.deviceOnly === true) allowAutoClone = false;
     if (
       outgoingRemoteWork
       && typeof outgoingRemoteWork.bundleBase64 === "string"
@@ -1082,8 +1088,21 @@ export function createAgentMachineBridge(options: AgentMachineBridgeOptions) {
     // `anyProject` too: a call on a terminal goes where the chat's work copy, and so its shell, is.
     const callerOrigin = scope.kind === "repo" || scope.kind === "anyProject" ? scope.originUrl : null;
     const callerIdentity = callerOrigin ? peerGitRemoteIdentity(callerOrigin) : null;
-    if (project && callerIdentity) {
-      project = await preferCheckoutWithCopy(machine, entry, records, project, callerIdentity, callerClaim, aliases);
+    const workspaceTransfer = params.name === "work_copy_file" && isRecord(params.arguments) && params.arguments.op === "workspace";
+    if ((workspaceTransfer || input.prepareWorkspace || outgoingRemoteWork?.deviceOnly === true) && entry.capabilities?.workspaceSync !== 1) {
+      throw new Error("Update DAEX on the other computer to use two-way workspace sync.");
+    }
+    if (project && callerIdentity && !workspaceTransfer) {
+      project = await preferCheckoutWithCopy(machine, entry, records, project, callerIdentity, callerClaim, aliases,
+        entry.capabilities?.workspaceSync === 1 ? input.workspaceId : undefined);
+    }
+    if (input.prepareWorkspace) {
+      if (!project || !outgoingRemoteWork || !isRecord(params.arguments) || !isRecord(params.arguments.args)) {
+        throw new Error("A workspace needs a verified target project.");
+      }
+      const workspace = await input.prepareWorkspace({ machineKey: machine.machineKey, projectId: project.projectId, runner: forbidWake });
+      const { workspaceSync: _sync, ...remoteWork } = outgoingRemoteWork;
+      params.arguments = { ...params.arguments, args: { ...params.arguments.args, remoteWork: { ...remoteWork, workspace } } };
     }
     if (project) params.projectId = project.projectId;
     else delete params.projectId;

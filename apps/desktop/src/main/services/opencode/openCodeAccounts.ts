@@ -1,21 +1,10 @@
-// ---------------------------------------------------------------------------
-// OpenCode accounts: several logins per provider, one in use (OpenCode 2.0)
-//
-// OpenCode keeps every login it is given in its `credential` table and uses
-// exactly one per provider, the active one, for every chat on that machine. A
-// new login becomes the active one; switching applies to the next request of
-// every running chat. While a provider has any OpenCode login, its ADE API key
-// is not used (verified against 2.0.29): the key is the fallback for a provider
-// with no login.
-//
-// Cloud logins (OpenCode's `external` methods: gcloud application-default
-// credentials, an AWS profile) hold no secret, only which machine login to use.
-// They are saved to the ADE account (`opencodeCloudLogins`) so every machine
-// signed in to it sets the same login up in its own OpenCode store, and each
-// machine reports whether it actually has the gcloud or AWS login behind it.
-// ---------------------------------------------------------------------------
-
+// Every DAEX project on a machine shares OpenCode's native credential store.
+// A new login activates itself. Merely looking at accounts must never connect,
+// switch or remove a login, even if an older machine synced a cloud profile.
 import type { OpenCodeClient } from "@opencode/client";
+import { BRAND } from "../../../shared/brand";
+import { isOpenCodeHouseProvider } from "../../../shared/opencodeProviders";
+import { scrubString } from "../../../shared/sentry/scrub";
 import type {
   OpenCodeAccount,
   OpenCodeAccountActionResult,
@@ -23,42 +12,21 @@ import type {
   OpenCodeAccountsResult,
   OpenCodeCloudConnectResult,
 } from "../../../shared/types/config";
-import { mapOpenCodeIntegrationAuthMethods, openCodeMethodFormAnswer } from "./openCodeAuthMethods";
-import { acquireAuthLease, credentialsChanged, notifyOpenCodeLoginChanged, type OpenCodeAuthDeps } from "./openCodeAuthService";
+import { listStoredProviders, peekDefaultApiCredentialPresent } from "../ai/apiKeyStore";
+import { openCodeAccountBlockers, reserveOpenCodeAccountChange } from "./openCodeAccountGuard";
+import { isHiddenGoogleAddonOAuth, mapOpenCodeIntegrationAuthMethods, openCodeMethodFormAnswer } from "./openCodeAuthMethods";
+import { acquireAuthLease, credentialsChanged, hasProjectProviderKey, type OpenCodeAuthDeps } from "./openCodeAuthService";
 import { openCodeCloudReadiness } from "./openCodeCloudReadiness";
-import {
-  MAX_CLOUD_LOGIN_LABEL_LENGTH,
-  cloudLoginKey,
-  credentialCloudKey,
-  readAppliedKeys,
-  readSyncedCloudLogins,
-  writeAppliedKeys,
-  writeSyncedCloudLogins,
-  type SyncedCloudLogin,
-} from "./openCodeCloudLoginSync";
 import {
   bumpOpenCodeCredentialsGeneration,
   readOpenCodeCredentials,
   removeOpenCodeCredentialHere,
   type OpenCodeCredentialSummary,
 } from "./openCodeCredentials";
-import {
-  lastOpenCodeDiscoveredLocalModels,
-  probeOpenCodeProviderInventory,
-} from "./openCodeInventory";
-import { BRAND } from "../../../shared/brand";
+import { lastOpenCodeDiscoveredLocalModels, probeOpenCodeProviderInventory } from "./openCodeInventory";
 import { waitForOpenCodeCatalog } from "./openCodeServer";
 
-export { credentialsChanged };
-
-function errorMessage(error: unknown): string {
-  if (error && typeof error === "object") {
-    const record = error as Record<string, unknown>;
-    if (typeof record.message === "string" && record.message.trim()) return record.message.trim();
-    if (typeof record._tag === "string") return record._tag;
-  }
-  return error instanceof Error ? error.message : String(error);
-}
+const MAX_LABEL_LENGTH = 80;
 
 function probeInventoryInBackground(deps: OpenCodeAuthDeps, providerId: string): void {
   void probeOpenCodeProviderInventory({
@@ -67,85 +35,9 @@ function probeInventoryInBackground(deps: OpenCodeAuthDeps, providerId: string):
     logger: deps.logger,
     force: true,
     discoveredLocalModels: lastOpenCodeDiscoveredLocalModels(),
-  }).catch((err) => {
-    deps.logger.warn("opencode.accounts_post_change_probe_failed", { providerId, error: errorMessage(err) });
+  }).catch(() => {
+    deps.logger.warn("opencode.accounts_post_change_probe_failed", { providerId });
   });
-}
-
-/**
- * Make this machine's cloud logins match the account's: add the ones it lacks,
- * remove the ones another machine removed. A login added here does not take
- * over: whatever login was in use for that provider stays in use. Returns
- * whether anything changed.
- */
-async function reconcileCloudLogins(deps: OpenCodeAuthDeps): Promise<boolean> {
-  const synced = readSyncedCloudLogins(deps);
-  if (!synced) return false;
-  const syncedKeys = new Set(synced.map(cloudLoginKey));
-  const credentials = readOpenCodeCredentials();
-  const localByKey = new Map<string, OpenCodeCredentialSummary>();
-  for (const credential of credentials) {
-    const key = credentialCloudKey(credential);
-    if (key) localByKey.set(key, credential);
-  }
-  const applied = readAppliedKeys();
-  const toAdd = synced.filter((login) => !localByKey.has(cloudLoginKey(login)));
-  const toRemove = [...localByKey.entries()]
-    .filter(([key]) => applied.has(key) && !syncedKeys.has(key))
-    .map(([, credential]) => credential);
-  if (!toAdd.length && !toRemove.length) {
-    if (applied.size !== syncedKeys.size || [...syncedKeys].some((key) => !applied.has(key))) {
-      writeAppliedKeys(syncedKeys, deps);
-    }
-    return false;
-  }
-
-  const lease = await acquireAuthLease(deps);
-  const location = { directory: deps.projectRoot };
-  const changedProviders = new Set<string>();
-  // A removal that failed stays recorded as applied, so the next sync retries it.
-  const appliedAfter = new Set(syncedKeys);
-  try {
-    for (const credential of toRemove) {
-      try {
-        await lease.client.credential.remove({ credentialID: credential.id });
-        changedProviders.add(credential.integrationId);
-      } catch (err) {
-        const key = credentialCloudKey(credential);
-        if (key) appliedAfter.add(key);
-        deps.logger.warn("opencode.cloud_login_sync_remove_failed", { providerId: credential.integrationId, error: errorMessage(err) });
-      }
-    }
-    // A connect sent to a server that just started reports a real provider as
-    // missing until the location's plugins have loaded.
-    if (toAdd.length) await waitForOpenCodeCatalog(lease.client, location);
-    for (const login of toAdd) {
-      const previouslyActive = credentials.find((entry) => entry.integrationId === login.providerId && entry.active);
-      try {
-        await lease.client.integration.connect.external({
-          integrationID: login.providerId,
-          methodID: login.methodId,
-          location,
-          ...(Object.keys(login.details).length ? { answer: login.details } : {}),
-          ...(login.label ? { label: login.label } : {}),
-        });
-        // A new login becomes the one in use; a login that arrived from
-        // another machine must not switch this machine's chats.
-        if (previouslyActive) await lease.client.credential.activate({ credentialID: previouslyActive.id });
-        changedProviders.add(login.providerId);
-      } catch (err) {
-        deps.logger.warn("opencode.cloud_login_sync_add_failed", { providerId: login.providerId, error: errorMessage(err) });
-      }
-    }
-  } finally {
-    lease.release();
-  }
-  writeAppliedKeys(appliedAfter, deps);
-  for (const providerId of changedProviders) credentialsChanged(providerId);
-  if (changedProviders.size) {
-    deps.logger.info("opencode.cloud_logins_synced", { added: toAdd.length, removed: toRemove.length });
-  }
-  return changedProviders.size > 0;
 }
 
 function accountKind(type: OpenCodeCredentialSummary["type"]): OpenCodeAccountKind {
@@ -155,204 +47,226 @@ function accountKind(type: OpenCodeCredentialSummary["type"]): OpenCodeAccountKi
   return "unknown";
 }
 
-function toAccount(credential: OpenCodeCredentialSummary, syncedKeys: Set<string> | null): OpenCodeAccount {
+function isLegacyConsoleLogin(row: OpenCodeCredentialSummary): boolean {
+  return row.type === "oauth" && isOpenCodeHouseProvider(row.integrationId.toLowerCase());
+}
+
+function canSelect(row: OpenCodeCredentialSummary): boolean {
+  if (!row.type || row.methodId === "daex-removed") return false;
+  if (isOpenCodeHouseProvider(row.integrationId.toLowerCase())) return false;
+  return !isHiddenGoogleAddonOAuth(row.integrationId, { type: row.type, id: row.methodId });
+}
+
+function toAccount(credential: OpenCodeCredentialSummary, active: boolean): OpenCodeAccount {
   const account: OpenCodeAccount = {
     id: credential.id,
     providerId: credential.integrationId,
-    label: credential.label,
+    label: scrubString(credential.label),
     kind: accountKind(credential.type),
-    active: credential.active,
+    active,
     updatedAt: credential.updatedAt,
   };
   if (credential.type === "external" && credential.methodId) {
-    const key = credentialCloudKey(credential);
+    // An external integration can supply arbitrary metadata. Only send public
+    // machine-login selectors across IPC, never the entire plugin record.
+    const details: Record<string, string> = {};
+    for (const key of ["project", "location", "profile", "region", "subscription", "tenant"]) {
+      const value = credential.externalDetails[key];
+      if (value) details[key] = scrubString(value);
+    }
     account.cloud = {
       methodId: credential.methodId,
-      details: credential.externalDetails,
-      readiness: openCodeCloudReadiness(credential.methodId, credential.externalDetails),
-      synced: Boolean(key && syncedKeys?.has(key)),
+      details,
+      readiness: openCodeCloudReadiness(credential.methodId, details),
+      synced: false,
     };
   }
   return account;
 }
 
-/**
- * Every OpenCode login on this machine (one provider's, or all), with cloud
- * logins first brought in line with the account. Reads the store directly; a
- * server starts only when a cloud login has to be added or removed.
- */
 export async function listOpenCodeAccounts(
   deps: OpenCodeAuthDeps,
   args: { providerId?: string | null } = {},
 ): Promise<OpenCodeAccountsResult> {
-  try {
-    await reconcileCloudLogins(deps);
-  } catch (err) {
-    // The list still answers: what is on this machine is still true.
-    deps.logger.warn("opencode.cloud_logins_sync_failed", { error: errorMessage(err) });
-  }
-  const synced = readSyncedCloudLogins(deps);
-  const syncedKeys = synced ? new Set(synced.map(cloudLoginKey)) : null;
-  const providerId = args.providerId?.trim() || null;
-  // Rows arrive marked-active first, then newest. A provider with no row
-  // marked (logins from before 2.0 carry none) still uses its newest one, as
-  // OpenCode does (verified against 2.0.29), so that row reads as in use.
+  const providerId = args.providerId?.trim() || undefined;
+  const accounts: OpenCodeAccount[] = [];
+  const legacy = new Set<string>();
   const inUse = new Set<string>();
-  const accounts = readOpenCodeCredentials()
-    .filter((credential) => !providerId || credential.integrationId === providerId)
-    .map((credential) => {
-      const account = toAccount(credential, syncedKeys);
-      account.active = !inUse.has(credential.integrationId);
-      inUse.add(credential.integrationId);
-      return account;
-    });
-  return { accounts };
+  for (const row of readOpenCodeCredentials()) {
+    if (providerId && row.integrationId !== providerId) continue;
+    if (isOpenCodeHouseProvider(row.integrationId.toLowerCase())) {
+      if (row.type === "oauth") legacy.add(row.integrationId);
+      continue;
+    }
+    // OpenCode orders marked-active first, then newest (including old stores
+    // with no marker). Hiding an unusable login must not promote its backup.
+    if (canSelect(row)) accounts.push(toAccount(row, !inUse.has(row.integrationId)));
+    inUse.add(row.integrationId);
+  }
+  const blockers = openCodeAccountBlockers(deps, providerId);
+  return {
+    accounts,
+    ...(blockers.length ? { blockers } : {}),
+    ...(legacy.size ? { legacyHouseOAuthProviderIds: [...legacy] } : {}),
+  };
 }
 
-function findCredential(id: string): OpenCodeCredentialSummary | null {
-  return readOpenCodeCredentials().find((credential) => credential.id === id) ?? null;
+function providerCredentials(providerId: string): OpenCodeCredentialSummary[] {
+  return readOpenCodeCredentials().filter((row) => row.integrationId === providerId);
 }
 
-async function withCredentialClient<T>(
+async function withCredentialClient(
   deps: OpenCodeAuthDeps,
-  run: (client: OpenCodeClient) => Promise<T>,
-): Promise<T> {
-  const lease = await acquireAuthLease(deps);
+  providerId: string,
+  affectsPayer: boolean,
+  run: (client: OpenCodeClient, recheck: () => OpenCodeAccountActionResult | null) => Promise<OpenCodeCloudConnectResult>,
+): Promise<OpenCodeCloudConnectResult> {
+  const reservation = reserveOpenCodeAccountChange(deps, providerId, affectsPayer);
+  if (!reservation.ok) return reservation;
   try {
-    return await run(lease.client);
+    const lease = await acquireAuthLease(deps);
+    try {
+      return await run(lease.client, reservation.recheck);
+    } finally {
+      lease.release();
+    }
+  } catch {
+    return { ok: false, error: "OpenCode could not update this account. Check the account list and try again." };
   } finally {
-    lease.release();
+    reservation.release();
   }
 }
 
-/** Make one login the one every chat on this machine uses for its provider. */
+type AccountChange = { action: "activate" | "remove" } | { action: "rename"; label: string };
+
+async function changeAccount(
+  deps: OpenCodeAuthDeps,
+  id: string,
+  change: AccountChange,
+): Promise<OpenCodeAccountActionResult> {
+  const rows = readOpenCodeCredentials();
+  const credential = rows.find((row) => row.id === id);
+  if (!credential) return change.action === "remove"
+    ? { ok: true }
+    : { ok: false, error: "That account is no longer on this computer." };
+  if (!canSelect(credential) && change.action !== "remove") {
+    return { ok: false, error: isLegacyConsoleLogin(credential)
+      ? "Add an OpenCode Console key to use this provider."
+      : `This sign-in cannot be used in ${BRAND.NAME}.` };
+  }
+  const providerId = credential.integrationId;
+  const legacy = isLegacyConsoleLogin(credential);
+  const active = legacy ? undefined : rows.find((row) => row.integrationId === providerId);
+  if (change.action === "activate" && credential.active && active?.id === id) return { ok: true };
+  if (change.action === "rename" && credential.label === change.label) return { ok: true };
+  const affectsPayer = change.action === "activate"
+    || (change.action === "remove" && active?.id === id);
+
+  return await withCredentialClient(deps, providerId, affectsPayer, async (client, recheck) => {
+    const blocked = recheck();
+    if (blocked) return blocked;
+    const current = providerCredentials(providerId);
+    if ((!legacy && current[0]?.id !== active?.id) || !current.some((row) => row.id === id && isLegacyConsoleLogin(row) === legacy)) {
+      return { ok: false, error: "OpenCode accounts changed. Refresh the account list and try again." };
+    }
+    if (change.action === "rename") {
+      // On older stores, renaming a backup would make it the newest row.
+      if (active && !active.active && active.id !== id) {
+        return { ok: false, error: "Choose the account to use before renaming another login." };
+      }
+      await client.credential.update({ credentialID: id, label: change.label });
+      bumpOpenCodeCredentialsGeneration();
+      return { ok: true };
+    }
+    if (change.action === "activate") {
+      await client.credential.activate({ credentialID: id });
+    } else {
+      if (affectsPayer && current.length > 1) {
+        return { ok: false, error: "Choose another account to use before removing the active one." };
+      }
+      if (affectsPayer && hasProjectProviderKey(deps, providerId)) {
+        return { ok: false, error: "Removing this login would switch billing to the project’s API key. Remove that key first." };
+      }
+      if (affectsPayer) {
+        let hasDefault = peekDefaultApiCredentialPresent(providerId);
+        if (hasDefault === null) {
+          // An explicit removal can load the same store as the server config.
+          // A locked store can also return an empty list, so check again.
+          listStoredProviders();
+          hasDefault = peekDefaultApiCredentialPresent(providerId);
+        }
+        if (hasDefault === null) {
+          return { ok: false, error: "Could not check for a stored API key. Unlock the key store and try again." };
+        }
+        if (hasDefault) {
+          return { ok: false, error: "Removing this login would switch billing to a stored key. Disconnect the provider to remove both." };
+        }
+      }
+      await removeOpenCodeCredentialHere(client, id);
+    }
+    if (affectsPayer) credentialsChanged(providerId);
+    else bumpOpenCodeCredentialsGeneration();
+    probeInventoryInBackground(deps, providerId);
+    return { ok: true };
+  });
+}
+
 export async function activateOpenCodeAccount(
   deps: OpenCodeAuthDeps,
   args: { id: string },
 ): Promise<OpenCodeAccountActionResult> {
-  const credential = findCredential(args.id);
-  if (!credential) return { ok: false, error: "That account is no longer on this computer." };
-  if (credential.active) return { ok: true };
-  try {
-    await withCredentialClient(deps, (client) => client.credential.activate({ credentialID: credential.id }));
-  } catch (err) {
-    return { ok: false, error: `OpenCode could not switch to ${credential.label}: ${errorMessage(err)}` };
-  }
-  credentialsChanged(credential.integrationId);
-  notifyOpenCodeLoginChanged(credential.integrationId);
-  probeInventoryInBackground(deps, credential.integrationId);
-  return { ok: true };
+  return await changeAccount(deps, args.id, { action: "activate" });
 }
 
 export async function renameOpenCodeAccount(
   deps: OpenCodeAuthDeps,
   args: { id: string; label: string },
 ): Promise<OpenCodeAccountActionResult> {
-  const label = args.label.trim().slice(0, MAX_CLOUD_LOGIN_LABEL_LENGTH);
+  const label = args.label.trim().slice(0, MAX_LABEL_LENGTH);
   if (!label) return { ok: false, error: "Give the account a name." };
-  const credential = findCredential(args.id);
-  if (!credential) return { ok: false, error: "That account is no longer on this computer." };
-  if (credential.label === label) return { ok: true };
-  try {
-    await withCredentialClient(deps, (client) => client.credential.update({ credentialID: credential.id, label }));
-  } catch (err) {
-    return { ok: false, error: `OpenCode could not rename ${credential.label}: ${errorMessage(err)}` };
-  }
-  // A synced cloud login carries its name to the other machines.
-  const key = credentialCloudKey(credential);
-  const synced = key ? readSyncedCloudLogins(deps) : null;
-  if (key && synced?.some((login) => cloudLoginKey(login) === key)) {
-    writeSyncedCloudLogins(deps, synced.map((login) => (cloudLoginKey(login) === key ? { ...login, label } : login)));
-  }
-  bumpOpenCodeCredentialsGeneration();
-  return { ok: true };
+  return await changeAccount(deps, args.id, { action: "rename", label });
 }
 
-/**
- * Sign one login out. A cloud login saved to the account leaves the account
- * too, so the other machines remove it as well.
- */
 export async function removeOpenCodeAccount(
   deps: OpenCodeAuthDeps,
   args: { id: string },
 ): Promise<OpenCodeAccountActionResult> {
-  const credential = findCredential(args.id);
-  if (!credential) return { ok: true };
-  // A synced login leaves the account first: signed out here but still in the
-  // account, the next sync would set it up again.
-  const key = credentialCloudKey(credential);
-  const synced = key ? readSyncedCloudLogins(deps) : null;
-  const remaining = key && synced?.some((login) => cloudLoginKey(login) === key)
-    ? synced.filter((login) => cloudLoginKey(login) !== key)
-    : null;
-  if (remaining && !writeSyncedCloudLogins(deps, remaining)) {
-    return { ok: false, error: `${BRAND.NAME} could not remove ${credential.label} from your ${BRAND.NAME} account, so it stays signed in. Try again.` };
-  }
-  try {
-    await withCredentialClient(deps, (client) => removeOpenCodeCredentialHere(client, credential.id));
-  } catch (err) {
-    // Already gone from the account: this machine's next sync removes it.
-    return { ok: false, error: `OpenCode could not sign ${credential.label} out: ${errorMessage(err)}` };
-  }
-  if (remaining) writeAppliedKeys(remaining.map(cloudLoginKey), deps);
-  credentialsChanged(credential.integrationId);
-  notifyOpenCodeLoginChanged(credential.integrationId);
-  probeInventoryInBackground(deps, credential.integrationId);
-  return { ok: true };
+  return await changeAccount(deps, args.id, { action: "remove" });
 }
 
-/**
- * Add a cloud login: OpenCode records which machine login to use (it checks
- * nothing), it becomes the provider's login in use, and it is saved to the
- * ADE account so the user's other machines set it up too.
- */
+/** Choose an existing machine login (e.g. gcloud, AWS or Claude Agent) here only. */
 export async function connectOpenCodeCloudLogin(
   deps: OpenCodeAuthDeps,
   args: { providerId: string; methodIndex: number; inputs?: Record<string, string>; label?: string },
 ): Promise<OpenCodeCloudConnectResult> {
   const providerId = args.providerId.trim();
   if (!providerId) return { ok: false, error: "Provider ID is required." };
-  const label = args.label?.trim().slice(0, MAX_CLOUD_LOGIN_LABEL_LENGTH) || undefined;
-  let login: SyncedCloudLogin;
-  try {
-    login = await withCredentialClient(deps, async (client) => {
-      const location = { directory: deps.projectRoot };
-      // The location's plugins settle first (see startOAuth).
-      await waitForOpenCodeCatalog(client, location);
-      const listed = await client.integration.list({ location });
-      const integration = listed.data.find((entry) => entry.id === providerId);
-      if (!integration) throw new Error(`OpenCode does not offer a cloud login for ${providerId}.`);
-      const selected = mapOpenCodeIntegrationAuthMethods(integration)[args.methodIndex];
-      if (!selected || selected.source.type !== "external") {
-        throw new Error("That sign-in method is no longer offered by OpenCode. Reopen the provider and try again.");
-      }
-      const answer = openCodeMethodFormAnswer(selected.source, args.inputs);
-      await client.integration.connect.external({
-        integrationID: providerId,
-        methodID: selected.source.id,
-        location,
-        ...(answer ? { answer } : {}),
-        ...(label ? { label } : {}),
-      });
-      const details: Record<string, string> = {};
-      for (const [key, value] of Object.entries(answer ?? {})) {
-        if (typeof value === "string" && value.trim()) details[key] = value.trim();
-      }
-      return { providerId, methodId: selected.source.id, details, ...(label ? { label } : {}) };
+  if (isOpenCodeHouseProvider(providerId.toLowerCase().replace(/^daex-retired-/, ""))) {
+    return { ok: false, error: "Add an OpenCode Console key to use this provider." };
+  }
+  const label = args.label?.trim().slice(0, MAX_LABEL_LENGTH);
+  return await withCredentialClient(deps, providerId, true, async (client, recheck) => {
+    const location = { directory: deps.projectRoot };
+    await waitForOpenCodeCatalog(client, location);
+    const listed = await client.integration.list({ location });
+    const integration = listed.data.find((entry) => entry.id === providerId);
+    const selected = integration && mapOpenCodeIntegrationAuthMethods(integration)[args.methodIndex];
+    if (!selected || selected.source.type !== "external" || selected.method.type !== "cloud") {
+      return { ok: false, error: "That sign-in method is no longer offered by OpenCode. Reopen the provider and try again." };
+    }
+    const answer = openCodeMethodFormAnswer(selected.source, args.inputs);
+    const blocked = recheck();
+    if (blocked) return blocked;
+    await client.integration.connect.external({
+      integrationID: providerId,
+      methodID: selected.source.id,
+      location,
+      ...(answer ? { answer } : {}),
+      ...(label ? { label } : {}),
     });
-  } catch (err) {
-    return { ok: false, error: errorMessage(err) };
-  }
-
-  const key = cloudLoginKey(login);
-  const synced = readSyncedCloudLogins(deps);
-  if (synced) {
-    const next = [...synced.filter((entry) => cloudLoginKey(entry) !== key), login];
-    if (writeSyncedCloudLogins(deps, next)) writeAppliedKeys(next.map(cloudLoginKey), deps);
-  }
-  credentialsChanged(providerId);
-  notifyOpenCodeLoginChanged(providerId);
-  probeInventoryInBackground(deps, providerId);
-  const created = readOpenCodeCredentials().find((credential) => credentialCloudKey(credential) === key);
-  return { ok: true, ...(created ? { accountId: created.id } : {}) };
+    credentialsChanged(providerId);
+    probeInventoryInBackground(deps, providerId);
+    const created = providerCredentials(providerId)[0];
+    return { ok: true, ...(created?.methodId === selected.source.id ? { accountId: created.id } : {}) };
+  });
 }

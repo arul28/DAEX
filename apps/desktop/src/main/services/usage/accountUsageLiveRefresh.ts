@@ -295,6 +295,7 @@ function boundPeerAccount(value: unknown): UsageAccount | null {
   const id = boundedString(record.id, MAX_PEER_ID_LENGTH);
   const provider = boundedString(record.provider, MAX_PEER_ID_LENGTH);
   if (!id || !provider) return null;
+  const accountId = provider === "codex" ? boundedString(record.accountId, MAX_PEER_ID_LENGTH) : null;
   const email = boundedString(record.email, MAX_PEER_ID_LENGTH);
   const plan = boundedString(record.plan, MAX_PEER_ID_LENGTH);
   const label = boundedString(record.label, MAX_PEER_ID_LENGTH);
@@ -319,6 +320,7 @@ function boundPeerAccount(value: unknown): UsageAccount | null {
   return {
     id,
     provider: provider as UsageAccount["provider"],
+    ...(accountId ? { accountId } : {}),
     ...(email ? { email } : {}),
     ...(plan ? { plan } : {}),
     ...(instanceId ? { instanceId } : {}),

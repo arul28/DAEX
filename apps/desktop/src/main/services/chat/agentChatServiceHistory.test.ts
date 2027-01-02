@@ -19,10 +19,8 @@ import {
   streamText,
   tmpHomeRoot,
   tmpRoot,
-  turnDiffMockState,
   waitFor,
   waitForEvent,
-  waitForFakeTimers,
   writePersistedChatState,
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
@@ -726,7 +724,6 @@ describe("createAgentChatService", () => {
       ["claude", "claude-chat"],
       ["codex", "codex-chat"],
       ["opencode", "opencode-chat"],
-      ["cursor", "cursor"],
       ["droid", "droid-chat"],
     ] as const)("closes an orphaned %s turn when a detached chat hydrates after restart", async (
       provider,
@@ -2593,14 +2590,20 @@ describe("createAgentChatService", () => {
       }));
     });
 
+    it("rejects malformed subagent transcript requests as caller errors before reading history", async () => {
+      const { service } = createService();
+      for (const input of [undefined, { agentId: "a" }, { sessionId: "s" }, { sessionId: "s", agentId: 42 }]) {
+        const args = input as unknown as Parameters<typeof service.getSubagentTranscript>[0];
+        await expect(service.getSubagentTranscript(args)).rejects.toMatchObject({ adeExpected: "user" });
+      }
+      expect(getSubagentMessages).not.toHaveBeenCalled();
+    });
+
     it("uses the parent SDK session captured when an older Claude subagent started", async () => {
       installClaudeResponseFixture({ sdkSessionId: "sdk-current", responseText: "unused" });
       const { service } = createService();
       const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      writePersistedChatState(session.id, {
-        ...readPersistedChatState(session.id),
-        sdkSessionId: "sdk-current",
-      });
+      writePersistedChatState(session.id, { ...readPersistedChatState(session.id), sdkSessionId: "sdk-current" });
       const transcriptPath = path.join(tmpRoot, ".ade", "transcripts", "chat", `${session.id}.jsonl`);
       fs.writeFileSync(transcriptPath, `${JSON.stringify({
         sessionId: session.id,
@@ -2630,17 +2633,11 @@ describe("createAgentChatService", () => {
         },
       }] as any);
 
-      const result = await service.getSubagentTranscript({
-        sessionId: session.id,
-        agentId: "agent-old",
-        taskId: "task-old",
-      });
+      const result = await service.getSubagentTranscript({ sessionId: session.id, agentId: "agent-old", taskId: "task-old" });
 
-      expect(getSubagentMessages).toHaveBeenCalledWith(
-        "sdk-old",
-        "agent-old",
-        expect.objectContaining({ dir: fs.realpathSync(tmpRoot) }),
-      );
+      expect(getSubagentMessages).toHaveBeenCalledWith("sdk-old", "agent-old", expect.objectContaining({
+        dir: fs.realpathSync(tmpRoot),
+      }));
       expect(result).toEqual([
         expect.objectContaining({
           uuid: "child-old-answer",
@@ -2951,7 +2948,8 @@ describe("createAgentChatService", () => {
     });
 
     it("stops a plain idle Codex runtime on archive and keeps a queued follow-up alive", async () => {
-      vi.useFakeTimers();
+      // Gate the completion itself. Dispatch and archive must be able to
+      // drain outstanding events while their promises are being awaited.
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const queuedTurnCompletion: { release?: () => void } = {};
@@ -3076,10 +3074,7 @@ describe("createAgentChatService", () => {
           (event): event is AgentChatEventEnvelope =>
             event.event.type === "status" && event.event.turnStatus === "completed" && event.event.turnId === "turn-4",
         );
-        await waitForFakeTimers(
-          () => expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(5),
-          { steps: 100, realYield: true },
-        );
+        await vi.waitFor(() => expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start")).toHaveLength(5));
         turnStarts = mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start");
         expect((turnStarts[4]?.params as { threadId?: string } | undefined)?.threadId).toBe(queuedThreadId);
         expect((turnStarts[4]?.params as { input?: Array<{ text?: unknown }> } | undefined)?.input?.some(
@@ -3103,7 +3098,6 @@ describe("createAgentChatService", () => {
       } finally {
         queuedTurnCompletion.release?.();
         service.forceDisposeAll();
-        vi.useRealTimers();
       }
     });
 
@@ -3339,63 +3333,6 @@ describe("createAgentChatService", () => {
       } finally {
         vi.useRealTimers();
       }
-    });
-  });
-});
-
-
-describe("turn diff capture", () => {
-  it("awaits the per-turn fingerprint before emitting a fast completion summary", async () => {
-    let releaseBeforeTree!: (tree: Map<string, string>) => void;
-    const beforeTree = new Promise<Map<string, string>>((resolve) => {
-      releaseBeforeTree = resolve;
-    });
-    const expectedTree = new Map([["pre-existing.ts", "1:1"]]);
-    const collectSummary = vi.fn(async (args: { beforeTree?: Map<string, string> | null }) => (
-      args.beforeTree
-        ? {
-            files: [{ path: "turn.ts", additions: 1, deletions: 0, status: "A" as const }],
-            totalAdditions: 1,
-            totalDeletions: 0,
-          }
-        : null
-    ));
-    turnDiffMockState.beforeTreeGates = [Promise.resolve(new Map()), beforeTree];
-    turnDiffMockState.collectSummary = collectSummary;
-    vi.mocked(runGit).mockResolvedValue({ stdout: "head-sha\n", stderr: "", exitCode: 0 });
-
-    const events: AgentChatEventEnvelope[] = [];
-    const { service } = createService({
-      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-    });
-    const session = await service.createSession({
-      laneId: "lane-1",
-      provider: "codex",
-      model: "gpt-5.4",
-    });
-    await service.sendMessage({
-      sessionId: session.id,
-      text: "Make a quick change.",
-    }, { awaitDispatch: true });
-    await vi.waitFor(() => {
-      expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
-    });
-
-    mockState.emitCodexPayload({
-      jsonrpc: "2.0",
-      method: "turn/completed",
-      params: { turn: { id: "turn-1", status: "completed" } },
-    });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(collectSummary).not.toHaveBeenCalled();
-
-    releaseBeforeTree(expectedTree);
-    await vi.waitFor(() => {
-      expect(collectSummary).toHaveBeenCalledTimes(1);
-    });
-    expect(collectSummary.mock.calls[0]?.[0].beforeTree).toEqual(expectedTree);
-    await vi.waitFor(() => {
-      expect(events.some((event) => event.event.type === "turn_diff_summary")).toBe(true);
     });
   });
 });

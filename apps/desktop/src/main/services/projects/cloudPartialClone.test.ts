@@ -1,18 +1,17 @@
+import { buildSnapshotScrubScript, parseSnapshotScrubResult } from "../../../../../account-directory/src/cloud/repoSnapshotScrub";
+import { snapshotDependencies } from "./snapshotDependencies";
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  canSkipJsInstallForWarmSnapshot,
   computeRepoLockfileFingerprint,
-  isPureJsInstallCommand,
   laneSetupPrimaryPaths,
   materializePrimaryPaths,
   revealLeanPrimaryWork,
-  seedWorktreeNodeModulesFromSnapshot,
   type SnapshotDeltaSyncResult,
-  wasWorktreeSeededFromSnapshot,
 } from "./cloudPartialClone";
 import { createProjectScaffoldService } from "./projectScaffoldService";
 
@@ -108,7 +107,7 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("M apps/web/index.js");
   }, 60_000);
 
-  it.each(["main", "trunk"])("syncs a lean monorepo snapshot to %s, seeds node_modules and preserves dirty checkouts", async (branch) => {
+  it.each(["main", "trunk"])("syncs a lean monorepo snapshot to %s, rejects stale dependencies and preserves dirty checkouts", async (branch) => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-snap-delta-")));
     roots.push(root);
     const src = path.join(root, "src");
@@ -205,25 +204,11 @@ describe.skipIf(process.platform === "win32")("a DAEX Cloud lane's clone", () =>
     expect(git(rootPath, "config", "--local", "--get-all", "credential.https://github.com.helper")).toContain("git credential");
     expect(git(rootPath, "status", "--porcelain", "--untracked-files=no")).toBe("");
 
-    // Seeding node_modules into a lane worktree moves it in O(1) and marks worktree seeded.
+    // A legacy root-only tree has no verified workspace inventory.
     const worktree = path.join(root, "lane-wt");
     git(rootPath, "worktree", "add", "-q", "-b", "ade/snap-lane", worktree, "origin/" + branch);
-    expect(seedWorktreeNodeModulesFromSnapshot(rootPath, worktree, logger)).toBe(true);
-    expect(wasWorktreeSeededFromSnapshot(worktree)).toBe(true);
-    expect(fs.readFileSync(path.join(worktree, "node_modules", "pkg", "index.js"), "utf8")).toBe("module.exports = 'warm';\n");
-    expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(true);
-    fs.writeFileSync(path.join(worktree, "package.json"), '{"name":"demo","scripts":{"preinstall":"node gen.js"}}\n');
-    expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(false);
-    fs.writeFileSync(path.join(worktree, "package.json"), '{"name":"mono","workspaces":["packages/*"]}\n');
-    expect(canSkipJsInstallForWarmSnapshot(worktree)).toBe(false);
-
-    // Pure JS install detector matches plain installs (including Windows .cmd) and rejects custom scripts/filters.
-    expect(isPureJsInstallCommand(["npm", "ci"])).toBe(true);
-    expect(isPureJsInstallCommand(["npm.cmd", "ci"])).toBe(true);
-    expect(isPureJsInstallCommand(["pnpm", "install", "--frozen-lockfile"])).toBe(true);
-    expect(isPureJsInstallCommand(["yarn"])).toBe(true);
-    expect(isPureJsInstallCommand(["npm", "run", "build"])).toBe(false);
-    expect(isPureJsInstallCommand(["pnpm", "--filter", "web", "install"])).toBe(false);
+    expect(await snapshotDependencies(rootPath, worktree, bakedLock, "move", logger)).toBeNull();
+    expect(fs.existsSync(path.join(worktree, "node_modules"))).toBe(false);
 
     expect(fs.existsSync(marker)).toBe(false);
     // A restart runs it again.
@@ -336,4 +321,116 @@ describe("laneSetupPrimaryPaths", () => {
       setupScript: { injectPrimaryPath: true, linuxCommands: ["cp \"$PRIMARY_WORKTREE_PATH/node_modules/../scripts/x.sh\" ."] },
     }], "linux")).toEqual(["."]);
   });
+});
+
+describe.skipIf(process.platform === "win32")("Cloud snapshot dependency boundary", () => {
+  it.each([true, false])("binds the scrubbed install to origin and both lockfiles before clone or move (lean=%s)", async (lean) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-deps-")));
+    roots.push(root);
+    const home = path.join(root, "home");
+    const repo = path.join(home, "Projects", "demo");
+    const lane = path.join(root, "lane");
+    const workspace = "apps/a $[b]'c";
+    const nested = path.join(workspace, "node_modules");
+    const write = (file: string, data: string | Buffer) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, data);
+    };
+    write(path.join(root, "entry"), "brain.snapshot-hold");
+    write(path.join(root, "package/index.js"), "module.exports = 42;");
+    const archive = execFileSync("tar", ["-czf", "-", "-C", root, "package"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    const hash = crypto.createHash("sha512").update(archive).digest();
+    const hex = hash.toString("hex");
+    write(path.join(home, ".npm/_cacache/content-v2/sha512", hex.slice(0, 2), hex.slice(2, 4), hex.slice(4)), archive);
+    const packages = { "node_modules/pkg": {
+      version: "1.0.0", resolved: "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz", integrity: "sha512-" + hash.toString("base64"),
+    } };
+    const manifest = { name: "demo", dependencies: { pkg: "1.0.0" } };
+    const lock = JSON.stringify({ lockfileVersion: 3, packages: { "": manifest, ...packages } });
+    const record = JSON.stringify({ name: "demo", requires: true, lockfileVersion: 3, packages });
+    for (const dir of [".", workspace, "bad"]) {
+      write(path.join(repo, dir, "package.json"), JSON.stringify({ ...manifest, overrides: { pkg: "1.0.0" } }));
+      write(path.join(repo, dir, "package-lock.json"), lock);
+    }
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "add", ".");
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "init");
+    git(repo, "remote", "add", "origin", "https://github.com/o/demo.git");
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+    const source = lean ? path.join(repo, ".daex/worktrees/first") : repo;
+    if (lean) {
+      git(repo, "worktree", "add", "--detach", source);
+      fs.symlinkSync(".daex", path.join(repo, ".ade"));
+      git(repo, "config", "daex.leanPrimary", "true");
+      git(repo, "update-index", "--skip-worktree", ...git(repo, "ls-files", "-z", "apps", "bad").split("\0").filter(Boolean));
+      for (const dir of ["apps", "bad"]) fs.rmSync(path.join(repo, dir), { recursive: true });
+    }
+    for (const dir of [".", workspace, "bad"]) {
+      const modules = path.join(source, dir, "node_modules");
+      write(path.join(modules, ".package-lock.json"), record);
+      write(path.join(modules, "pkg/index.js"), "module.exports = 42;");
+      write(path.join(modules, ".cache/state"), "private");
+    }
+    write(path.join(source, "bad/node_modules/pkg/.envlocal"), "private");
+    fs.symlinkSync("../../outside", path.join(source, "bad/node_modules/pkg/unsafe"));
+    const script = buildSnapshotScrubScript({ homeDir: home, entrypointPath: path.join(root, "entry"), gateWaitSeconds: 0, skipSystemLayer: true });
+    const stdout = execFileSync("/bin/sh", ["-c", script], { encoding: "utf8" });
+    const fingerprint = parseSnapshotScrubResult({ exitCode: 0, stdout, stderr: "" }).lockfileFingerprint;
+    git(repo, "worktree", "add", "--detach", lane);
+    const transfer = (mode: "move" | "clone") => snapshotDependencies(repo, lane, fingerprint, mode, logger);
+    for (const dir of [".", workspace]) {
+      const file = path.join(lane, dir, "package-lock.json");
+      write(file, lock + " ");
+      expect(await transfer("move")).toBeNull();
+      expect(await transfer("clone")).toBeNull();
+      expect(fs.existsSync(path.join(lane, "node_modules"))).toBe(false);
+      write(file, lock);
+    }
+    const outside = path.join(root, "external");
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(lane, nested));
+    expect((await snapshotDependencies(repo, lane, fingerprint, "move", logger, workspace))?.size).toBe(0);
+    expect(fs.readdirSync(outside)).toEqual([]);
+    fs.unlinkSync(path.join(lane, nested));
+    // A matching install record alone cannot justify a substituted package.
+    const stored = path.join(repo, ".git/daex-snapshot-deps/trees", nested);
+    const backup = path.join(root, "backup");
+    fs.renameSync(path.join(stored, "pkg"), backup);
+    fs.symlinkSync(backup, path.join(stored, "pkg"));
+    expect((await snapshotDependencies(repo, lane, fingerprint, "move", logger, workspace))?.size).toBe(0);
+    fs.unlinkSync(path.join(stored, "pkg"));
+    fs.renameSync(backup, path.join(stored, "pkg"));
+    write(path.join(stored, ".package-lock.json"), "{}");
+    expect((await snapshotDependencies(repo, lane, fingerprint, "move", logger, workspace))?.size).toBe(0);
+    write(path.join(stored, ".package-lock.json"), record);
+    const clone = await transfer("clone");
+    if (clone?.has(workspace)) {
+      write(path.join(lane, nested, "pkg/index.js"), "edited");
+      expect(fs.readFileSync(path.join(repo, ".git/daex-snapshot-deps/trees", nested, "pkg/index.js"), "utf8")).toBe("module.exports = 42;");
+    }
+    for (const dir of ["node_modules", nested]) fs.rmSync(path.join(lane, dir), { recursive: true, force: true });
+    expect([...(await transfer("move"))!.keys()].sort()).toEqual([".", workspace]);
+    expect(fs.readFileSync(path.join(lane, nested, "pkg/index.js"), "utf8")).toBe("module.exports = 42;");
+    expect(fs.existsSync(path.join(lane, nested, ".cache"))).toBe(false);
+    expect(fs.existsSync(path.join(lane, "bad/node_modules"))).toBe(false);
+    // Scoped managed-copy reuse ignores unrelated sibling lockfile edits.
+    write(path.join(lane, "bad/package-lock.json"), lock + " ");
+    expect((await snapshotDependencies(repo, lane, fingerprint, "reuse", logger, new Set([workspace])))?.has(workspace)).toBe(true);
+    write(path.join(lane, "bad/package-lock.json"), lock);
+    write(path.join(lane, workspace, "package-lock.json"), lock + " ");
+    git(lane, "add", "--", workspace + "/package-lock.json");
+    git(lane, "-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "changed");
+    git(repo, "update-ref", "refs/remotes/origin/main", git(lane, "rev-parse", "HEAD"));
+    expect(await snapshotDependencies(repo, repo, fingerprint, "refresh", logger)).toBeNull();
+    expect(fs.existsSync(path.join(repo, ".git/daex-snapshot-deps"))).toBe(false);
+    // Legacy-image scrub (`verifiedDeps: false`) emits root lockhash without `.git/daex-snapshot-deps`.
+    const legacyScript = buildSnapshotScrubScript({
+      homeDir: home, entrypointPath: path.join(root, "entry"), gateWaitSeconds: 0, skipSystemLayer: true, verifiedDeps: false,
+    });
+    const legacyParsed = parseSnapshotScrubResult({ exitCode: 0, stdout: execFileSync("/bin/sh", ["-c", legacyScript], { encoding: "utf8" }), stderr: "" });
+    expect(legacyParsed.gateOk).toBe(true);
+    expect(legacyParsed.lockfileFingerprint).toBe(computeRepoLockfileFingerprint(repo));
+    expect(fs.existsSync(path.join(repo, ".git/daex-snapshot-deps"))).toBe(false);
+  }, 30_000);
 });

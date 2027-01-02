@@ -19,7 +19,7 @@ extension SyncService {
   }
 
   /// The same three commands, asked of the brain that owns this chat (another
-  /// machine's connection, or the focused host for its own and foreign
+  /// machine's connection, or the workspace owner for its own and foreign
   /// projects). The rules live — and fire — where the chat lives.
   func autoHandoffRulesAvailable(sessionId: String) -> Bool {
     ["automations.list", "automations.saveDraft", "automations.deleteRule"]
@@ -52,9 +52,47 @@ extension SyncService {
     )
   }
 
+  // MARK: OpenCode key
+
+  /// Puts a paid OpenCode chat on the key the person confirmed: on this chat
+  /// (`chat.updateSession`), or on a new chat that has its history
+  /// (`chat.handoff`, `fork`). It carries only these fields and asks for no
+  /// answer from a model. It is never queued and never sent a second time: a
+  /// late or repeated request would change who pays without a new yes.
+  func confirmOpenCodeKey(
+    sessionId: String, modelId: String, choice: AgentChatOpenCodeReconnect, fork: Bool
+  ) async throws -> (chatId: String?, recovery: AgentChatOpenCodeRecovery?) {
+    try await wakeCloudComputerForChat(sessionId: sessionId)
+    let action = fork ? "chat.handoff" : "chat.updateSession"
+    try requireInvokableChatAction(action, sessionId: sessionId)
+    let scope = chatCommandScope(for: sessionId)
+    let raw = try await sendCommand(
+      action: action,
+      args: fork
+        ? ["sourceSessionId": sessionId, "targetModelId": modelId, "mode": "fork", "openCodeReconnect": choice.wireValue]
+        : ["sessionId": sessionId, "modelId": modelId, "openCodeReconnect": choice.wireValue],
+      timeoutNanoseconds: SyncRequestTimeout.chatSendTimeoutNanoseconds,
+      targetProjectId: scope.projectId,
+      targetProjectRootPath: scope.rootPath,
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
+    )
+    let answer = raw as? [String: Any]
+    if answer?["ok"] as? Bool == false {
+      throw NSError(domain: "ADE", code: 8, userInfo: [
+        NSLocalizedDescriptionKey: nonEmptyTrimmed(answer?["error"] as? String) ?? "The chat's computer didn't accept this key.",
+      ])
+    }
+    let session = fork ? answer?["session"] as? [String: Any] : answer
+    return (
+      nonEmptyTrimmed(session?["id"] as? String) ?? nonEmptyTrimmed(session?["sessionId"] as? String),
+      session?["openCodeRecovery"].flatMap { try? decode($0, as: AgentChatOpenCodeRecovery.self) }
+    )
+  }
+
   /// The machine that owns the chat decides whether an action is available,
-  /// not the focused one: a chat on another machine routes its commands there
-  /// (`chatCommandScope`), so checking the focused machine's capabilities would
+  /// not the workspace owner: a chat on another machine routes its commands there
+  /// (`chatCommandScope`), so checking the workspace owner's capabilities would
   /// refuse a live, updated owner or offer an action the owner lacks.
   func requireInvokableChatAction(_ projectAction: String, sessionId: String) throws {
     guard let connection = remoteChatConnection(for: sessionId) else {
@@ -173,13 +211,13 @@ extension SyncService {
 
   /// The machine and project a lane move acts on: the lane's own brain for a
   /// live move. A lane of another machine carries that machine in its id
-  /// (`fleet|<machineKey>|<laneId>`); a lane of the focused machine is in
+  /// (`fleet|<machineKey>|<laneId>`); a lane of the workspace owner is in
   /// the chat's project there. The route is kept for the whole move, so its
   /// start, its reads, its retry and the delete after it all name the same
   /// machine, even when the phone's focus moves meanwhile.
   func laneMoveRoute(laneId: String, viaSessionId: String?) throws -> LaneMoveRoute {
     let via = viaSessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != workspaceMachineKey {
       if let via, let chat = routedRemoteMachineChat(via) {
         guard chat.machineKey == remote.machineKey else {
           throw NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "This lane and its chat are on different machines."])
@@ -189,7 +227,7 @@ extension SyncService {
       let repo = try requireRemoteLaneRepo(laneId: laneId)
       return LaneMoveRoute(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath)
     }
-    // The focused machine's other checkout holds the lane.
+    // The workspace owner's other checkout holds the lane.
     if let repo = try laneRepo(laneId: laneId, namedProjectId: via.flatMap { chatCommandScope(for: $0).projectId }) {
       return LaneMoveRoute(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath)
     }
@@ -202,13 +240,13 @@ extension SyncService {
         return LaneMoveRoute(machineKey: marked.machineKey, projectId: marked.projectId, rootPath: scope.rootPath)
       }
       if let projectId = scope.projectId {
-        return LaneMoveRoute(machineKey: focusedMachineKey, projectId: projectId, rootPath: scope.rootPath)
+        return LaneMoveRoute(machineKey: workspaceMachineKey, projectId: projectId, rootPath: scope.rootPath)
       }
     }
     guard let projectId = activeProjectId else {
       throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "Open this lane's project on a computer first."])
     }
-    return LaneMoveRoute(machineKey: focusedMachineKey, projectId: projectId, rootPath: activeProject?.rootPath)
+    return LaneMoveRoute(machineKey: workspaceMachineKey, projectId: projectId, rootPath: activeProject?.rootPath)
   }
 
   /// The machine of `route` has `action` and lets the phone call it.
@@ -218,7 +256,7 @@ extension SyncService {
 
   /// Sends one lane-move command to the route's machine and project, never
   /// to another one (`sendMachineCommand` throws when that machine is not
-  /// connected rather than falling back to the focused one).
+  /// connected rather than falling back to the workspace owner).
   private func sendLaneMoveCommand(
     _ action: String,
     args: [String: Any],
@@ -372,10 +410,10 @@ extension SyncService {
   }
 
   /// Where a kept lane can come back: each of the person's computers that has
-  /// this project open, the focused one first. ADE Cloud computers are left
+  /// this project open, the workspace owner first. ADE Cloud computers are left
   /// out. Each target carries its own route: the restore runs there.
   func keptLaneRestoreTargets() -> [LaneMoveTarget] {
-    var focused: LaneMoveTarget?
+    var projectLink: LaneMoveTarget?
     var others: [LaneMoveTarget] = []
     var seen = Set<String>()
     func reason(online: Bool, name: String, route: LaneMoveRoute) -> String? {
@@ -385,20 +423,20 @@ extension SyncService {
       }
       return nil
     }
-    if let projectId = activeProjectId, !isCloudFleetKey(focusedMachineKey) {
-      let route = LaneMoveRoute(machineKey: focusedMachineKey, projectId: projectId, rootPath: activeProject?.rootPath)
-      let name = focusedMachineDisplayName
+    if let projectId = activeProjectId, !isCloudFleetKey(workspaceMachineKey) {
+      let route = LaneMoveRoute(machineKey: workspaceMachineKey, projectId: projectId, rootPath: activeProject?.rootPath)
+      let name = workspaceMachineDisplayName
       let why = reason(online: presentedLink.showsLive, name: name, route: route)
-      focused = LaneMoveTarget(
-        id: focusedMachineKey ?? "focused",
-        machineKey: focusedMachineKey ?? "",
+      projectLink = LaneMoveTarget(
+        id: workspaceMachineKey ?? "focused",
+        machineKey: workspaceMachineKey ?? "",
         name: name,
         ready: why == nil,
         reason: why,
         hasRepository: true,
         route: route
       )
-      seen.insert(focusedMachineKey ?? "focused")
+      seen.insert(workspaceMachineKey ?? "focused")
     }
     for repo in remoteReposForActiveProject() where !isCloudFleetKey(repo.machineKey) && seen.insert(repo.machineKey).inserted {
       let route = LaneMoveRoute(machineKey: repo.machineKey, projectId: repo.projectId, rootPath: repo.rootPath)
@@ -413,11 +451,11 @@ extension SyncService {
         route: route
       ))
     }
-    // The focused machine stays first; the rest go ready first, then by name.
+    // The workspace owner stays first; the rest go ready first, then by name.
     let rest = others.sorted {
       $0.ready != $1.ready ? $0.ready : $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
     }
-    return (focused.map { [$0] } ?? []) + rest
+    return (projectLink.map { [$0] } ?? []) + rest
   }
 
   /// Approves or denies the entire batch waiting on this caller chat. The
@@ -468,7 +506,7 @@ extension SyncService {
   }
 
   /// The same fold for a chat on another machine, whose live events reach the
-  /// phone through its own `MachineConnection` rather than the focused host.
+  /// phone through its own `MachineConnection` rather than the workspace owner.
   func applyCrossMachineHandoffNoticeIfNeeded(sessionId: String, rawPayload: [String: Any]) {
     guard let event = rawPayload["event"] as? [String: Any],
           event["type"] as? String == "system_notice",

@@ -13,7 +13,7 @@ import type { ChatTranscriptRenderEnvelope, ChatTranscriptRenderEvent } from "./
  * A queued turn that ran into the lost thread fails with the provider's own
  * text, and transcripts saved before this fold carry nothing else to go on.
  */
-const LOST_PROVIDER_THREAD_ERROR = /no conversation found with session id|could not resume the original codex thread/i;
+const LOST_PROVIDER_THREAD_ERROR = /no conversation found with session id|could not resume the original codex (?:chat|thread)/i;
 
 function turnIdOf(event: ChatTranscriptRenderEvent): string | null {
   const value = (event as { turnId?: unknown }).turnId;
@@ -103,11 +103,20 @@ function foldContinuityRecovery(rows: ChatTranscriptRenderEnvelope[]): ChatTrans
       failedTurnIds.add(turnId);
     }
   }
+  // Older hosts also wrote a generic Retry error immediately after the
+  // actionable recovery notice. Fold just this failure, even without a turn id.
+  let pendingNotice: AgentChatNoticeDetail | null = null;
   return rows.filter((row, index) => {
     const event = row.event;
+    if (event.type === "user_message" || event.type === "model_handoff" || event.type === "done") pendingNotice = null;
+    if (event.type === "error" && pendingNotice && LOST_PROVIDER_THREAD_ERROR.test(event.message)
+      && (!pendingNotice.originalThreadId || event.message.includes(pendingNotice.originalThreadId))) return false;
     if (isHandOffMessage(event)) return false;
     const detail = continuityDetail(event);
-    if (detail) return lastNoticeIndexByThread.get(detail.originalThreadId ?? "") === index;
+    if (detail) {
+      pendingNotice = detail.state === "required" ? detail : null;
+      return lastNoticeIndexByThread.get(detail.originalThreadId ?? "") === index;
+    }
     return !isFailureRowOf(event, failedTurnIds, true);
   });
 }

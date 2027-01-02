@@ -413,6 +413,11 @@ export function pickInstanceForNewChat({
   firstTurnFiveHourBurn = DEFAULT_FIRST_TURN_FIVE_HOUR_BURN,
 }: PickInstanceForNewChatArgs): AccountBalanceResult {
   const defaultId = defaultInstanceId(provider, instances);
+  // OpenAI Terms §3.1 prohibits splitting usage or rotating accounts across
+  // Codex subscriptions; always use the user's manually selected default.
+  if (provider === "codex") {
+    return { instanceId: defaultId, reason: "smart balance disabled for Codex", skip: "one_account" };
+  }
   // A copy of another account's login is that account's quota, counted once.
   const signedIn = instances.filter((instance) => (
     instance.provider === provider && instance.signedIn && !instance.sameLoginAs
@@ -508,6 +513,8 @@ export function pickAlternateInstanceForLimitedChat({
   nowMs,
   loadByInstanceId,
 }: Omit<PickInstanceForNewChatArgs, "firstTurnFiveHourBurn"> & { currentInstanceId: string }): UsageLimitAlternatePick | null {
+  // Never rotate or suggest alternate Codex accounts on a usage limit.
+  if (provider === "codex") return null;
   const blockedId = currentInstanceId.trim() || defaultInstanceId(provider, instances);
   const candidates = instances.filter((instance) => (
     instance.provider === provider && instance.signedIn && !instance.sameLoginAs && instance.id !== blockedId

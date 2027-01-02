@@ -894,6 +894,8 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   @Published private(set) var identity: AccountIdentity?
   @Published private(set) var machines: [AccountMachine] = []
   @Published private(set) var machinesState: MachinesState = .idle
+  /// True while a machine-directory read is in flight, even when `machines` already holds an earlier list.
+  @Published private(set) var machinesRefreshing = false
   /// Computers this account signed out and wiped lately, from the same read as `machines`.
   @Published private(set) var machineWipes: [AccountMachineWipe] = []
   /// Machines someone chose Forget for, from the same list read, newest
@@ -911,7 +913,11 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// computer keys resolve only then).
   func seedPreviewMachines(_ previewMachines: [AccountMachine], loaded: Bool = false) {
     machines = previewMachines
-    if loaded { machinesState = .loaded }
+    if loaded {
+      machinesState = .loaded
+      lastMachinesReadCompletedAt = Date()
+      lastMachinesReadOwnerId = identity?.userId
+    }
   }
 
   /// A fixture screen's signed-in account. Clerk is never configured there,
@@ -932,6 +938,73 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     guard let fleetKey,
           let identity = HiddenMachineStore.identity(fromFleetKey: fleetKey) else { return nil }
     return machines.first { $0.deviceId?.caseInsensitiveCompare(identity) == .orderedSame }
+  }
+
+  /// True when the directory machine list loaded for the current owner within
+  /// `machineMetadataStaleGraceTTL` (120 s), including during non-forced
+  /// background refreshes for the same owner. Fails closed on owner change,
+  /// forced retry, failed fetch, or past the 120 s grace cap.
+  private func hasVerifiedMachinesList(now: Date = Date()) -> Bool {
+#if DEBUG
+    if isPreviewSeeded { return machinesState == .loaded }
+#endif
+    guard isSignedIn,
+          machinesState == .loaded,
+          let ownerId = identity?.userId,
+          lastMachinesReadOwnerId == ownerId,
+          let completedAt = lastMachinesReadCompletedAt else { return false }
+    return (0..<Self.machineMetadataStaleGraceTTL).contains(now.timeIntervalSince(completedAt))
+  }
+
+  /// Confirmed directory metadata for `fleetKey` when the current account's
+  /// machine list is loaded within the bounded stale-while-revalidate window
+  /// (120 s). Never returns metadata from a failed, idle, foreign-owner, or
+  /// expired list.
+  func verifiedMachine(forFleetKey fleetKey: String?, now: Date = Date()) -> AccountMachine? {
+    guard hasVerifiedMachinesList(now: now) else { return nil }
+    return machine(forFleetKey: fleetKey)
+  }
+
+  /// Confirmed directory metadata for an account `machineKey` within the
+  /// bounded stale-while-revalidate window (120 s).
+  func verifiedMachine(forAccountMachineKey machineKey: String?, now: Date = Date()) -> AccountMachine? {
+    guard hasVerifiedMachinesList(now: now),
+          let machineKey = machineKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !machineKey.isEmpty else { return nil }
+    return machines.first { $0.machineKey == machineKey }
+  }
+
+  /// True when `fleetKey` was verified for the current account in a loaded list
+  /// whose 120 s grace window has since expired, so UI can show `.loading` and
+  /// revalidate in the background instead of treating it as permanently unknown.
+  func hasStaleLoadedMachine(forFleetKey fleetKey: String?, now: Date = Date()) -> Bool {
+    guard isSignedIn,
+          machinesState == .loaded,
+          let ownerId = identity?.userId,
+          lastMachinesReadOwnerId == ownerId,
+          let completedAt = lastMachinesReadCompletedAt,
+          !(0..<Self.machineMetadataStaleGraceTTL).contains(now.timeIntervalSince(completedAt)) else {
+      return false
+    }
+    return machine(forFleetKey: fleetKey) != nil
+  }
+
+  /// True when the directory machine list loaded within `machineMetadataTTL` (15 s, matching desktop).
+  func hasFreshMachinesList(now: Date = Date()) -> Bool {
+#if DEBUG
+    if isPreviewSeeded { return machinesState == .loaded }
+#endif
+    guard isSignedIn,
+          machinesState == .loaded,
+          let ownerId = identity?.userId,
+          lastMachinesReadOwnerId == ownerId,
+          let completedAt = lastMachinesReadCompletedAt else { return false }
+    return (0..<Self.machineMetadataTTL).contains(now.timeIntervalSince(completedAt))
+  }
+
+  /// True when `fleetKey` is present in a fresh loaded directory list.
+  func hasFreshMachineMetadata(forFleetKey fleetKey: String?, now: Date = Date()) -> Bool {
+    hasFreshMachinesList(now: now) && machine(forFleetKey: fleetKey) != nil
   }
 
   /// The account machine key of a fleet key: from the loaded list, else from
@@ -1262,7 +1335,13 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
         machineWipes = []
         forgottenMachines = []
         removedMachines = []
+        machinesReadsStarted += 1
+        machinesReadApplied = machinesReadsStarted
+        machinesRefreshGeneration &+= 1
+        machinesRefreshCount = 0
+        publishIfChanged(\.machinesRefreshing, false)
         machinesState = .idle
+        invalidateVerifiedMachinesMetadata()
         purgeOwnerSessionData(previousOwnerId)
         LiveActivityService.shared.prepareForAccountSignOut()
         PushNotificationService.shared.handleAccountSignOut()
@@ -1375,10 +1454,15 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     machineWipes = []
     forgottenMachines = []
     removedMachines = []
+    machinesReadsStarted += 1
+    machinesReadApplied = machinesReadsStarted
+    machinesRefreshGeneration &+= 1
+    machinesRefreshCount = 0
+    publishIfChanged(\.machinesRefreshing, false)
     machinesState = .idle
     machinesLoadTask?.cancel()
     machinesLoadTask = nil
-    lastMachinesReadCompletedAt = nil
+    invalidateVerifiedMachinesMetadata()
     AccountConditionalETagCache.shared.removeAll()
     // An owner signing out takes the saved project list with them.
     AccountProjectStore.shared.deactivate(deletingCacheOf: previousOwnerId)
@@ -1414,7 +1498,7 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   private func purgeOwnerSessionData(_ ownerId: String) {
     machinesLoadTask?.cancel()
     machinesLoadTask = nil
-    lastMachinesReadCompletedAt = nil
+    invalidateVerifiedMachinesMetadata()
     AccountConditionalETagCache.shared.removeAll()
     attentionPendingAckStore.clear(for: ownerId)
     UserDefaults.standard.removeObject(forKey: Self.fleetKeyMapDefaultsKey(ownerId: ownerId))
@@ -1428,6 +1512,7 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     AccountSessionEdits().save()
     AccountCloudLaunchStore.shared.reset()
     AccountCloudStore.shared.reset()
+    ApiConnectionsStore.shared.reset()
     CloudAtRestStore.shared.reset()
     AccountLinearCache.shared.reset()
     BotsStore.shared.reset()
@@ -3024,21 +3109,40 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
   /// answer must not hide a computer a newer one listed.
   private var machinesReadsStarted = 0
   private var machinesReadApplied = 0
+  private var machinesRefreshCount = 0
+  private var machinesRefreshGeneration = 0
   private var machinesLoadTask: Task<Void, Never>?
   private var lastMachinesReadCompletedAt: Date?
+  private var lastMachinesReadOwnerId: String?
   private static let foregroundMachinesDebounceInterval: TimeInterval = 2.0
+  /// Matches desktop `MACHINES_TTL_MS` (15 s) for triggering background revalidation.
+  static let machineMetadataTTL: TimeInterval = 15.0
+  /// Bounded stale-while-revalidate grace window (120 s, matching desktop) so
+  /// background refreshes keep verified `keptSeparate` readable without unbounded staleness.
+  static let machineMetadataStaleGraceTTL: TimeInterval = 120.0
 
-  func loadMachines(debounced: Bool = false) async {
+  private func invalidateVerifiedMachinesMetadata(notify: Bool = false) {
+    let hadMetadata = lastMachinesReadCompletedAt != nil || lastMachinesReadOwnerId != nil
+    lastMachinesReadCompletedAt = nil
+    lastMachinesReadOwnerId = nil
+    if notify && hadMetadata {
+      objectWillChange.send()
+    }
+  }
+
+  func loadMachines(debounced: Bool = false, force: Bool = false) async {
 #if DEBUG
     // A fixture screen keeps its seeded machines.
     if isPreviewSeeded { return }
 #endif
-    if debounced {
+    if debounced && !force {
       if let inFlight = machinesLoadTask {
         await inFlight.value
         return
       }
       if machinesState == .loaded,
+         let ownerId = identity?.userId,
+         lastMachinesReadOwnerId == ownerId,
          let completedAt = lastMachinesReadCompletedAt,
          Date().timeIntervalSince(completedAt) < Self.foregroundMachinesDebounceInterval {
         return
@@ -3046,7 +3150,7 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     }
     let task: Task<Void, Never> = Task { @MainActor [weak self] in
       guard let self else { return }
-      await self.performLoadMachines()
+      await self.performLoadMachines(force: force)
     }
     machinesLoadTask = task
     await task.value
@@ -3055,26 +3159,56 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     }
   }
 
-  private func performLoadMachines() async {
+  /// Each picker opening can recover a failed read or discover a newly paired
+  /// computer, even when the previous list is still warm. Join concurrent
+  /// non-forced reads; forced retries invalidate stale metadata immediately.
+  func refreshMachineMetadata(forFleetKey fleetKey: String, force: Bool) async {
+    guard isSignedIn, machinesState != .unconfigured,
+          force || !hasFreshMachineMetadata(forFleetKey: fleetKey) else { return }
+    if force {
+      await loadMachines(force: true)
+    } else if let task = machinesLoadTask {
+      await task.value
+    } else {
+      await loadMachines(force: false)
+    }
+  }
+
+  private func performLoadMachines(force: Bool = false) async {
     guard isSignedIn, let requestedOwnerId = identity?.userId else { return }
     guard let baseURL = AccountConfig.directoryBaseURL else {
       publishIfChanged(\.machinesState, .unconfigured)
       return
     }
+    let refreshGeneration = machinesRefreshGeneration
+    machinesReadsStarted += 1
+    let readOrder = machinesReadsStarted
+    if force || lastMachinesReadOwnerId != requestedOwnerId {
+      invalidateVerifiedMachinesMetadata(notify: force)
+    }
+    machinesRefreshCount += 1
+    publishIfChanged(\.machinesRefreshing, true)
+    defer {
+      if machinesRefreshGeneration == refreshGeneration {
+        machinesRefreshCount = max(0, machinesRefreshCount - 1)
+        if machinesRefreshCount == 0 { publishIfChanged(\.machinesRefreshing, false) }
+      }
+    }
     guard let initialSession = await pairingSession() else {
-      guard identity?.userId == requestedOwnerId, phase == .signedIn else { return }
+      guard identity?.userId == requestedOwnerId, phase == .signedIn,
+            readOrder > machinesReadApplied else { return }
+      machinesReadApplied = readOrder
+      invalidateVerifiedMachinesMetadata()
       publishIfChanged(\.machinesState, .unreachable("Sign in again to load your computers."))
       return
     }
     guard initialSession.authorization.ownerId == requestedOwnerId,
-          isPairingCommitAuthorized(initialSession.authorization) else { return }
+          isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
 
     // An account known to have no computers is read again behind that answer.
     if machines.isEmpty, machinesState != .loaded {
       publishIfChanged(\.machinesState, .loading)
     }
-    machinesReadsStarted += 1
-    let readOrder = machinesReadsStarted
     let refreshToken: () async -> String? = { [weak self] in
       guard let self,
             self.isPairingCommitAuthorized(initialSession.authorization) else { return nil }
@@ -3156,13 +3290,18 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
         activeMachines: fetched
       )
       lastMachinesReadCompletedAt = Date()
+      lastMachinesReadOwnerId = requestedOwnerId
       publishIfChanged(\.machinesState, .loaded)
       machinesRead.send(fetched)
     } catch let error as AccountDirectoryClient.DirectoryError {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
+      machinesReadApplied = readOrder
+      invalidateVerifiedMachinesMetadata()
       publishIfChanged(\.machinesState, .unreachable(error.localizedDescription))
     } catch {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
+      machinesReadApplied = readOrder
+      invalidateVerifiedMachinesMetadata()
       publishIfChanged(\.machinesState, .unreachable("Couldn't load your computers."))
     }
   }

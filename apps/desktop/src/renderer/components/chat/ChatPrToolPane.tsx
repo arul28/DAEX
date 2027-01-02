@@ -16,6 +16,8 @@ import { buildProvisionalGithubPrItem, buildSyntheticUnmappedPr } from "../prs/t
 import { openExternalUrl } from "../../lib/openExternal";
 import { useActiveProjectRoot } from "../../state/appStore";
 import { useGitHubIssuePin } from "../issues/githubIssueStore";
+import { usePrsReader } from "../prs/state/prsReader";
+import { DirectPrDetailPane } from "../prs/DirectPrDetailPane";
 import { readGitHubPr } from "./chatPrLocator";
 import { chatMachineId } from "./chatDeeplinks";
 import { openPrInChatToolsPane, subscribeChatPrSelections } from "./chatPrPaneRequests";
@@ -254,6 +256,7 @@ function VisitingGitHubPr({ hostSessionId, visiting, github }: {
 }) {
   const navigate = useNavigate();
   const projectRoot = useActiveProjectRoot();
+  const reader = usePrsReader();
   const readerPin = useGitHubIssuePin();
   // The summary the pane shows (title, state), read again after the pane acts
   // (a merge, a title edit), since the pane draws those from this row.
@@ -286,6 +289,24 @@ function VisitingGitHubPr({ hostSessionId, visiting, github }: {
       conflictAnalysis: null,
     };
   }, [github.owner, github.repo, summary.state, summary.title, visiting.prNumber]);
+  if (!readerPin && reader.kind === "direct") {
+    return (
+      <DirectPrDetailPane
+        key={`${github.owner}/${github.repo}#${visiting.prNumber}`}
+        repo={{ owner: github.owner, name: github.repo }}
+        number={visiting.prNumber}
+        onPullChange={(updated) => {
+          const nextState = updated.merged ? "merged" : updated.draft ? "draft" : updated.state;
+          setSummary((previous) => {
+            if (nextState === "merged" && previous.state !== "merged") {
+              markVisitingPrMerged(hostSessionId, visiting.prId);
+            }
+            return { title: updated.title || previous.title, state: nextState };
+          });
+        }}
+      />
+    );
+  }
   if (!pr) return null;
   return (
     <PrsProvider active={false}>

@@ -15,12 +15,8 @@ import {
   createConnectHandler,
   createConnectVault,
   newCodexHostId,
-  provideCursorSdk,
   toNodeListener,
 } from "@daex-dev/sdk/connect";
-
-// Cursor runs through its own SDK; handing it in lets any bundler see the import.
-provideCursorSdk(() => import("@cursor/sdk"));
 
 const here = dirname(fileURLToPath(import.meta.url));
 const statePath = join(here, ".connect-state.json");

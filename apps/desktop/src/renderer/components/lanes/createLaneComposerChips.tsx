@@ -5,6 +5,7 @@ import { usePortalContainer } from "../ui/portalContainer";
 import { Z_LAYERS } from "../ui/zLayers";
 import { formatBytes } from "../../lib/format";
 import type { LaneTemplate } from "../../../shared/types";
+import { cloudRateText, cloudTierRatePair, type CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
 import { cloudSizeShortLabel, cloudTierRateLabel, cloudTierShapeLabel, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
@@ -377,8 +378,9 @@ export function LaneTemplateChip({
 }
 
 /** "4 CPU · 8 GB · Uses 1 hour an hour" for a size row. */
-function cloudTierDetail(tier: CloudTier, words?: CloudUnitWords): string {
-  return `${cloudTierShapeLabel(tier)} · ${capitalizeCloudPhrase(cloudTierRateLabel(tier, words))}`;
+function cloudTierDetail(tier: CloudTier, words: CloudUnitWords, priced: { view: CloudAdsView | null } | null): string {
+  const rate = priced ? cloudRateText(cloudTierRatePair(tier), priced.view, words) : cloudTierRateLabel(tier, words);
+  return `${cloudTierShapeLabel(tier)} · ${capitalizeCloudPhrase(rate)}`;
 }
 
 /**
@@ -394,6 +396,9 @@ export function LaneCloudSizeChip({
   tierId,
   onChoose,
   words,
+  priced,
+  fullPrice,
+  hoursLeftMilli,
   macOffer = null,
   os = "linux",
   onChooseOs,
@@ -404,6 +409,10 @@ export function LaneCloudSizeChip({
   onChoose: (tier: CloudSizeId) => void;
   /** The account's words for each size's rate. */
   words: CloudUnitWords;
+  priced: { view: CloudAdsView | null } | null;
+  /** A lane started without a chat has no ad proof. */
+  fullPrice: boolean;
+  hoursLeftMilli: number | null;
   /** The DAEX Cloud Mac offer: the picker's third kind, and the chip says Linux or Mac. */
   macOffer?: CloudMacOffer | null;
   os?: CloudComputerOs;
@@ -415,13 +424,14 @@ export function LaneCloudSizeChip({
   const preview = useCloudSizePreview({ sizeId: tierId, mac: onMac }, (pick) => {
     if (pick.mac !== onMac) onChooseOs?.(pick.mac ? "mac" : "linux");
     if (!pick.mac && pick.sizeId) onChoose(pick.sizeId);
-  }, popover.open);
+  }, { tiers, mac: macShown }, popover.open);
   const current = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
   const mac = preview.shown.mac ? macOffer : null;
-  const macDetail = macOffer ? `${cloudMacShapeText(macOffer)} · ${cloudMacRateText(macOffer, words)}` : "";
+  const view = fullPrice ? null : priced?.view ?? null;
+  const macDetail = macOffer ? `${cloudMacShapeText(macOffer)} · ${cloudMacRateText(macOffer, words, view)}` : "";
   const shownLabel = current ? cloudSizeShortLabel(current) : "Small";
-  const linuxLabel = `${macShown ? "Linux · " : ""}${shownLabel}`;
   const kept = tiers.find((tier) => tier.id === tierId) ?? null;
+  const linuxLabel = `${macShown ? "Linux · " : ""}${kept ? cloudSizeShortLabel(kept) : "Small"}`;
   const pickShown = () => {
     preview.commit();
     popover.onOpenChange(false);
@@ -431,10 +441,10 @@ export function LaneCloudSizeChip({
       {...popover}
       contentRef={preview.popoverRef}
       trigger={(
-        <button type="button" className="cl-field" data-mac={mac ? "" : undefined} aria-label={mac ? "Computer, Mac" : `Computer, ${linuxLabel}`}>
-          <span className="cl-tile" data-tone="cloud">{mac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={current?.id ?? "small"} size={16} />}</span>
-          <span className="cl-field-text">{mac ? "Mac" : linuxLabel}</span>
-          {mac ? <span className="cl-field-meta">{macDetail}</span> : current ? <span className="cl-field-meta">{cloudTierDetail(current, words)}</span> : null}
+        <button type="button" className="cl-field" data-mac={onMac ? "" : undefined} aria-label={onMac ? "Computer, Mac" : `Computer, ${linuxLabel}`}>
+          <span className="cl-tile" data-tone="cloud">{onMac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={kept?.id ?? "small"} size={16} />}</span>
+          <span className="cl-field-text">{onMac ? "Mac" : linuxLabel}</span>
+          {onMac ? <span className="cl-field-meta">{macDetail}</span> : kept ? <span className="cl-field-meta">{cloudTierDetail(kept, words, priced ? { view } : null)}</span> : null}
           <CaretUpDown size={12} className="cl-field-caret" />
         </button>
       )}
@@ -444,7 +454,12 @@ export function LaneCloudSizeChip({
         aria-label="Computer"
         className="cl-pop-size"
         onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.target as HTMLElement).getAttribute("role") === "spinbutton") pickShown();
+          if (event.key !== "Enter") return;
+          event.stopPropagation();
+          if ((event.target as HTMLElement).getAttribute("role") === "spinbutton") {
+            event.preventDefault();
+            pickShown();
+          }
         }}
       >
         <CloudSizeStepper
@@ -452,15 +467,18 @@ export function LaneCloudSizeChip({
           value={preview.shown.sizeId}
           byKind={byKind}
           onPick={(id) => preview.show({ sizeId: id, mac: false })}
-          leftMilli={null}
+          leftMilli={hoursLeftMilli}
+          priced={priced}
+          fullPrice={fullPrice}
           words={words}
           extraKind={macShown && macOffer ? cloudMacKind({
             offer: macOffer,
             on: mac != null,
             onPick: () => preview.show({ ...preview.shown, mac: true }),
-            leftMilli: null,
+            leftMilli: hoursLeftMilli,
             words,
-            view: null,
+            view,
+            fullPrice,
           }) : null}
         />
         {preview.changed ? (

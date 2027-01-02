@@ -95,9 +95,9 @@ export type StaleRunSweepDeps<TManaged extends StaleRunSweepManagedSession> = {
   /** Windows-safe liveness of the brain that owns a chat's runtime. */
   chatRuntimeOwnerLive: (sessionId: string) => boolean;
   /**
-   * May this brain write to the chat? `quiet` suppresses the per-call warn:
-   * the sweep re-probes every foreign chat on every pass, and this module
-   * announces a foreign owner once per verdict change instead.
+   * May this brain write to the chat? The sweep checks ownership each time
+   * it reaches a chat. `quiet` lets the sweep warn only when it first
+   * observes a foreign owner or sees one again after the chat was free.
    */
   chatRuntimeAdoptable: (sessionId: string, options?: { quiet?: boolean }) => boolean;
   /** The chat's work runs on its provider's own computers, which report its end: a dead process here ended nothing. */
@@ -230,7 +230,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
    * - `revisit`: left running on purpose, not due again until `dueAt`. See
    *   `STALE_RUN_SWEEP_REVISIT_MS` for why such a chat sits out.
    * - `foreignAnnounced`: another live brain owns it and the warn already
-   *   fired, so the per-pass re-probe stays quiet until the verdict changes.
+   *   fired, so later checks stay quiet until the verdict changes.
    *
    * One map rather than three collections keyed the same way: a session has
    * exactly one of these states, and the size guard below can then measure the
@@ -427,7 +427,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     return withoutIds(detailed);
   };
 
-  /** Chats this brain should look at, newest first, already cheaply filtered. */
+  /** This pass's eligible chats, newest first. */
   const sweepCandidates = (): string[] => {
     let ids: string[];
     try {
@@ -460,6 +460,9 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
       }
       if (mark?.kind === "foreignAnnounced") marks.delete(id);
       candidates.push(id);
+      // Checking ownership can read persisted state synchronously. Leave the
+      // remaining chats for the pass that can actually process them.
+      if (candidates.length >= STALE_RUN_SWEEP_SESSIONS_PER_PASS) break;
     }
     return candidates;
   };
@@ -513,10 +516,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     // A session that regained a runtime must be eligible again the next time
     // that runtime dies, so drop its "already swept" mark while it is live.
     for (const id of liveRuntimeSessionIds()) marks.delete(id);
-    let processed = 0;
     for (const sessionId of sweepCandidates()) {
-      if (processed >= STALE_RUN_SWEEP_SESSIONS_PER_PASS) break;
-      processed += 1;
       sweepOne(sessionId);
     }
     trimMarks();
@@ -535,12 +535,9 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     if (pacedPass || stopped) return;
     pacedPass = (async () => {
       for (const id of liveRuntimeSessionIds()) marks.delete(id);
-      let processed = 0;
-      for (const sessionId of sweepCandidates()) {
-        if (processed >= STALE_RUN_SWEEP_SESSIONS_PER_PASS) break;
-        if (processed > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+      for (const [index, sessionId] of sweepCandidates().entries()) {
+        if (index > 0) await new Promise<void>((resolve) => setImmediate(resolve));
         if (stopped) return;
-        processed += 1;
         let envelopes: AgentChatEventEnvelope[] | undefined;
         if (readStaleRunEnvelopesForSessionIdAsync) {
           try {

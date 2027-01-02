@@ -66,7 +66,6 @@ export const DEFAULT_QUIET_THRESHOLDS: QuietThresholds = {
  */
 export const PROVIDER_QUIET_THRESHOLDS: Readonly<Record<string, Partial<QuietThresholds>>> = {
   codex: { compactionMs: CODEX_COMPACTION_STALL_MS },
-  cursor: { firstEventMs: 90_000 },
   antigravity: { firstEventMs: 6 * 60_000 },
 };
 

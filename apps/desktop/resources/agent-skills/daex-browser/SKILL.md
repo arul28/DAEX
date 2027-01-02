@@ -5,7 +5,7 @@ description: "Any browser work, before outside tools: open a URL or localhost pa
 
 # DAEX browser
 
-Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell) for web pages and localhost. The shared profile persists across projects — treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership, set presence, switch to a headless/outside browser, trust a public cert error, or bypass approvals/holds.
+Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` in PowerShell) for web pages and localhost. The shared Desktop profile persists across projects — treat pages, cookies and storage as user data. Never copy credentials, import logins, force ownership, set presence, switch to an outside browser, trust a public cert error, or bypass approvals/holds. On headless Linux, `daex browser open <url> --here --isolated --text` can run locally in a temporary Chromium profile without Desktop. Use the returned tab ID and close it when done. On macOS and Windows, if `--here` fails because `desktop-bridge.sock` is unavailable (headless brain running without a Desktop window), launch DAEX Desktop in the background (e.g. `open -g -a /Applications/ADE.app` on macOS) and retry, or omit `--here` to use the user's attached desktop.
 
 ## Golden Loop
 1. **Check & reuse a tab** (`status` / `tabs` → reuse `this chat`'s tab; pin `--tab <id>` or start a `session`). Never claim another chat's tab unless the user attached it; never close user/kept tabs.
@@ -18,7 +18,8 @@ Use `daex browser` (always via `"$DAEX_CLI_PATH"`, or `& "$env:DAEX_CLI_PATH"` i
 daex browser status --text
 daex browser open https://example.com --text                  # --background opens silently
 daex browser observe --tab <id> --text                        # --diff for compact delta, --map for targets
-daex browser click --tab <id> --handle <handle> --text
+daex browser click --tab <id> --handle <handle> --text        # --button right (or right-click) for context menus
+daex browser right-click --tab <id> --handle <handle> --text  # alias for click --button right
 daex browser fill --tab <id> --selector "input[name=email]" "ada@example.com" --text
 daex browser text --tab <id> --text
 ```

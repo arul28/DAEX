@@ -6,13 +6,17 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import type { ProviderLoginProvider } from "../../../shared/types/providerLogins";
 import { signOutCopilotLogin } from "../chat/copilotSdkPool";
 import { runLogoutCommand } from "../providerAccounts/signOutProviderAccount";
 import { requirePinnedProviderCli } from "../pty/pinnedProviderCli";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { copilotConfigHome, qwenConfigHome } from "../shared/providerConfigHomes";
-import { antigravityKeyringItemExists, invalidateAntigravityAuthCache, removeAntigravityKeyringItem } from "./antigravityAuth";
+import {
+  ANTIGRAVITY_KEYRING_UNREADABLE, ANTIGRAVITY_TOKEN_FILES, antigravityCliDir, invalidateAntigravityAuthCache,
+  probeAntigravityKeyringStatus, removeAntigravityKeyringItem,
+} from "./antigravityAuth";
 import { droidSavedLoginFiles, readAgentCliSavedLogin, readCopilotSavedLogins } from "./authDetector";
 
 /** Null: there was nothing of its own to sign out of. `next`: the account it uses instead now (Copilot keeps several). */
@@ -49,9 +53,28 @@ export async function signOutOfOwnLogin(provider: ProviderLoginProvider): Promis
   if (provider === "antigravity") {
     // A cached "no item" may be older than the sign-in.
     invalidateAntigravityAuthCache();
-    if (!await antigravityKeyringItemExists(env)) return null;
-    await removeAntigravityKeyringItem(env);
-    return done;
+    try {
+      const status = await probeAntigravityKeyringStatus(env);
+      if (status === "unreadable") {
+        const message = process.platform === "linux"
+          ? "Antigravity’s keyring is locked or unreadable. Check that gdbus is installed and the keyring is unlocked, then try again."
+          : ANTIGRAVITY_KEYRING_UNREADABLE;
+        throw new AdeExpectedError(message, "user");
+      }
+      if (status === "present") await removeAntigravityKeyringItem(env);
+      let removed = status === "present";
+      for (const name of ANTIGRAVITY_TOKEN_FILES) {
+        try {
+          await fs.promises.unlink(path.join(antigravityCliDir(), name));
+          removed = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      return removed ? done : null;
+    } finally {
+      invalidateAntigravityAuthCache();
+    }
   }
   return null;
 }

@@ -3,13 +3,13 @@ import { HardDrive } from "@phosphor-icons/react";
 import { isUrgentDiskPressure, type DiskPressureSnapshot } from "../../../shared/types/storage";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { cn } from "../ui/cn";
-import { settingsRouteFor } from "../settings/settingsManifest";
+import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { useThisMachineIdentity } from "../../state/projectMachines";
+import { localDiskRoute } from "../settings/storage/localDisk";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
 
 const STORAGE_PRESSURE_SAMPLE_MS = 30_000;
-const WARNING_DESCRIPTION = `Storage is running low — ${BRAND.NAME} and your active projects may create more files while agents work. Click to review ${BRAND.NAME} storage.`;
-const CRITICAL_DESCRIPTION = `Your computer is almost out of storage — ${BRAND.NAME} paused new agent work to protect your chats and projects. Click to review ${BRAND.NAME} storage.`;
 
 function useStoragePressure(enabled: boolean): DiskPressureSnapshot | null {
   const [snapshot, setSnapshot] = useState<DiskPressureSnapshot | null>(null);
@@ -47,20 +47,26 @@ function useStoragePressure(enabled: boolean): DiskPressureSnapshot | null {
   return snapshot;
 }
 
-export function StoragePressureIndicator({ enabled }: { enabled: boolean }) {
+export function StoragePressureIndicator({ enabled, onNavigate }: { enabled: boolean; onNavigate: (route: string) => void }) {
   const snapshot = useStoragePressure(enabled);
-  if (!snapshot || snapshot.state === "normal") return null;
+  const visible = enabled && snapshot != null && snapshot.state !== "normal";
+  const { name } = useThisMachineIdentity(visible);
+  if (!visible) return null;
 
   const urgent = isUrgentDiskPressure(snapshot.state);
   const color = urgent ? "#F87171" : "#FBBF24";
-  const description = urgent ? CRITICAL_DESCRIPTION : WARNING_DESCRIPTION;
+  const computer = name ?? THIS_MACHINE_NAME;
+  const label = urgent ? `${computer} is almost out of disk space` : `${computer} is running low on disk space`;
+  const description = urgent
+    ? `${BRAND.NAME} paused new agent work here to protect your chats and projects. Click to review disk space.`
+    : "Click to review disk space on this computer.";
 
   return (
     <SmartTooltip
       forceEnabled
       side="bottom"
       content={{
-        label: urgent ? "Storage is critically low" : "Storage is running low",
+        label,
         description,
       }}
       wrapperStyle={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
@@ -68,8 +74,8 @@ export function StoragePressureIndicator({ enabled }: { enabled: boolean }) {
       <button
         type="button"
         role="status"
-        aria-label={`${BRAND.NAME} storage pressure ${snapshot.state}`}
-        title={description}
+        aria-label={`${label}. Review disk space`}
+        title={label}
         data-ade-storage-pressure-state={snapshot.state}
         className={cn(
           "ade-shell-control inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-md",
@@ -84,9 +90,7 @@ export function StoragePressureIndicator({ enabled }: { enabled: boolean }) {
             : `0 0 0 1px ${color}22, 0 0 16px -10px ${color}`,
           outline: "none",
         }}
-        onClick={() => {
-          window.location.hash = `#${settingsRouteFor("storage.usage")}`;
-        }}
+        onClick={() => onNavigate(localDiskRoute())}
       >
         <HardDrive size={14} weight="fill" />
       </button>

@@ -1,4 +1,5 @@
-import { accountBlocked, isCloudBlockedForRequest } from "../cloud/blocks";
+import { accountBlocked, BlockLookupUnavailable, isCloudBlockedForRequest } from "../cloud/blocks";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { authenticate } from "../callerToken";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { boundedDisplayText } from "../../../worker-common/src/displayText";
@@ -205,9 +206,31 @@ async function routeRequest(request: Request, env: LaneShareEnv, route: Route | 
   const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs: caller.tokenIssuedAtMs });
   if (signedOut) return signedOut;
   const now = Date.now();
+  // Allow read-only share/link/request lists and self-cleanup (`revoke`, `leave`, `deny`, `withdraw`)
+  // for blocked accounts; refuse all new invites, link joins/creates/approvals, wakes, knocks, connects, and mutations.
+  const isReadOrCleanupLinkRoute = route.kind === "links" && (
+    (request.method === "GET" && (route.path === "/lane-shares/links" || route.path === "/lane-shares/requests"))
+    || (route.path.startsWith("/lane-shares/links/") && route.path.endsWith("/revoke"))
+    || (route.path.startsWith("/lane-shares/requests/") && !route.path.endsWith("/approve"))
+  );
+  const requiresUnblocked = route.kind === "invite"
+    || route.kind === "redeem"
+    || (route.kind === "links" && !isReadOrCleanupLinkRoute)
+    || (route.kind === "grant" && request.method !== "GET")
+    || (route.kind === "action" && route.action !== "revoke" && route.action !== "leave");
+  if (requiresUnblocked) {
+    try {
+      if (await isCloudBlockedForRequest(env as LaneShareEnv & CloudEnv, userId, request)) return accountBlocked();
+    } catch (error) {
+      if (error instanceof BlockLookupUnavailable) {
+        reportCloudFailure("lane_shares.block_lookup_unavailable", { surface: "worker", component: "lane-shares" });
+        return fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503);
+      }
+      throw error;
+    }
+  }
   switch (route.kind) {
     case "invite":
-      if (await isCloudBlockedForRequest(env, userId, request)) return accountBlocked();
       return handleInvite(request, env, userId, now, options);
     case "given":
       return handleGiven(env, userId, now);

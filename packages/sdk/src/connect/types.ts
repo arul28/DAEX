@@ -4,7 +4,7 @@
  * `import type`, which leaves no runtime import behind.
  */
 
-export type ConnectProviderId = "codex" | "cursor";
+export type ConnectProviderId = "codex";
 
 export type ConnectProviderInfo = {
   id: ConnectProviderId;
@@ -52,19 +52,7 @@ export type CodexCredential = {
   signedOut?: true;
 };
 
-/** A Cursor sign-in: the user API key Cursor minted for this app. */
-export type CursorCredential = {
-  version: 1;
-  provider: "cursor";
-  apiKey: string;
-  email?: string;
-  /** Epoch ms the key expires. */
-  expiresAt: number;
-  savedAt: number;
-  signedOut?: true;
-};
-
-export type ConnectCredential = CodexCredential | CursorCredential;
+export type ConnectCredential = CodexCredential;
 
 /** What an app may show about a sign-in. Never contains a secret. */
 export type ConnectSignInStatus = {
@@ -81,7 +69,7 @@ export type ConnectSignInStatus = {
 /** One message of a conversation sent to `respond`. */
 export type ConnectMessage = { role: "user" | "assistant"; content: string };
 
-/** Ask for structured output. Codex enforces it natively; Cursor gets it as an instruction. */
+/** Ask for structured output. Codex enforces it natively. */
 export type ConnectResponseFormat =
   | { type: "text" }
   | { type: "json_object" }
@@ -89,7 +77,7 @@ export type ConnectResponseFormat =
 
 export type ConnectRequest = {
   provider: ConnectProviderId;
-  /** A model ID from `models()`. Omitted: ChatGPT's first listed model, Cursor's "Auto". */
+  /** A model ID from `models()`. Omitted: ChatGPT's first listed model. */
   model?: string;
   /** System guidance for the model. */
   instructions?: string;
@@ -99,7 +87,7 @@ export type ConnectRequest = {
   prompt?: string;
   /**
    * Reasoning effort, passed as given ("low", "medium", "high", "xhigh", …).
-   * Codex: `reasoning.effort`. Cursor: the model's effort parameter, when it has one.
+   * Codex: `reasoning.effort`.
    */
   effort?: string;
   responseFormat?: ConnectResponseFormat;
@@ -112,28 +100,15 @@ export type ConnectRequest = {
    * stream). OpenAI refuses what plan usage does not support.
    */
   codex?: Record<string, unknown>;
-  cursor?: {
-    /** Model parameters (`{ id: "fast", value: "true" }`, `context`, …); they win over the defaults. */
-    params?: Array<{ id: string; value: string }>;
-    /**
-     * Any `Agent.create` options (`systemPrompt`, `tools`, `disallowedTools`,
-     * `mcpServers`, `mode`, `local`, …), merged over this module's, so they win.
-     */
-    agent?: Record<string, unknown>;
-    /** Any `agent.send` options (`mode`, `mcpServers`, `local`, …). */
-    send?: Record<string, unknown>;
-  };
   signal?: AbortSignal;
 };
 
 /**
  * What `createConnectHandler` takes from a browser by default. The rest of
  * `ConnectRequest` stays server-side: raw `codex` fields could replace the
- * app's instructions and tools, and Cursor `agent` / `send` options can start
- * MCP servers (processes) on the server. `prepareRequest` can still add them.
+ * app's instructions and tools. `prepareRequest` can still add them.
  */
-export type ConnectBrowserRequest = Omit<ConnectRequest, "codex" | "cursor" | "signal"> & {
-  cursor?: Pick<NonNullable<ConnectRequest["cursor"]>, "params">;
+export type ConnectBrowserRequest = Omit<ConnectRequest, "codex" | "signal"> & {
   signal?: AbortSignal;
 };
 
@@ -143,7 +118,7 @@ export type ConnectDoneEvent = {
   model?: string;
   /** Token usage as the provider reported it. */
   usage?: unknown;
-  /** The provider's final response object (Codex `response`, Cursor run result). */
+  /** The provider's final response object (Codex `response`). */
   response?: unknown;
 };
 

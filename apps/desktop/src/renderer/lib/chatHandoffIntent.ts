@@ -14,7 +14,7 @@
  * transient one-shot command, not application state anything should render.
  */
 
-export type ChatHandoffIntent = "local" | "remote";
+export type ChatHandoffIntent = "local" | "remote" | "codex-cli" | "claude-cli";
 
 type ChatHandoffListener = (sessionId: string, intent: ChatHandoffIntent) => void;
 

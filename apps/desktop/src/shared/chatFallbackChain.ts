@@ -63,6 +63,8 @@ export type AgentChatFallbackStep = {
    * another machine. Absent for `most_room` and for no account rule.
    */
   accountLabel?: string;
+  /** Workspace identity for a named Codex step moved between computers. */
+  accountId?: string;
 };
 
 /** What happens when no step is left: wait for the reset (and auto-resume), or stop and wait for the person. */
@@ -195,6 +197,7 @@ export type AgentChatFallbackChain = {
  * `most_room`) for most room left, else an account id or its email.
  */
 export type AgentChatFallbackStepInput = {
+  accountId?: string;
   modelId: string;
   reasoningEffort?: string | null;
   account?: AgentChatFallbackAccountRule | string | null;
@@ -296,6 +299,8 @@ export type AgentChatFallbackChainState = {
     since: string;
     limitedModelKey: string;
     failure?: FallbackFailureTrigger;
+    /** Keep the routine's retry ownership if a restart interrupts this move. */
+    routineOwnsRetry?: boolean;
   } | null;
 };
 
@@ -358,7 +363,6 @@ export type AgentChatGetFallbackChainArgs = {
  * from it:
  * - Claude: `rate_limit_event` and result-frame usage errors.
  * - Codex: the app server's usage-limit error and `account/rateLimits`.
- * - Cursor: the SDK's rate-limit / out-of-usage errors (`cursorSdkErrors.ts`).
  * - OpenCode: typed usage limits (`openCodeUsageLimit`) and 429s.
  * - Copilot: the SDK's `rate_limit` error category.
  * - Droid: a thrown 429 / rate-limit error from its SDK (no reset time).
@@ -368,12 +372,12 @@ export type AgentChatGetFallbackChainArgs = {
  *
  * `needsOwnCli`: it runs only through its own CLI, so a machine without that
  * CLI signed in cannot take a step on it. Claude and Codex are checked by
- * account; Cursor, OpenCode and Pi can run on keys, and Devin can run in its
+ * account; OpenCode and Pi can run on keys, and Devin can run in its
  * cloud, so only a failed sign-in rules them out.
  *
  * `hasOwnCli`: a program of the provider's own runs the chat, so "CLI
- * missing" is a failure DAEX can see for it. Cursor and Pi run inside
- * DAEX's SDK workers, so they have none to be missing.
+ * missing" is a failure DAEX can see for it. Pi runs inside DAEX's SDK worker,
+ * so it has none to be missing.
  */
 export const FALLBACK_PROVIDER_TRAITS: Readonly<Record<ChatProviderId, {
   reportsUsageLimit: boolean;
@@ -382,7 +386,6 @@ export const FALLBACK_PROVIDER_TRAITS: Readonly<Record<ChatProviderId, {
 }>> = {
   claude: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: true },
   codex: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: true },
-  cursor: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: false },
   droid: { reportsUsageLimit: true, needsOwnCli: true, hasOwnCli: true },
   opencode: { reportsUsageLimit: true, needsOwnCli: false, hasOwnCli: true },
   pi: { reportsUsageLimit: false, needsOwnCli: false, hasOwnCli: false },
@@ -455,7 +458,7 @@ export function fallbackStepModelRefusal(
   return `a ${BRAND.NAME} Free Model runs only in a chat of its own, so a chat that reports back cannot fall to one`;
 }
 
-/** "Claude, Codex, Cursor, OpenCode or Copilot". */
+/** "Claude, Codex, OpenCode or Copilot". */
 export function fallbackProviderListText(providers: readonly string[]): string {
   const labels = providers.map((id) => usageLimitResumeProviderLabel(id));
   return labels.length > 1 ? `${labels.slice(0, -1).join(", ")} or ${labels.at(-1)}` : labels[0] ?? "";
@@ -699,15 +702,18 @@ export function parseFallbackChain(value: unknown): AgentChatFallbackChain | nul
     const modelId = readString(raw.modelId);
     const provider = readString(raw.provider);
     if (!modelId || !provider) continue;
-    const account = isProviderInstanceProvider(provider) ? parseAccountRule(raw.account) : null;
+    const rule = isProviderInstanceProvider(provider) ? parseAccountRule(raw.account) : null;
+    const account = provider === "codex" && rule?.kind === "most_room" ? null : rule;
     const reasoningEffort = readString(raw.reasoningEffort);
     const accountLabel = account?.kind === "account" ? readString(raw.accountLabel)?.slice(0, 320) : null;
+    const accountId = provider === "codex" && account?.kind === "account" ? readString(raw.accountId) : null;
     steps.push({
       modelId,
       provider,
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(account ? { account } : {}),
       ...(accountLabel ? { accountLabel } : {}),
+      ...(accountId ? { accountId } : {}),
     });
   }
   if (!steps.length) return null;
@@ -819,6 +825,7 @@ export function parseFallbackChainState(value: unknown): AgentChatFallbackChainS
         since: pendingSince,
         limitedModelKey: pendingKey,
         ...(pendingFailure ? { failure: pendingFailure } : {}),
+        ...(pending?.routineOwnsRetry === true ? { routineOwnsRetry: true } : {}),
       }
       : null,
   };
@@ -844,7 +851,7 @@ export function isEmptyFallbackChainState(state: AgentChatFallbackChainState | n
  */
 export type AgentChatPortableFallbackPlace = {
   stepIndex: number;
-  origin: Omit<AgentChatFallbackModelRef, "instanceId"> & { accountEmail: string | null };
+  origin: Omit<AgentChatFallbackModelRef, "instanceId"> & { accountEmail: string | null; accountId?: string | null };
   returnAt: string | null;
 };
 
@@ -860,10 +867,11 @@ export function parsePortableFallbackPlace(
   if (!origin) return null;
   const { instanceId: _none, ...rest } = origin;
   const accountEmail = isRecord(value.origin) ? readString(value.origin.accountEmail) : null;
+  const accountId = isRecord(value.origin) ? readString(value.origin.accountId) : null;
   const returnAt = readString(value.returnAt);
   return {
     stepIndex,
-    origin: { ...rest, accountEmail: accountEmail?.includes("@") ? accountEmail : null },
+    origin: { ...rest, accountEmail: accountEmail?.includes("@") ? accountEmail : null, ...(accountId ? { accountId } : {}) },
     returnAt: returnAt && Number.isFinite(Date.parse(returnAt)) ? returnAt : null,
   };
 }
@@ -925,7 +933,7 @@ export type FallbackChainInputContext = {
    * and the name people read for it, or null when there is none. May throw a
    * plain sentence (an email two accounts share).
    */
-  resolveAccount: (provider: AgentChatProvider, value: string) => { instanceId: string; label: string } | null;
+  resolveAccount: (provider: AgentChatProvider, value: string, accountId?: string) => { instanceId: string; label: string } | null;
   /** Refuses a step this caller could not switch the chat to itself (an agent's permission ceiling). Throws a plain sentence. */
   assertStepAllowed?: (modelId: string) => void;
   /** Why a step's provider cannot run this chat (`fallbackStepProviderRefusal`), or null. */
@@ -1015,17 +1023,21 @@ export function normalizeFallbackChainInput(
         throw new AdeExpectedError(`${position}: ${errorMessage(error)}`, "user");
       }
     }
-    const rule = readFallbackAccountRule(input.account ?? null);
+    const accountId = provider === "codex" ? readString(input.accountId) : null;
+    const rule = readFallbackAccountRule(input.account ?? accountId);
     let account: AgentChatFallbackStep["account"] = null;
     let accountLabel: string | null = null;
     if (rule && !isProviderInstanceProvider(provider)) {
       throw new AdeExpectedError(`${position}: ${providerLabel} has one account in ${BRAND.NAME}, so its step takes no account.`, "user");
     }
+    if (provider === "codex" && rule?.kind === "most_room") {
+      throw new AdeExpectedError(`${position}: Codex does not support automatic account selection.`, "user");
+    }
     if (rule?.kind === "most_room") account = { kind: "most_room" };
     else if (rule?.kind === "named") {
       let resolved: { instanceId: string; label: string } | null = null;
       try {
-        resolved = ctx.resolveAccount(provider, rule.value);
+        resolved = ctx.resolveAccount(provider, rule.value, accountId ?? undefined);
       } catch (error) {
         if (ctx.onUnknownAccount !== "default") throw new AdeExpectedError(`${position}: ${errorMessage(error)}`, "user");
       }
@@ -1033,7 +1045,7 @@ export function normalizeFallbackChainInput(
         account = { kind: "account", instanceId: resolved.instanceId };
         // What people read for it (never the raw id), so clients need no lookup.
         accountLabel = resolved.label;
-      } else if (ctx.onUnknownAccount === "default") {
+      } else if (ctx.onUnknownAccount === "default" && provider !== "codex") {
         ctx.onAccountDropped?.(index);
       } else {
         throw new AdeExpectedError(`${position}: no ${providerLabel} account '${rule.value}' on this machine. \`daex providers accounts list\` lists them.`, "user");
@@ -1063,6 +1075,7 @@ export function normalizeFallbackChainInput(
       ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(account ? { account } : {}),
       ...(accountLabel ? { accountLabel } : {}),
+      ...(accountId ? { accountId } : {}),
     });
   };
   chain.steps.forEach((input, index) => {
@@ -1103,7 +1116,8 @@ export function parseFallbackChainInput(value: unknown): AgentChatFallbackChainI
     if (!modelId) return [];
     const reasoningEffort = readString(raw.reasoningEffort);
     const account = readString(raw.account);
-    return [{ modelId, ...(reasoningEffort ? { reasoningEffort } : {}), ...(account ? { account } : {}) }];
+    const accountId = readString(raw.accountId);
+    return [{ modelId, ...(accountId ? { accountId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}), ...(account ? { account } : {}) }];
   });
   return {
     steps,

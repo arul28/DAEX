@@ -151,6 +151,8 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
       // A Mac, or a kind DAEX has no sizes for: no card asks the person for a change that can't be made.
       const refusal = cloudResizeRefusal(box);
       if (refusal) throw new Error(refusal);
+      // A pending move or restart fences both ends of a borrowed runner: ask again when it settles.
+      if (box.runnerBusy) throw new Error("This runner is changing size. Try again when it finishes.");
       const kind = cloudTierKindOf(box.type) ?? "default";
       const catalog = cloudCatalogOf(all.account);
       // The size it has may be one no longer offered (or not yet).
@@ -163,10 +165,12 @@ export function buildCloudTierRequestActions(deps: CloudTierRequestActionDeps) {
       const to = wanted.size;
       if (from?.id === to.id) throw new Error(`It's already ${to.label}.`);
       const computerName = (box as CloudLaneMachine).lane?.laneName ?? box.name ?? box.instanceId;
-      // Standard to Full: the agent weighs it for the person, who sees the rate on the card.
+      // A move to the other kind: the agent weighs it for the person, who sees the rate and steps on the card.
       const full = to.type === "vm" && kind === "default"
         ? " This size is a full computer: it uses several times the credits of this standard one, and the lane moves to a new computer. Say so in your reply, so the person can weigh it."
-        : "";
+        : to.type === "default" && kind === "vm"
+          ? " This size is a standard computer: Docker, Android and Windows VMs don't run on it, and the lane moves to a new computer. Say so in your reply, so the person can weigh it."
+          : "";
       const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, to);
       const waits = `${lessMemory ? `${lessMemory} ` : ""}Nothing changes until they confirm; keep working or end your turn. ${BRAND.NAME} tells you in this chat when they keep the size, or once the change is done.${full}`;
       return await oneAtATime(chatSessionId, async () => {

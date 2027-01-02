@@ -13,14 +13,16 @@ import { useLaneMentionsByPr, type LaneMention } from "./state/accountLaneMentio
 import { LaneMentionChip } from "./LaneMentionChip";
 import { AccountReadFailed } from "../adeCloud/AccountReadFailed";
 import { BRAND } from "../../../shared/brand";
+import { DirectPrDetailPane } from "./DirectPrDetailPane";
+import { PrsListPortal, usePrsListHost } from "./shared/PrsListHost";
 
 /**
- * Pull requests and issues read with the ADE account's own GitHub sign-in,
- * with no computer (the `direct` reader). Read only: every ADE action (land,
- * lanes, stacks, launch) needs a computer that has the project.
+ * Pull requests and issues read directly from GitHub with no computer online
+ * (the `direct` reader). Pull requests open inline in `DirectPrDetailPane` with
+ * full merge, bypass, update-branch, comment, review, and close/reopen support.
  */
 
-const READ_ONLY_NOTE = `Read-only. Open ${BRAND.NAME} on a computer that has this project to work on these pull requests.`;
+const DIRECT_PRS_NOTE = "Connected directly to GitHub. Lane info shows when a computer with this project is online.";
 const READ_ONLY_ISSUES_NOTE = `Read-only. Open ${BRAND.NAME} on a computer that has this project to work on these issues.`;
 
 function openOnGithub(url: string | null): void {
@@ -96,6 +98,8 @@ function DirectList({
   truncated,
   onRefresh,
   notice = null,
+  selectedNumber = null,
+  onSelectNumber,
 }: {
   repo: PrsRepoRef;
   note: string;
@@ -108,6 +112,8 @@ function DirectList({
   onRefresh: () => void;
   /** A second notice under the GitHub one (the lane index did not load). */
   notice?: React.ReactNode;
+  selectedNumber?: number | null;
+  onSelectNumber?: (number: number) => void;
 }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="github-direct-list">
@@ -141,14 +147,16 @@ function DirectList({
         ) : rows.length === 0 ? (
           error ? null : <p className="p-3 text-[12px] text-[color:var(--kit-text-3)]">No open {noun}.</p>
         ) : (
-          rows.map((row) => (
+          rows.map((row) => {
+            const selected = selectedNumber != null && selectedNumber === row.number;
+            return (
             <div key={row.number} role="listitem">
               <button
                 type="button"
-                className="kit-row !items-start !gap-2 !py-2 w-full text-left"
-                title={row.url ? "Open on GitHub" : undefined}
-                disabled={!row.url}
-                onClick={() => openOnGithub(row.url)}
+                className={`kit-row !items-start !gap-2 !py-2 w-full text-left${selected ? " bg-fg/[0.08]" : ""}`}
+                title={onSelectNumber ? `#${row.number} ${row.title}` : row.url ? "Open on GitHub" : undefined}
+                disabled={!onSelectNumber && !row.url}
+                onClick={() => (onSelectNumber ? onSelectNumber(row.number) : openOnGithub(row.url))}
               >
                 <span className="mt-[2px] shrink-0">{row.icon}</span>
                 <span className="min-w-0 flex-1">
@@ -162,13 +170,14 @@ function DirectList({
                 </span>
               </button>
               {row.lanes?.length ? (
-                // Beside the row's button, not inside it: a lane opens in ADE, the row opens GitHub.
+                // Beside the row's button, not inside it: a lane opens in ADE, the row opens detail/GitHub.
                 <div className="flex min-w-0 flex-wrap gap-1 pb-1.5 pl-[30px] pr-2">
                   {row.lanes.map((mention) => <LaneMentionChip key={mention.key} mention={mention} />)}
                 </div>
               ) : null}
             </div>
-          ))
+            );
+          })
         )}
         {truncated && rows.length > 0 ? (
           <p className="p-3 text-[11px] text-[color:var(--kit-text-3)]">Showing the newest {rows.length}. Open GitHub to see all of them.</p>
@@ -207,24 +216,52 @@ function issueRow(issue: GithubDirectIssue): DirectRow {
  * hidden). The account lane index is read once for the repository (`origin`,
  * else `repo` on github.com), so each row names its lanes on every machine.
  */
-export function DirectPrsList({ repo, origin = null }: { repo: PrsRepoRef | null; origin?: string | null }) {
+export function DirectPrsList({
+  repo,
+  origin = null,
+  initialPrNumber = null,
+}: {
+  repo: PrsRepoRef | null;
+  origin?: string | null;
+  /** Target PR number from deep link / route selection so it isn't overridden by pulls[0]. */
+  initialPrNumber?: number | null;
+}) {
+  const listHost = usePrsListHost();
   const read = useAccountGithubPulls(repo, { state: "open" });
   const mentions = useLaneMentionsByPr(origin ?? (repo ? `https://github.com/${repo.owner}/${repo.name}` : null), repo != null);
+  const [selectedNumber, setSelectedNumber] = React.useState<number | null>(initialPrNumber);
+  React.useEffect(() => {
+    if (initialPrNumber != null) {
+      setSelectedNumber(initialPrNumber);
+    }
+  }, [initialPrNumber]);
   const rows = React.useMemo(
     () => read.pulls.map((pull) => ({ ...pullRow(pull), lanes: mentions.byPr.get(pull.number) })),
     [mentions.byPr, read.pulls],
   );
+  React.useEffect(() => {
+    if (selectedNumber == null && initialPrNumber == null && read.pulls.length > 0) {
+      setSelectedNumber(read.pulls[0]!.number);
+    }
+  }, [initialPrNumber, read.pulls, selectedNumber]);
+  const selectedPull = React.useMemo(
+    () => (selectedNumber != null ? read.pulls.find((p) => p.number === selectedNumber) ?? null : null),
+    [read.pulls, selectedNumber],
+  );
   if (!repo) return null;
-  return (
+
+  const listEl = (
     <DirectList
       repo={repo}
-      note={READ_ONLY_NOTE}
+      note={DIRECT_PRS_NOTE}
       noun="pull requests"
       rows={rows}
       error={read.error}
       loading={read.loading}
       refreshing={read.refreshing}
       truncated={read.truncated}
+      selectedNumber={selectedNumber}
+      onSelectNumber={setSelectedNumber}
       onRefresh={() => {
         void read.refresh();
         mentions.retry();
@@ -239,6 +276,36 @@ export function DirectPrsList({ repo, origin = null }: { repo: PrsRepoRef | null
         />
       ) : null}
     />
+  );
+
+  const detailEl = selectedNumber != null ? (
+    <DirectPrDetailPane
+      key={`${repo.owner}/${repo.name}#${selectedNumber}`}
+      repo={repo}
+      number={selectedNumber}
+      initialPull={selectedPull}
+      onMutated={() => void read.refresh()}
+    />
+  ) : (
+    <div className="flex flex-1 items-center justify-center text-[12.5px] text-[color:var(--kit-text-3)]">
+      {read.loading ? "Loading pull requests…" : "Select a pull request"}
+    </div>
+  );
+
+  if (listHost === undefined) {
+    return (
+      <div className="flex h-full min-h-0 flex-1">
+        <div className="flex w-[320px] shrink-0 flex-col border-r border-[color:var(--kit-rule)]">{listEl}</div>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">{detailEl}</div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <PrsListPortal>{listEl}</PrsListPortal>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">{detailEl}</div>
+    </>
   );
 }
 

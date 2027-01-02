@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   LANE_SHARE_GUEST_MAX_TYPED_LINE_CHARS,
   laneShareDisplayName,
+  laneShareGuestConnectionRefusal,
   laneShareRightsEnded,
   type LaneShareRights,
 } from "../../../../desktop/src/shared/laneShareRights";
@@ -10,9 +11,14 @@ import {
   LANE_SHARE_PLAIN_TEXT_ONLY_MESSAGE,
   leadingPromptCommandCharacter,
 } from "../../../../desktop/src/shared/messageAuthor";
-import { devinChatModeFromFields, legacyPermissionModeFromDevinPermissionMode } from "../../../../desktop/src/shared/modelPermissions";
+import {
+  devinChatModeFromFields,
+  devinPermissionModeFromLegacyPermissionMode,
+  legacyPermissionModeFromDevinPermissionMode,
+} from "../../../../desktop/src/shared/modelPermissions";
 import { isChatToolType } from "../../../../desktop/src/shared/sessionSpawnNesting";
 import { laneShareIsAdeStatePath, rowField } from "./laneShareGuestScrub";
+import { isAcpChatProvider, isAgentChatDevinPermissionMode } from "../../../../desktop/src/shared/types/chat";
 import { isTrackedAgentCliToolType, type TerminalToolType } from "../../../../desktop/src/shared/types/sessions";
 
 /**
@@ -225,7 +231,7 @@ export const LANE_SHARE_GUEST_COMMANDS: Readonly<Record<string, LaneShareGuestCo
     needs: (rights) => rights.speak.drafts,
     kind: "write",
   },
-  "chat.updateDraft": { scope: "none", args: ["id", "text"], needs: (rights) => rights.speak.drafts, kind: "write" },
+  "chat.updateDraft": { scope: "none", args: ["id", "text", "expectedUpdatedAt", "expectedStatus"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.deleteDraft": { scope: "none", args: ["id"], needs: (rights) => rights.speak.drafts, kind: "write" },
   "chat.send": { scope: "session", kinds: CHAT, args: ["text", "clientSendId"], needs: (rights) => rights.speak.send, kind: "write" },
   "chat.steer": { scope: "session", kinds: CHAT, args: ["text", "dispatchMode", "clientSendId"], needs: (rights) => rights.speak.steer, kind: "write" },
@@ -530,8 +536,15 @@ export function evaluateLaneShareGuestCommand(args: {
   | { ok: true; args: Record<string, unknown>; rule: LaneShareGuestCommandRule; session: LaneShareGuestSessionInfo | null }
   | { ok: false; refusal: LaneShareGuestRefusal } {
   if (!isLaneShareGuestCommand(args.action)) return refusal();
+  // Dropping the payer while keeping modelId would turn a reconnect into
+  // an ordinary guest edit.
+  if (Object.hasOwn(args.args, "openCodeReconnect")) return refusal();
   const rule = LANE_SHARE_GUEST_COMMANDS[args.action]!;
   if (!rule.needs(args.role.rights)) return refusal("Your access to this shared lane does not include this.", "lane_share_right_missing");
+  if (["chat.create", "chat.updateSession", "work.startCliSession"].includes(args.action)) {
+    const problem = laneShareGuestConnectionRefusal(args.args);
+    if (problem) return refusal(problem);
+  }
   // Only the listed arguments survive. The conditional list reply (`{
   // signature, notModified }` with no rows) cannot be filtered row by row, so
   // its flags are not listed and a guest always gets the plain list.
@@ -595,7 +608,6 @@ export type LaneShareSessionModes = {
   musePermissionMode?: string | null;
   devinPermissionMode?: string | null;
   acpPermissionMode?: string | null;
-  cursorModeId?: string | null;
 };
 
 const CLAUDE_ACCESS_TO_MODE: Record<string, string> = {
@@ -652,19 +664,49 @@ export function laneShareEffectiveModes(session: LaneShareSessionModes): string[
       return withPlan(session.musePermissionMode ? ownMode(MUSE_TO_MODE, session.musePermissionMode) : legacy);
     case "copilot":
       return withPlan(session.copilotPermissionMode ? ownMode(COPILOT_TO_MODE, session.copilotPermissionMode) : legacy);
-    case "cursor":
-      if (session.cursorModeId === undefined) return withPlan(legacy);
-      return withPlan(session.cursorModeId === null ? "default" : ownMode(CURSOR_TO_MODE, session.cursorModeId));
     case "pi":
       return withPlan(legacy);
-    case "devin":
+    case "devin": {
       // The mode Devin runs, read as its runtime and the agent ceiling read it
       // (own mode, then the ACP value, then the generic word, where `default`
-      // is Code). Ask is read-only, so it holds as plan.
-      return [legacyPermissionModeFromDevinPermissionMode(devinChatModeFromFields(session)) ?? "edit"];
-    default:
+      // is Code). Ask is read-only, so it holds as plan. Unknown values fail closed.
+      if (session.devinPermissionMode) {
+        if (!isAgentChatDevinPermissionMode(session.devinPermissionMode)) return null;
+      } else if (session.acpPermissionMode) {
+        if (!ownMode(ACP_TO_MODE, session.acpPermissionMode)) return null;
+      } else if (session.permissionMode && !devinPermissionModeFromLegacyPermissionMode(session.permissionMode, "chat")) {
+        return null;
+      }
+      return withPlan(legacyPermissionModeFromDevinPermissionMode(devinChatModeFromFields(session)) ?? null);
+    }
+    default: {
+      if (isAcpChatProvider(session.provider)) {
+        // ACP providers (`qwen`, `kimi`, `grok`, `antigravity`) run from
+        // `acpPermissionMode` first. Unknown values (and `auto-edit` on Kimi,
+        // whose dialect rejects it) fail closed. When `acpPermissionMode` is
+        // absent, include both `permissionMode` and `opencodePermissionMode`
+        // if they diverge so reload sync cannot widen past a lock.
+        if (session.acpPermissionMode) {
+          if (session.provider === "kimi" && session.acpPermissionMode === "auto-edit") return null;
+          return withPlan(ownMode(ACP_TO_MODE, session.acpPermissionMode));
+        }
+        const candidates: string[] = [];
+        if (session.permissionMode) {
+          const fromLegacy = ownMode(ACP_LEGACY_TO_MODE, session.permissionMode);
+          if (!fromLegacy) return null;
+          candidates.push(fromLegacy);
+        }
+        if (session.opencodePermissionMode) {
+          const fromOpenCode = ownMode(ACP_LEGACY_TO_MODE, session.opencodePermissionMode);
+          if (!fromOpenCode) return null;
+          if (!candidates.includes(fromOpenCode)) candidates.push(fromOpenCode);
+        }
+        if (candidates.length === 0) candidates.push("default");
+        return plan && !candidates.includes("plan") ? ["plan", ...candidates] : candidates;
+      }
       // OpenCode and providers that speak its modes.
       return withPlan(session.opencodePermissionMode ? ownMode(OPENCODE_TO_MODE, session.opencodePermissionMode) : legacy);
+    }
   }
 }
 
@@ -673,10 +715,23 @@ function ownMode(map: Readonly<Record<string, string>>, value: string): string |
   return Object.prototype.hasOwnProperty.call(map, value) ? map[value]! : null;
 }
 
+const ACP_TO_MODE: Record<string, string> = {
+  plan: "plan",
+  default: "default",
+  "auto-edit": "edit",
+  auto: "auto",
+  yolo: "full-auto",
+};
+const ACP_LEGACY_TO_MODE: Record<string, string> = {
+  plan: "plan",
+  default: "default",
+  edit: "edit",
+  auto: "auto",
+  "full-auto": "full-auto",
+};
 const DROID_TO_MODE: Record<string, string> = { "read-only": "plan", "auto-low": "edit", "auto-medium": "default", "auto-high": "full-auto" };
 const MUSE_TO_MODE: Record<string, string> = { denyUnmatched: "plan", promptUnmatched: "edit", onRequest: "default", allowAll: "full-auto" };
 const COPILOT_TO_MODE: Record<string, string> = { plan: "plan", ask: "default", assisted: "auto", "auto-edit": "edit", "full-auto": "full-auto" };
-const CURSOR_TO_MODE: Record<string, string> = { "full-auto": "full-auto", plan: "plan", ask: "edit", agent: "default" };
 const OPENCODE_TO_MODE: Record<string, string> = { plan: "plan", edit: "edit", auto: "auto", "full-auto": "full-auto", "config-toml": "config-toml" };
 
 /**
@@ -786,7 +841,6 @@ const GUEST_CHAT_SUMMARY_FIELDS = [
   "copilotPermissionMode",
   "musePermissionMode",
   "devinPermissionMode",
-  "cursorModeId",
   "acpPermissionMode",
   // Composer and header state: enum and boolean values.
   "executionMode",

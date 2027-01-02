@@ -28,7 +28,7 @@ import {
 } from "../../../../desktop/src/shared/updateTrack";
 import { compareUpdateVersions } from "../../../../desktop/src/shared/updateVersions";
 import { fileStampAsync, readTextIfExists } from "../../lib/fileStampedMemo";
-import { fetchReleaseManifestJson } from "../../lib/releaseAssets";
+import { fetchReleaseManifestJson, ReleaseAssetDownloadError } from "../../lib/releaseAssets";
 import { resolveReachableMachineDesktopBridgeSocketPath } from "../projects/machineLayout";
 import { readDesktopAppUpdateStatus } from "./desktopAppUpdateBridge";
 import {
@@ -99,6 +99,13 @@ export const DEFAULT_BRAIN_QUIET_GRACE_MS = 2 * 60_000;
 export const DEFAULT_BRAIN_REMOTE_INTERACTION_WINDOW_MS = 5 * 60_000;
 export const DEFAULT_BRAIN_SCHEDULED_WORK_LEAD_MS = 5 * 60_000;
 const QUIET_UPDATE_ANALYTICS_DEDUPE_MS = 4 * 60 * 60_000;
+
+// Only fixed labels may enter the fingerprint. Tar stderr can include paths and numeric IDs.
+function quietUpdateFailureCause(error: unknown, message: string): "tar_ownership" | "download" | "unknown" {
+  if (error instanceof ReleaseAssetDownloadError) return "download";
+  if (/^tar: .*: Cannot change ownership to uid \d+, gid \d+:/m.test(message)) return "tar_ownership";
+  return "unknown";
+}
 
 export type BrainQuietActivityProbe = {
   idle: boolean;
@@ -876,7 +883,8 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
       return { status: "applied", version: manifest.version };
     } catch (error) {
       quietFirstSeen = null;
-      const reason = scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200);
+      const message = error instanceof Error ? error.message : String(error);
+      const reason = scrubFreeTextThenCut(message, 200);
       deps.logger?.warn("brainQuietAutoUpdate.apply_threw", { version: manifest.version, error: reason });
       const transportKind = classifyRemoteUpdateTransportFailure(error, null);
       if (transportKind) {
@@ -891,7 +899,7 @@ export function createBrainQuietAutoUpdater(deps: BrainQuietAutoUpdaterDeps): Br
           handled: true,
           level: "warning",
           tags: { area: "auto_update", step: "brain_quiet_auto_update" },
-          fingerprint: ["auto_update", "brain_quiet_auto_update_threw"],
+          fingerprint: ["auto_update", "brain_quiet_auto_update_threw", quietUpdateFailureCause(error, message)],
         });
       }
       emitAnalytics("failed");

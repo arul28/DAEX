@@ -5,6 +5,28 @@ webhooks) silently when a run is low-confidence or held for review. Scoring,
 the queue, cwd checks and secret resolution all run in the brain that owns the
 project; the renderer edits and shows them.
 
+## Models and sign-ins
+
+An automation, a Scout, their child chats and CLI sessions, and work an outside
+app starts use the same sign-in as a chat the person opens on that computer, a
+Claude or ChatGPT plan included. Who started the work never decides which
+sign-in it may use, and no check reads it.
+
+Two things still differ:
+
+- **DAEX Cloud** runs a Claude or ChatGPT plan only in a CLI session, for
+  everyone. An automation homed there, or one that starts a Cloud chat, needs an
+  API key its rule names or another provider's model. A rule step can start a
+  Cloud CLI session on the plan. See
+  [DAEX Cloud](../ade-cloud/README.md#claude-and-codex-subscriptions-on-daex-cloud-cli-only).
+- **A saved API key is never picked up silently.** Keys cost money per use, so an
+  automation, its child chats and a Scout use one only when the rule or Scout
+  names it. **Use this key for new Cloud chats** (off by default) applies only to
+  a fresh Cloud chat the person opens.
+
+A rule with no model uses the app's default. On DAEX Cloud that default is never
+a Claude or Codex model (`defaultBackgroundModelId`, `shared/backgroundModel.ts`).
+
 ## Source file map
 
 - `apps/desktop/src/main/services/automations/automationService.ts`: confidence (`computeConfidence`), queue status (`deriveQueueStatus`, `normalizeQueueStatus`), publish gate (`requiresPublishGate`), dry-run permission modes, cwd checks (`resolveAutomationCwdBase`, `validateAutomationCwd`).
@@ -90,7 +112,7 @@ Labels: `high` at 0.78 or more, `medium` at 0.52 or more, else `low`.
 ## Verification
 
 `AutomationVerification` is `{ verifyBeforePublish, mode?: "intervention" |
-"dry-run" }`. `dry-run` forces plan mode (Claude, Codex, OpenCode, Cursor) and
+"dry-run" }`. `dry-run` forces plan mode (Claude, Codex, OpenCode) and
 tells the agent not to publish. `requiresPublishGate(rule)` is true when
 `verifyBeforePublish` is set and the mode is not `dry-run`; such runs set
 `verification_required = 1`, land in the review queue, and get a narrower

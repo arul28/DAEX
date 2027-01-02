@@ -9,11 +9,27 @@ export type ComposerTriggerType = "slash" | "at" | "hash";
 
 export type ComposerTrigger = {
   type: ComposerTriggerType;
-  /** Text typed after the trigger character, up to the cursor. */
+  /** Text typed after the trigger prefix (`/` or `@` or `@@` or `#`), up to the cursor. */
   query: string;
-  /** Index of the trigger character (`/` or `@`) in the full text. */
+  /** Index of the trigger prefix (`/` or `@` or `@@` or `#`) in the full text. */
   start: number;
+  /** True when opened with `@@` (dedicated models-only shortcut). */
+  modelsOnly?: true;
 };
+
+/** Number of leading trigger characters (`2` for `@@`, `1` for `@`, `/`, `#`). */
+export function composerTriggerPrefixLength(
+  trigger: Pick<ComposerTrigger, "modelsOnly">,
+): number {
+  return trigger.modelsOnly ? 2 : 1;
+}
+
+/** Exclusive end index of the trigger span in the draft text. */
+export function composerTriggerEnd(
+  trigger: Pick<ComposerTrigger, "start" | "query" | "modelsOnly">,
+): number {
+  return trigger.start + composerTriggerPrefixLength(trigger) + trigger.query.length;
+}
 
 export type ComposerSelectionKind = "file" | "mention" | "pr";
 
@@ -23,6 +39,9 @@ export type ComposerSelectionKind = "file" | "mention" | "pr";
 // `/usr/bin` and fractions like `3/4` never trigger. The `@` token allows `/`
 // (file paths) and spaces (chat names are commonly multi-word), but not
 // another `@` or a newline, so emails and cross-line prose never trigger.
+// `@@` at a word boundary is the dedicated models-only shortcut; it also
+// forbids any subsequent `@` or newline so `@@@`, `a@@b`, and emails never match.
+const AT_MODELS_TRIGGER_RE = /(?:^|[ \t\r\n])(@@([^@\r\n]*))$/;
 const AT_TRIGGER_RE = /(?:^|[ \t\r\n])(@([^@\r\n]*))$/;
 const SLASH_TRIGGER_RE = /(?:^|\s)(\/([^\s/]*))$/;
 // `#` opens the pull-request menu. The token is a number or a short text query
@@ -39,10 +58,15 @@ const FILE_QUERY_RE = /^(.+?\.[A-Za-z0-9_-]+)(?:[ \t]+.*)?$/;
 export function detectComposerTrigger(text: string, cursorPos: number): ComposerTrigger | null {
   const cursor = Math.max(0, Math.min(Math.floor(cursorPos), text.length));
   const before = text.slice(0, cursor);
-  const at = AT_TRIGGER_RE.exec(before);
+  const atModels = AT_MODELS_TRIGGER_RE.exec(before);
+  const at = atModels ? null : AT_TRIGGER_RE.exec(before);
   const slash = SLASH_TRIGGER_RE.exec(before);
   const hash = HASH_TRIGGER_RE.exec(before);
-  const atStart = at ? before.length - at[1]!.length : -1;
+  const atStart = atModels
+    ? before.length - atModels[1]!.length
+    : at
+      ? before.length - at[1]!.length
+      : -1;
   const slashStart = slash ? before.length - slash[1]!.length : -1;
   const hashStart = hash ? before.length - hash[1]!.length : -1;
   if (atStart < 0 && slashStart < 0 && hashStart < 0) return null;
@@ -52,7 +76,9 @@ export function detectComposerTrigger(text: string, cursorPos: number): Composer
     return { type: "hash", query: hash![2] ?? "", start: hashStart };
   }
   if (atStart >= slashStart) {
-    return { type: "at", query: at![2] ?? "", start: atStart };
+    return atModels
+      ? { type: "at", query: atModels[2] ?? "", start: atStart, modelsOnly: true }
+      : { type: "at", query: at![2] ?? "", start: atStart };
   }
   return { type: "slash", query: slash![2] ?? "", start: slashStart };
 }
@@ -61,33 +87,43 @@ export function detectComposerTrigger(text: string, cursorPos: number): Composer
  * A trigger the user dismissed (Escape) or whose query settled with no matches
  * at all. Recorded so continued typing does not immediately reopen the menu.
  */
-export type ComposerTriggerDismissal = Pick<ComposerTrigger, "type" | "start" | "query"> & {
+export type ComposerTriggerDismissal = Pick<ComposerTrigger, "type" | "start" | "query" | "modelsOnly"> & {
   /** Recorded because the query matched nothing, not because the user pressed Escape. */
   noMatch?: boolean;
 };
+
+const AT_SECTION_PREFIX_RE = /^(?:files?(?:\s|$)|models?(?:[:\s]|$))/i;
+
+function hasAtSectionFilter(query: string): boolean {
+  return Boolean(parseChatMentionKindFilter(query).kind) || AT_SECTION_PREFIX_RE.test(query.trimStart());
+}
 
 /**
  * True when `trigger` is still covered by an earlier dismissal. Suggestion
  * search only narrows as the query grows — once nothing matched `@cursor`,
  * `@cursor agent` cannot match either — so any extension of a dismissed query
- * stays dismissed. Backspacing out of it, editing it into a different query, or
- * typing a new `@` elsewhere all produce a genuinely new search and reopen.
+ * stays dismissed. Backspacing out of it, editing it into a different query,
+ * switching between `@` and `@@`, or typing a new `@` elsewhere all produce a
+ * genuinely new search and reopen.
  */
 export function isComposerTriggerDismissed(
-  trigger: Pick<ComposerTrigger, "type" | "start" | "query">,
+  trigger: Pick<ComposerTrigger, "type" | "start" | "query" | "modelsOnly">,
   dismissal: ComposerTriggerDismissal | null | undefined,
 ): boolean {
   if (!dismissal) return false;
   if (trigger.type !== dismissal.type || trigger.start !== dismissal.start) return false;
+  if (Boolean(trigger.modelsOnly) !== Boolean(dismissal.modelsOnly)) return false;
   if (!trigger.query.startsWith(dismissal.query)) return false;
-  // Finishing a kind word (`@peop` → `@people`) turns a search into a
-  // section browse, which can list rows the half word never matched. Only a
-  // no-match dismissal gives way; an Escape still holds.
+  // Finishing a section word (`@peop` → `@people`, `@fil` → `@file`, `@mod` → `@model`)
+  // turns a search into a section browse, which can list rows the half word never
+  // matched. Only a no-match dismissal gives way; an Escape still holds. `@@` has no
+  // section words.
   if (
     dismissal.noMatch
     && trigger.type === "at"
-    && parseChatMentionKindFilter(trigger.query).kind
-    && !parseChatMentionKindFilter(dismissal.query).kind
+    && !trigger.modelsOnly
+    && hasAtSectionFilter(trigger.query)
+    && !hasAtSectionFilter(dismissal.query)
   ) return false;
   return true;
 }
@@ -176,8 +212,10 @@ export function composerTriggerForSelection(
 
   // A kind filter word (`@chat Deploy notes about this`) goes with the
   // splice, never with the title: the menu searched the words after it, so
-  // an entity's title is matched there.
-  const filterPrefix = selectionKind === "mention" ? composerMentionFilterPrefix(trigger.query) : "";
+  // an entity's title is matched there. `@@` is models-only and has no kind filter.
+  const filterPrefix = selectionKind === "mention" && !trigger.modelsOnly
+    ? composerMentionFilterPrefix(trigger.query)
+    : "";
   const typed = trigger.query.slice(filterPrefix.length);
   for (const candidateLabel of candidateLabels) {
     const matchedPrefix = typed.slice(0, candidateLabel.length);
@@ -195,17 +233,17 @@ export function composerTriggerForSelection(
 }
 
 /**
- * Replace exactly the trigger span (trigger character through the end of the
- * typed query) with `insertion`, leaving surrounding text untouched so
- * multiple tokens can coexist in one draft.
+ * Replace exactly the trigger span (trigger prefix — `/`, `@`, `@@`, or `#` —
+ * through the end of the typed query) with `insertion`, leaving surrounding
+ * text untouched so multiple tokens can coexist in one draft.
  */
 export function replaceComposerTriggerSpan(
   text: string,
-  trigger: Pick<ComposerTrigger, "start" | "query">,
+  trigger: Pick<ComposerTrigger, "start" | "query" | "modelsOnly">,
   insertion: string,
 ): { text: string; caret: number } {
   const start = Math.max(0, Math.min(trigger.start, text.length));
-  const end = Math.min(text.length, start + 1 + trigger.query.length);
+  const end = Math.min(text.length, start + composerTriggerPrefixLength(trigger) + trigger.query.length);
   const before = text.slice(0, start);
   return {
     text: `${before}${insertion}${text.slice(end)}`,
@@ -220,6 +258,9 @@ export type ComposerTokenRange = {
   end: number;
   kind: ComposerTokenKind;
 };
+
+// Entity ids can contain dots, but a sentence-ending period belongs to the prose.
+const mentionBody = (body: string) => body.replace(/[.,;:!?\])}]+$/, "");
 
 const CONFIRMED_TRIGGER_RE = /(^|\s)([@/])/g;
 
@@ -279,8 +320,9 @@ export function findConfirmedComposerTokens(
     const plainEnd = plainComposerTokenEnd(text, bodyStart, text.length);
     const plainBody = plainEnd == null ? "" : text.slice(bodyStart, plainEnd);
     if (match[2] === "@") {
-      if (plainBody && confirm.isMention?.(plainBody)) {
-        tokens.push({ start, end: plainEnd!, kind: "mention" });
+      const mention = mentionBody(plainBody);
+      if (mention && confirm.isMention?.(mention)) {
+        tokens.push({ start, end: bodyStart + mention.length, kind: "mention" });
         continue;
       }
       const fileEnd = confirmedFileTokenEnd(text, bodyStart, text.length, confirm.isFile);
@@ -300,19 +342,19 @@ export function findConfirmedComposerTokens(
  */
 export function composerTriggerHasConfirmedPrefix(
   text: string,
-  trigger: Pick<ComposerTrigger, "type" | "start" | "query">,
+  trigger: Pick<ComposerTrigger, "type" | "start" | "query" | "modelsOnly">,
   confirm: {
     isFile: (body: string) => boolean;
     isMention?: (body: string) => boolean;
   },
 ): boolean {
-  if (trigger.type !== "at") return false;
+  if (trigger.type !== "at" || trigger.modelsOnly) return false;
   const end = Math.min(text.length, trigger.start + 1 + trigger.query.length);
   const bodyStart = trigger.start + 1;
   const plainEnd = plainComposerTokenEnd(text, bodyStart, end);
   if (plainEnd != null && plainEnd < end) {
     const body = text.slice(bodyStart, plainEnd);
-    if (confirm.isFile(body) || confirm.isMention?.(body) === true) return true;
+    if (confirm.isFile(body) || confirm.isMention?.(mentionBody(body)) === true) return true;
   }
   const fileEnd = confirmedFileTokenEnd(text, bodyStart, end, confirm.isFile);
   return fileEnd != null && fileEnd < end && /[ \t]/.test(text[fileEnd]!);
@@ -321,8 +363,8 @@ export function composerTriggerHasConfirmedPrefix(
 /** True when the trigger token is the only content in the draft. */
 export function composerTriggerSpansWholeDraft(
   text: string,
-  trigger: Pick<ComposerTrigger, "start" | "query">,
+  trigger: Pick<ComposerTrigger, "start" | "query" | "modelsOnly">,
 ): boolean {
   return text.slice(0, trigger.start).trim() === ""
-    && text.slice(trigger.start + 1 + trigger.query.length).trim() === "";
+    && text.slice(composerTriggerEnd(trigger)).trim() === "";
 }

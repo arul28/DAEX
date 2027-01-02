@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
+import { PROVIDER_LOGINS_CLOUD_SETTING, saveCloudSignInSharingEnabled } from "../../../shared/providerLoginsCloudSetting";
 import { CloudApiError } from "../../../shared/cloudApiClient";
 import { BOTS_LIMIT_CODE, BOTS_LIMIT_SENTENCE } from "../../../main/services/bots/botRegistryWrites";
 import type { BrowserAccountClient } from "../account/client";
 import { createAccountSettingsNamespace } from "./accountSettings";
+import { createWebBots } from "./bots";
 import { EventBus } from "./infra/eventBus";
 
 function makeAccountClient(initialLease = 1) {
   let currentLease = initialLease;
   const client = {
+    getSnapshot: () => ({ userId: `user_${currentLease}` }),
     captureSessionLease: vi.fn(() => ({ generation: currentLease, userId: `user_${currentLease}` })),
     isSessionLeaseCurrent: vi.fn((lease: { generation: number; userId: string } | null) => (
       lease != null && lease.generation === currentLease
@@ -79,6 +82,62 @@ describe("webclient accountSettings adapter", () => {
     const d = await ns.list({ scope: ACCOUNT_SCOPE_ALL });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(d.ok && d.value[0]?.value).toBe("light");
+  });
+
+  it("keeps a fresh pre-write read ahead of the all-scope cache and a late scoped GET from another adapter", async () => {
+    const client = makeAccountClient();
+    const first = createAccountSettingsNamespace(undefined, client);
+    const second = createAccountSettingsNamespace(undefined, client);
+    const target = { scope: ACCOUNT_SCOPE_ALL, key: "providerLogins.cloud" };
+    const page = (off: string[]) => jsonResponse(200, {
+      settings: [{ ...target, value: { off }, updatedAt: "2026-12-03T00:00:00Z" }],
+    });
+    const late = Promise.withResolvers<Response>();
+    fetchMock.mockReturnValueOnce(late.promise).mockResolvedValueOnce(page([])).mockResolvedValueOnce(page(["remote"]));
+    const pending = first.get(target);
+    await second.list();
+    const latest = await second.get({ ...target, fresh: true });
+    late.resolve(page([]));
+    await pending;
+    expect(latest).toEqual({ ok: true, value: { off: ["remote"] } });
+    expect(await first.get(target)).toEqual({ ok: true, value: { off: ["remote"] } });
+    expect(await first.list()).toMatchObject({ ok: true, value: [{ ...target, value: { off: ["remote"] } }] });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    fetchMock.mockResolvedValueOnce(page(["newer"]));
+    await second.list({ fresh: true });
+    expect(await first.get(target)).toEqual({ ok: true, value: { off: ["newer"] } });
+
+    fetchMock.mockImplementationOnce(async () => {
+      client.advanceLease();
+      return page(["previous"]);
+    });
+    expect(await first.get({ ...target, fresh: true })).toMatchObject({ ok: false, unavailable: true });
+  });
+
+  it("sees a remote Scout deletion on both refresh and edit even with a warm registry", async () => {
+    const accountClient = makeAccountClient();
+    const settings = createAccountSettingsNamespace(undefined, accountClient);
+    const bots = createWebBots({ accountClient, settings, signedIn: () => true }, null);
+    const id = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const createdAt = "2026-12-14T00:00:00Z";
+    const record = {
+      v: 1, id, kind: "bot", name: "Scanner", createdAt, createdBy: { kind: "person" },
+      look: { animal: "fox", color: "orange" },
+    } as const;
+    const live = { scope: ACCOUNT_SCOPE_ALL, key: `bots.bot.${id}`, value: record, updatedAt: createdAt };
+    const deleted = { ...live, key: `bots.deleted.${id}`, value: { v: 1, deletedAt: "2026-12-15T00:00:00Z" } };
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { settings: [live] }))
+      .mockImplementation(async () => jsonResponse(200, { settings: [live, deleted] }));
+    try {
+      expect(await bots.namespace.list()).toMatchObject({ ok: true, value: { bots: [{ id }] } });
+      const rename = await bots.namespace.registryWrite({ part: "bot", botId: id, value: { ...record, name: "New" } });
+      expect(rename).toMatchObject({ ok: false, rejected: true, confirmedDeleted: true });
+      expect(await bots.namespace.list()).toMatchObject({ ok: true, value: { bots: [] } });
+      expect(fetchMock.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "GET", "GET"]);
+    } finally {
+      bots.dispose();
+    }
   });
 
   it("batches same-tick set() writes into one PUT with itemResults and preserves per-item 409 limit rejections", async () => {
@@ -192,7 +251,7 @@ describe("webclient accountSettings adapter", () => {
     });
 
     // Start an overlapping GET for an uncached scope while PUT is still in flight.
-    const overlappingGet = ns.list({ scope: "other" });
+    const overlappingGet = createAccountSettingsNamespace(undefined, client).list({ scope: "other" });
     await vi.waitFor(() => {
       expect(typeof resolveStaleGet).toBe("function");
     });
@@ -429,5 +488,201 @@ describe("webclient accountSettings adapter", () => {
     const afterLateDelete = await nsB.get({ scope: ACCOUNT_SCOPE_ALL, key: "appearance.theme" });
     expect(afterLateDelete).toEqual({ ok: true, value: "light" });
     offB?.();
+  });
+
+  it("merges concurrent same-millisecond Cloud sharing writes via ifRevision CAS without clobbering exclusions", async () => {
+    vi.useFakeTimers();
+    try {
+      const frozen = "2026-12-03T12:00:00.000Z";
+      vi.setSystemTime(new Date(frozen));
+      const client = makeAccountClient(1);
+      const ns = createAccountSettingsNamespace(undefined, client);
+
+      // Stateful relay enforcing exact ifRevision CAS + monotonic +1ms stamps in the same millisecond.
+      let stored = {
+        scope: ACCOUNT_SCOPE_ALL,
+        key: PROVIDER_LOGINS_CLOUD_SETTING,
+        value: { v: 1, enabled: true, inUse: { claude: "claude/main" }, off: [] as string[] },
+        updatedAt: frozen,
+        changedAt: frozen,
+        writerDeviceId: "device-desktop",
+      };
+      let nextMs = 1;
+      const advanceStamp = () => `2026-12-03T12:00:00.${String(nextMs++).padStart(3, "0")}Z`;
+      let injectedConcurrentEdit = false;
+
+      fetchMock.mockImplementation(async (_input, init) => {
+        if (init?.method === "GET") {
+          const snapshot = { ...stored, value: structuredClone(stored.value) };
+          if (!injectedConcurrentEdit) {
+            // Simulate another device saving an exclusion at the EXACT same millisecond after our pre-write GET.
+            injectedConcurrentEdit = true;
+            stored = {
+              ...stored,
+              value: { v: 1, enabled: true, inUse: { claude: "claude/main" }, off: ["claude/work"] },
+              updatedAt: advanceStamp(),
+              writerDeviceId: "device-other",
+            };
+          }
+          return jsonResponse(200, { ok: true, settings: [snapshot], truncated: false });
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          itemResults?: boolean;
+          settings: Array<{ scope: string; key: string; value: typeof stored.value; ifRevision?: string }>;
+        };
+        expect(body.itemResults).toBe(true);
+        const results = body.settings.map((item) => {
+          if (item.ifRevision !== undefined && item.ifRevision !== stored.updatedAt) {
+            return { status: "stale", current: { ...stored, value: structuredClone(stored.value) } };
+          }
+          const stamp = advanceStamp();
+          stored = { ...stored, value: structuredClone(item.value), updatedAt: stamp, writerDeviceId: "ade-web" };
+          return { status: "written", updatedAt: stamp };
+        });
+        const written = results.filter((r) => r.status === "written").length;
+        return jsonResponse(200, { ok: true, written, updatedAt: written > 0 ? stored.updatedAt : null, results });
+      });
+
+      const saved = await saveCloudSignInSharingEnabled(ns, false, "user_1");
+      expect(saved).toEqual({
+        ok: true,
+        value: { v: 1, enabled: false, inUse: { claude: "claude/main" }, off: ["claude/work"] },
+      });
+      // Both our toggle AND the concurrent exclusion survived on server and in cache.
+      expect(stored.value).toEqual({ v: 1, enabled: false, inUse: { claude: "claude/main" }, off: ["claude/work"] });
+      expect(await ns.get({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING })).toEqual({
+        ok: true,
+        value: { v: 1, enabled: false, inUse: { claude: "claude/main" }, off: ["claude/work"] },
+      });
+
+      // Two same-microtask conditional writes must NOT be coalesced; the second receives conflict + current.
+      const revBefore = stored.updatedAt;
+      const [win, lose] = await Promise.all([
+        ns.set({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...stored.value, enabled: true }, ifRevision: revBefore }),
+        ns.set({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...stored.value, enabled: false }, ifRevision: revBefore }),
+      ]);
+      expect(win.ok).toBe(true);
+      expect(lose.ok).toBe(false);
+      expect("rejected" in lose && lose.rejected && lose.conflict).toBe(true);
+      expect("current" in lose ? lose.current?.value : null).toEqual({ ...stored.value, enabled: true });
+
+      // A delayed conflict response carrying an older revision must NOT roll back a newer cached revision or notify subscribers.
+      const onChangedStale = vi.fn();
+      const offStale = ns.onChanged?.(onChangedStale);
+      const olderRow = { ...stored, value: { v: 1, enabled: false, inUse: {}, off: ["old"] }, updatedAt: "2026-12-03T12:00:00.001Z" };
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, {
+        ok: true,
+        written: 0,
+        updatedAt: null,
+        results: [{ status: "stale", current: olderRow }],
+      }));
+      const delayedConflict = await ns.set({
+        scope: ACCOUNT_SCOPE_ALL,
+        key: PROVIDER_LOGINS_CLOUD_SETTING,
+        value: { ...stored.value, enabled: false },
+        ifRevision: "2026-12-03T12:00:00.000Z",
+      });
+      expect(delayedConflict).toMatchObject({ ok: false, rejected: true, conflict: true, current: olderRow });
+      expect(onChangedStale).not.toHaveBeenCalled();
+      expect(await ns.get({ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING })).toEqual({
+        ok: true,
+        value: { ...stored.value, enabled: true },
+      });
+      offStale?.();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("degrades gracefully when saveCloudSignInSharingEnabled talks to an older relay that ignores ifRevision", async () => {
+    const client = makeAccountClient(1);
+    const ns = createAccountSettingsNamespace(undefined, client);
+    const initial = { v: 1, enabled: true, inUse: { openai: "openai/work" }, off: ["claude/personal"] };
+    let putCount = 0;
+
+    fetchMock.mockImplementation(async (_input, init) => {
+      if (init?.method === "GET") {
+        return jsonResponse(200, {
+          ok: true,
+          settings: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: initial, updatedAt: "2026-12-03T12:00:00.000Z" }],
+          truncated: false,
+        });
+      }
+      putCount += 1;
+      const body = JSON.parse(String(init?.body)) as { settings: Array<{ ifRevision?: string }> };
+      expect(body.settings[0]?.ifRevision).toBe("2026-12-03T12:00:00.000Z");
+      // First call: older relay with itemResults ignoring ifRevision; second call: even older relay omitting results.
+      return putCount === 1
+        ? jsonResponse(200, { ok: true, written: 1, updatedAt: "2026-12-03T12:00:01.000Z", results: [{ status: "written" }] })
+        : jsonResponse(200, { ok: true, written: 1, updatedAt: "2026-12-03T12:00:02.000Z" });
+    });
+
+    const first = await saveCloudSignInSharingEnabled(ns, false, "user_1");
+    expect(first).toEqual({ ok: true, value: { ...initial, enabled: false } });
+    const second = await saveCloudSignInSharingEnabled(ns, true, "user_1");
+    expect(second).toEqual({ ok: true, value: { ...initial, enabled: true } });
+    expect(putCount).toBe(2);
+
+    // Overlapping write during a fresh read waits for the write instead of failing with `unavailable`.
+    let resolveWrite!: (res: Response) => void;
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveWrite = resolve; }))
+      .mockResolvedValueOnce(jsonResponse(200, {
+        ok: true,
+        settings: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: true }, updatedAt: "2026-12-03T12:00:03.000Z" }],
+        truncated: false,
+      }));
+    const overlappingWrite = ns.set({ scope: ACCOUNT_SCOPE_ALL, key: "bots.read.bot_1", value: { at: "2026-12-03T12:00:03.000Z" } });
+    const freshRead = ns.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+    // A non-fresh read joining that retrying fresh read must also succeed after the retry rather than returning `unavailable`.
+    const joinedRead = ns.list({ scope: ACCOUNT_SCOPE_ALL });
+    await vi.waitFor(() => expect(resolveWrite).toBeTypeOf("function"));
+    resolveWrite(jsonResponse(200, { ok: true, updatedAt: "2026-12-03T12:00:03.000Z" }));
+    expect((await overlappingWrite).ok).toBe(true);
+    expect(await freshRead).toMatchObject({
+      ok: true,
+      value: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: true } }],
+    });
+    expect(await joinedRead).toMatchObject({
+      ok: true,
+      value: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: true } }],
+    });
+
+    // A fresh read superseded by a later GET that fails must keep its own valid 200 OK rows instead of discarding them.
+    const resolveFirstGet = Promise.withResolvers<Response>();
+    fetchMock.mockReset();
+    fetchMock
+      .mockReturnValueOnce(resolveFirstGet.promise)
+      .mockResolvedValueOnce(new Response("err", { status: 500 }));
+    const firstFresh = ns.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const failingSecondFresh = ns.list({ scope: ACCOUNT_SCOPE_ALL, fresh: true });
+    expect((await failingSecondFresh).ok).toBe(false);
+    resolveFirstGet.resolve(jsonResponse(200, {
+      ok: true,
+      settings: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: false }, updatedAt: "2026-12-03T12:00:03.500Z" }],
+      truncated: false,
+    }));
+    expect(await firstFresh).toMatchObject({
+      ok: true,
+      value: [{ scope: ACCOUNT_SCOPE_ALL, key: PROVIDER_LOGINS_CLOUD_SETTING, value: { ...initial, enabled: false } }],
+    });
+
+    // A late PUT resolving after account switch must return rejected (accountChanged) and must not notify the new account.
+    const switchClient = makeAccountClient(1);
+    const nsA = createAccountSettingsNamespace(undefined, switchClient);
+    const onChanged = vi.fn();
+    const off = nsA.onChanged?.(onChanged);
+    let resolveLatePut!: (res: Response) => void;
+    fetchMock.mockReset();
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveLatePut = resolve; }));
+    const putA = nsA.set({ scope: ACCOUNT_SCOPE_ALL, key: "appearance.theme", value: "dark" });
+    await vi.waitFor(() => expect(resolveLatePut).toBeTypeOf("function"));
+    switchClient.advanceLease();
+    resolveLatePut(jsonResponse(200, { ok: true, updatedAt: "2026-12-03T12:00:04.000Z" }));
+    expect(await putA).toMatchObject({ ok: false, rejected: true });
+    expect(onChanged).not.toHaveBeenCalled();
+    off?.();
   });
 });

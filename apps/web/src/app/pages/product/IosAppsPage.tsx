@@ -25,14 +25,14 @@ const CARDS: StackCard[] = [
     id: "build",
     tint: "blue",
     title: ["Zero-config", "cloud builds"],
-    line: "Need custom native code? DAEX compiles and signs your iOS build automatically underneath — free.",
+    line: "Need custom native code? DAEX compiles and signs your iOS build in the cloud, free.",
     media: <FilmStage film={FILMS.mac} />,
   },
   {
     id: "ship",
     tint: "dusk",
     title: ["Ship straight", "to TestFlight"],
-    line: "Connect Apple ID once; agents upload builds, release notes and screenshots from chat.",
+    line: "Connect App Store Connect once; agents upload builds, release notes and screenshots from chat. Apple's $99 a year is all you pay.",
     media: (
       <Fit aspect={2.05}>
         <AppStoreConnectPipeline />
@@ -51,9 +51,9 @@ export function IosAppsPage() {
         lead={
           <>
             <span>Work on Windows, Linux or the web. No Mac, no Xcode, no EAS fees.</span>
-            <span>Preview live on a Cloud iPhone and ship straight to TestFlight — </span>
+            <span>Preview live on a Cloud iPhone with your free credits and ship straight to TestFlight, </span>
             <span>
-              <span className="dx-free">completely free</span>.
+              <span className="dx-free">completely free</span>. You only pay Apple's $99 a year.
             </span>
           </>
         }

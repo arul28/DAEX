@@ -1,16 +1,78 @@
 import { decodeJwt } from "jose";
+import { reportOperationalFailure } from "./operationalFailures";
 import { BRAND_IMG_SRC, LEGAL_AGREEMENT_HTML, brandDocument, escapeHtml } from "./brandPage";
 import { isLoopbackHostname, trustedHttpsOrigin } from "./trustedOrigin";
 import { boundedDisplayText } from "../../worker-common/src/displayText";
-import { readBoundedBody, readBoundedFormData } from "./sinkUtils";
+import { quotaAddress, readBoundedBody, readBoundedFormData } from "./sinkUtils";
 import { constantTimeEqual } from "../../worker-common/src/crypto";
 
 const DEVICE_CODE_TTL_SECONDS = 10 * 60;
 const DEVICE_POLL_INTERVAL_SECONDS = 5;
 const DEVICE_SLOW_DOWN_INCREMENT_SECONDS = 5;
+const DEVICE_MAX_POLL_INTERVAL_SECONDS = 30;
 export const DEVICE_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEVICE_CODE_RATE_LIMIT_MAX_ATTEMPTS = 10;
 const APPROVAL_RATE_LIMIT_MAX_ATTEMPTS = 10;
+const DEVICE_PREVIEW_RATE_LIMIT_MAX_ATTEMPTS = 120;
+// Issuance allows 10 codes/min over a 10m TTL (100 concurrent pending sign-ins × 12 polls/min = 1,200/min).
+const DEVICE_TOKEN_RATE_LIMIT_MAX_ATTEMPTS = 1_200;
+const MAX_TRACKED_PREVIEW_IPS = 4_096;
+const deviceInIsolateRateByIp = new Map<string, { windowStart: number; count: number }>();
+const deviceAppPreviewRateByUser = new Map<string, { windowStart: number; count: number }>();
+
+/** Test hook: clear in-isolate `GET /device`, `POST /device/token`, and `GET /device/approve` rate limits. */
+export function resetDevicePreviewRateLimitsForTests(): void {
+  deviceInIsolateRateByIp.clear();
+  deviceAppPreviewRateByUser.clear();
+}
+
+function admitInIsolateBucket(
+  store: Map<string, { windowStart: number; count: number }>,
+  key: string,
+  maxAttempts: number,
+  now: number,
+): boolean {
+  let entry = store.get(key);
+  if (!entry || now < entry.windowStart || now - entry.windowStart >= DEVICE_RATE_LIMIT_WINDOW_MS) {
+    if (entry) store.delete(key);
+    if (store.size >= MAX_TRACKED_PREVIEW_IPS) {
+      for (const [k, existing] of store) {
+        if (now < existing.windowStart || now - existing.windowStart >= DEVICE_RATE_LIMIT_WINDOW_MS) {
+          store.delete(k);
+        }
+      }
+      if (store.size >= MAX_TRACKED_PREVIEW_IPS) {
+        const oldest = store.keys().next();
+        if (!oldest.done) store.delete(oldest.value);
+      }
+    }
+    entry = { windowStart: now, count: 0 };
+    store.set(key, entry);
+  }
+  if (entry.count >= maxAttempts) return false;
+  entry.count += 1;
+  return true;
+}
+
+export function admitDeviceInIsolateByKey(
+  bucket: "app_preview",
+  rawKey: string,
+  maxAttempts: number,
+  now: number,
+): boolean {
+  return admitInIsolateBucket(deviceAppPreviewRateByUser, `${bucket}:${rawKey}`, maxAttempts, now);
+}
+
+function admitDeviceInIsolateByIp(
+  request: Request,
+  bucket: "preview" | "token",
+  maxAttempts: number,
+  now: number,
+): boolean {
+  const rawIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (!rawIp) return true;
+  return admitInIsolateBucket(deviceInIsolateRateByIp, `${bucket}:${quotaAddress(rawIp)}`, maxAttempts, now);
+}
 const DEVICE_AUTHORIZATION_RETENTION_MS = 60 * 60_000;
 // The same 32 characters are spelled out in `apps/web/api/device.ts` (the
 // website redirect) and `apps/ios/ADE/Services/DeviceSignInApproval.swift`
@@ -543,6 +605,11 @@ async function handleDeviceApproval(
   if (request.method === "GET") {
     const userCode = normalizeUserCode(url.searchParams.get("user_code") ?? "");
     if (!userCode) return approvalForm();
+    if (!admitDeviceInIsolateByIp(request, "preview", DEVICE_PREVIEW_RATE_LIMIT_MAX_ATTEMPTS, options.now())) {
+      const limited = approvalMessage("Too many requests", "Try again in a minute.", 429);
+      limited.headers.set("retry-after", String(DEVICE_RATE_LIMIT_WINDOW_MS / 1000));
+      return limited;
+    }
     // A read-only preview. It names the computer only while the code can
     // still be confirmed: a dead code shows no client-chosen name.
     const row = await findByUserCode(env, userCode);
@@ -596,7 +663,10 @@ async function handleDeviceApproval(
   }
 
   const oauth = clerkOAuthConfig(env);
-  if (!oauth) return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
+  if (!oauth) {
+    reportOperationalFailure("device.oauth_unconfigured");
+    return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
+  }
   const authorizeUrl = await claimForClerkSignIn(env, oauth, row.device_code, url.origin, options, switchAccount);
   if (!authorizeUrl) return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
   return continueToSignIn(authorizeUrl);
@@ -747,6 +817,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind("DAEX account login is not configured.", row.device_code)
       .run();
+    reportOperationalFailure("device.oauth_unconfigured");
     return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
   }
   const { issuer, clientId } = oauth;
@@ -768,6 +839,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind("OAuth token exchange failed.", row.device_code)
       .run();
+    reportOperationalFailure("device.exchange_failed");
     return approvalMessage("Sign-in failed", "Return to DAEX and try again.", 502);
   }
   const rawTokenBody: unknown = await tokenResponse.json().catch(() => ({}));
@@ -777,6 +849,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind(message, row.device_code)
       .run();
+    if (tokenResponse.status >= 500) reportOperationalFailure("device.exchange_failed");
     return approvalMessage("Sign-in failed", "Return to DAEX and try again.", 502);
   }
   const accessToken = nonEmptyString(tokenBody.access_token);
@@ -785,6 +858,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind("OAuth token response was missing required fields.", row.device_code)
       .run();
+    if (!tokenBody.error) reportOperationalFailure("device.exchange_invalid");
     return approvalMessage("Sign-in failed", "Return to DAEX and try again.", 502);
   }
 
@@ -840,6 +914,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set code_verifier = null, oauth_state_hash = null where device_code = ? and status = 'pending'")
       .bind(row.device_code)
       .run();
+    if (approval === "unknown") reportOperationalFailure("device.approval_check_failed");
     return approval === "other_account"
       ? otherAccountPage(row.user_code)
       : approvalMessage("Try again shortly", "DAEX couldn't check this computer's account right now.", 503);
@@ -906,6 +981,13 @@ async function handleDeviceToken(
     & Pick<DeviceAuthorizationRequestOptions, "mintPairingGrant" | "escrowGrant" | "revokeEarlySessionGrant">,
 ): Promise<Response> {
   if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
+  // Gate token polling in-isolate (zero D1 writes on polling or invalid-code floods).
+  if (!admitDeviceInIsolateByIp(request, "token", DEVICE_TOKEN_RATE_LIMIT_MAX_ATTEMPTS, options.now())) {
+    return json(
+      { error: "rate_limited", error_description: "Too many device token requests. Try again shortly." },
+      { status: 429, headers: { "retry-after": String(DEVICE_RATE_LIMIT_WINDOW_MS / 1000) } },
+    );
+  }
   const body = await parseJsonBody(request);
   const deviceCode = nonEmptyString(body?.device_code);
   const deviceSecret = nonEmptyString(body?.device_secret);
@@ -948,7 +1030,10 @@ async function handleDeviceToken(
 
   const intervalMs = row.poll_interval_seconds * 1000;
   if (row.last_polled_at != null && now - row.last_polled_at < intervalMs) {
-    const nextInterval = row.poll_interval_seconds + DEVICE_SLOW_DOWN_INCREMENT_SECONDS;
+    const nextInterval = Math.min(
+      row.poll_interval_seconds + DEVICE_SLOW_DOWN_INCREMENT_SECONDS,
+      DEVICE_MAX_POLL_INTERVAL_SECONDS,
+    );
     await env.DB.prepare("update device_authorizations set last_polled_at = ?, poll_interval_seconds = ? where device_code = ?")
       .bind(now, nextInterval, deviceCode)
       .run();
@@ -962,11 +1047,15 @@ async function handleDeviceToken(
     return json({ error: "authorization_pending", interval: row.poll_interval_seconds }, { status: 400 });
   }
   if (!row.access_token || !row.expires_in) {
+    reportOperationalFailure("device.approved_grant_incomplete");
     return json({ error: "server_error" }, { status: 500 });
   }
 
   const oauth = clerkOAuthConfig(env);
-  if (!oauth) return json({ error: "server_error" }, { status: 500 });
+  if (!oauth) {
+    reportOperationalFailure("device.oauth_unconfigured");
+    return json({ error: "server_error" }, { status: 500 });
+  }
 
   // Asked again here: a join can name its code after the code was approved.
   const approval = await approvalOf(env, row.user_code, row.access_token);

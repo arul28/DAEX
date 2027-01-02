@@ -92,7 +92,10 @@ export function readOrCreateLocalDeviceId(deviceIdPath: string): string {
 
 function readNetworkInterfaces(): ReturnType<typeof os.networkInterfaces> {
   const now = Date.now();
-  if (networkInterfacesCache && networkInterfacesCache.expiresAt > now) return networkInterfacesCache.value;
+  if (networkInterfacesCache) {
+    const remaining = networkInterfacesCache.expiresAt - now;
+    if (remaining > 0 && remaining <= NETWORK_INTERFACES_CACHE_MS) return networkInterfacesCache.value;
+  }
   const value = os.networkInterfaces();
   networkInterfacesCache = { expiresAt: now + NETWORK_INTERFACES_CACHE_MS, value };
   return value;
@@ -312,8 +315,8 @@ function readLocalTailscaleDnsName(): string | null {
   return tailscaleDnsNameCache;
 }
 
-function firstPreferredHost(ipAddresses: string[]): string {
-  return ipAddresses[0] ?? os.hostname();
+function firstPreferredHost(ipAddresses: string[], tailscaleIp: string | null): string {
+  return ipAddresses[0] ?? tailscaleIp ?? os.hostname();
 }
 
 export type LocalSyncDeviceDefaults = {
@@ -347,7 +350,7 @@ export function localSyncDeviceDefaults(): LocalSyncDeviceDefaults {
     deviceType: "desktop" as SyncPeerDeviceType,
     ipAddresses: network.lanIpAddresses,
     tailscaleIp: network.tailscaleIp,
-    lastHost: firstPreferredHost(network.lanIpAddresses),
+    lastHost: firstPreferredHost(network.lanIpAddresses, network.tailscaleIp),
     metadata,
   };
 }
@@ -426,7 +429,8 @@ export function createDeviceRegistryService(args: DeviceRegistryServiceArgs) {
     next: Omit<SyncDeviceRecord, "createdAt" | "updatedAt">,
   ): boolean => {
     const lastSeenMs = existing.lastSeenAt ? Date.parse(existing.lastSeenAt) : Number.NaN;
-    if (!Number.isFinite(lastSeenMs) || Date.now() - lastSeenMs >= LOCAL_DEVICE_LAST_SEEN_REFRESH_MS) return false;
+    const ageMs = Date.now() - lastSeenMs;
+    if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= LOCAL_DEVICE_LAST_SEEN_REFRESH_MS) return false;
     return existing.siteId === next.siteId
       && existing.name === next.name
       && existing.platform === next.platform
@@ -441,6 +445,9 @@ export function createDeviceRegistryService(args: DeviceRegistryServiceArgs) {
   const ensureLocalDevice = (): SyncDeviceRecord => {
     const existing = mapDeviceRow(args.db.get<DeviceRow>("select * from devices where device_id = ? limit 1", [localDeviceId]));
     const defaults = localSyncDeviceDefaults();
+    // Choose the host from the same addresses we persist, even during a network switch.
+    const ipAddresses = defaults.ipAddresses.length > 0 ? defaults.ipAddresses : (existing?.ipAddresses ?? []);
+    const tailscaleIp = defaults.tailscaleIp ?? existing?.tailscaleIp ?? null;
     const next = {
       deviceId: localDeviceId,
       siteId: localSiteId,
@@ -451,10 +458,10 @@ export function createDeviceRegistryService(args: DeviceRegistryServiceArgs) {
       platform: existing?.platform ?? defaults.platform,
       deviceType: existing?.deviceType ?? defaults.deviceType,
       lastSeenAt: nowIso(),
-      lastHost: defaults.lastHost ?? existing?.lastHost ?? null,
+      lastHost: ipAddresses[0] ?? tailscaleIp ?? defaults.lastHost,
       lastPort: existing?.lastPort ?? null,
-      tailscaleIp: defaults.tailscaleIp ?? existing?.tailscaleIp ?? null,
-      ipAddresses: defaults.ipAddresses.length > 0 ? defaults.ipAddresses : (existing?.ipAddresses ?? []),
+      tailscaleIp,
+      ipAddresses,
       metadata: {
         ...(existing?.metadata ?? {}),
         ...defaults.metadata,
@@ -568,7 +575,7 @@ export function createDeviceRegistryService(args: DeviceRegistryServiceArgs) {
       platform: current.platform,
       deviceType: current.deviceType,
       lastSeenAt: argsIn.lastSeenAt ?? nowIso(),
-      lastHost: argsIn.lastHost ?? current.lastHost ?? firstPreferredHost(network.lanIpAddresses),
+      lastHost: argsIn.lastHost ?? current.lastHost ?? firstPreferredHost(network.lanIpAddresses, network.tailscaleIp),
       lastPort: argsIn.lastPort ?? current.lastPort,
       tailscaleIp: network.tailscaleIp ?? current.tailscaleIp,
       ipAddresses: network.lanIpAddresses.length > 0 ? network.lanIpAddresses : current.ipAddresses,

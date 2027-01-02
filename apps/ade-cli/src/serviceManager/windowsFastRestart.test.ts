@@ -37,6 +37,7 @@ describe("restartWindowsBrainServiceImmediateAsync (Windows fast-layer Brain swa
       probeRuntimeInfo: async () => {
         probeCount += 1;
         if (probeCount === 1) return { ok: false, reason: "starting" };
+        if (probeCount === 2) return { ok: true, pid: 2001, version: "1.2.144", buildHash: "old" };
         return { ok: true, pid: 2002, version: "1.2.145-beta.2", buildHash: "1002145002-abcdef123456" };
       },
       sleep: async () => {},

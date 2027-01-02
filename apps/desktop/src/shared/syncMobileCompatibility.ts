@@ -216,6 +216,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "prs.setAssignees",
   // Restart agent session. Optional: an older host simply lacks it.
   "chat.restartSession",
+  "chat.refreshIntegrations",
   // Session menu "Hand off ▸ Auto handoff…". Optional: the phone hides the
   // item unless all three are advertised, and an older host simply omits them.
   "automations.list",
@@ -232,35 +233,29 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "ai.antigravitySignInStatus",
   "ai.antigravitySignInComplete",
   "ai.antigravitySignInCancel",
+  // OpenCode accounts on this machine. Older hosts lack the polling commands.
+  "ai.opencodeAuthMethods",
+  "ai.opencodeAccounts",
+  "ai.opencodeAccountActivate",
+  "ai.opencodeAccountRename",
+  "ai.opencodeAccountRemove",
+  "ai.opencodeCloudConnect",
+  "ai.opencodeOAuthStart",
+  "ai.opencodeOAuthStatus",
+  "ai.opencodeOAuthCancel",
+  "ai.setOpencodeProviderKey",
+  "ai.clearOpencodeProviderKey",
+  "ai.copilotAccountsList",
+  "ai.copilotAccountsReuseGithub",
+  "ai.copilotAccountsSignInStart",
+  "ai.copilotAccountsSignInRead",
+  "ai.copilotAccountsSetWhere",
+  "ai.copilotAccountsRemove",
+  "ai.copilotAccountsSetDefault",
   // The Free page's "Get free models": ADE's pinned OpenCode on the chat's
   // machine. Optional: an older host leaves the page without a download.
   "ai.pinnedToolStatus",
   "ai.pinnedToolDownload",
-  // Cursor Cloud watch/open. iOS and the web client presence-gate inbound
-  // sync on these; optional so an older phone against a newer host does not
-  // go limited, and an older host simply omits the actions.
-  "ai.openCursorCloudChat",
-  "ai.watchCursorCloudMirror",
-  "ai.listCursorCloudRepositories",
-  "ai.listCursorCloudAgents",
-  "ai.listCursorCloudRuns",
-  "ai.createCursorCloudRun",
-  "ai.getCursorCloudLaneSecretNames",
-  "ai.archiveCursorCloudAgent",
-  "ai.unarchiveCursorCloudAgent",
-  "ai.deleteCursorCloudAgent",
-  "ai.getCursorCloudAgent",
-  "ai.getCursorAgentUsage",
-  "ai.listCursorCloudArtifacts",
-  "ai.downloadCursorCloudArtifact",
-  "ai.cursorCloudStreamRun",
-  "ai.cancelCursorCloudRun",
-  "ai.cursorCloudFollowUp",
-  // Cursor Cloud fleet view. The phone gates its Cloud pane affordances on
-  // these; optional so an older brain simply omits the pane instead of going
-  // limited.
-  "ai.cursorCloudFleet",
-  "ai.getCursorCloudFleet",
   // The phone's ADE Cloud page & out-of-chat approval push actions; optional so an older brain simply omits them.
   "cloud.read",
   "cloud.write",
@@ -301,7 +296,6 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "providerLogins.use",
   "providerLogins.setCloud",
   "providerLogins.setCloudAll",
-  "providerLogins.setCloudBalance",
   "providerLogins.remove",
   "providerLogins.setOnComputer",
   "providerLogins.chooseComputers",
@@ -318,10 +312,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "cloudPhone.keepAlive",
   "cloudPhone.screenshot",
   "cloudPhone.record",
-  "ai.cursorCloudResolveLane",
-  "ai.cursorCloudPullIntoLane",
-  "ai.cursorCloudStopRun",
-  // Cloud agents (Devin Cloud and Cursor Cloud). The web client's Cloud
+  // Cloud agents (Devin Cloud). The web client's Cloud
   // agents panel rides these; optional so an older host simply omits it.
   "ai.listCloudAgents",
   "ai.openCloudAgent",
@@ -335,6 +326,7 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "chat.deleteDraft",
   "chat.updateDraft",
   "chat.claimDraft",
+  "chat.claimDraftGuarded",
   // Thread comments. An older brain omits them, and the phone hides the chip.
   ...THREAD_COMMENT_ACTION_NAMES.map((action) => `chat.${action}` as const),
   // Sources favicons improve the compact phone Sources list; older hosts keep

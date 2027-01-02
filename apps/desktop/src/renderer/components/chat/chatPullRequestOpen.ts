@@ -215,7 +215,9 @@ async function openPrFromElsewhere(
       title: facts.title ?? found?.pr.title ?? null,
       state: facts.state ?? found?.pr.state ?? "open",
     },
-    mergeBlockedReason: found?.blockedReason ?? null,
+    // Merging runs through the online repository reader even when the lane's
+    // owning machine is asleep or offline.
+    mergeBlockedReason: null,
   });
   requestWorkTool("pr");
   return true;

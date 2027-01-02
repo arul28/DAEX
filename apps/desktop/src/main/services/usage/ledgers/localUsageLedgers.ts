@@ -1,7 +1,7 @@
 /**
  * History scanners for the CLI and IDE ledgers ADE reads from disk: Claude,
  * Codex, OpenClaw, Droid, Copilot's event log and VS Code transcripts, Gemini,
- * OpenCode, Cursor, and Cursor Agent. The ACP providers' own ledgers (Pi, Qwen,
+ * and OpenCode. The ACP providers' own ledgers (Pi, Qwen,
  * Grok, Copilot CLI's measured store) are read in `acpProviderLedgers.ts`, and
  * the plumbing both share is in `ledgerScanCore.ts`.
  */
@@ -73,8 +73,7 @@ const CODEX_COST_SCAN_MAX_FILES = 50_000;
 const CODEX_COST_SCAN_MAX_ENTRIES = 1_000_000;
 /** Rows per OpenCode usage read; the read pages through the table by time. */
 const OPENCODE_USAGE_PAGE_ROWS = 5_000;
-const LOCAL_CURSOR_SQLITE_RECENT_ROWS = 250_000;
-const CURSOR_CHARS_PER_TOKEN = 4;
+const CHARS_PER_TOKEN = 4;
 
 type CodexLogScanInFlight = { promise: Promise<TokenEntry[]>; state: LedgerScanCompleteness };
 let codexLogScanInFlight: CodexLogScanInFlight | null = null;
@@ -119,7 +118,7 @@ export function sanitizeClaudeProjectPath(value: string): string {
 
 function estimateTokensFromText(value: string): number {
   if (!value) return 0;
-  return Math.ceil(value.length / CURSOR_CHARS_PER_TOKEN);
+  return Math.ceil(value.length / CHARS_PER_TOKEN);
 }
 
 function claudeCacheCreationTokens(usage: Record<string, unknown>): { total: number; oneHour: number } {
@@ -1539,243 +1538,6 @@ export async function scanOpenCodeLogs(dataDir = defaultOpenCodeDataDir()): Prom
   return entries;
 }
 
-function defaultCursorDbPath(): string {
-  if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb");
-  }
-  if (process.platform === "win32") {
-    return path.join(os.homedir(), "AppData", "Roaming", "Cursor", "User", "globalStorage", "state.vscdb");
-  }
-  return path.join(os.homedir(), ".config", "Cursor", "User", "globalStorage", "state.vscdb");
-}
-
-export async function scanCursorLogs(dbPath = defaultCursorDbPath()): Promise<TokenEntry[]> {
-  const entries: TokenEntry[] = [];
-  const seen = new Set<string>();
-  const db = openReadonlyUsageDatabase(dbPath);
-  if (!db) return entries;
-
-  try {
-    const cursorRows = usageSqliteAll<{
-      key: string;
-      value: string | Uint8Array | null;
-    }>(
-      db,
-      `
-        select
-          key,
-          cast(value as blob) as value
-        from cursorDiskKV
-        order by rowid desc
-        limit ?
-      `,
-      [LOCAL_CURSOR_SQLITE_RECENT_ROWS],
-    );
-
-    for (const row of cursorRows) {
-      if (!row.key.startsWith("bubbleId:")) continue;
-      const value = safeJsonParse<Record<string, unknown>>(textFromSqliteValue(row.value), {});
-      const createdAt = typeof value.createdAt === "string" ? value.createdAt : "";
-      if (!createdAt) continue;
-      const tokenCount = isRecord(value.tokenCount) ? value.tokenCount : {};
-      let inputTokens = numberFromRecord(tokenCount, "inputTokens");
-      let outputTokens = numberFromRecord(tokenCount, "outputTokens");
-      if (inputTokens + outputTokens === 0) {
-        const estimated = typeof value.text === "string" ? estimateTokensFromText(value.text) : 0;
-        if (value.type === 1) inputTokens = estimated;
-        else outputTokens = estimated;
-      }
-      if (inputTokens + outputTokens === 0) continue;
-      const dedupeKey = `cursor:bubble:${row.key}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
-      const modelInfo = isRecord(value.modelInfo) ? value.modelInfo : {};
-      const rawModel = typeof modelInfo.modelName === "string" ? modelInfo.modelName.trim() : "";
-      const model = rawModel && rawModel !== "default"
-        ? rawModel
-        : "cursor-auto";
-      entries.push({
-        messageId: dedupeKey,
-        model,
-        inputTokens,
-        outputTokens,
-        cachedTokens: 0,
-        cacheWriteTokens: 0,
-        timestamp: timestampMsFromValue(createdAt),
-        estimation: "mixed",
-      });
-      if (entries.length >= LOCAL_COST_SCAN_MAX_ENTRIES) return entries;
-    }
-
-    // Cursor's bubble rows contain the real token counts surfaced by Cursor's
-    // UI. The agentKv rows are text blobs that require estimation and have
-    // proven noisy in parity checks, so ADE leaves them out and relies on the
-    // separate Cursor Agent transcript scanner for cursor-agent sessions.
-  } catch {
-    markLedgerScanIncomplete();
-    return entries;
-  } finally {
-    db.close();
-  }
-
-  return entries;
-}
-
-function extractCursorAgentUserQuery(text: string): string {
-  const matches = Array.from(text.matchAll(/<user_query>([\s\S]*?)<\/user_query>/g))
-    .map((match) => (match[1] ?? "").trim())
-    .filter(Boolean);
-  return (matches.length > 0 ? matches.join(" ") : text).replace(/\s+/g, " ").trim().slice(0, 500);
-}
-
-function parseCursorAgentJsonlTranscript(raw: string): Array<{ inputText: string; outputText: string; reasoningText: string }> {
-  const turns: Array<{ inputText: string; outputText: string; reasoningText: string }> = [];
-  let currentUser = "";
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const record = safeJsonParse<Record<string, unknown>>(line, {});
-    if (record.role === "user" && isRecord(record.message)) {
-      const content = Array.isArray(record.message.content) ? record.message.content : [];
-      const text = content
-        .map((block) => isRecord(block) && typeof block.text === "string" ? block.text : "")
-        .filter(Boolean)
-        .join(" ");
-      currentUser = extractCursorAgentUserQuery(text);
-      continue;
-    }
-    if (record.role === "assistant" && currentUser && isRecord(record.message)) {
-      const content = Array.isArray(record.message.content) ? record.message.content : [];
-      const outputText = content
-        .map((block) => isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : "")
-        .filter(Boolean)
-        .join("\n");
-      turns.push({ inputText: currentUser, outputText, reasoningText: "" });
-      currentUser = "";
-    }
-  }
-  return turns;
-}
-
-function parseCursorAgentTextTranscript(raw: string): Array<{ inputText: string; outputText: string; reasoningText: string }> {
-  const turns: Array<{ inputText: string; outputText: string; reasoningText: string }> = [];
-  const pendingUsers: string[] = [];
-  let active: "none" | "user" | "assistant" = "none";
-  let userLines: string[] = [];
-  let assistantLines: string[] = [];
-
-  const flushUser = () => {
-    if (userLines.length === 0) return;
-    const inputText = extractCursorAgentUserQuery(userLines.join("\n"));
-    if (inputText) pendingUsers.push(inputText);
-    userLines = [];
-  };
-
-  const flushAssistant = () => {
-    if (assistantLines.length === 0) return;
-    let outputText = "";
-    let reasoningText = "";
-    for (const line of assistantLines) {
-      if (/^\s*\[Tool result\]\b/i.test(line)) continue;
-      const thinkingMatch = line.match(/^\s*\[Thinking\]\s*/);
-      if (thinkingMatch) {
-        const body = line.replace(/^\s*\[Thinking\]\s*/, "").trim();
-        if (body) reasoningText += `${body}\n`;
-        continue;
-      }
-      if (/^\s*\[Tool call\]\s*(.+?)\s*$/i.test(line)) continue;
-      outputText += `${line}\n`;
-    }
-    if (pendingUsers.length > 0) {
-      turns.push({
-        inputText: pendingUsers.shift()!,
-        outputText: outputText.trim(),
-        reasoningText: reasoningText.trim(),
-      });
-    }
-    assistantLines = [];
-  };
-
-  for (const line of raw.split(/\r?\n/)) {
-    if (/^\s*user:\s*/i.test(line)) {
-      if (active === "user") flushUser();
-      if (active === "assistant") flushAssistant();
-      active = "user";
-      userLines = [line.replace(/^\s*user:\s*/i, "")];
-      continue;
-    }
-    if (/^\s*A:\s*/.test(line)) {
-      if (active === "user") flushUser();
-      if (active === "assistant") flushAssistant();
-      active = "assistant";
-      assistantLines = [line.replace(/^\s*A:\s*/, "")];
-      continue;
-    }
-    if (active === "user") userLines.push(line);
-    if (active === "assistant") assistantLines.push(line);
-  }
-  if (active === "user") flushUser();
-  if (active === "assistant") flushAssistant();
-  return turns;
-}
-
-function cursorAgentConversationId(filePath: string): string {
-  return createHash("sha1").update(filePath).digest("hex").slice(0, 16);
-}
-
-export async function scanCursorAgentLogs(projectsDir = path.join(os.homedir(), ".cursor", "projects")): Promise<TokenEntry[]> {
-  const entries: TokenEntry[] = [];
-  const seen = new Set<string>();
-  const files = await findRecentFiles(projectsDir, LOCAL_COST_SCAN_ALL_DAYS, [".jsonl", ".txt"]);
-  const resolvedProjectsDir = path.resolve(projectsDir);
-
-  for (const filePath of files) {
-    if (!filePath.includes(`${path.sep}agent-transcripts${path.sep}`)) continue;
-    // Cursor Agent's transcripts live under a directory named for the project
-    // path with separators dashed out (and, for long paths, truncated with a
-    // hash suffix that no longer matches). That name is the only project
-    // attribution the transcripts carry.
-    const relative = path.relative(resolvedProjectsDir, path.resolve(filePath));
-    const projectKey = relative.startsWith("..") ? "" : relative.split(path.sep)[0] ?? "";
-    try {
-      const raw = await fs.promises.readFile(filePath, "utf8");
-      const turns = filePath.endsWith(".jsonl")
-        ? parseCursorAgentJsonlTranscript(raw)
-        : parseCursorAgentTextTranscript(raw);
-      if (turns.length === 0) continue;
-      const stat = await fs.promises.stat(filePath);
-      const sessionId = cursorAgentConversationId(filePath);
-      for (let i = 0; i < turns.length; i++) {
-        const turn = turns[i]!;
-        const inputTokens = estimateTokensFromText(turn.inputText);
-        const outputTokens = estimateTokensFromText(turn.outputText);
-        const reasoningTokens = estimateTokensFromText(turn.reasoningText);
-        if (inputTokens + outputTokens === 0) continue;
-        const dedupeKey = `cursor-agent:${sessionId}:${i}`;
-        if (seen.has(dedupeKey)) continue;
-        seen.add(dedupeKey);
-        entries.push({
-          messageId: dedupeKey,
-          model: "cursor-agent-auto",
-          inputTokens,
-          outputTokens,
-          billableOutputTokens: outputTokens + reasoningTokens,
-          cachedTokens: 0,
-          cacheWriteTokens: 0,
-          timestamp: stat.mtimeMs,
-          estimation: "chars",
-          ...(projectKey ? { projectKey } : {}),
-        });
-        if (entries.length >= LOCAL_COST_SCAN_MAX_ENTRIES) return entries;
-      }
-    } catch {
-      // Skip unreadable Cursor Agent transcripts.
-      markLedgerScanIncomplete();
-    }
-  }
-
-  return entries;
-}
-
 async function findClaudeJsonlFilesInProjectDirs(projectDirs: string[], maxAgeDays: number): Promise<string[]> {
   const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
   const files = new Map<string, { path: string; mtimeMs: number }>();
@@ -1846,8 +1608,6 @@ export function usageLedgerTranscriptRoots(): Record<string, string[]> {
     // The same homes the Codex scan reads, as the Claude entry does.
     codex: [...new Set([codexHome, ...extraProviderHomes("codex")])]
       .flatMap((home) => [path.join(home, "sessions"), path.join(home, "archived_sessions")]),
-    cursor: [defaultCursorDbPath()],
-    "cursor-agent": [path.join(os.homedir(), ".cursor", "projects")],
     openclaw: defaultOpenClawAgentRoots(),
     opencode: [defaultOpenCodeDataDir()],
     droid: [defaultDroidSessionsDir()],

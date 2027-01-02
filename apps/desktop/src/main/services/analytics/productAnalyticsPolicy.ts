@@ -15,6 +15,7 @@ function bucketLabels(table: BucketTable, ...extra: string[]): Set<string> {
 }
 import { isMeaningfulUsageAction } from "../usage/usageStatsStore";
 import { ACCOUNT_MACHINE_REFUSAL_CODES } from "../../../shared/accountMachineRefusal";
+import { accountDeleteAnalyticsProperties } from "../../../shared/accountDelete";
 import { UPDATE_BLOCK_CAUSES } from "../../../shared/updateBlock";
 import { ACCOUNT_PUBLISH_FAILURE_CAUSES, AUTO_UPDATE_INSTALL_ABORT_REASONS, PENDING_INSTALL_HANDOFF_STEPS } from "../../../shared/types";
 import {
@@ -49,12 +50,16 @@ import {
   APP_BANNER_ANALYTICS_ACTIONS,
   APP_BANNER_ANALYTICS_IDS,
   APP_BANNER_ANALYTICS_TONES,
+  WHATS_NEW_PAGE_ANALYTICS_IDS,
+  WHATS_NEW_TRIGGERS,
   GITHUB_AUTH_CONNECT_MODE_VALUES,
   GITHUB_AUTH_METHOD_VALUES,
   GITHUB_GH_EXPIRING_VALUES,
   GITHUB_WRITE_METHOD_VALUES,
   HOME_CHECKOUT_MODES,
   HOME_LANDING_GATE_MODES,
+  HOME_SAMPLE_PROMPT_GROUPS,
+  HOME_SAMPLE_PROMPTS,
   HOME_PROMPT_DESTINATIONS,
   WEB_NO_MACHINE_HOME_CTAS,
   WEB_NO_MACHINE_HOME_SURFACES,
@@ -254,7 +259,9 @@ const STRING_PROPERTIES = new Set([
   "copilot_mode", "copilot_end_reason", "brake_cause", "annotation_kind",
   "auth_method", "write_method", "gh_expiring", "connect_mode",
   "banner_id", "banner_action", "banner_tone",
+  "page_id",
   "project_count_bucket", "free_github_gate_mode", "destination", "checkout_mode",
+  "sample_prompt_group", "sample_prompt",
   "storage_kind", "credential_source",
 ]);
 const NUMBER_PROPERTIES = new Set([
@@ -436,6 +443,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "machine_unforgotten",
   "this_computer_removed",
   "signed_out_removed",
+  "delete_account",
   // The person shares this computer's gh sign-in with the account, or takes it
   // off, from Settings › GitHub (feature "connections"), once the vault accepts
   // it: outcome completed only. The background sync never records these. Never
@@ -644,7 +652,6 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "account_signed_out",
   "default_selected",
   "balance_changed",
-  "auto_start_changed",
   "subagent_cache_changed",
   "main_cache_changed",
   "extra_usage_stop_changed",
@@ -838,6 +845,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // landing seen, first prompt attempted/blocked/sent, instant hosted project
   // created, and cloud chat auto-opened. Closed enums and numeric ms only.
   "home_landing_seen",
+  "home_sample_prompt_used",
   "home_prompt_attempted",
   "home_prompt_blocked",
   "home_prompt_sent",
@@ -879,6 +887,11 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "banner_shown",
   "banner_clicked",
   "banner_dismissed",
+  // One "What's new" page read (feature "whats_new", `whatsNewAnalytics.ts`),
+  // sent when the person leaves it: `page_id`, what opened the window
+  // (`trigger`), the time on it (`duration_ms`), and how it ended: `completed`
+  // (its button), `moved_on`, `dismissed` or `abandoned` (the window went away).
+  "whats_new_page_viewed",
 ]);
 
 const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>> = {
@@ -910,8 +923,11 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     ...GITHUB_CONNECT_FUNNEL_KEYS,
     // App-wide banner impression/click/dismissal (`bannerAnalytics.ts`): closed values only.
     "banner_id", "banner_action", "banner_tone",
+    // Which "What's new" page (`whatsNewAnalytics.ts`): the catalogue's closed ids.
+    "page_id",
     // Focus Home funnel, Onboarding Tour trigger, Publish to GitHub, and Artifacts/Copy health.
     "has_projects", "project_count_bucket", "free_github_gate_mode",
+    "sample_prompt_group", "sample_prompt",
     "destination", "checkout_mode", "wait_ms", "trigger",
     "storage_kind", "credential_source",
   ]),
@@ -1069,7 +1085,7 @@ export type CloudSnapshotAnalyticsValue = (typeof CLOUD_SNAPSHOT_ANALYTICS_VALUE
 
 /** The closed provider family list every event's `provider` is checked against. */
 export const PROVIDER_VALUES: ReadonlySet<string> = new Set([
-  "codex", "openai", "claude", "cursor", "droid", "opencode", "pi", "muse", "gemini", "lmstudio", "local", "other",
+  "codex", "openai", "claude", "droid", "opencode", "pi", "muse", "gemini", "lmstudio", "local", "other",
   // The ACP and SDK chat providers (`AgentChatProvider`). Without them a
   // failed Kimi, Copilot or Qwen turn read as `other` in `$ai_generation`
   // and lost its `provider` on `ade_work_session_completed`.
@@ -1115,7 +1131,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "keyboard",
     // The ADE account sign-in funnel (action "sign_in").
     "account_sign_in",
-    // The account's own lifecycle on this computer (action "signed_out_removed").
+    // The account's own lifecycle on this computer (signed_out_removed, delete_account).
     "account",
     // The desktop "Star ADE on GitHub" pill.
     "star_prompt",
@@ -1137,6 +1153,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "artifacts",
     // App-wide banners (`bannerAnalytics.ts`: shown, clicked, dismissed).
     "app_banner",
+    // "What's new" pages (`whatsNewAnalytics.ts`: which page, how long, its button).
+    "whats_new",
   ]),
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
@@ -1183,6 +1201,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // macOS `launchctl kickstart -k` intentional restart fallback (`brain_kickstart_restart`)
     // and quiet automatic What's New pill suppression/dismissal (`automatic_whats_new`).
     "fallback", "suppressed", "dismissed",
+    // The person went on to another "What's new" page (`whats_new_page_viewed`).
+    "moved_on",
     // One-time `file://` -> `daex-ui://app/` renderer storage migration outcomes
     // (`ui_origin_migration`, feature "updates"; `failed` is in the common set above).
     "migrated", "fresh_profile", "timed_out",
@@ -1243,7 +1263,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "size_small", "size_medium", "size_large", "size_xlarge",
     "size_c-4x16", "size_c-4x32", "size_vm-2x8", "size_vm-8x32",
     // The provider of a sign-in saved for cloud machines (`CLOUD_SIGN_INS`).
-    "signin_claude", "signin_codex", "signin_cursor", "signin_droid", "signin_grok",
+    "signin_claude", "signin_codex", "signin_droid", "signin_grok",
     "signin_copilot", "signin_devin", "signin_muse", "signin_openrouter", "signin_qwen",
     // The two iOS live-view backends, prefixed for the same reason the tool ids
     // are. `backend_window` captures the Simulator window on this Mac;
@@ -1356,7 +1376,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   ]),
   provider: PROVIDER_VALUES,
   model_family: new Set([
-    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku", "cursor", "gemini",
+    "gpt_5", "openai_reasoning", "claude_sonnet", "claude_opus", "claude_haiku", "gemini",
     "grok", "muse", "local", "other",
   ]),
   duration_bucket: new Set(["under_10s", "under_1m", "under_5m", "under_30m", "under_2h", "over_2h"]),
@@ -1408,6 +1428,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     // Onboarding tour triggers and Publish to GitHub entry triggers.
     ...TOUR_TRIGGERS,
     ...PUBLISH_TRIGGERS,
+    ...WHATS_NEW_TRIGGERS,
   ]),
   user_action: new Set(["accepted", "deferred", "dismissed"]),
   // A closed, code-authored vocabulary with no user data in it, which is why it
@@ -1462,8 +1483,11 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   banner_id: new Set<string>(APP_BANNER_ANALYTICS_IDS),
   banner_action: new Set<string>(APP_BANNER_ANALYTICS_ACTIONS),
   banner_tone: new Set<string>(APP_BANNER_ANALYTICS_TONES),
+  page_id: new Set<string>(WHATS_NEW_PAGE_ANALYTICS_IDS),
   project_count_bucket: new Set<string>(["0", "1", "2_5", "6_plus"]),
   free_github_gate_mode: new Set<string>(HOME_LANDING_GATE_MODES),
+  sample_prompt_group: new Set<string>(HOME_SAMPLE_PROMPT_GROUPS),
+  sample_prompt: new Set<string>(HOME_SAMPLE_PROMPTS),
   destination: new Set<string>(HOME_PROMPT_DESTINATIONS),
   checkout_mode: new Set<string>(HOME_CHECKOUT_MODES),
   storage_kind: new Set<string>(PUBLISH_STORAGE_KINDS),
@@ -1613,6 +1637,11 @@ export function sanitizeProductAnalyticsProperties(
 ): Record<string, string | number | boolean> {
   const sanitized: Record<string, string | number | boolean> = {};
   if (!properties || typeof properties !== "object" || Array.isArray(properties)) return sanitized;
+  if (event === "ade_feature_used" && typeof properties.action === "string" && properties.action.trim() === "delete_account") {
+    const deletion = accountDeleteAnalyticsProperties(properties);
+    if (deletion && properties.source === "renderer_route") deletion.source = properties.source;
+    return deletion ?? {};
+  }
   let visited = 0;
   for (const key in properties) {
     if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;

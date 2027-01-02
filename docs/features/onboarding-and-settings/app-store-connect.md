@@ -23,7 +23,11 @@ Verify:
 
 Which computers receive the vault items is controlled by their computer scope
 (`where`). A computer outside it receives no value ("withheld"), so `daex asc`
-and writes there fail closed and status reports "Off on this computer".
+and writes there fail closed and status reports "Off on this computer". A cloud
+TestFlight release (`daex apple release --machine cloud`) reads the default team
+key as DAEX Cloud (`forCloud: true`): if `where` excludes DAEX Cloud, the server
+refuses with 409 `appstore_off_in_cloud`, and `apple plan ship` and `--dry-run`
+report it unavailable.
 A signed-out computer keeps its keys in its own encrypted credential file
 (`app-store-connect` and `app-store-connect-teams`), never synced or uploaded
 unless explicitly migrated.

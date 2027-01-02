@@ -1,3 +1,4 @@
+import { deleteClaimCutoff, notDeletingSql } from "./jobs";
 import { reportCloudFailure, type CloudEnv } from "./store";
 
 /**
@@ -25,6 +26,8 @@ export const LAUNCH_AGENT_STAGE = "agent";
 
 /** The launch states whose computer's use is noted (`noteLaunchComputerUse`): its brain runs, and a sweep or a Retry could still delete it. */
 const USE_NOTED_STATES = ["joined", "waiting_for_sign_in", "running", "failed"] as const;
+/** A command runs with no brain there: it counts from the start of the launch to after its cancel. */
+const COMMAND_NOTED_STATES = [...USE_NOTED_STATES, "making", "joining", "needs_approval", "cancelled", "retrying"] as const;
 
 /**
  * The brain's `/use`, or an activity report naming work (a terminal, a chat
@@ -37,16 +40,41 @@ const USE_NOTED_STATES = ["joined", "waiting_for_sign_in", "running", "failed"] 
  */
 export async function noteLaunchComputerUse(env: CloudEnv, instanceId: string, now: number, states: readonly string[] = USE_NOTED_STATES): Promise<void> {
   try {
-    await env.DB.prepare(`
-      update cloud_launches set computer_used_at = ? where instance_id = ? and computer_used_at is null
-        and state in (select value from json_each(?))
-        and not exists (
-          select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
-          where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
-        )
-    `).bind(now, instanceId, JSON.stringify(states), LAUNCH_AGENT_STAGE).run();
+    await noteUseStatement(env, instanceId, now, states).run();
   } catch (error) {
     reportCloudFailure("cloud.launch_computer_use_note_failed", { instanceId, message: error instanceof Error ? error.name : "unknown" });
+  }
+}
+
+const commandComputerSql = () => `select 1 from cloud_computers c where c.instance_id = ? and c.deleted_at is null and ${notDeletingSql("c")}`;
+
+const noteUseStatement = (env: CloudEnv, instanceId: string, now: number, states: readonly string[], cutoff?: number): D1PreparedStatement =>
+  env.DB.prepare(`
+    update cloud_launches set computer_used_at = ? where instance_id = ? and computer_used_at is null
+      and state in (select value from json_each(?))
+      and not exists (
+        select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
+        where json_extract(value, '$.id') = ? and coalesce(json_extract(value, '$.status'), 'pending') not in ('pending', 'skipped')
+      )
+      ${cutoff == null ? "" : `and exists (${commandComputerSql()})`}
+  `).bind(now, instanceId, JSON.stringify(states), LAUNCH_AGENT_STAGE, ...(cutoff == null ? [] : [instanceId, cutoff]));
+
+/**
+ * The same note for a command that is about to run, and whether it may. Any command can write files, so none runs before
+ * its use is written: a delete that comes after this write sees it, and one that claimed the computer first refuses it.
+ */
+export async function noteCommandUse(env: CloudEnv, instanceId: string, now: number): Promise<"noted" | "deleting" | "failed"> {
+  try {
+    // A computer can have no launch to update, so check the same condition independently in this transaction.
+    const cutoff = deleteClaimCutoff(now);
+    const [, live] = await env.DB.batch([
+      noteUseStatement(env, instanceId, now, COMMAND_NOTED_STATES, cutoff),
+      env.DB.prepare(commandComputerSql()).bind(instanceId, cutoff),
+    ]);
+    return live?.results?.length ? "noted" : "deleting";
+  } catch (error) {
+    reportCloudFailure("cloud.launch_computer_use_note_failed", { instanceId, message: error instanceof Error ? error.name : "unknown" });
+    return "failed";
   }
 }
 

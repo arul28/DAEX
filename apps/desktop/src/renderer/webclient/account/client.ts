@@ -1,4 +1,5 @@
-import { encodeCodedErrorMessage, parseCodedErrorMessage } from "../../../shared/codedError";
+import { codedError, encodeCodedErrorMessage, parseCodedErrorMessage, withRefusalCode } from "../../../shared/codedError";
+import { ACCOUNT_DELETE_TIMEOUT_MS, accountDeleteResponseError, accountDeleteTransportError } from "../../../shared/accountDelete";
 import { fetchDevTestSessionToken } from "./devTestSession";
 import { createProjectChangeWatch } from "./projectChangeWatch";
 import {
@@ -10,7 +11,8 @@ import {
 import { LATEST_RELEASES_PATH, type LatestReleasesResponse } from "../../../../../account-directory/src/latestReleasesContract";
 import { ACCOUNT_DELETE_PATH } from "../../../../../account-directory/src/clientMinimumContract";
 import { parseLatestReleasesPayload } from "../../../shared/latestByTrack";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 // Loaded on the first read, so the signed-out page does not pay for it.
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata } from "../../../shared/accountProject";
@@ -449,6 +451,9 @@ export class BrowserAccountClient {
   private session: BrowserAccountSession | null = null;
   private sessionGeneration = 0;
   private machinesApplyEpoch = 0;
+  // A late machine list must not replace a newer answer, including a failed read.
+  private machineReadsStarted = 0;
+  private machineReadSettled = 0;
   private cloudWriteEpoch = 0;
   private refreshPromise: Promise<string> | null = null;
   private persistedSessionLoadPromise: Promise<PersistedBrowserAccountSession | null> | null = null;
@@ -866,19 +871,20 @@ export class BrowserAccountClient {
    * browser out. Throws a sentence to show when the account was not deleted;
    * the session stays then.
    */
-  async deleteAccount(): Promise<BrowserAccountSnapshot> {
+  async deleteAccount(userId = this.sessionUserId()): Promise<BrowserAccountSnapshot> {
+    if (!userId || userId !== this.sessionUserId()) throw accountDeleteTransportError({ code: "signed_out" });
     let answer: { status: number; body: unknown };
     try {
-      answer = await this.allowedDirectoryRequest({ method: "POST", path: ACCOUNT_DELETE_PATH, body: { confirm: "delete" } });
+      answer = await this.allowedDirectoryRequest(
+        { method: "POST", path: ACCOUNT_DELETE_PATH, body: { confirm: "delete" } },
+        { timeoutMs: ACCOUNT_DELETE_TIMEOUT_MS },
+      );
     } catch (cause) {
-      if (parseCodedErrorMessage(cause).code === "signed_out") throw new Error(`Sign in to ${BRAND.NAME} to delete your account.`);
-      throw new Error(`${BRAND.NAME} couldn't reach your account. Check your connection and try again.`);
+      throw accountDeleteTransportError(cause);
     }
-    const body = answer.body && typeof answer.body === "object" ? answer.body as Record<string, unknown> : {};
-    if (answer.status < 200 || answer.status >= 300 || body.deleted !== true) {
-      const error = body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : {};
-      throw new Error(typeof error.message === "string" && error.message.trim() ? error.message : "Your account was not deleted. Try again.");
-    }
+    const refusal = accountDeleteResponseError(answer);
+    if (refusal) throw refusal;
+    if (this.sessionUserId() !== userId) return this.getSnapshot();
     return await this.signOut();
   }
 
@@ -933,21 +939,35 @@ export class BrowserAccountClient {
     this.bootstrapSeedStore.store(seed, this.bootstrapSeedContext());
   }
 
-  async loadMachines(): Promise<BrowserAccountSnapshot> {
+  /**
+   * `machinesUnconfirmed`: this read got no answer for the account signed in
+   * now, so `machines` is the last list. It can label a computer, but can't say
+   * how the computer is set up. The kept snapshot never has the mark.
+   */
+  async loadMachines(): Promise<BrowserAccountSnapshot & { machinesUnconfirmed?: true }> {
     const config = this.config;
     if (!config) return this.getSnapshot();
-    const sessionAtStart = this.session;
-    const userIdAtStart = sessionAtStart?.userId ?? null;
+    const userIdAtStart = this.session?.userId ?? null;
+    const read = ++this.machineReadsStarted;
+    const unconfirmed = () => ({ ...this.getSnapshot(), machinesUnconfirmed: true as const });
     let accessToken: string;
     try {
       accessToken = await this.getAccessToken();
     } catch {
-      return this.getSnapshot();
+      this.machineReadSettled = Math.max(this.machineReadSettled, read);
+      return unconfirmed();
     }
+    // A normal token refresh can replace the session. Bind the directory
+    // request to the resulting session, even if the same person signs in again.
+    const generation = this.sessionGeneration;
+    if (!this.session || this.session.accessToken !== accessToken
+      || (userIdAtStart !== null && this.session.userId !== userIdAtStart)
+      || read < this.machineReadSettled) return unconfirmed();
     const result = await this.readMachinesWith(config, accessToken);
-    if (!this.session || (userIdAtStart !== null && this.session.userId !== userIdAtStart)) {
-      return this.getSnapshot();
+    if (!this.session || generation !== this.sessionGeneration || read < this.machineReadSettled) {
+      return unconfirmed();
     }
+    this.machineReadSettled = read;
     await this.applyDirectoryResult(result);
     return this.getSnapshot();
   }
@@ -1515,6 +1535,28 @@ export class BrowserAccountClient {
   }
 
   /**
+   * Account-directory calls for GitHub Copilot multi-account OAuth, using this
+   * browser's own account session (zero-wake: never requires waking a Cloud VM).
+   * Never exposes `/github/copilot/token` to the browser.
+   */
+  async copilotGithubRequest(request: {
+    method: "GET" | "POST" | "PUT" | "DELETE";
+    path: string;
+    body?: Record<string, unknown>;
+  }): Promise<{ status: number; body: unknown }> {
+    const [pathname] = request.path.split("?");
+    const allowed = (request.method === "GET" && pathname === "/github/copilot/accounts")
+      || (request.method === "POST" && pathname === "/github/copilot/accounts/reuse-github")
+      || (request.method === "POST" && pathname === "/github/copilot/sign-in")
+      || (request.method === "PUT" && pathname === "/github/copilot/default-cloud")
+      || (request.method === "GET" && /^\/github\/copilot\/sign-in\/gc_[0-9a-f]{32}$/.test(pathname ?? ""))
+      || (request.method === "PUT" && /^\/github\/copilot\/accounts\/\d+\/where$/.test(pathname ?? ""))
+      || (request.method === "DELETE" && /^\/github\/copilot\/accounts\/\d+$/.test(pathname ?? ""));
+    if (!allowed) throw new Error(encodeCodedErrorMessage("invalid_args", "That account call is not allowed here."));
+    return await this.allowedDirectoryRequest(request);
+  }
+
+  /**
    * One ADE Cloud call with this browser's own account token: the account's
    * access and plan reads, and the plan and billing calls (Stripe's checkout,
    * the billing portal, the free plan's card, extra hours and disk, a plan's
@@ -1546,7 +1588,12 @@ export class BrowserAccountClient {
     const response = await this.allowedDirectoryRequest({ method: "POST", path, body: { ...body } },
       path === "/account/projects/hosted" ? { timeoutMs: CLOUD_REQUEST_TIMEOUT_MS } : {});
     if (response.status < 200 || response.status >= 300) {
-      throw new Error((response.body as { error?: { message?: string } })?.error?.message ?? "Check your account and try again.");
+      const errObj = (response.body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
+      const message = typeof errObj?.message === "string" && errObj.message.trim()
+        ? errObj.message.trim()
+        : "Check your account and try again.";
+      const code = typeof errObj?.code === "string" && errObj.code.trim() ? errObj.code.trim() : null;
+      throw code ? codedError(withRefusalCode(code, message), code) : new Error(message);
     }
     return response.body;
   }
@@ -1573,10 +1620,10 @@ export class BrowserAccountClient {
   }
 
   /** Takes a project off the account's list, as the desktop's `project.accountRemove`. */
-  async removeAccountProject(projectId: string): Promise<AccountProjectChangeResult> {
+  async removeAccountProject(projectId: string, confirmHostedDeletion = false): Promise<AccountProjectChangeResult> {
     const { ACCOUNT_PROJECT_ID_PATTERN, accountProjectRemovePath } = await import("../../../shared/accountProject");
     if (!ACCOUNT_PROJECT_ID_PATTERN.test(projectId)) return { ok: false, code: "not_found", message: "That project is not on your account." };
-    return await this.changeAccountProject({ path: accountProjectRemovePath(projectId) });
+    return await this.changeAccountProject({ path: accountProjectRemovePath(projectId), body: { confirmHostedDeletion } });
   }
 
   private async changeAccountProject(request: { path: string; body?: Record<string, unknown> }): Promise<AccountProjectChangeResult> {
@@ -1665,25 +1712,29 @@ export class BrowserAccountClient {
 
   /** A directory call whose path the caller already checked; one retry after a 401. */
   private async allowedDirectoryRequest(request: {
-    method: "GET" | "POST" | "DELETE";
+    method: "GET" | "POST" | "PUT" | "DELETE";
     path: string;
     body?: Record<string, unknown>;
   }, options: { timeoutMs?: number } = {}): Promise<{ status: number; body: unknown }> {
     const config = this.config;
     if (!config) throw new Error(encodeCodedErrorMessage("no_directory", "Account sign-in isn't configured for this web client."));
     const signedOut = () => new Error(encodeCodedErrorMessage("signed_out", `Sign in to your ${BRAND.NAME} account.`));
+    const sentFor = this.sessionUserId();
     let token: string;
     try {
       token = await this.getAccessToken();
     } catch {
       throw signedOut();
     }
+    // getAccessToken can finish with a different account if the person switched during refresh.
+    if (request.path === ACCOUNT_DELETE_PATH && (!sentFor || this.sessionUserId() !== sentFor)) throw signedOut();
     const conditionalEligible = request.method === "GET" && request.path === CLOUD_ACCOUNT_PATH;
     const isMutation = request.method !== "GET";
     if (isMutation) {
       this.invalidateBootstrapCloudSeed();
     }
     const requestUrl = `${config.directoryBaseUrl}${request.path}`;
+    let deletionTimer: ReturnType<typeof setTimeout> | undefined;
     const send = async (accessToken: string): Promise<{
       response: Response;
       subject: string | null;
@@ -1718,10 +1769,11 @@ export class BrowserAccountClient {
         });
         return { response, subject, startEpoch, lookup };
       } finally {
-        clearTimeout(timer);
+        // The deletion isn't confirmed until we finish reading the response body.
+        if (request.path === ACCOUNT_DELETE_PATH) deletionTimer = timer;
+        else clearTimeout(timer);
       }
     };
-    const sentFor = this.sessionUserId();
     try {
       let attempt: {
         response: Response;
@@ -1732,6 +1784,7 @@ export class BrowserAccountClient {
       try {
         attempt = await send(token);
         if (attempt.response.status === 401) {
+          clearTimeout(deletionTimer);
           await attempt.response.body?.cancel().catch(() => undefined);
           let refreshed: string;
           try {
@@ -1755,7 +1808,8 @@ export class BrowserAccountClient {
       let body: unknown;
       try {
         body = await readBoundedAccountDirectoryJson(response);
-      } catch {
+      } catch (cause) {
+        if (request.path === ACCOUNT_DELETE_PATH && isAbortError(cause)) throw cause;
         body = undefined;
         await response.body?.cancel().catch(() => undefined);
       }
@@ -1764,6 +1818,7 @@ export class BrowserAccountClient {
       }
       return { status: response.status, body };
     } finally {
+      clearTimeout(deletionTimer);
       if (isMutation) {
         this.invalidateBootstrapCloudSeed();
       }
@@ -2007,7 +2062,13 @@ export class BrowserAccountClient {
       return { ok: true, machineKey };
     } catch (cause) {
       if (isAbortError(cause) || controller.signal.aborted) {
-        throw new Error(REMOVAL_TIMEOUT_MESSAGE);
+        const timeout = new Error(REMOVAL_TIMEOUT_MESSAGE);
+        if (controller.signal.aborted) {
+          reportPersistenceFailure("web_machine_remove", "timeout");
+          // The cloud box action must respect the same reporting budget.
+          markReportedToSentry(timeout);
+        }
+        throw timeout;
       }
       throw cause;
     } finally {

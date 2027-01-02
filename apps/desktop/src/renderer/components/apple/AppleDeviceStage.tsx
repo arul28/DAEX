@@ -22,6 +22,7 @@ import {
   type DeviceGeometry,
   type DeviceInput,
 } from "../device/DeviceFlatView";
+import type { DeviceScreenSource } from "../device/deviceScreenSource";
 
 /**
  * The stage: black, the decoder, and whichever presenter is showing it.
@@ -42,12 +43,10 @@ export type AppleDeviceStageProps = {
   /** Bearer token for the reader's `Authorization` header. */
   streamToken?: string | null;
   /**
-   * A picture someone else already draws (the ADE Cloud iPhone, painted in
-   * main and decoded by `useCloudPhoneFrames`), used instead of a stream.
-   * The stage shows that canvas in flat mode and samples it in 3D, the same
-   * as its own decoder's.
+   * A picture someone else already has (the DAEX Cloud iPhone's
+   * `useCloudPhoneFrames`), used instead of a stream. Memoize it.
    */
-  screenSource?: { canvas: HTMLCanvasElement | null; pixelSize: { width: number; height: number } | null } | undefined;
+  screenSource?: DeviceScreenSource | undefined;
   /** The stream's reconnect: only with `streamUrl`. */
   reconnectNonce?: number;
   mode: AppleStageMode;
@@ -178,7 +177,10 @@ export function AppleDeviceStage({
   const realisticBody = useAppStore((s) => s.appleDevice.realisticBody);
   const [decoderCanvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
   const [decodedPixelSize, setScreenPixelSize] = useState<{ width: number; height: number } | null>(null);
-  const canvas = screenSource ? screenSource.canvas : decoderCanvas;
+  const canvas = !screenSource ? decoderCanvas : screenSource.kind === "canvas" ? screenSource.canvas : null;
+  const liveScreen = screenSource?.kind === "video" || screenSource?.kind === "frames" ? screenSource : null;
+  const screenElement = screenSource?.kind === "video" ? screenSource.video : canvas;
+  const nativeSurface = screenSource?.kind === "native" ? screenSource.surface : null;
   const screenPixelSize = screenSource ? screenSource.pixelSize : decodedPixelSize;
   const [geometry, setGeometry] = useState<DeviceGeometry | null>(null);
 
@@ -241,8 +243,8 @@ export function AppleDeviceStage({
             onCanvas={setCanvas}
             className={flat ? "ring-1 ring-inset ring-fg/[0.06]" : undefined}
           />
-        ) : screenSource ? (
-          <ExternalScreenCanvas canvas={screenSource.canvas} className={flat ? "ring-1 ring-inset ring-fg/[0.06]" : undefined} />
+        ) : screenElement ? (
+          <ExternalScreen element={screenElement} className={flat ? "ring-1 ring-inset ring-fg/[0.06]" : undefined} />
         ) : null}
       </div>
 
@@ -252,17 +254,19 @@ export function AppleDeviceStage({
           devicePointSize={devicePointSize}
           orientation={orientation}
           ariaLabel="iOS Simulator screen"
-          interactive={interactive}
+          // A native view over the screen takes its own touches and keys.
+          interactive={interactive && !nativeSurface}
           onDeviceInput={onDeviceInput}
           onDeviceScroll={onDeviceScroll}
           onDeviceKey={onDeviceKey}
           onGeometryChange={setGeometry}
-          screenOverlay={renderScreenOverlay?.(flatDeviceToView(geometry))}
+          screenOverlay={nativeSurface ?? renderScreenOverlay?.(flatDeviceToView(geometry))}
           railInset={railInset}
         />
       ) : (
         <AppleDevice3DView
           screenCanvas={canvas}
+          liveScreen={liveScreen}
           resetNonce={viewNonce}
           frames={frames}
           family={family}
@@ -291,22 +295,22 @@ export function AppleDeviceStage({
 }
 
 /**
- * Puts a canvas drawn elsewhere into the screen box: the same place, size and
+ * Puts an element made elsewhere into the screen box: the same place, size and
  * parking the stage's own decoder canvas gets, so flat and 3D read it alike.
  */
-function ExternalScreenCanvas({ canvas, className }: { canvas: HTMLCanvasElement | null; className?: string | undefined }) {
+function ExternalScreen({ element, className }: { element: HTMLCanvasElement | HTMLVideoElement; className?: string | undefined }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const element = host.current;
-    if (!element || !canvas) return undefined;
-    canvas.style.width = "100%";
-    canvas.style.height = "100%";
-    canvas.style.display = "block";
-    element.appendChild(canvas);
+    const node = host.current;
+    if (!node) return undefined;
+    Object.assign(element.style, { width: "100%", height: "100%", display: "block", objectFit: "fill" });
+    node.appendChild(element);
+    // The browser pauses a video that leaves the page and does not start it again.
+    if (element instanceof HTMLVideoElement && element.paused && element.srcObject) void element.play().catch(() => {});
     return () => {
-      if (canvas.parentElement === element) element.removeChild(canvas);
+      if (element.parentElement === node) node.removeChild(element);
     };
-  }, [canvas]);
+  }, [element]);
   return <div ref={host} className={cn("h-full w-full", className)} />;
 }
 

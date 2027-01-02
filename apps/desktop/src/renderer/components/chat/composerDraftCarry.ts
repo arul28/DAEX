@@ -7,6 +7,7 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
 import { isPortableDraftAttachment, partitionDraftMachineAttachments } from "./draftAttachmentTransfer";
 
 /** All a person put in a prompt box, on its way to another one. Model and settings stay with their box. */
@@ -21,6 +22,8 @@ export type ComposerDraftContent = {
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
   /** Where the files are. */
   machine: OpenProjectBinding | null;
+  /** Per-file owners captured from the source draft before transfer. */
+  attachmentOwnersByPath?: Record<string, OpenProjectBinding>;
   /** Files and selected elements that stay in the old box (`ComposerFileRoom`). */
   leftBehind: number;
 };
@@ -35,6 +38,8 @@ export type ComposerFileRoom = "all" | "copies" | "none";
 export function isSameMachine(a: OpenProjectBinding | null, b: OpenProjectBinding | null): boolean {
   if (!a || !b) return a === b;
   if (a.key === b.key) return true;
+  // Personal adapters use local-shaped pins even on different computers.
+  if (personalAttachmentMachineId(a) || personalAttachmentMachineId(b)) return false;
   return a.kind === "remote" ? b.kind === "remote" && a.targetId === b.targetId : b.kind !== "remote";
 }
 
@@ -52,11 +57,26 @@ export function draftContentFor(
   const stays = new Set<AgentChatFileRef>([...removed, ...linkedAttachments]);
   const visuals = box.iosContextItems.length + box.appControlContextItems.length + box.builtInBrowserContextItems.length;
   const attachments = box.attachments.filter((attachment) => !stays.has(attachment));
+  let attachmentOwnersByPath: Record<string, OpenProjectBinding> | undefined;
+  if (box.attachmentOwnersByPath && attachments.length) {
+    const keptOwners: Record<string, OpenProjectBinding> = {};
+    let keptCount = 0;
+    for (const file of attachments) {
+      if (file.type === "image-url") continue;
+      if (!Object.hasOwn(box.attachmentOwnersByPath, file.path)) continue;
+      const owner = box.attachmentOwnersByPath[file.path];
+      if (!owner || Object.hasOwn(keptOwners, file.path)) continue;
+      keptOwners[file.path] = owner;
+      keptCount += 1;
+    }
+    if (keptCount > 0) attachmentOwnersByPath = keptOwners;
+  }
   return {
     ...box,
     text: renumberAttachmentTokens(box.text, box.attachments, attachments),
     attachments,
     attachmentDraftIds: box.attachmentDraftIds.filter((_, index) => !stays.has(box.attachments[index]!)),
+    attachmentOwnersByPath,
     iosContextItems: [],
     appControlContextItems: [],
     builtInBrowserContextItems: [],

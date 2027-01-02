@@ -1,3 +1,5 @@
+import { normalizeAcpConfigOptions } from "./acpHost/acpProtocolTypes";
+import type { AcpSpawnPlan } from "./acpHost/acpHostTypes";
 import {
   AcpHostModule,
   AcpSession,
@@ -16,26 +18,19 @@ import {
   path,
   readPersistedChatState,
   respondWithSession,
-  spawn,
-  startup,
   tmpRoot,
-  waitFor,
   writePersistedChatState,
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
 import http from "node:http";
 import { createRequire } from "node:module";
-import { afterEach, describe, expect, it, test, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createDraft } from "./draftService";
 import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
 import { registerComposioAppsWarm, writeComposioActiveCache } from "../composio/composioAppsCache";
 
 
-// ---------------------------------------------------------------------------
-// ACP providers (qwen, kimi, grok, devin)
-// ---------------------------------------------------------------------------
-//
 // These drive the real ACP host: the scripted agent is a fake child process, so
 // the framing, the request correlation and the permission round-trip under test
 // are the production ones. Only the operating system process is replaced.
@@ -649,6 +644,7 @@ describe("acp chat runtime", () => {
       if (prompts === 1) await new Promise<void>((resolve) => { releaseFirst = resolve; });
       return { result: { stopReason: "end_turn" } };
     });
+    expect(harness.service.hasActiveWorkloads()).toBe(false);
     void harness.service.sendMessage({ sessionId: harness.session.id, text: "first" });
     await vi.waitFor(() => { expect(releaseFirst).not.toBeNull(); });
 
@@ -671,13 +667,15 @@ describe("acp chat runtime", () => {
     await vi.waitFor(() => {
       expect(eventsOfType(harness, "user_message").some((event) => event.deliveryState === "queued")).toBe(true);
     });
-    // Still the first turn: nothing failed and nothing ended it.
+    // Project switching must keep the runtime alive until both turns finish.
+    expect(harness.service.hasActiveWorkloads()).toBe(true);
     expect(eventsOfType(harness, "done")).toEqual([]);
 
     releaseFirst!();
     await vi.waitFor(() => { expect(eventsOfType(harness, "done")).toHaveLength(2); });
     expect(eventsOfType(harness, "done").map((event) => event.status)).toEqual(["completed", "completed"]);
     expect(eventsOfType(harness, "error")).toEqual([]);
+    await vi.waitFor(() => expect(harness.service.hasActiveWorkloads()).toBe(false));
     expect(JSON.stringify(harness.agent.received.filter((entry) => entry.method === "session/prompt").at(-1)?.params))
       .toContain("second");
   });
@@ -774,6 +772,26 @@ describe("acp chat runtime", () => {
     // and forwards the chosen option"; here the card itself is the contract.
   });
 
+  it("tracks only the current Grok session’s goal and drops a tentative goal the agent declined", async () => {
+    const harness = await openAcpHarness({ provider: "grok", model: "grok-4.6", modelId: "xai/grok-4-6" });
+    scriptPrompt(harness.agent, []);
+    await harness.service.sendMessage({ sessionId: harness.session.id, text: "/goal check the patch" });
+    await vi.waitFor(() => expect(eventTypes(harness)).toContain("done"));
+    const send = (params: unknown) => harness.agent.emitNotification("_x.ai/agent_host/goal", params);
+    const sessionId = "acp-session-1";
+    const goal = { objective: "check the patch", status: "active" };
+    send({ sessionId: "other", goal: { ...goal, objective: "other" } });
+    send({ goal: { ...goal, objective: "unknown" } });
+    send({ sessionId, goal });
+    send({ sessionId, goal: { ...goal, status: "paused" } });
+    send({ sessionId, goal: null, notCreated: true });
+    await vi.waitFor(() => expect(eventsOfType(harness, "goal_cleared")).toHaveLength(1));
+    expect(eventsOfType(harness, "goal_updated")).toMatchObject([
+      { goal: { ...goal, statusReported: true } },
+      { goal: { status: "paused", statusReported: true } },
+    ]);
+  });
+
   it("folds Grok's prompt-result usage into the turn", async () => {
     const harness = await openAcpHarness({
       provider: "grok",
@@ -852,15 +870,51 @@ describe("acp chat runtime", () => {
     ]);
   });
 
-  it("gives Grok's live-only models the efforts the session advertises", async () => {
-    // grok-4.7 and grok-4.7-build-fast are not curated; they reach the catalog
-    // only through the session's `model` option, and their effort picker only
-    // through its `reasoning_effort` option.
+  it("keeps the first message on a refused Cloud preview and sends only after a model change and retry", async () => {
     const harness = await openAcpHarness({
-      provider: "grok",
-      model: "grok-4.6",
-      modelId: "xai/grok-4-6",
+      provider: "grok", model: "xai/grok-5-beta", modelId: "xai/grok-5-beta",
       sessionExtra: grokSessionOptions("grok-4.7", "medium"),
+    });
+    scriptPrompt(harness.agent, []);
+    const sessionId = harness.session.id;
+    const prompts = () => harness.agent.received.filter((entry) => entry.method === "session/prompt");
+    await harness.service.sendMessage({ sessionId, text: "keep this prompt" });
+    await vi.waitFor(() => expect(eventsOfType(harness, "done")).toHaveLength(1));
+    expect(prompts()).toHaveLength(0);
+    expect(eventsOfType(harness, "user_message")).toMatchObject([{ text: "keep this prompt" }]);
+    expect(eventsOfType(harness, "error")).toMatchObject([{ errorInfo: { modelUnavailable: true } }]);
+    await harness.service.updateSession({ sessionId, modelId: "xai/grok-4.7" });
+    expect(prompts()).toHaveLength(0);
+    await harness.service.sendMessage({ sessionId, text: "keep this prompt" });
+    await vi.waitFor(() => expect(eventsOfType(harness, "done")).toHaveLength(2));
+    expect(prompts()).toHaveLength(1);
+  });
+
+  it.each([true, false])("delivers the first prompt only on preview confirmation (confirmed=%s)", async (confirmed) => {
+    const sessionExtra = grokSessionOptions("grok-4.7", "medium");
+    sessionExtra.configOptions[0]!.options.push({ value: "grok-5-beta", name: "Grok 5 Beta" });
+    const harness = await openAcpHarness({
+      provider: "grok", model: "xai/grok-5-beta", modelId: "xai/grok-5-beta", sessionExtra,
+    });
+    acpTeardown.push(() => noteProviderModelsChanged("grok"));
+    const selected = grokSessionOptions("grok-5-beta", "medium");
+    selected.configOptions[0]!.options = sessionExtra.configOptions[0]!.options;
+    selected.configOptions[1]!.options = ["max", "high", "medium", "low"].map((value) => ({ value, name: value }));
+    harness.agent.on("session/set_config_option", () => ({ result: confirmed ? selected : {} }));
+    scriptPrompt(harness.agent, []);
+    await harness.service.sendMessage({ sessionId: harness.session.id, text: "first" });
+    await vi.waitFor(() => expect(eventsOfType(harness, "done")).toHaveLength(1));
+    const calls = harness.agent.received.filter(({ method }) => method === "session/prompt" || method === "session/set_config_option");
+    expect(calls[0]).toMatchObject({ method: "session/set_config_option", params: { configId: "model", value: "grok-5-beta" } });
+    expect(calls.filter(({ method }) => method === "session/prompt")).toHaveLength(confirmed ? 1 : 0);
+    expect(eventsOfType(harness, "done")[0]?.status).toBe(confirmed ? "completed" : "failed");
+  });
+
+  it("keeps Grok effort levels on the model the session described", async () => {
+    const sessionExtra = grokSessionOptions("grok-4.7", "medium");
+    sessionExtra.configOptions[0]!.options.push({ value: "grok-5-beta", name: "Grok 5 Beta" });
+    const harness = await openAcpHarness({
+      provider: "grok", model: "grok-4.7", modelId: "xai/grok-4.7", sessionExtra,
     });
     scriptPrompt(harness.agent, []);
     await harness.service.sendMessage({ sessionId: harness.session.id, text: "hi" });
@@ -868,13 +922,20 @@ describe("acp chat runtime", () => {
       expect(eventTypes(harness)).toContain("done");
     });
 
-    const live = getDynamicAcpModelDescriptors("grok");
-    for (const shortId of ["grok-4.7", "grok-4.7-build-fast"]) {
-      expect(live.find((descriptor) => descriptor.shortId === shortId)?.reasoningTiers, shortId)
-        .toEqual(["low", "medium", "high", "xhigh"]);
-    }
-    // A curated row keeps its researched tiers.
-    expect(getModelById("xai/grok-4-5")?.reasoningTiers).toEqual(["low", "medium", "high"]);
+    expect(getModelById("xai/grok-4.7")?.reasoningTiers).toEqual(["low", "medium", "high", "xhigh"]);
+    const beta = getDynamicAcpModelDescriptors("grok").find((row) => row.shortId === "grok-5-beta");
+    expect(beta?.displayName).toBe("Grok 5 Beta");
+    expect(beta?.reasoningTiers ?? []).toEqual([]);
+
+    noteProviderModelsChanged("grok");
+    const hasBeta = () => getDynamicAcpModelDescriptors("grok").some((row) => row.shortId === "grok-5-beta");
+    await vi.waitFor(() => expect(hasBeta()).toBe(false));
+    // The old process can still report its selection while completing a turn.
+    sessionExtra.configOptions[0]!.currentValue = "grok-5-beta";
+    harness.agent.emitUpdate("acp-session-1", { sessionUpdate: "config_option_update", configOptions: normalizeAcpConfigOptions(sessionExtra.configOptions) });
+    await vi.waitFor(() => expect(eventsOfType(harness, "session_meta_updated")
+      .some((event) => event.acpConfigSnapshot?.currentModelId === "grok-5-beta")).toBe(true));
+    expect(hasBeta()).toBe(false);
   });
 
   it("moves a Grok chat to a newly picked model through session/set_config_option on the rejoined session", async () => {
@@ -1400,133 +1461,59 @@ describe("acp chat runtime", () => {
     });
   });
 
-  it("emits one visible error and a terminal done when the agent cannot start", async () => {
-    // A chat that never reaches `done` leaves the composer locked with nothing
-    // on screen explaining why.
-    const agent = createMockAcpAgent();
-    agent.on("session/new", () => ({
-      error: { code: -32000, message: "Authentication required: Use Qwen Code CLI to authenticate first." },
-    }));
-    const pool = createAcpSessionPool();
-    acpTeardown.push(() => pool.disposeAll("test teardown"));
-    const events: AgentChatEventEnvelope[] = [];
-    const harness = createService({
-      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      acpSpawnOverride: () => agent.child,
-      acpSessionPool: pool,
+  // Every startup failure must release the composer and leave one actionable
+  // error, even if the agent died before the session could be created.
+  async function qwenStartupFailure(setup: (agent: MockAcpAgent) => void) {
+    const harness = await openAcpHarness({
+      provider: "qwen", model: "qwen3-coder-plus", modelId: "qwen/qwen3-coder-plus",
     });
-    acpTeardown.push(() => { void harness.service.disposeAll(); });
-    const session = await harness.service.createSession({
-      laneId: "lane-1",
-      provider: "qwen",
-      model: "qwen3-coder-plus",
-      modelId: "qwen/qwen3-coder-plus",
-    });
-
-    await harness.service.sendMessage({ sessionId: session.id, text: "hi" });
-    await vi.waitFor(() => {
-      expect(events.some((envelope) => envelope.event.type === "done")).toBe(true);
-    });
-
-    const errors = events.map((e) => e.event as Record<string, any>).filter((e) => e.type === "error");
+    setup(harness.agent);
+    await harness.service.sendMessage({ sessionId: harness.session.id, text: "hi" });
+    await vi.waitFor(() => expect(eventsOfType(harness, "done")).toMatchObject([{ status: "failed" }]));
+    const errors = eventsOfType(harness, "error");
     expect(errors).toHaveLength(1);
-    expect(String(errors[0]?.message)).toContain("Authentication required");
-    expect(errors[0]?.errorInfo?.category).toBe("agent_cli_auth");
-    expect(errors[0]?.errorInfo?.agentCli?.agent).toBe("qwen");
-    expect(errors[0]?.errorInfo?.agentCli?.authCommand).toBe("qwen --auth-type=openai");
-    const done = events.map((e) => e.event as Record<string, any>).filter((e) => e.type === "done").at(-1);
-    expect(done?.status).toBe("failed");
+    return errors[0]!;
+  }
+
+  it("offers sign-in when the agent requires authentication during startup", async () => {
+    const error = await qwenStartupFailure((agent) => {
+      agent.on("session/new", () => ({
+        error: { code: -32000, message: "Authentication required: Use Qwen Code CLI to authenticate first." },
+      }));
+    });
+    expect(error.message).toContain("Authentication required");
+    expect(error.errorInfo).toMatchObject({
+      category: "agent_cli_auth", agentCli: { agent: "qwen", authCommand: "qwen --auth-type=openai" },
+    });
+    expect(error.errorInfo.modelUnavailable).not.toBe(true);
   });
 
-  it("leads the card with the agent's stderr when the process dies during startup", async () => {
-    // The generic "connection closed" sentence hides the one line that explains
-    // the failure; the agent's own stderr must lead the card instead.
-    const agent = createMockAcpAgent();
-    agent.on("session/new", async () => {
-      // A misconfigured CLI prints its reason and dies. Let the stderr write
-      // reach the connection before the exit, as a draining OS pipe would.
-      agent.writeStderr("Error: unknown model 'gpt-x'\nsupported models: auto, qwen3-coder-plus\n");
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      agent.exit(1);
-      return { error: { code: -32000, message: "agent exited" } };
+  it.each([
+    { method: "session/new", reason: "unknown model 'gpt-x'", detail: "supported models: auto, qwen3-coder-plus", switchModel: true },
+    { method: "initialize", reason: "unknown flag --model", detail: "unknown flag --model", switchModel: false },
+  ])("leads with the agent's stderr if it dies during $method", async ({ method, reason, detail, switchModel }) => {
+    const error = await qwenStartupFailure((agent) => {
+      agent.on(method, async () => {
+        // Let stderr drain before exit, including before the pool installs its exit handler.
+        agent.writeStderr(`Error: ${reason}\n${detail === reason ? "" : detail + "\n"}`);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        agent.exit(1);
+        return { error: { code: -32000, message: "agent exited" } };
+      });
     });
-    const pool = createAcpSessionPool();
-    acpTeardown.push(() => pool.disposeAll("test teardown"));
-    const events: AgentChatEventEnvelope[] = [];
-    const harness = createService({
-      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      acpSpawnOverride: () => agent.child,
-      acpSessionPool: pool,
-    });
-    acpTeardown.push(() => { void harness.service.disposeAll(); });
-    const session = await harness.service.createSession({
-      laneId: "lane-1",
-      provider: "qwen",
-      model: "qwen3-coder-plus",
-      modelId: "qwen/qwen3-coder-plus",
-    });
-
-    await harness.service.sendMessage({ sessionId: session.id, text: "hi" });
-    await vi.waitFor(() => {
-      expect(events.some((envelope) => envelope.event.type === "done")).toBe(true);
-    });
-
-    const errors = events.map((e) => e.event as Record<string, any>).filter((e) => e.type === "error");
-    expect(errors).toHaveLength(1);
-    const presentation = errors[0]?.errorInfo?.presentation;
-    expect(presentation?.body).toContain("unknown model 'gpt-x'");
-    expect(presentation?.body).not.toContain("connection closed");
-    expect(presentation?.technicalDetail).toContain("supported models: auto, qwen3-coder-plus");
-    const done = events.map((e) => e.event as Record<string, any>).filter((e) => e.type === "done").at(-1);
-    expect(done?.status).toBe("failed");
-  });
-
-  it("keeps the stderr of an agent that dies before the handshake completes", async () => {
-    // The pool initializes the connection before any exit handler exists, so a
-    // crash during `initialize` must ride the rethrown error, not onProcessExit.
-    const agent = createMockAcpAgent();
-    agent.on("initialize", async () => {
-      agent.writeStderr("Error: unknown flag --model\n");
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      agent.exit(1);
-      return { error: { code: -32000, message: "initialize failed" } };
-    });
-    const pool = createAcpSessionPool();
-    acpTeardown.push(() => pool.disposeAll("test teardown"));
-    const events: AgentChatEventEnvelope[] = [];
-    const harness = createService({
-      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
-      acpSpawnOverride: () => agent.child,
-      acpSessionPool: pool,
-    });
-    acpTeardown.push(() => { void harness.service.disposeAll(); });
-    const session = await harness.service.createSession({
-      laneId: "lane-1",
-      provider: "qwen",
-      model: "qwen3-coder-plus",
-      modelId: "qwen/qwen3-coder-plus",
-    });
-
-    await harness.service.sendMessage({ sessionId: session.id, text: "hi" });
-    await vi.waitFor(() => {
-      expect(events.some((envelope) => envelope.event.type === "done")).toBe(true);
-    });
-
-    const errors = events.map((e) => e.event as Record<string, any>).filter((e) => e.type === "error");
-    expect(errors).toHaveLength(1);
-    const presentation = errors[0]?.errorInfo?.presentation;
-    expect(presentation?.body).toContain("unknown flag --model");
-    expect(presentation?.technicalDetail).toContain("unknown flag --model");
-    const done = events.map((e) => e.event as Record<string, any>).filter((e) => e.type === "done").at(-1);
-    expect(done?.status).toBe("failed");
+    const { presentation, modelUnavailable } = error.errorInfo;
+    expect(Boolean(modelUnavailable)).toBe(switchModel);
+    expect(presentation.body).toContain(reason);
+    expect(presentation.body).not.toContain("connection closed");
+    expect(presentation.technicalDetail).toContain(detail);
   });
 
   it("ends idle processes on a login change, never a running turn, and never hands out the older login's process", async () => {
-    // P5 §6. One agent per spawn, so each process is told apart by its agent.
-    const agents: MockAcpAgent[] = [];
+    const agents = new Map<string, MockAcpAgent[]>();
     const held: Array<() => void> = [];
     let sessionCounter = 0;
-    const spawnAgent = () => {
+    const spawnAgent = ({ env }: AcpSpawnPlan) => {
+      const owner = env.ADE_CHAT_SESSION_ID!;
       const agent = createMockAcpAgent();
       const session = () => ({ result: { sessionId: `acp-${++sessionCounter}` } });
       agent.on("session/new", session);
@@ -1541,7 +1528,7 @@ describe("acp chat runtime", () => {
         if (text.includes("hold")) await new Promise<void>((resolve) => { held.push(resolve); });
         return { result: { stopReason: "end_turn" } };
       });
-      agents.push(agent);
+      agents.set(owner, [...(agents.get(owner) ?? []), agent]);
       return agent.child;
     };
     const pool = createAcpSessionPool();
@@ -1557,44 +1544,40 @@ describe("acp chat runtime", () => {
     const doneFor = (sessionId: string) => events
       .filter((envelope) => envelope.sessionId === sessionId && envelope.event.type === "done")
       .map((envelope) => envelope.event as Record<string, any>);
-    const sessionStartsOn = (agent: MockAcpAgent) => agent.methodsReceived()
-      .filter((method) => method === "session/new" || method === "session/load" || method === "session/resume").length;
-
     const busy = await open();
     const idle = await open();
     await harness.service.sendMessage({ sessionId: idle.id, text: "first" });
     await vi.waitFor(() => expect(doneFor(idle.id)).toHaveLength(1));
     void harness.service.sendMessage({ sessionId: busy.id, text: "hold this turn" });
     await vi.waitFor(() => expect(held).toHaveLength(1));
-    // Both chats share the one Grok process of the old login.
-    expect(agents).toHaveLength(1);
+    // Same lane and login, but each shell must address its own chat.
+    const running = agents.get(busy.id)![0]!;
+    expect(running).not.toBe(agents.get(idle.id)![0]);
 
-    // The generation bump `noteProviderLoginChanged` makes (its cache resets are mocked here).
     noteProviderModelsChanged("grok");
     harness.service.restartProviderRuntimesWhenIdle("grok");
 
     // The idle chat's next turn runs in a new process, on the new login.
     await harness.service.sendMessage({ sessionId: idle.id, text: "second" });
     await vi.waitFor(() => expect(doneFor(idle.id)).toHaveLength(2));
-    expect(agents).toHaveLength(2);
-    expect(sessionStartsOn(agents[1]!)).toBe(1);
+    expect(agents.get(idle.id)).toHaveLength(2);
     // A new chat never gets the process the running turn still holds.
     const fresh = await open();
     await harness.service.sendMessage({ sessionId: fresh.id, text: "hello" });
     await vi.waitFor(() => expect(doneFor(fresh.id)).toHaveLength(1));
-    expect(sessionStartsOn(agents[0]!)).toBe(2);
+    expect(agents.get(fresh.id)).toHaveLength(1);
 
     // The running turn was never cut: it ends on its own, completed.
-    expect((agents[0]!.child as unknown as { killed?: boolean }).killed).not.toBe(true);
+    expect(running.child.killed).toBe(false);
     expect(doneFor(busy.id)).toHaveLength(0);
     held[0]!();
     await vi.waitFor(() => expect(doneFor(busy.id)).toHaveLength(1));
     expect(doneFor(busy.id)[0]?.status).toBe("completed");
-    // Then its process of the old login ends too, and its next turn starts on the new one.
-    await vi.waitFor(() => expect(agents[0]!.methodsReceived()).toContain("session/close"));
+    await vi.waitFor(() => expect(running.child.killed).toBe(true));
+    await vi.waitFor(() => expect(running.methodsReceived()).toContain("session/close"));
     await harness.service.sendMessage({ sessionId: busy.id, text: "after" });
     await vi.waitFor(() => expect(doneFor(busy.id)).toHaveLength(2));
-    expect(sessionStartsOn(agents[0]!)).toBe(2);
+    expect(agents.get(busy.id)).toHaveLength(2);
   });
 
   it("starts an idle chat's next turn with an integration added meanwhile, and never under a running turn", async () => {
@@ -1969,12 +1952,15 @@ describe("acp chat runtime", () => {
     await ctoSend;
     expect(answers.spoofedShell).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
 
-    // Non-CTO chat (no `daex-cto` lease) must still prompt even if rawInput names `daex-cto`.
     const { id: nonCtoId } = await harness.service.createSession({
       laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
     });
     const nonCtoSend = harness.service.sendMessage({ sessionId: nonCtoId, text: "try spoofed cto" });
     await vi.waitFor(() => expect(eventsOfType({ events }, "approval_request")).toHaveLength(3));
+    // Even without a botId, the legacy CTO gets its own process with no warm window.
+    expect(pool.size()).toBe(2);
+    await harness.service.dispose({ sessionId });
+    await vi.waitFor(() => expect(pool.size()).toBe(1));
     expect(answers.nonCto).toBeUndefined();
     await harness.service.respondToInput({ sessionId: nonCtoId, itemId: eventsOfType({ events }, "approval_request")[2]!.itemId, decision: "decline" });
     await vi.waitFor(() => expect(eventsOfType({ events }, "done")).toHaveLength(2));

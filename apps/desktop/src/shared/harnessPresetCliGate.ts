@@ -3,7 +3,7 @@
  *
  * A chat launched through ADE's SDK/app-server adapters gets its environment
  * from ADE. A tracked CLI is the vendor's own terminal binary, and three of them
- * — Cursor, Copilot and Kimi — take their identity from a sign-in they own and
+ * — Copilot and Kimi — take their identity from a sign-in they own and
  * expose no documented way to hand them a different key or endpoint per
  * launch. (Grok used to be here; its CLI reads custom models from
  * `$GROK_HOME/config.toml`, which a routed launch points at an ADE-owned home.)
@@ -20,7 +20,7 @@
  */
 
 /** Harnesses whose CLI cannot be pointed at a preset's brain. */
-export const CLI_PRESET_GATED_HARNESSES = ["cursor"] as const;
+export const CLI_PRESET_GATED_HARNESSES = [] as const;
 
 export type CliPresetGatedHarness = (typeof CLI_PRESET_GATED_HARNESSES)[number];
 
@@ -29,7 +29,6 @@ export function isCliPresetGatedHarness(provider: string): provider is CliPreset
 }
 
 const GATE_REASONS: Record<CliPresetGatedHarness, string> = {
-  cursor: "The Cursor CLI signs in with the one key its own store holds, so this session runs on Cursor's own sign-in.",
 };
 
 /**

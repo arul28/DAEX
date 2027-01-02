@@ -40,11 +40,8 @@ export type ToolMeta = {
   getTarget?: (args: Record<string, unknown>) => string | null;
 };
 
-/**
- * Cursor's typed `computerUse` call (SDK 1.0.38+, Cursor Cloud VMs only):
- * its own description when the model gave one, else the actions it ran.
- */
-function describeCursorComputerUse(args: Record<string, unknown>): string | null {
+/** Older computer-use cards can carry a description or a list of actions. */
+function describeComputerUse(args: Record<string, unknown>): string | null {
   const description = typeof args.description === "string" ? args.description.trim() : "";
   if (description) return description;
   if (!Array.isArray(args.actions)) return null;
@@ -112,7 +109,7 @@ const TOOL_META: Record<string, ToolMeta> = {
   apply_patch: { label: "Patch", icon: Scissors, badgeCls: "border-emerald-400/25 bg-emerald-400/12 text-emerald-200", category: "codex", sourceTone: "success" },
   update_plan: { label: "Plan", icon: ListChecks, badgeCls: "border-violet-400/25 bg-violet-400/12 text-violet-200", category: "codex", sourceTone: "accent" },
   sleep: { label: "Sleep", icon: Hourglass, badgeCls: "border-cyan-400/25 bg-cyan-400/12 text-cyan-200", category: "codex", sourceTone: "info", getTarget: a => String(a.duration ?? "") || null },
-  computerUse: { label: "Computer Use", icon: Cpu, badgeCls: "border-cyan-400/25 bg-cyan-400/12 text-cyan-200", category: "meta", sourceTone: "info", getTarget: describeCursorComputerUse },
+  computerUse: { label: "Computer Use", icon: Cpu, badgeCls: "border-cyan-400/25 bg-cyan-400/12 text-cyan-200", category: "meta", sourceTone: "info", getTarget: describeComputerUse },
   computer_use: { label: "Computer Use", icon: Cpu, badgeCls: "border-cyan-400/25 bg-cyan-400/12 text-cyan-200", category: "codex", sourceTone: "info", getTarget: a => {
     const status = String(a.status ?? "").trim();
     return status ? `· ${status}` : null;

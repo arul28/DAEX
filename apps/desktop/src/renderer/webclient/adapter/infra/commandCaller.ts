@@ -1,4 +1,5 @@
 import type { SyncRemoteCommandDescriptor } from "../../../../shared/types/sync";
+import { reportPersistenceFailure } from "../../../lib/reportPersistenceFailure";
 import type { AdeSyncClient } from "../../sync";
 import { noteProjectHostUnavailable } from "../../sync/projectHostRecoveryStore";
 import { noteBootCriticalRead, waitForBootPriority } from "./bootPriority";
@@ -32,6 +33,8 @@ export type CommandCallOptions<T> = {
    * would otherwise pin hundreds of MB of transcript and image bytes.
    */
   retainLastRead?: false;
+  /** `false`: never the answer of a request already out, which can be from before a change. */
+  joinInFlight?: false;
 };
 
 /**
@@ -50,6 +53,8 @@ export type CommandMutationCallOptions = {
   authoritative?: boolean;
   requireProject?: boolean;
   timeoutMs?: number;
+  /** The id a repeat of this exact call reuses, so the host answers it without running it again (`SendCommandOptions.commandId`). */
+  commandId?: string;
 };
 
 const RECOVERABLE_CODES = new Set([
@@ -249,6 +254,11 @@ export class CommandCaller {
       // dispatch; this is the case where nothing is dispatched at all.)
       // An authoritative read does not degrade either: its fallback is not the host's answer.
       if (options.idempotent === false || options.authoritative) {
+        // The diff editor never retries. A populated catalog missing the
+        // action is ordinary version skew. An absent catalog lost the save.
+        if (options.idempotent === false && action === "files.writeTextAtomic" && !this.descriptorIndex.size) {
+          reportPersistenceFailure("web_diff_save", "missing_descriptor");
+        }
         throw new UnsupportedRemoteCommandError(action);
       }
       return await resolveOfflineAnswer();
@@ -260,6 +270,9 @@ export class CommandCaller {
       // Same rule as above: nothing was dispatched, so a mutation must reject
       // rather than resolve an answer the host never gave.
       if (options.authoritative || options.idempotent === false) {
+        if (options.idempotent === false && action === "files.writeTextAtomic") {
+          reportPersistenceFailure("web_diff_save", "missing_project");
+        }
         throw new Error(`Action '${action}' needs a project open on the connected ${BRAND.NAME} host.`);
       }
       return await resolveOfflineAnswer();
@@ -280,6 +293,7 @@ export class CommandCaller {
         const value = (await this.client.sendCommand(action, args, {
           projectId,
           timeoutMs: options.timeoutMs,
+          ...("commandId" in options && options.commandId ? { commandId: options.commandId } : {}),
         })) as T;
         if (readKey && retainLastRead && epoch === this.invalidationEpoch) this.rememberSuccessfulRead(readKey, value);
         return value;
@@ -290,7 +304,7 @@ export class CommandCaller {
 
     let value: T;
     try {
-      if (!readKey) {
+      if (!readKey || ("joinInFlight" in options && options.joinInFlight === false)) {
         value = await send();
       } else {
         // Every idempotent read joins an identical in-flight request: several
@@ -384,7 +398,7 @@ function isRecoverable(error: unknown): boolean {
   );
 }
 
-function isTransportFailure(error: unknown): boolean {
+export function isTransportFailure(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const code = "code" in error ? String((error as { code?: unknown }).code ?? "") : "";
   if (TRANSPORT_FAILURE_CODES.has(code)) return true;

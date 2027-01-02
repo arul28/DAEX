@@ -20,7 +20,7 @@ import {
   accountMachineRemoveConfirmTitle,
   accountMachineRemovedToast,
 } from "../../../shared/accountDirectory";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, wasReportedToSentry } from "../../../shared/sentry/capture";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import { scoutsLivingOnDeviceWarning } from "../../state/botsStore";
 import type { AttentionItem } from "../../../shared/types/attention";
@@ -32,6 +32,7 @@ import { machineErrorText } from "../../lib/machineErrorText";
 import { cloudBoxWork, type CloudBoxWork } from "./cloudMachineModel";
 import { useCloudMachines } from "./useCloudMachines";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
+import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { cloudAllSizes, cloudMemoryDownText, cloudSizeShortLabel, cloudTierHoldsDisk, cloudTierKindOf, cloudTierOfMachine, cloudTierRateLabel, cloudTierShapeLabel, type CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudAdsViewOf, cloudPricingOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { BRAND } from "../../../shared/brand";
@@ -281,7 +282,9 @@ export function useCloudBoxActions(args: {
         }
         showToast({ tone: "success", title: accountMachineRemovedToast(input.name), replayMask: { title: true } });
       } catch (error) {
-        captureError(error, { fingerprint: ["cloud", "remove_from_ade"], handled: true });
+        if (!wasReportedToSentry(error)) {
+          captureError(error, { fingerprint: ["cloud", "remove_from_ade"], handled: true });
+        }
         input.onError(machineErrorText(error));
       } finally {
         onAccountChanged?.();
@@ -412,11 +415,17 @@ function CloudResizeDialog({
 }) {
   const { box, name, work } = ctx;
   const [picked, setPicked] = useState<CloudSizeId | null>(null);
-  const account = useCloudMachines(true).result?.account;
+  const machines = useCloudMachines(true);
+  const account = machines.result?.account;
   const words = cloudUnitWords(account);
   const priced = cloudPricingOf(account) != null;
-  // A computer a chat on DAEX Cloud borrowed pays the full price, ads or not.
-  const view = box.runnerChatInstanceIds?.length ? null : cloudAdsViewOf(account);
+  const laneOnCloud = Boolean(
+    box.runnerLaneId
+    && machines.result?.state === "ok"
+    && machines.result.machines.some((entry) => (entry as CloudLaneMachine).lane?.laneId === box.runnerLaneId),
+  );
+  // A computer a chat or a lane on DAEX Cloud borrowed pays the full price, ads or not.
+  const view = box.runnerChatInstanceIds?.length || laneOnCloud ? null : cloudAdsViewOf(account);
   // A resize keeps the kind: that kind's offered sizes, and the one it runs at.
   const all = cloudAllSizes(cloudCatalogOf(account));
   const current = cloudTierOfMachine(box, all);

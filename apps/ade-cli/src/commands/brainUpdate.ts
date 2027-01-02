@@ -1216,6 +1216,70 @@ async function defaultDownloadFile(url: string, outPath: string): Promise<void> 
   });
 }
 
+const MAX_ASYNC_COMMAND_CAPTURE_BYTES = 256 * 1024;
+
+async function runCommandAsync(
+  command: string,
+  args: string[],
+  options: { env?: NodeJS.ProcessEnv; cwd?: string; timeout?: number } = {},
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return await new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (status: number | null, fallbackError?: string) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8");
+      const stderr = stderrText && fallbackError
+        ? `${stderrText}\n${fallbackError}`
+        : stderrText || fallbackError || "";
+      resolve({ status, stdout, stderr });
+    };
+
+    const timer = options.timeout && options.timeout > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          try { child.kill(); } catch { /* ignore */ }
+          finish(null, `Command timed out after ${options.timeout}ms.`);
+        }, options.timeout)
+      : null;
+    timer?.unref?.();
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdoutBytes >= MAX_ASYNC_COMMAND_CAPTURE_BYTES) return;
+      const keep = chunk.subarray(0, MAX_ASYNC_COMMAND_CAPTURE_BYTES - stdoutBytes);
+      stdoutChunks.push(keep);
+      stdoutBytes += keep.length;
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBytes >= MAX_ASYNC_COMMAND_CAPTURE_BYTES) return;
+      const keep = chunk.subarray(0, MAX_ASYNC_COMMAND_CAPTURE_BYTES - stderrBytes);
+      stderrChunks.push(keep);
+      stderrBytes += keep.length;
+    });
+    child.once("error", (error) => {
+      finish(null, error instanceof Error ? error.message : String(error));
+    });
+    child.once("close", (code, signal) => {
+      if (timedOut) return;
+      finish(code, code === null && signal ? `Command terminated by signal ${signal}.` : undefined);
+    });
+  });
+}
+
 function runCommand(
   command: string,
   args: string[],
@@ -1383,7 +1447,12 @@ async function extractArchiveToDirectory(
   // it to System32's bsdtar so the extraction path cannot be shimmed.
   const platform = deps.platform ?? process.platform;
   const tarCommand = platform === "win32" ? resolveTrustedWindowsTool("tar") : "tar";
-  const result = (deps.runCommand ?? runCommand)(tarCommand, ["-xzf", archivePath, "-C", targetDir]);
+  // On Linux, -o keeps the installer's ownership. Restoring the build machine's
+  // UID/GID fails when tar runs as root without permission to chown.
+  const flags = platform === "linux" ? "-xozf" : "-xzf";
+  const result = deps.runCommand
+    ? deps.runCommand(tarCommand, [flags, archivePath, "-C", targetDir])
+    : await runCommandAsync(tarCommand, [flags, archivePath, "-C", targetDir]);
   if (result.status !== 0) {
     throw new Error(result.stderr || result.stdout || `Failed to extract ${BRAND.NAME} native runtime dependencies.`);
   }
@@ -2780,6 +2849,7 @@ export async function runBrainUpdateCommand(
     const versionResult = await exec(stagedBinaryPath, ["--version"], {
       env: {
         ...runtimeSidecarEnv(env, stagedRuntimeRoot),
+        ...(platform === "linux" ? { ADE_VERIFY_RUNTIME_DEPS: "1" } : {}),
         ADE_CLI_VERSION: "",
       },
       timeout: 30_000,

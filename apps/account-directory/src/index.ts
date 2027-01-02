@@ -10,6 +10,7 @@ import { runCloudPrWakes } from "./cloud/prWakes";
 import { BlockLookupUnavailable } from "./cloud/blocks";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
+import { runWithConcurrency } from "./cloud/concurrency";
 import { runCloudMinuteCron } from "./cloud/cron";
 import { holdAnalyticsWith } from "./cloud/analytics";
 import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
@@ -26,15 +27,19 @@ import { expireCloudLaunches, failUnjoinedLaunches } from "./cloud/launches";
 import { runProjectComputerDeletes } from "./cloud/projectComputers";
 import { runCloudMoves } from "./cloud/moves";
 import { sweepStaleBackupUploads } from "./cloud/laneBackups";
+import { pruneDeletedLanes } from "./cloud/deletedLanes";
+import { runDeleteAsks } from "./cloud/deleteAsks";
+import { runLaneArchives } from "./cloud/laneArchive";
 import { runPlanCleanupPicks } from "./cloud/planCleanup";
-import { runIdleCleanup } from "./cloud/idleCleanup";
+import { runIdleCleanup, scrubIgnoredNames } from "./cloud/idleCleanup";
 import { runScoutTextsCron } from "./cloud/scoutTexts";
 import { runBotComputerReleases } from "./cloud/botComputerRelease";
 import { createComputerProvider } from "./cloud/computerProvider";
 import { handleCloudBillingPublicRequest, isCloudBillingPublicRequest, reportExtraHours } from "./cloud/billing";
-import type { CloudEnv } from "./cloud/store";
+import { reportOutage, type CloudEnv } from "./cloud/store";
 import * as Sentry from "@sentry/cloudflare";
 import { handleRequest } from "./directory";
+import { scheduledTaskFailed } from "./operationalFailures";
 import { logScheduledCleanupFailure } from "./logging";
 import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
 import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
@@ -72,6 +77,8 @@ import { handleAccountModelFavoritesRequest, isAccountModelFavoritesRequest } fr
 import { cleanupAccountSpend, handleAccountSpendRequest, isAccountSpendRequest } from "./spendCap/routes";
 import { cleanupAgentLedger, handleAccountLedgerRequest, isAccountLedgerRequest } from "./agentLedger/routes";
 import { handleGithubAppRequest, isGithubAppRequest, type GithubAppEnv } from "./githubApp/routes";
+import { handleCopilotGithubRequest, isCopilotGithubRequest, type CopilotGithubEnv } from "./copilotGithub/routes";
+import { runCopilotGithubCron } from "./copilotGithub/grants";
 import { matchTrustedWebClientOrigin } from "./trustedOrigin";
 import { handleComposioRequest, isComposioRequest, type ComposioEnv } from "./composio/routes";
 import { runComposioCronCleanup } from "./composio/store";
@@ -85,6 +92,7 @@ import { runGithubAppCron } from "./githubApp/grants";
 import { retryGithubChecks } from "./cloud/freePlanGithub";
 import { runStripeBackstopCron } from "./cloud/stripeBackstop";
 import { handleUnsubscribeRequest, isUnsubscribeRequest, runWelcomeEmails, type WelcomeEmailEnv } from "./welcomeEmail";
+import { handleResendWebhookRequest, isResendWebhookRequest, type ResendWebhookEnv } from "./resendWebhook";
 import { runGravityAdvertiserCron } from "./cloud/gravityAdvertiser";
 import { handleOwnerLifecycleRequest, isOwnerLifecycleRequest, runLifecycleEmails, type LifecycleEmailEnv } from "./lifecycleEmail/engine";
 import {
@@ -95,8 +103,8 @@ import {
 } from "./usageResearch";
 
 type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDeveloperTokenEnv & JevBonusEnv & DaexVoiceEnv
-  & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv
-  & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv;
+  & SignupAnalyticsEnv & SentryEnv & PostHogLogsEnv & CloudEnv & LaneShareEnv & AccountProjectEnv & GithubAppEnv & CopilotGithubEnv
+  & ComposioEnv & LatestReleasesEnv & UpdatesEnv & WelcomeEmailEnv & MachineGrantEnv & LifecycleEmailEnv & ResendWebhookEnv;
 
 const WORKER_NAME = "ade-account-directory";
 
@@ -173,6 +181,10 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // Clerk's sign-up webhook: Svix-signed, POST only, no CORS (Clerk is the
   // only caller). It records one `ade_signed_up` per account.
   if (isSignupAnalyticsRequest(url)) return handleSignupAnalyticsRequest(request, env, held.waitUntil);
+  // Resend's delivery webhook: Svix-signed, POST only, no CORS. Records
+  // permanent bounces/complaints in `email_suppressions` and reports async
+  // delivery failures to Sentry.
+  if (isResendWebhookRequest(url)) return handleResendWebhookRequest(request, env);
   // The getting-started email's unsubscribe link (`welcomeEmail.ts`): signed,
   // no bearer, no CORS. GET shows a button; only POST records the opt-out.
   if (isUnsubscribeRequest(url)) return handleUnsubscribeRequest(request, env);
@@ -200,6 +212,9 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // Opt-in Agent Friction & Feedback Ledger (src/agentLedger): account bearer,
   // machines only (no CORS).
   if (isAccountLedgerRequest(url)) return handleAccountLedgerRequest(request, env);
+  // Multi-account GitHub Copilot OAuth (src/copilotGithub): dedicated zero-permission
+  // app + automatic reuse of DAEX for GitHub with per-account WhereScope.
+  if (isCopilotGithubRequest(url)) return handleCopilotGithubRequest(request, env, held.waitUntil);
   // The account's GitHub App sign-in (src/githubApp): account bearer and the
   // same exact-origin CORS, except the callback and Setup URL pages that a
   // browser opens. 503 for every bearer route until its two secrets are set.
@@ -220,6 +235,9 @@ export default Sentry.withSentry(sentryOptions, {
       return response;
     } catch (error) {
       if (error instanceof BlockLookupUnavailable) {
+        const outage = reportOutage(env, "cloud.clerk_identity_lookup_unavailable", { path: scrubString(new URL(request.url).pathname) }, Date.now(), { key: "clerk_identity_lookup", windowMs: 15 * 60_000 });
+        if (ctx) ctx.waitUntil(outage);
+        else await outage;
         reportRequest(workerEnv, ctx, WORKER_NAME, request, 503, startedAt);
         return Response.json({ error: { code: "identity_unavailable", message: error.message } }, {
           status: 503, headers: { "retry-after": "5", "cache-control": "no-store" },
@@ -267,6 +285,9 @@ export default Sentry.withSentry(sentryOptions, {
   },
 
   async scheduled(event: ScheduledEvent, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
+    // Minute crons run every 60s and handle transient bursts via `scheduledTaskFailed`, so keep
+    // `env.DB` unretried here (avoiding 3× amplification and wall-time stretch during D1 outages)
+    // while bounding concurrent task fan-out to 6 below.
     // Each cleanup settles on its own: one table that throws logs a line and
     // leaves the other sweeps to finish, instead of failing the whole tick.
     const settle = (task: string, run: () => Promise<unknown>): Promise<void> =>
@@ -277,14 +298,14 @@ export default Sentry.withSentry(sentryOptions, {
           (error: unknown) => {
             logScheduledCleanupFailure({ task, error });
             reportJobFailure(env, ctx, WORKER_NAME, task, error);
+            scheduledTaskFailed(task, error, event.scheduledTime);
           },
         );
     // One Sentry cron monitor (the Team plan includes one; never add
     // `cronTriggersIntegration`, which makes a billed monitor per trigger).
     // It is upserted by the check-in, alerts when a minute's tick goes
     // missing, and is reached only from `production` (src/sentry.ts sends
-    // nothing else). Each sweep's own failure is a log line above, not a
-    // failed check-in.
+    // nothing else). Individual sweep failures are reported separately.
     //
     // One closing check-in per tick, captured here rather than through
     // `Sentry.withMonitor`: that forks the isolation scope and loses the
@@ -307,135 +328,24 @@ export default Sentry.withSentry(sentryOptions, {
       }
       : {};
     try {
-      await Promise.all([
-        settle("device_authorizations", () => cleanupExpiredDeviceAuthorizations(env)),
-        settle("pairing_grants", () => cleanupExpiredPairingGrants(env)),
-        // Sign-in grants of removed computers whose revoke at Clerk is due (a
-        // failed call's retry, a deleted DAEX Cloud computer's, a re-sign-in's
-        // old grant). One indexed read when none is due (`machineGrants.ts`).
-        settle("machine_grants", () => runMachineGrantRevokes(env, Date.now(), relaySignOut)),
-        // The Clerk sessions live device grants were made through, read once
-        // every 6 hours each while open; a revoked one ends its grants.
-        settle("clerk_session_checks", () => checkGrantSessions(env, Date.now(), relaySignOut)),
-        // Only today's budget row is ever read; the rest is kept for a week so a
-        // support question about a fleet-wide refusal still has a row to point at.
-        settle("diagnostics_upload_days", () => cleanupDiagnosticsUploadDays(env)),
-        // Usage research: reports past `USAGE_RESEARCH_RETENTION_DAYS` (500 rows
-        // a tick), budget rows past a week, identity rows past their day.
-        settle("usage_research", () => cleanupUsageResearch(env)),
-        // Model registry: rebuilt from its public sources once the newest
-        // snapshot is a day old; every other tick is one indexed read.
-        // `MODEL_REGISTRY_REFRESH=0` stops the fetches.
-        settle("model_registry", () => runModelRegistryCron(env)),
-        // Jev bonus: per-account day counts past a week.
-        settle("jev_bonus_days", () => cleanupJevBonusDays(env)),
-        // DAEX Voice: daily usage & estimated Gemini spend rows past 45 days.
-        settle("voice_usage_days", () => cleanupVoiceUsageDays(env)),
-        // Spend cap: turn rows past 15 days (500 a tick) and day counts past a week.
-        settle("account_spend", () => cleanupAccountSpend(env)),
-        // Agent feedback ledger: entries past 90 days (500 a tick) and day counts past a week.
-        settle("agent_ledger", () => cleanupAgentLedger(env)),
-        // Deleted accounts: the deletion runs again at 15 min, 75 min, 3 h and
-        // 24 h, for writes by a sign-in token still valid (`accountErasure.ts`).
-        // One indexed read when none is due.
-        settle("account_erasures", () => runAccountErasureRepeats(env, Date.now())),
-        // Lane shares: clock-derived states written, rows closed 90 days ago
-        // deleted, invite budget rows past a week. Bounded per tick.
-        settle("hosted_repos", () => runHostedRepoCleanupCron(env, event.scheduledTime)),
-        ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
-        // Projects that ask to join DAEX Upstream: looks for their rules files, then one email to the owner, at most once a day.
-        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", async () => {
-          try {
-            await lookForRules(env, event.scheduledTime);
-          } finally {
-            await tellOwnerAboutJoins(env, event.scheduledTime);
-          }
-        })] : []),
-        settle("lane_shares", () => cleanupLaneShares(env)),
-        // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
-        // each due Mac through the provider (`macTimedWake`).
-        settle("cloud_wakes", () => runCloudWakes(env, { wakeMac: macTimedWake(env), checkLinuxWake: linuxTimedWakeCheck(env) })),
-        // Pull request wakes (`cloud/prWakes.ts`): reads resting computers'
-        // pull requests at GitHub with ETags, and wakes a computer only when
-        // one changed. One indexed read when none is due.
-        settle("cloud_pr_wakes", () => runCloudPrWakes(env, prWakeComputer(env))),
+      // Bound concurrent cron fan-out to 6 (instead of blasting 44 parallel tasks at `:00` into D1's single-threaded
+      // queue), placing latency-sensitive cloud wake/metering/automation tasks first and pruning sweeps after.
+      const cronTasks: Array<() => Promise<void>> = [
         // ADE Cloud: reads the provider list once, meters hours, stops computers
-        // at 0 hours, and runs the daily and ten-minute checks. No computers, no
-        // provider calls. First, each on its own, the two sweeps that re-rate
-        // Small computers, so the hours check reads their stretches after them
-        // (a re-rate during it would count one stretch twice):
-        // - the account test tool (`cloud/ownerAccounts.ts`): tests whose time
-        //   is up end. One indexed read when none is due.
-        // - Free's Small computers (`cloud/gravity.ts`): a page of accounts whose
-        //   Small runs at the wrong rate after a switch flipped. One read when
-        //   none is wrong.
-        settle("cloud_account", async () => {
+        // at 0 hours, and runs the daily and ten-minute checks.
+        () => settle("cloud_account", async () => {
           await settle("cloud_account_comps", () => expireAccountComps(env, event.scheduledTime, (promise) => ctx.waitUntil(promise)));
           await settle("cloud_account_tests", () => expireAccountTests(env, event.scheduledTime));
           await settle("cloud_small_rates", () => syncAllSmallRates(env, Date.now(), { waitUntil: (promise) => ctx.waitUntil(promise) }));
           await runCloudMinuteCron(env, { waitUntil: (promise) => ctx.waitUntil(promise) });
         }),
-        // ADE Cloud extra hours: reports whole hours to the Stripe meter. One
-        // indexed read when no account has extra hours on.
-        settle("cloud_extra_hours", () => reportExtraHours(env)),
-        // DAEX Cloud plans whose Stripe event never came (a lost Checkout, renewal
-        // or cancel): minute 41 of each hour, up to 20 accounts, one Stripe read
-        // each, with the webhook's own code (`cloud/stripeBackstop.ts`). Nothing on other ticks.
-        settle("cloud_stripe_backstop", () => runStripeBackstopCron(env, event.scheduledTime, (promise) => ctx.waitUntil(promise))),
-        // Free accounts whose GitHub age check failed: minute 1 of every ten, up to
-        // 10 of them settled again (`cloud/freePlanGithub.ts`). Nothing on other ticks.
-        settle("cloud_free_github_checks", () => retryGithubChecks(env, event.scheduledTime, (promise) => ctx.waitUntil(promise))),
-        // GitHub App sign-in: minute 17 of each hour prunes old sign-ins and
-        // limit windows; 03:17 UTC also renews up to 50 grants whose refresh
-        // token ends within 30 days. Every other tick makes no query.
-        settle("github_app", () => runGithubAppCron(env, event.scheduledTime)),
-        // Composio connections: expire 30-minute background approval cards and
-        // prune old burst windows and resolved approvals.
-        settle("composio_cleanup", () => runComposioCronCleanup(env.DB, Date.now())),
-        // The day-2 getting-started email: minute 4 of every ten, up to 20
-        // due rows. One indexed read when none is due; nothing on other ticks.
-        settle("welcome_emails", () => runWelcomeEmails(env, event.scheduledTime)),
-        // Gravity conversions (`cloud/gravityAdvertiser.ts`): due sends and
-        // retries, one indexed read when none is due and nothing while
-        // `GRAVITY_ADVERTISER` is off; minute 29 deletes clicks past 30 days
-        // and sent rows past 3.
-        settle("gravity_advertiser", () => runGravityAdvertiserCron(env, event.scheduledTime)),
-        // Lifecycle emails (`lifecycleEmail/`): minute 7 of every ten, the
-        // campaigns the owner turned on (all start off). One read of the
-        // switches when none is on or due; nothing on other ticks.
-        settle("lifecycle_emails", () => runLifecycleEmails(env, event.scheduledTime)),
-        // Traffic Cop (`updates/rolloutGuard.ts`): minute 3 of every ten, one
-        // auto-brake + auto-promotion pass per (app, track) whose policy has a
-        // switch on (one indexed read when none does); minute 23 prunes update
-        // health check-ins past 30 days (500 a tick).
-        settle("update_rollouts", () => runUpdateRolloutCron(
-          env.DB,
-          event.scheduledTime,
-          daexUpdatesOptions(env, { waitUntil: (promise) => ctx.waitUntil(promise) }),
-        )),
-        // Sponsored cards (`cloud/gravity.ts`): minutes 23 and 53 delete where
-        // people watched from (IP, user agent, device) and reply answers a day
-        // old, for every account. Nothing on other ticks.
-        settle("cloud_sponsored_prune", () => pruneSponsored(env, event.scheduledTime)),
-        // DAEX Free Models on DAEX's own key: answers the person stopped, settled to what the upstream
-        // billed (`cloud/freeModelsFallback.ts`). One indexed read when there are none.
-        settle("cloud_free_models_stopped", () => settleStoppedCalls(env, Date.now(), (promise) => ctx.waitUntil(promise))),
-        // The server launcher's records past their week (and a draft's day),
-        // with their files. One indexed read when none is due.
-        settle("cloud_launches", () => expireCloudLaunches(env)),
-        // Launches whose computer never signed in: the computer deleted, the
-        // launch failed (an automation's run follows). Also a start that made
-        // no computer, and the computer a cancel left behind. Indexed reads
-        // when none.
-        settle("cloud_launches_unjoined", async () => {
-          await failUnjoinedLaunches(env, {
-            provider: createComputerProvider(env),
-            onProgress: (record) => noteAutomationLaunchProgress(env, record, { now: Date.now() }),
-          });
-        }),
-        // Automations whose home is ADE Cloud: due schedules and runs that need
-        // the server, in one indexed read; nothing more when none is due.
-        settle("cloud_automations", async () => {
+        // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
+        // each due Mac through the provider (`macTimedWake`).
+        () => settle("cloud_wakes", () => runCloudWakes(env, { wakeMac: macTimedWake(env), checkLinuxWake: linuxTimedWakeCheck(env) })),
+        // Pull request wakes (`cloud/prWakes.ts`): reads resting computers' pull requests at GitHub with ETags.
+        () => settle("cloud_pr_wakes", () => runCloudPrWakes(env, prWakeComputer(env))),
+        // Automations whose home is ADE Cloud: due schedules and runs that need the server.
+        () => settle("cloud_automations", async () => {
           const provider = createComputerProvider(env);
           const waitUntil = (promise: Promise<unknown>) => ctx.waitUntil(promise);
           await runCloudAutomations(env, {
@@ -444,9 +354,8 @@ export default Sentry.withSentry(sentryOptions, {
             createComputer: (userId, launchProvider, extras) => createComputerSettled(env, userId, launchProvider, extras, { now: Date.now(), waitUntil }),
           });
         }),
-        // The server's own jobs (a computer moved to the other kind, freed or
-        // copied): one or two short steps each, a few a tick. One indexed read when none is due.
-        settle("cloud_jobs", async () => {
+        // The server's own jobs (a computer moved to the other kind, freed or copied).
+        () => settle("cloud_jobs", async () => {
           const provider = createComputerProvider(env);
           if (!provider) return;
           const waitUntil = (promise: Promise<unknown>) => ctx.waitUntil(promise);
@@ -456,44 +365,87 @@ export default Sentry.withSentry(sentryOptions, {
             forkComputer: (source, jobProvider, extras) => forkComputerSettled(env, source, jobProvider, extras, { now: Date.now(), waitUntil }),
           });
         }),
-        // "Delete the project's cloud computers" jobs: a few computers a tick.
-        // One indexed read when no job waits.
-        settle("cloud_project_deletes", async () => {
-          const provider = createComputerProvider(env);
-          if (provider) await runProjectComputerDeletes(env, provider);
+        // Launches whose computer never signed in.
+        () => settle("cloud_launches_unjoined", async () => {
+          await failUnjoinedLaunches(env, {
+            provider: createComputerProvider(env),
+            onProgress: (record) => noteAutomationLaunchProgress(env, record, { now: Date.now() }),
+          });
         }),
-        // Lane backup uploads nobody committed (`laneBackups.ts`): their parts
-        // go. One indexed read when none is stale.
-        settle("cloud_backup_uploads", () => sweepStaleBackupUploads(env, Date.now())),
-        // The computers a person picked to free for a cheaper plan: saved,
-        // then freed, a few a tick. One indexed read when no pick waits.
-        settle("cloud_plan_cleanups", async () => {
-          const provider = createComputerProvider(env);
-          if (provider) await runPlanCleanupPicks(env, provider);
-        }),
-        // Idle cleanup: warnings and follow-up emails for unused computers,
-        // then each one's work saved and the computer deleted, its lane kept,
-        // a few a tick. Two indexed reads when no computer is idle.
-        // A deleted scout's own DAEX Cloud computer, once it rests with its work
-        // saved (`cloud/botComputerRelease.ts`): one indexed read when no scout
-        // computer rests, one push relay call a tick at most.
-        settle("cloud_bot_releases", async () => {
-          const provider = createComputerProvider(env);
-          if (provider) await runBotComputerReleases(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
-        }),
-        // Texting a scout: unfinished setups, unanswered texts and quiet
-        // numbers. One small read; nothing when nobody texts.
-        settle("cloud_scout_texts", () => runScoutTextsCron(env, Date.now(), (promise) => ctx.waitUntil(promise))),
-        settle("cloud_idle_cleanup", async () => {
+        // DAEX Free Models on DAEX's own key: answers the person stopped, settled to what the upstream billed.
+        () => settle("cloud_free_models_stopped", () => settleStoppedCalls(env, Date.now(), (promise) => ctx.waitUntil(promise))),
+        () => settle("cloud_idle_cleanup", async () => {
           const provider = createComputerProvider(env);
           if (provider) await runIdleCleanup(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
         }),
-        // Per-repo warm snapshots: reap orphaned temporary forks, reconcile saving rows, and prune stale snapshots.
-        settle("cloud_repo_snapshots", async () => {
+        () => settle("cloud_delete_asks", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runDeleteAsks(env, provider, Date.now());
+        }),
+        () => settle("cloud_lane_archives", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runLaneArchives(env, provider, Date.now());
+        }),
+        () => settle("cloud_plan_cleanups", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runPlanCleanupPicks(env, provider);
+        }),
+        () => settle("cloud_bot_releases", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runBotComputerReleases(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
+        }),
+        () => settle("cloud_project_deletes", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runProjectComputerDeletes(env, provider);
+        }),
+        () => settle("cloud_scout_texts", () => runScoutTextsCron(env, Date.now(), (promise) => ctx.waitUntil(promise))),
+        () => settle("cloud_repo_snapshots", async () => {
           const provider = createComputerProvider(env);
           if (provider) await sweepRepoSnapshots(env, provider, Date.now());
         }),
-      ]);
+        () => settle("cloud_extra_hours", () => reportExtraHours(env)),
+        () => settle("cloud_stripe_backstop", () => runStripeBackstopCron(env, event.scheduledTime, (promise) => ctx.waitUntil(promise))),
+        () => settle("cloud_free_github_checks", () => retryGithubChecks(env, event.scheduledTime, (promise) => ctx.waitUntil(promise))),
+        () => settle("machine_grants", () => runMachineGrantRevokes(env, Date.now(), relaySignOut)),
+        () => settle("clerk_session_checks", () => checkGrantSessions(env, Date.now(), relaySignOut)),
+        () => settle("account_erasures", () => runAccountErasureRepeats(env, Date.now())),
+        () => settle("github_app", () => runGithubAppCron(env, event.scheduledTime)),
+        () => settle("copilot_github", () => runCopilotGithubCron(env, event.scheduledTime)),
+        () => settle("update_rollouts", () => runUpdateRolloutCron(
+          env.DB,
+          event.scheduledTime,
+          daexUpdatesOptions(env, { waitUntil: (promise) => ctx.waitUntil(promise) }),
+        )),
+        () => settle("model_registry", () => runModelRegistryCron(env)),
+        () => settle("gravity_advertiser", () => runGravityAdvertiserCron(env, event.scheduledTime)),
+        () => settle("welcome_emails", () => runWelcomeEmails(env, event.scheduledTime)),
+        () => settle("lifecycle_emails", () => runLifecycleEmails(env, event.scheduledTime)),
+        () => settle("cloud_launches", () => expireCloudLaunches(env)),
+        () => settle("cloud_backup_uploads", () => sweepStaleBackupUploads(env, Date.now())),
+        () => settle("cloud_deleted_lanes", () => pruneDeletedLanes(env, Date.now())),
+        () => settle("cloud_ignored_names", () => scrubIgnoredNames(env, Date.now())),
+        () => settle("cloud_sponsored_prune", () => pruneSponsored(env, event.scheduledTime)),
+        () => settle("hosted_repos", () => runHostedRepoCleanupCron(env, event.scheduledTime)),
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [() => settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [() => settle("upstream_joins", async () => {
+          try {
+            await lookForRules(env, event.scheduledTime);
+          } finally {
+            await tellOwnerAboutJoins(env, event.scheduledTime);
+          }
+        })] : []),
+        () => settle("lane_shares", () => cleanupLaneShares(env)),
+        () => settle("device_authorizations", () => cleanupExpiredDeviceAuthorizations(env)),
+        () => settle("pairing_grants", () => cleanupExpiredPairingGrants(env)),
+        () => settle("diagnostics_upload_days", () => cleanupDiagnosticsUploadDays(env)),
+        () => settle("usage_research", () => cleanupUsageResearch(env)),
+        () => settle("jev_bonus_days", () => cleanupJevBonusDays(env)),
+        () => settle("voice_usage_days", () => cleanupVoiceUsageDays(env)),
+        () => settle("account_spend", () => cleanupAccountSpend(env)),
+        () => settle("agent_ledger", () => cleanupAgentLedger(env)),
+        () => settle("composio_cleanup", () => runComposioCronCleanup(env.DB, Date.now())),
+      ];
+      await runWithConcurrency(cronTasks, 6, (run) => run());
     } catch (error) {
       status = "error";
       throw error;

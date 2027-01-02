@@ -24,10 +24,10 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bareVersion, isPrerelease, settingsOfMove, TEMPLATE } from "./move-settings.mjs";
 
 const API = "https://api.agent37.com/v1";
 const SANDBOX = "https://sandbox.agent37.app/v1";
-const TEMPLATE = "ade";
 const DATABASES = { production: "ade-account-directory-production", development: "ade-account-directory", local: "ade-account-directory" };
 const DIRECTORY_APP = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "apps", "account-directory");
 /** A tiny public repository: the test's project. No private data. */
@@ -199,10 +199,6 @@ async function cleanup() {
   }
 }
 
-/** `ade 1.2.130-beta.1` or `v1.2.130-beta.1` → `1.2.130-beta.1`. */
-const bareVersion = (value) => String(value ?? "").trim().replace(/^(?:daex|ade)\s+/, "").replace(/^v/, "");
-const isPrerelease = (value) => bareVersion(value).includes("-");
-
 async function test(build, minVersion, expectVersion) {
   const timings = {};
   const lap = (name, since) => { timings[name] = Date.now() - since; };
@@ -304,41 +300,22 @@ async function test(build, minVersion, expectVersion) {
   }
 }
 
-// `cloud_settings` holds the server's settings (apps/account-directory/src/cloud/).
-// The channel's image key, and auto_update_<channel>: the image a passed check
-// lets that channel's computers update to on their own. Stable also writes
-// template_version, the one setting older Workers read. When the promoted
-// release version is known (`releaseVersion`), `mac_min_version_<channel>` moves
-// with it so even existing DAEX Cloud Macs still running older drive scripts
-// (`daex_floor_at_start`) update to the promoted release on their next wake.
-const MAC_VERSION_SHAPE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
-
-function setVersion(env, build, channel, releaseVersion = null, { clearMacMinOnMissing = false } = {}) {
+function setVersion(env, build, channel, releaseVersion, options) {
   const database = DATABASES[env];
   if (!database) fail("--env must be production, development or local.");
-  const version = `${TEMPLATE}@${build}`;
-  const entries = (channel === "stable"
-    ? ["template_version_stable", "template_version", "auto_update_stable"]
-    : ["template_version_beta", "auto_update_beta"]).map((name) => [name, version]);
-  const cleanRelease = releaseVersion ? bareVersion(releaseVersion) : "";
-  const statements = [];
-  if (cleanRelease && MAC_VERSION_SHAPE.test(cleanRelease)) {
-    entries.push([`mac_min_version_${channel}`, cleanRelease]);
-  } else if (clearMacMinOnMissing) {
-    statements.push(`DELETE FROM cloud_settings WHERE key = 'mac_min_version_${channel}';`);
-  }
+  const { entries, cleared } = settingsOfMove(build, channel, releaseVersion, options);
   const now = Date.now();
   const sql = [
     ...entries.map(([name, value]) => `INSERT INTO cloud_settings (key, value, updated_at) VALUES ('${name}', '${value}', ${now}) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;`),
-    ...statements,
+    ...cleared.map((name) => `DELETE FROM cloud_settings WHERE key = '${name}';`),
   ].join(" ");
   const location = env === "local" ? "--local" : "--remote";
   execFileSync("npx", ["--yes", "wrangler", "d1", "execute", database, location, "--command", sql, ...(env === "production" ? ["--env", "production"] : [])], {
     cwd: DIRECTORY_APP,
     stdio: "inherit",
   });
-  const clearedNote = !cleanRelease && clearMacMinOnMissing ? `, cleared mac_min_version_${channel}` : "";
-  console.log(`${env}: ${entries.map(([name, value]) => `${name}=${value}`).join(", ")}${clearedNote}`);
+  console.log(`${env}: ${entries.map(([name, value]) => `${name}=${value}`).join(", ")}${cleared.length ? `; cleared ${cleared.join(", ")}` : ""}`);
+  if (cleared.length) console.log(`If a breaking change still needs a floor for Macs, set it again: cloud-owner.mjs mac-template ${channel} --min-version <x.y.z>`);
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -355,7 +332,7 @@ if (args.moveBack != null) {
   if (!args.env) fail("--move-back needs --env.");
   const template = await api("GET", `/templates/${TEMPLATE}`);
   if (!(template.revisions ?? []).some((revision) => revision.revision === build)) fail(`${TEMPLATE}@${build} does not exist.`);
-  setVersion(args.env, build, args.channel, args.expectVersion, { clearMacMinOnMissing: true });
+  setVersion(args.env, build, args.channel, args.expectVersion, { back: true });
 } else {
   if (args.build == null) fail("give a build number, or --move-back N.");
   if (args.move && !args.env) fail("--move needs --env.");

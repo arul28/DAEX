@@ -22,6 +22,7 @@ const EXTRA_WAIT_EVENTS: Partial<Record<string, ReadonlyArray<{ value: string; l
 
 /** The events a wait can name, by where they come from. */
 const WAIT_SOURCES = TRIGGER_SOURCES
+  .filter((source) => true)
   .map((source) => ({
     ...source,
     events: [

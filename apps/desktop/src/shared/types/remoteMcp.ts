@@ -91,7 +91,7 @@ export const REMOTE_MCP_KNOWN_APP_LABELS: Readonly<Record<RemoteMcpKnownApp, str
   "claude-code": "Claude Code",
   chatgpt: "ChatGPT",
   codex: "Codex",
-  grok: "Grok",
+  grok: "Grok Build",
   "grok-bot": "Grok Bot",
   cursor: "Cursor",
   vscode: "VS Code",

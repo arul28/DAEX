@@ -2,8 +2,9 @@
 
 DAEX's replicated state is a CRDT: each row of each eligible table carries
 per-column Lamport clocks, and merges are last-writer-wins per column. Desktop
-and the brain load the cr-sqlite extension; iOS emulates the same contract in
-SQL.
+and the brain load the cr-sqlite extension; iOS negotiates opt-in
+`mobileCacheV1` invalidation hints with current project hosts (no changeset
+replay) and keeps pure-SQL CRR emulation for legacy hosts.
 
 ## Where it plugs in
 
@@ -55,11 +56,18 @@ guidance when the extension cannot load.
 Each device's site id is `.ade/secrets/sync-site-id`; clearing it makes the
 device look new to every peer.
 
-## iOS: pure-SQL CRR emulation
+## iOS: pure-SQL CRR emulation (legacy compatibility)
 
-iOS system SQLite cannot load extensions (`sqlite3_load_extension`,
+Current iOS builds declare `mobileCacheV1` so current
+project hosts skip CRDT replay and send compact `invalidation_batch` hints that
+drive local-first conditional reads instead. Local-only cache tables (including
+`machine_lane_details` for cached lane details across owners) are excluded from
+CRR.
+
+For older hosts that do not advertise `features.mobileCacheV1`, iOS system
+SQLite cannot load extensions (`sqlite3_load_extension`,
 `sqlite3_auto_extension` are refused), so `apps/ios/ADE/Services/Database.swift`
-implements the CRR contract in SQL:
+retains the CRR contract in SQL:
 
 - The same metadata tables (`crsql_master`, `crsql_site_id`, `crsql_changes`,
   `<table>__crsql_clock`) and indexes.
@@ -119,12 +127,16 @@ db_version, cl, seq` inside `exportChangesSince`. Batches target 250 rows /
 group is never split, even past a target. Background changesets defer at most
 2 s behind foreground work.
 
-- **Browsers** negotiate `invalidationOnlyV1` and `compactInvalidationV1`: no
-  replica; the host sends `invalidation_batch` envelopes (version bounds and
-  table names, hard 16 KB) after the browser's first full refresh.
-- **Far-behind phones** (ack and chunk capable, more than 5,000 versions behind)
-  get one compact `catchup` batch of current state (≤10,000 rows / 4 MiB,
-  built off the event loop), else normal replay.
+- **Invalidation-only peers** — browsers negotiating `invalidationOnlyV1` +
+  `compactInvalidationV1`, and non-roster phones negotiating `mobileCacheV1` — keep no CRR replica on that route. The host starts
+  them at the current `db_version` (no replay, no delivery watermark, inbound
+  `changeset_batch` dropped unapplied) and sends compact `invalidation_batch`
+  envelopes (version bounds and table names within 16 KB, degrading to
+  `fullRefresh: true` when past bounds or when a single commit hits
+  `crsql_export_version_group_too_large`).
+- **Far-behind legacy phones** (not on `mobileCacheV1`, ack and chunk capable,
+  more than 5,000 versions behind) get one compact `catchup` batch of current
+  state (≤10,000 rows / 4 MiB, built off the event loop), else normal replay.
 
 ### Apply
 

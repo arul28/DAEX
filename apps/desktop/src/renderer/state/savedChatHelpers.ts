@@ -1,6 +1,8 @@
 import { isNativeSubagentCopy, type CloudSavedChatProofResult, type CloudSavedChatRow } from "../../shared/cloudSavedChats";
 import { unwrapParentSessionId } from "../../shared/sessionSpawnNesting";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
+import { subscribeSavedProofReconnect } from "./savedChatProofCache";
 
 /**
  * Proof a chat's helpers saved: the chats it started, and those they started,
@@ -20,6 +22,10 @@ const MAX_ASKED = 12;
 const ASKED_AT_ONCE = 4;
 
 registerAccountOwnedCache("cloud: saved chats of helpers", () => {
+  saved = null;
+});
+
+subscribeSavedProofReconnect(() => {
   saved = null;
 });
 
@@ -67,19 +73,24 @@ export function savedHelperCopies(chatId: string, rows: readonly CloudSavedChatR
 export async function readHelperSavedProof(chatId: string, artifactId: string): Promise<CloudSavedChatProofResult | null> {
   const readProof = window.ade?.cloud?.savedChats?.readProof;
   if (!readProof) return null;
+  const stamp = accountReadStamp();
   if (!saved || Date.now() - saved.at > ROWS_KEPT_MS) saved = { at: Date.now(), rows: [], cursor: null, ended: false, reading: null };
   const list = saved;
   const asked = new Set<CloudSavedChatRow>();
   for (;;) {
+    if (!isAccountReadCurrent(stamp)) return null;
     if (list.rows.length === 0 && !list.ended) await readMore(list);
+    if (!isAccountReadCurrent(stamp)) return null;
     const helpers = savedHelperCopies(chatId, list.rows).filter((row) => !asked.has(row)).slice(0, MAX_ASKED - asked.size);
     for (let from = 0; from < helpers.length;) {
+      if (!isAccountReadCurrent(stamp)) return null;
       // The first alone: it nearly always answers, for its project's other chats too.
       const batch = helpers.slice(from, from + (asked.size === 0 ? 1 : ASKED_AT_ONCE));
       from += batch.length;
       for (const row of batch) asked.add(row);
       const answers = await Promise.all(batch.map((row) =>
         readProof({ machineKey: row.machineKey, chatId: row.chatId, artifactId })));
+      if (!isAccountReadCurrent(stamp)) return null;
       const proof = answers.find((answer) => answer != null);
       if (proof) return proof;
     }

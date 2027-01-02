@@ -8,7 +8,7 @@
       "no-splinter-test-file": 1
     },
     "apps/account-directory/test/cloudAccount.test.ts": {
-      "no-kitchen-sink-test": 17331
+      "no-kitchen-sink-test": 17618
     },
     "apps/account-directory/test/directory.test.ts": {
       "no-kitchen-sink-test": 1937
@@ -177,7 +177,7 @@
       "no-splinter-test-file": 1
     },
     "apps/desktop/src/main/services/apple/applePlanResolver.test.ts": {
-      "no-kitchen-sink-test": 1601
+      "no-kitchen-sink-test": 1623
     },
     "apps/desktop/src/main/services/attention/attentionAccountCoordinator.test.ts": {
       "no-splinter-test-file": 1

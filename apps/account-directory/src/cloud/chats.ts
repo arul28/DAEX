@@ -1,3 +1,6 @@
+import * as Sentry from "@sentry/cloudflare";
+import { requestMachineKey } from "../machineGrants";
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   CLOUD_CHAT_MAX_ACCOUNT_BYTES,
@@ -8,6 +11,7 @@ import {
   CLOUD_CHAT_PROOF_MAX_PER_CHAT,
   CLOUD_CHAT_PROOF_MIME,
   CLOUD_CHAT_PROOF_SOURCE_HEADER,
+  CLOUD_CHAT_PROOF_COPY_HEADER,
   cloudChatProofKindOf,
   type CloudChatProofSource,
   type CloudChatComputer,
@@ -86,7 +90,10 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const notFound = () => fail("not_found", "That saved chat doesn't exist.", 404);
-export const unavailable = () => fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+export const unavailable = () => {
+  storageAccessFailed("chat", "unavailable");
+  return fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+};
 
 const partAad = (userId: string, machineKey: string, chatId: string, seq: number): string =>
   `ade.cloud.chat.part.v1\0${userId}\0${machineKey}\0${chatId}\0${seq}`;
@@ -131,6 +138,8 @@ export type CopyRow = {
   aad_machine_key?: string | null;
   /** Migration 0104: epoch ms when the chat was settled (ADE-325), or null. */
   settled_at?: number | null;
+  /** Number of stored pictures and reserved creates, seeded on first write. */
+  proof_count?: number | null;
 };
 
 /** The machine key a row's parts and summary are sealed under: it stays when a move re-keys the row. */
@@ -167,7 +176,7 @@ const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   status: 40,
   toolType: 40,
   provider: 60,
-  model: 200,
+  model: 300,
   projectKey: 300,
   projectId: 160,
   projectRoot: 1000,
@@ -222,7 +231,7 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     ...((saysNone && record.parentChatId === null) || (parentChatId && ROW_ID.test(parentChatId)) ? { parentChatId } : {}),
     ...((saysNone && record.spawnKind === null) || (spawnKind && /^[a-z][a-z0-9_-]{0,39}$/.test(spawnKind)) ? { spawnKind } : {}),
     // Settings that don't check out are left out, never a refused part.
-    settings: cloudChatRowSettingsOf(record.settings),
+    settings: cloudChatRowSettingsOf(record.settings, record),
     // Not a `#rrggbb` hex: null, never a refused part.
     laneColor: cloudLaneColorOf(record.laneColor),
     ...(typeof record.pinned === "boolean" ? { pinned: record.pinned } : {}),
@@ -240,6 +249,59 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     restLine: statusNoteOf(record.restLine),
     ...(typeof record.reportingTakenOver === "boolean" ? { reportingTakenOver: record.reportingTakenOver } : {}),
   };
+}
+
+const PART_WRITE = "chat_part_put";
+
+// The SDK finishes R2 spans before put() rejects, and ends the HTTP span before it
+// captures the throw. Redact at the source, including the head() on a replay.
+function protectPartTrace(request: Request): (() => void) | undefined {
+  try {
+    const scope = Sentry.getIsolationScope();
+    const client = scope.getClient();
+    if (!client || scope.getScopeData().sdkProcessingMetadata.normalizedRequest?.url !== request.url) return;
+    scope.setSDKProcessingMetadata({ normalizedRequest: { url: "/cloud/chats/:machine/:chat/parts/:seq" } });
+    const active = Sentry.getActiveSpan();
+    if (!active) return;
+    const root = Sentry.getRootSpan(active);
+    Sentry.updateSpanName(root, PART_WRITE);
+    root.setAttributes({ "url.full": undefined, "url.path": undefined, "url.query": undefined, "url.fragment": undefined });
+    if (!root.isRecording()) return;
+    return client.on("spanStart", span => {
+      try {
+        if (Sentry.getRootSpan(span) === root) {
+          // A conflicting create can also list this chat's prefix to clean up its unpublished parts.
+          span.setAttributes({ "cloudflare.r2.request.key": undefined, "cloudflare.r2.request.prefix": undefined });
+        }
+      } catch { /* Tracing must never change an R2 call. */ }
+    });
+  } catch {
+    // A broken SDK must not prevent a write.
+    return;
+  }
+}
+
+// Only the SDK's original unhandled exception should report this failure.
+function partWriteFailed(error: unknown, stage: "create" | "append" | "replace"): void {
+  try {
+    const scope = Sentry.getIsolationScope();
+    if (!scope.getClient() || error == null) return;
+    const code = error instanceof Error && error.message.endsWith("(10043)") ? "service_unavailable" : "unknown";
+    const active = Sentry.getActiveSpan();
+    const spanId = active && Sentry.getRootSpan(active).spanContext().spanId;
+    scope.addEventProcessor((event, hint) => {
+      const transaction = event.type === "transaction" && spanId && event.contexts?.trace?.span_id === spanId;
+      if (!transaction && hint.originalException !== error) return event;
+      hint.attachments = [];
+      delete event.request;
+      delete event.breadcrumbs;
+      if (event.transaction) event.transaction = PART_WRITE;
+      if (!transaction) event.tags = { ...event.tags, component: "r2", operation: PART_WRITE, stage, failure_code: code };
+      return event;
+    });
+  } catch {
+    // Never mask the storage error.
+  }
 }
 
 /**
@@ -326,11 +388,48 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
   }
 
+  // For any growing part write on an existing saved chat (replace or append),
+  // reserve the positive delta atomically in D1 before touching R2 so a cap
+  // rejection never overwrites a live object or leaves an uncounted orphan.
+  const reserveExistingDelta = Boolean(existing && sealed && delta > 0);
+  if (reserveExistingDelta) {
+    const reserved = await env.DB.prepare(`
+      update cloud_chat_copies set bytes = bytes + ?, updated_at = ?
+      where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ? and last_seq = ?
+        and (select coalesce(sum(bytes), 0) from cloud_chat_copies where user_id = ?) + ? <= ?
+    `).bind(
+      delta, now,
+      userId, machineKey, chatId, prefix, lastSeq,
+      userId, delta, CLOUD_CHAT_MAX_ACCOUNT_BYTES,
+    ).run();
+    if ((reserved.meta?.changes ?? 0) !== 1) {
+      const current = await env.DB.prepare("select r2_key, last_seq from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ?")
+        .bind(userId, machineKey, chatId).first<{ r2_key: string; last_seq: number }>();
+      if (current && current.r2_key === prefix && current.last_seq === lastSeq && await accountBytes(env, userId) + delta > CLOUD_CHAT_MAX_ACCOUNT_BYTES) {
+        logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
+        return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
+      }
+      logCloud("cloud.chat_part_conflict", { userId, machineKey, chatId, seq, lastSeq, changed: true });
+      return fail("sequence_conflict", "This chat's saved copy changed while that part was saved.", 409);
+    }
+  }
+
   // A new copy's prefix is recorded before its first part goes up, and the insert that publishes it
   // clears the record: a save that dies in between leaves parts the tick finds.
   const newPrefix = existing ? null : { key: prefix, exact: false };
   if (newPrefix) await sweepStatement(env, userId, newPrefix, now).run();
-  if (sealed) await bucket.put(key, sealed, { customMetadata: { digest } });
+  if (sealed) {
+    try {
+      await bucket.put(key, sealed, { customMetadata: { digest } });
+    } catch (error) {
+      if (reserveExistingDelta) {
+        await env.DB.prepare("update cloud_chat_copies set bytes = max(0, bytes - ?) where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?")
+          .bind(delta, userId, machineKey, chatId, prefix).run().catch(() => {});
+      }
+      partWriteFailed(error, !existing ? "create" : seq === lastSeq ? "replace" : "append");
+      throw error;
+    }
+  }
 
   const row: CloudChatRow = {
     machineKey,
@@ -395,7 +494,11 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   const hasSettledAt = settledAt !== undefined;
   const settledAtMs = settledAt ? Date.parse(settledAt) : null;
   // The row this part was read against, and only it: a copy deleted or made again since takes
-  // nothing of this part. The computer then starts its copy over.
+  // nothing of this part. The computer then starts its copy over. Re-check the account byte cap
+  // atomically inside the write so concurrent distinct saves cannot overshoot it.
+  const remainingDelta = reserveExistingDelta ? 0 : delta;
+  const fitsAccountCapSql = "(? <= 0 or (select coalesce(sum(bytes), 0) from cloud_chat_copies where user_id = ?) + ? <= ?)";
+  const fitsAccountCapBinds = [remainingDelta, userId, remainingDelta, CLOUD_CHAT_MAX_ACCOUNT_BYTES];
   const written = existing
     ? await env.DB.prepare(`
       update cloud_chat_copies set
@@ -403,22 +506,22 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
         last_activity_at = coalesce(?, last_activity_at), last_seq = max(last_seq, ?), bytes = max(0, bytes + ?), updated_at = ?,
         parent_chat_id = case when ? = 1 then ? else parent_chat_id end, spawn_kind = case when ? = 1 then ? else spawn_kind end,
         settled_at = case when ? = 1 then ? else settled_at end
-      where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
+      where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ? and ${fitsAccountCapSql}
     `).bind(
-      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, delta, now,
+      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, remainingDelta, now,
       rowInput.parentChatId !== undefined ? 1 : 0, rowInput.parentChatId ?? null, rowInput.spawnKind !== undefined ? 1 : 0, rowInput.spawnKind ?? null,
       hasSettledAt ? 1 : 0, settledAtMs,
-      userId, machineKey, chatId, prefix,
+      userId, machineKey, chatId, prefix, ...fitsAccountCapBinds,
     ).run()
     : (await env.DB.batch([
       // Only while the tick has not claimed the new prefix: a claimed one is gone.
       env.DB.prepare(`
         insert into cloud_chat_copies (user_id, machine_key, chat_id, instance_id, project_key, lane_id, summary_sealed, r2_key, last_activity_at, last_seq, bytes, updated_at, parent_chat_id, spawn_kind, settled_at)
-        select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimedUpload(prefix).sql}
+        select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimedUpload(prefix).sql} and ${fitsAccountCapSql}
         on conflict (user_id, machine_key, chat_id) do nothing
       `).bind(
-        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, delta, now,
-        rowInput.parentChatId ?? null, rowInput.spawnKind ?? null, hasSettledAt ? settledAtMs : null, ...unclaimedUpload(prefix).binds,
+        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, remainingDelta, now,
+        rowInput.parentChatId ?? null, rowInput.spawnKind ?? null, hasSettledAt ? settledAtMs : null, ...unclaimedUpload(prefix).binds, ...fitsAccountCapBinds,
       ),
       publishedStatement(env, prefix, {
         sql: "exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?)",
@@ -429,6 +532,13 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     if (newPrefix) {
       // Never published: no row reads the new prefix.
       await sweep(env, [newPrefix]);
+      // Report account_full only when no concurrent save created this chat row first.
+      const createdByOther = await env.DB.prepare("select 1 as one from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ?")
+        .bind(userId, machineKey, chatId).first();
+      if (!createdByOther && remainingDelta > 0 && await accountBytes(env, userId) + remainingDelta > CLOUD_CHAT_MAX_ACCOUNT_BYTES) {
+        logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
+        return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
+      }
     } else {
       // The part goes unless a row still reads its prefix (a move took the copy, parts and all).
       const kept = await env.DB.prepare("select 1 as kept from cloud_chat_copies where user_id = ? and r2_key = ?").bind(userId, prefix).first();
@@ -468,9 +578,16 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   const tooLarge = () => fail("proof_too_large", "That proof is too large to save.", 413);
   const declared = Number(request.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > CLOUD_CHAT_PROOF_MAX_BYTES) return tooLarge();
-  // Called from the computer: only its owner's computers save here.
-  const computer = await callingComputer(env, request, userId, null);
-  if (!computer) return fail("not_found", "DAEX Cloud has no such computer.", 404);
+  // A local helper has its own registered machine identity, never the parent's
+  // instance header. The account route already rejects revoked machines.
+  const helperCopy = request.headers.get(CLOUD_CHAT_PROOF_COPY_HEADER);
+  if (helperCopy !== null) {
+    const caller = requestMachineKey(request);
+    if (!caller || !await env.DB.prepare("select 1 from machines where user_id = ? and machine_key = ?")
+      .bind(userId, caller).first()) return notFound();
+  } else if (!await callingComputer(env, request, userId, null)) {
+    return fail("not_found", "DAEX Cloud has no such computer.", 404);
+  }
   const read = await readBoundedBytes(request, CLOUD_CHAT_PROOF_MAX_BYTES);
   if (!read.ok) return tooLarge();
   const plain = read.bytes;
@@ -489,16 +606,19 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   if (!row) return fail("copy_not_found", "This chat has no saved copy to keep proof with.", 404);
   if (!keys) return unavailable();
   const prefix = row.r2_key;
+  if (helperCopy !== null && (source !== "image" || helperCopy !== await digestFor(keys, new TextEncoder().encode(prefix)))) {
+    return notFound();
+  }
   const key = proofKey(prefix, artifactId);
   const digest = await digestFor(keys, plain);
   const stored = await bucket.head(key);
+  if (helperCopy !== null && stored) return json({ ok: true, bytes: stored.size });
   if (stored?.customMetadata?.digest === digest && stored.customMetadata.source === source) return json({ ok: true, bytes: stored.size });
-  if (!stored) {
+  const slot = stored ? 0 : 1;
+  let initialCount = row.proof_count;
+  if (slot && initialCount == null) {
     const listed = await bucket.list({ prefix: proofPrefix(prefix), limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
-    if (listed.objects.length >= CLOUD_CHAT_PROOF_MAX_PER_CHAT || listed.truncated) {
-      logCloud("cloud.chat_proof_refused", { userId, machineKey, chatId, reason: "chat_full", limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
-      return fail("proof_limit", `A saved chat keeps at most ${CLOUD_CHAT_PROOF_MAX_PER_CHAT} proof pictures.`, 409);
-    }
+    initialCount = listed.truncated ? CLOUD_CHAT_PROOF_MAX_PER_CHAT : listed.objects.length;
   }
   const sealed = await sealBytes(keys.aes, proofAad(userId, sealKeyOf(row), chatId, artifactId), plain);
   const delta = sealed.byteLength - (stored?.size ?? 0);
@@ -511,26 +631,43 @@ async function handlePutProof(request: Request, env: CloudEnv, userId: string, m
   // replacement frees its bytes only once it is stored, so a failed put never gives back more than it
   // took. Counted on the row it was read against: a copy deleted or made again since takes nothing of it.
   const growth = Math.max(0, delta);
+  // Only the first create uses the R2 count. Concurrent writers see the
+  // already reserved slots in D1. Replacements leave an unseeded count null.
   const reserved = await env.DB.prepare(`
-    update cloud_chat_copies set bytes = bytes + ?
+    update cloud_chat_copies set bytes = bytes + ?, proof_count = coalesce(proof_count, ?) + ?
     where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
+      and (? = 0 or coalesce(proof_count, ?) < ?)
       and (? = 0 or (select coalesce(sum(bytes), 0) from cloud_chat_copies where user_id = ?) + ? <= ?)
-  `).bind(growth, userId, machineKey, chatId, prefix, growth, userId, growth, CLOUD_CHAT_MAX_ACCOUNT_BYTES).run();
+  `).bind(growth, initialCount ?? null, slot, userId, machineKey, chatId, prefix,
+    slot, initialCount ?? null, CLOUD_CHAT_PROOF_MAX_PER_CHAT, growth, userId, growth, CLOUD_CHAT_MAX_ACCOUNT_BYTES).run();
   if ((reserved.meta?.changes ?? 0) !== 1) {
-    // Refused by the cap only while the row read is still there; else the copy changed.
-    if (growth === 0 || (await copyRow(env, userId, machineKey, chatId))?.r2_key !== prefix) return conflict();
+    const latest = await copyRow(env, userId, machineKey, chatId);
+    if (growth === 0 || latest?.r2_key !== prefix) return conflict();
+    if (slot && (latest.proof_count ?? initialCount ?? 0) >= CLOUD_CHAT_PROOF_MAX_PER_CHAT) {
+      logCloud("cloud.chat_proof_refused", { userId, machineKey, chatId, reason: "chat_full", limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
+      return fail("proof_limit", `A saved chat keeps at most ${CLOUD_CHAT_PROOF_MAX_PER_CHAT} proof pictures.`, 409);
+    }
     logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
     return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
   }
   const giveBack = (bytes: number) => env.DB.prepare(`
-    update cloud_chat_copies set bytes = max(0, bytes - ?)
-    where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
-  `).bind(bytes, userId, machineKey, chatId, prefix).run();
+    update cloud_chat_copies set bytes = max(0, bytes - ?), proof_count = proof_count - ?
+    where user_id = ? and r2_key = ?
+  `).bind(bytes, slot, userId, prefix).run();
+  let lostRace = false;
   try {
-    await bucket.put(key, sealed, { customMetadata: { digest, kind, source } });
+    const written = await bucket.put(key, sealed, {
+      customMetadata: { digest, kind, source },
+      onlyIf: stored ? { etagMatches: stored.etag } : { etagDoesNotMatch: "*" },
+    });
+    lostRace = written === null;
   } catch (error) {
     if (growth > 0) await giveBack(growth).catch((refundError) => warnCloud("cloud.chat_proof_refund_failed", { message: refundError instanceof Error ? refundError.message : "unknown" }));
     throw error;
+  }
+  if (lostRace) {
+    await giveBack(growth);
+    return conflict();
   }
   // The smaller picture is stored: the bytes it freed go back now.
   if (delta < 0) await giveBack(-delta);
@@ -596,6 +733,7 @@ async function handleGetProof(env: CloudEnv, userId: string, machineKey: string,
   const kind = opened ? cloudChatProofKindOf(opened) : null;
   if (!opened || !kind) {
     logCloud("cloud.chat_proof_unreadable", { userId, machineKey, chatId });
+    storageAccessFailed("proof", "unreadable");
     return fail("chat_unreadable", "This saved proof can't be read right now.", 503);
   }
   const source: CloudChatProofSource = object.customMetadata?.source === "video" ? "video" : "image";
@@ -659,7 +797,7 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     toolType: text(summary?.toolType),
     provider: text(summary?.provider),
     model: text(summary?.model),
-    settings: cloudChatRowSettingsOf(summary?.settings),
+    settings: cloudChatRowSettingsOf(summary?.settings, summary),
     laneColor: cloudLaneColorOf(summary?.laneColor),
     lastActivityAt: row.last_activity_at != null ? new Date(row.last_activity_at).toISOString() : null,
     // A Lead stays open: a mark an older app left on it is not told to anyone.
@@ -1077,10 +1215,15 @@ async function handleGetChat(url: URL, env: CloudEnv, userId: string, machineKey
       if (item.status === "missing") {
         // A part R2 no longer has: the copy is damaged. Say so instead of hiding the gap.
         logCloud("cloud.chat_part_missing", { userId, machineKey, chatId, seq: item.partSeq });
+        await checkMissingObject("chat", async () => {
+          const live = await copyRow(env, userId, row.machine_key, row.chat_id);
+          return live?.r2_key === row.r2_key && live.last_seq >= item.partSeq && !await sessionDeleted(env, userId, row.chat_id);
+        });
         return fail("chat_unreadable", "This saved chat can't be read right now.", 503);
       }
       if (item.status === "unreadable") {
         logCloud("cloud.chat_part_unreadable", { userId, machineKey, chatId, seq: item.partSeq });
+        storageAccessFailed("chat", "unreadable");
         return fail("chat_unreadable", "This saved chat can't be read right now.", 503);
       }
       // An empty part only carried a row (a title, settings or lane color changed with no new text):
@@ -1404,6 +1547,7 @@ export async function deleteAllAccountChats(env: Pick<CloudEnv, "DB" | "CLOUD_CH
     env.DB.prepare("delete from cloud_mention_snapshots where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_fork_capsules where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_lane_backups where user_id = ?").bind(userId),
+    env.DB.prepare("delete from cloud_deleted_lanes where user_id = ?").bind(userId),
     env.DB.prepare("delete from cloud_user_keys where user_id = ?").bind(userId),
     // Their objects went with the account's prefixes above.
     env.DB.prepare("delete from cloud_storage_sweeps where user_id = ?").bind(userId),
@@ -1494,7 +1638,35 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     return await releaseComputersOfEndedCopies(url, env, userId, { machineKey, laneId: third }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "parts" && fourth && SEQ.test(fourth) && request.method === "PUT") {
-    return handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);
+    const release = protectPartTrace(request);
+    try {
+      return await handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);
+    } finally {
+      try { release?.(); } catch { /* Preserve the response or original error. */ }
+    }
+  }
+  if (segments.length === 3 && second && ROW_ID.test(second) && third === "proof" && request.method === "GET") {
+    // The helper only needs the destination and existing ids. No transcript,
+    // picture downloads, project-wide search or connection to the computer.
+    const bucket = bucketFor(env);
+    if (!bucket) return unavailable();
+    const row = await copyRow(env, userId, machineKey, second) ?? await movedRow(env, userId, machineKey, second);
+    if (!row) {
+      // A first turn can still be running. Never poll a personal or deleted
+      // computer for a copy it won't create.
+      const parent = await env.DB.prepare("select 1 from cloud_computers where user_id = ? and machine_key = ? and deleted_at is null")
+        .bind(userId, machineKey).first();
+      return parent ? json({ machineKey, copy: null, artifactIds: [] }) : notFound();
+    }
+    const keys = await userKeys(env, userId, now);
+    if (!keys) return unavailable();
+    const prefix = proofPrefix(row.r2_key);
+    const listed = await bucket.list({ prefix, limit: CLOUD_CHAT_PROOF_MAX_PER_CHAT });
+    return json({
+      machineKey: row.machine_key,
+      copy: await digestFor(keys, new TextEncoder().encode(row.r2_key)),
+      artifactIds: listed.objects.map(({ key }) => key.slice(prefix.length)),
+    });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "proof" && fourth && CLOUD_CHAT_PROOF_ID.test(fourth)) {
     if (request.method === "PUT") return handlePutProof(request, env, userId, machineKey, second, fourth, now);

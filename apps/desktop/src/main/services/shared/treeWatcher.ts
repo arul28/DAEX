@@ -51,9 +51,17 @@ export type TreeWatcherOptions = {
   ignored?: ChokidarOptions["ignored"];
   /** Report a new or changed file once its size has held still this long. */
   awaitWriteFinish?: { stabilityThreshold: number; pollInterval: number };
+  /**
+   * Compare ctime and inode as well as size/mtime, so a same-size edit that
+   * restores mtime is still reported. Uses the watcher's own stat diff on
+   * Linux too (per-directory watches) instead of chokidar's change check.
+   */
+  strictStatChanges?: boolean;
+  /** Never follow a symbolic link below the watched root; prune it from the tree. */
+  ignoreSymlinks?: boolean;
 };
 
-type Entry = { dir: boolean; mtimeMs: number; size: number };
+type Entry = { dir: boolean; mtimeMs: number; size: number; ctimeMs: number; ino: number; dev: number };
 type Listener = (payload?: unknown) => void;
 
 /** Native events for one burst are handled together, parents first. */
@@ -68,9 +76,10 @@ const SCAN_CONCURRENCY = 32;
 const SETTLE_BURST_THRESHOLD = 32;
 
 export function watchTree(rootPath: string, options: TreeWatcherOptions = {}): TreeWatcher {
-  if (process.platform !== "darwin" && process.platform !== "win32") {
+  if (process.platform !== "darwin" && process.platform !== "win32" && !options.strictStatChanges) {
     return loadChokidar().watch(rootPath, {
       ignoreInitial: true,
+      ...(options.ignoreSymlinks ? { followSymlinks: false } : {}),
       ...(options.awaitWriteFinish ? { awaitWriteFinish: options.awaitWriteFinish } : {}),
       ...(options.ignored ? { ignored: options.ignored } : {}),
     }) as unknown as TreeWatcher;
@@ -92,6 +101,15 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
   const root = path.resolve(rootPath);
   const isIgnored = buildIgnore(options.ignored);
   const settle = options.awaitWriteFinish ?? null;
+  const strictChanges = options.strictStatChanges === true;
+  const ignoreSymlinks = options.ignoreSymlinks === true;
+  const perDirectoryWatches = process.platform !== "darwin" && process.platform !== "win32";
+  const sameEntry = (left: Entry | undefined, right: Entry): boolean => {
+    if (!left) return false;
+    if (left.mtimeMs !== right.mtimeMs || left.size !== right.size) return false;
+    if (!strictChanges) return true;
+    return left.ctimeMs === right.ctimeMs && left.ino === right.ino && left.dev === right.dev;
+  };
   const listeners = new Map<string, Set<Listener>>();
   /** Everything known under the root, by absolute path (as reached from the root, through links). */
   const entries = new Map<string, Entry>();
@@ -103,7 +121,7 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
   const aliases = new Map<string, Set<string>>();
   const nativeWatchers = new Map<string, fs.FSWatcher>();
   const pendingEvents = new Set<string>();
-  const settling = new Map<string, { size: number; mtimeMs: number; since: number; kind: "add" | "change" }>();
+  const settling = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; ino: number; dev: number; since: number; kind: "add" | "change" }>();
   let settleTimer: NodeJS.Timeout | null = null;
   let settlePolling = false;
   let inBurstFlush = false;
@@ -130,6 +148,23 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       return null;
     }
   };
+
+  const lstatOrNull = async (absPath: string): Promise<fs.Stats | null> => {
+    try {
+      return await nonAsarFs.promises.lstat(absPath);
+    } catch {
+      return null;
+    }
+  };
+
+  const entryOfStat = (stat: fs.Stats, dir = false): Entry => ({
+    dir,
+    mtimeMs: stat.mtimeMs,
+    size: dir ? 0 : stat.size,
+    ctimeMs: stat.ctimeMs,
+    ino: stat.ino,
+    dev: stat.dev,
+  });
 
   /** Known direct children of each known directory. */
   const childrenOf = new Map<string, Set<string>>();
@@ -190,7 +225,19 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
     }
     drop(absPath);
     cancelSettle(absPath);
-    if (absPath === root && process.platform === "win32") {
+    if (perDirectoryWatches) {
+      for (const watchedDir of [...nativeWatchers.keys()]) {
+        if (watchedDir === absPath || watchedDir.startsWith(`${absPath}${path.sep}`)) {
+          const watcher = nativeWatchers.get(watchedDir);
+          try {
+            watcher?.close();
+          } catch {
+            // already closed
+          }
+          nativeWatchers.delete(watchedDir);
+        }
+      }
+    } else if (absPath === root && process.platform === "win32") {
       // A Windows watch follows the directory it opened, not the path: after a
       // move it would report the moved tree as if it were still here. The
       // parent's watch sees the root come back and opens a new one.
@@ -216,7 +263,14 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
     const items = [...settling.entries()];
     settling.clear();
     for (const [absPath, pending] of items) {
-      remember(absPath, { dir: false, mtimeMs: pending.mtimeMs, size: pending.size });
+      remember(absPath, {
+        dir: false,
+        mtimeMs: pending.mtimeMs,
+        size: pending.size,
+        ctimeMs: pending.ctimeMs,
+        ino: pending.ino,
+        dev: pending.dev,
+      });
       emit(pending.kind, absPath);
     }
   };
@@ -244,14 +298,25 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
           return;
         }
         const now = Date.now();
-        if (current.size !== pending.size) {
+        if (
+          current.size !== pending.size
+          || (strictChanges && (
+            current.mtimeMs !== pending.mtimeMs
+            || current.ctimeMs !== pending.ctimeMs
+            || current.ino !== pending.ino
+            || current.dev !== pending.dev
+          ))
+        ) {
           pending.size = current.size;
           pending.mtimeMs = current.mtimeMs;
+          pending.ctimeMs = current.ctimeMs;
+          pending.ino = current.ino;
+          pending.dev = current.dev;
           pending.since = now;
         }
         if (now - pending.since >= settle.stabilityThreshold) {
           settling.delete(absPath);
-          remember(absPath, { dir: false, mtimeMs: current.mtimeMs, size: current.size });
+          remember(absPath, entryOfStat(current));
           emit(pending.kind, absPath);
         }
       })));
@@ -265,7 +330,7 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
   const announceFile = (absPath: string, kind: "add" | "change", stat: fs.Stats): void => {
     if (!settle || inBurstFlush || settling.size >= SETTLE_BURST_THRESHOLD) {
       if (settling.size > 0) flushAllSettlingImmediate();
-      remember(absPath, { dir: false, mtimeMs: stat.mtimeMs, size: stat.size });
+      remember(absPath, entryOfStat(stat));
       emit(kind, absPath);
       return;
     }
@@ -276,18 +341,29 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       kind: pendingKind,
       size: stat.size,
       mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      ino: stat.ino,
+      dev: stat.dev,
       since: Date.now(),
     });
     scheduleSettlePoll();
   };
 
-  /** One recursive native watch on `dir`. False when the OS refused it. */
+  /**
+   * Watch one directory: one recursive native watch on macOS/Windows, or one
+   * watch per directory on Linux when stat-based change detection is enabled.
+   */
   function openNativeWatch(dir: string): boolean {
     if (closed) return false;
+    if (nativeWatchers.has(dir)) return true;
     try {
-      const watcher = nonAsarFs.watch(dir, { recursive: true }, (_event, filename) => {
-        onNativeEvent(dir, filename);
-      });
+      const watcher = perDirectoryWatches
+        ? nonAsarFs.watch(dir, (_event, filename) => {
+            onNativeEvent(dir, filename);
+          })
+        : nonAsarFs.watch(dir, { recursive: true }, (_event, filename) => {
+            onNativeEvent(dir, filename);
+          });
       watcher.on("error", (error) => emit("error", error));
       nativeWatchers.set(dir, watcher);
       return true;
@@ -336,10 +412,18 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       const child = path.join(absDir, dirent.name);
       if (isIgnored(child)) return;
       const linked = dirent.isSymbolicLink();
+      if (linked && ignoreSymlinks) return;
       // A plain directory needs no stat; a file needs its time and size; a
-      // link is whatever it points at.
-      const stat = dirent.isDirectory() ? null : await io(() => statOrNull(child));
+      // link is whatever it points at. With link pruning use lstat so an
+      // unexpected reparse point is never followed.
+      let stat: fs.Stats | null = null;
+      if (!dirent.isDirectory()) {
+        stat = ignoreSymlinks
+          ? await io(() => lstatOrNull(child))
+          : await io(() => statOrNull(child));
+      }
       if (closed) return;
+      if (stat?.isSymbolicLink()) return;
       const isDirectory = dirent.isDirectory() || Boolean(stat?.isDirectory());
       if (!isDirectory && !stat?.isFile()) return;
       present.add(child);
@@ -347,20 +431,22 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       if (isDirectory) {
         if (known && !known.dir) forget(child, announce);
         if (!entries.has(child)) {
-          remember(child, { dir: true, mtimeMs: 0, size: 0 });
+          remember(child, { dir: true, mtimeMs: 0, size: 0, ctimeMs: 0, ino: 0, dev: 0 });
           if (announce) emit("addDir", child);
           subdirectories.push({ path: child, linked });
         }
+        if (perDirectoryWatches && !linked) openNativeWatch(child);
         return;
       }
       if (known?.dir) forget(child, announce);
       const before = entries.get(child);
+      const current = entryOfStat(stat!);
       if (!before) {
         if (announce) announceFile(child, "add", stat!);
-        else remember(child, { dir: false, mtimeMs: stat!.mtimeMs, size: stat!.size });
-      } else if (before.mtimeMs !== stat!.mtimeMs || before.size !== stat!.size) {
+        else remember(child, current);
+      } else if (!sameEntry(before, current)) {
         if (announce) announceFile(child, "change", stat!);
-        else remember(child, { dir: false, mtimeMs: stat!.mtimeMs, size: stat!.size });
+        else remember(child, current);
       }
     }));
     for (const known of [...(childrenOf.get(absDir) ?? [])]) {
@@ -372,6 +458,7 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
 
   /** Walk a directory reached through a link; chokidar follows links too. */
   const walkLinkedDirectory = async (absDir: string, announce: boolean, visitedReal: Set<string>): Promise<void> => {
+    if (ignoreSymlinks) return;
     let real: string;
     try {
       real = await io(() => nonAsarFs.promises.realpath(absDir));
@@ -397,6 +484,7 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
     } catch {
       return;
     }
+    if (linked && ignoreSymlinks) return;
     if (linked) await walkLinkedDirectory(absDir, announce, visitedReal);
     else await syncDirectory(absDir, announce, visitedReal);
   };
@@ -426,7 +514,18 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       await inspect(parent);
       return;
     }
-    const stat = await statOrNull(absPath);
+    let stat: fs.Stats | null;
+    if (ignoreSymlinks && absPath !== root) {
+      const linkStat = await lstatOrNull(absPath);
+      if (closed) return;
+      if (linkStat?.isSymbolicLink()) {
+        if (entries.has(absPath)) forget(absPath, true);
+        return;
+      }
+      stat = linkStat;
+    } else {
+      stat = await statOrNull(absPath);
+    }
     if (closed) return;
     const known = entries.get(absPath);
     if (!stat) {
@@ -440,25 +539,28 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       return;
     }
     // A root that came back is diffed against an empty tree.
-    if (!entries.has(root)) remember(root, { dir: true, mtimeMs: 0, size: 0 });
+    if (!entries.has(root)) remember(root, entryOfStat(stat, true));
     if (!nativeWatchers.has(root)) openNativeWatch(root);
     if (stat.isDirectory()) {
       if (known && !known.dir) forget(absPath, true);
       const visited = await ancestorsReal(parent);
       if (!entries.has(absPath)) {
-        remember(absPath, { dir: true, mtimeMs: stat.mtimeMs, size: 0 });
+        remember(absPath, entryOfStat(stat, true));
+        if (perDirectoryWatches || absPath === root) openNativeWatch(absPath);
         emit("addDir", absPath);
         await walkDirectory(absPath, true, visited);
         return;
       }
+      if (perDirectoryWatches || absPath === root) openNativeWatch(absPath);
       await syncDirectory(absPath, true, visited.add(await nonAsarFs.promises.realpath(absPath).catch(() => absPath)));
       return;
     }
     if (!stat.isFile()) return;
     if (known?.dir) forget(absPath, true);
     const before = entries.get(absPath);
+    const current = entryOfStat(stat);
     if (!before) announceFile(absPath, "add", stat);
-    else if (before.mtimeMs !== stat.mtimeMs || before.size !== stat.size) announceFile(absPath, "change", stat);
+    else if (!sameEntry(before, current)) announceFile(absPath, "change", stat);
   };
 
   /**
@@ -592,8 +694,11 @@ function createNativeTreeWatcher(rootPath: string, options: TreeWatcherOptions):
       return;
     }
     watchRootParent();
-    remember(root, { dir: true, mtimeMs: rootStat.mtimeMs, size: 0 });
-    await walkDirectory(root, false, new Set());
+    remember(root, entryOfStat(rootStat, true));
+    const rootLstat = await lstatOrNull(root);
+    if (closed) return;
+    if (ignoreSymlinks && rootLstat?.isSymbolicLink()) await syncDirectory(root, false, new Set());
+    else await walkDirectory(root, false, new Set());
     if (closed) return;
     ready = true;
     emit("ready");

@@ -1,7 +1,7 @@
 import SwiftUI
 
-// The CTO's settings on iOS (desktop `CtoSettingsPage`): Look, Brain,
-// Memory, Routines and Instructions. Every change saves at once and says a
+// The CTO's settings on iOS (desktop `CtoSettingsPage`): General (the model,
+// the look, Advanced), Instructions, Memory and Routines. Every change saves at once and says a
 // quiet "Saved"; every call goes to the CTO's home machine.
 
 /// The settings sheet, with its own stack.
@@ -48,8 +48,7 @@ struct CtoSettingsDestination: View {
   var body: some View {
     switch route {
     case .home: CtoSettingsHome(store: store, live: live)
-    case .look: CtoLookPage(store: store, live: live)
-    case .brain: CtoBrainPage(store: store, live: live)
+    case .general, .look, .brain: CtoGeneralPage(store: store, live: live)
     case .memory: CtoMemoryPage(store: store, live: live)
     case .routines: CtoRoutinesPage(store: store, live: live, closeSettings: closeSettings)
     case .instructions: CtoInstructionsPage(store: store, live: live)
@@ -134,21 +133,11 @@ struct CtoSettingsHome: View {
       }
       .adeKitCard(padding: 18, radius: 20)
 
-      VStack(alignment: .leading, spacing: 4) {
-        ADESettingsSidebarGroupLabel(text: "Identity")
-        ADESettingsRows {
-          row(.look, section: .look, value: CtoResolvedLook(live.look).shape.label)
-          row(.instructions, section: .instructions, value: nil)
-        }
-      }
-
-      VStack(alignment: .leading, spacing: 4) {
-        ADESettingsSidebarGroupLabel(text: "Intelligence")
-        ADESettingsRows {
-          row(.brain, section: .brain, value: shortModel)
-          row(.memory, section: .memory, value: notesValue)
-          row(.routines, section: .routines, value: routinesValue)
-        }
+      ADESettingsRows {
+        row(.general, section: .general, value: shortModel)
+        row(.instructions, section: .instructions, value: nil)
+        row(.memory, section: .memory, value: notesValue)
+        row(.routines, section: .routines, value: routinesValue)
       }
     }
   }
@@ -211,9 +200,10 @@ struct CtoSettingsHome: View {
   }
 }
 
-// MARK: - Look
+// MARK: - Name, look and personality
 
-struct CtoLookPage: View {
+/// The name, look and personality sections of Settings › General.
+struct CtoLookSections: View {
   @ObservedObject var store: CtoStore
   @ObservedObject var live: CtoLiveModel
 
@@ -234,102 +224,96 @@ struct CtoLookPage: View {
   private let tileColumns = [GridItem(.adaptive(minimum: 72, maximum: 96), spacing: 10)]
 
   var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: 0) {
-        preview
-        CtoSectionTitle(title: "Name")
-        TextField("Name", text: $nameDraft, prompt: Text("Name").foregroundStyle(ADEColor.textSecondary))
-          .font(.body)
-          .foregroundStyle(ADEColor.textPrimary)
-          .textInputAutocapitalization(.words)
-          .submitLabel(.done)
-          .focused($nameFocused)
-          .onSubmit { saveName() }
-          .padding(.horizontal, ADEKit.inset)
-          .frame(minHeight: 48)
-          .adeKitCard(padding: nil)
-          .accessibilityLabel("Name")
+    // One stack, so the appear and disappear work below runs once for the page.
+    VStack(alignment: .leading, spacing: 0) {
+      CtoSectionTitle(title: "Name and look")
+      preview
+      TextField("Name", text: $nameDraft, prompt: Text("Name").foregroundStyle(ADEColor.textSecondary))
+        .font(.body)
+        .foregroundStyle(ADEColor.textPrimary)
+        .textInputAutocapitalization(.words)
+        .submitLabel(.done)
+        .focused($nameFocused)
+        .onSubmit { saveName() }
+        .padding(.horizontal, ADEKit.inset)
+        .frame(minHeight: 48)
+        .adeKitCard(padding: nil)
+        .padding(.top, 10)
+        .padding(.bottom, ctoBot == nil ? 0 : 12)
+        .accessibilityLabel("Name")
 
-        if let animal = ctoBot {
-          // An animal look: the scout picker, not the shape, eyes and energy.
-          BotLookPicker(look: Binding(get: { animal.look }, set: { next in Task { await saveAnimal(next) } }))
-        } else {
-          CtoSectionTitle(title: "Shape")
-          LazyVGrid(columns: tileColumns, spacing: 10) {
-            ForEach(CtoAvatarShape.allCases) { shape in
-              tile(selected: look.shape == shape, label: shape.label) {
-                CtoAvatarView(look: lookWith(shape: shape), state: .idle, size: 46, motion: .still)
-              } action: { change { $0.shape = shape } }
-            }
+      if let animal = ctoBot {
+        // An animal look: the scout picker, not the shape, eyes and energy.
+        BotLookPicker(look: Binding(get: { animal.look }, set: { next in Task { await saveAnimal(next) } }))
+      } else {
+        CtoSectionTitle(title: "Shape")
+        LazyVGrid(columns: tileColumns, spacing: 10) {
+          ForEach(CtoAvatarShape.allCases) { shape in
+            tile(selected: look.shape == shape, label: shape.label) {
+              CtoAvatarView(look: lookWith(shape: shape), state: .idle, size: 46, motion: .still)
+            } action: { change { $0.shape = shape } }
           }
-
-          CtoSectionTitle(title: "Colour")
-          LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 12) {
-            ForEach(ctoAvatarSwatches) { swatch in
-              Button {
-                change { $0.hex = swatch.hex }
-              } label: {
-                Circle()
-                  .fill(ctoColor(hex: swatch.hex))
-                  .frame(width: 34, height: 34)
-                  .overlay(
-                    Circle().strokeBorder(ADEColor.textPrimary.opacity(look.hex == swatch.hex ? 0.9 : 0), lineWidth: 2).padding(-4)
-                  )
-                  .frame(maxWidth: .infinity, minHeight: 44)
-                  .contentShape(Rectangle())
-              }
-              .buttonStyle(.plain)
-              .accessibilityLabel(swatch.name)
-              .accessibilityAddTraits(look.hex == swatch.hex ? .isSelected : [])
-            }
-          }
-          HStack(spacing: 10) {
-            Circle().fill(ctoColor(hex: ctoNormalizedHex(hexDraft) ?? look.hex)).frame(width: 22, height: 22)
-            TextField("#7c9cff", text: $hexDraft, prompt: Text("#7c9cff").foregroundStyle(ADEColor.textSecondary))
-              .font(.body.monospaced())
-              .foregroundStyle(ADEColor.textPrimary)
-              .textInputAutocapitalization(.never)
-              .autocorrectionDisabled()
-              .submitLabel(.done)
-              .onSubmit { saveHex() }
-              .accessibilityLabel("Custom colour")
-          }
-          .padding(.horizontal, ADEKit.inset)
-          .frame(minHeight: 48)
-          .adeKitCard(padding: nil)
-          .padding(.top, 10)
-
-          CtoSectionTitle(title: "Eyes")
-          LazyVGrid(columns: tileColumns, spacing: 10) {
-            ForEach(CtoAvatarEyes.allCases) { eyes in
-              tile(selected: look.eyes == eyes, label: eyes.label) {
-                CtoAvatarView(look: lookWith(eyes: eyes), state: .idle, size: 46, motion: .still)
-              } action: { change { $0.eyes = eyes } }
-            }
-          }
-
-          CtoSectionTitle(title: "Energy")
-          Picker("Energy", selection: Binding(get: { look.energy }, set: { value in change { $0.energy = value } })) {
-            ForEach(CtoAvatarEnergy.allCases) { energy in Text(energy.label).tag(energy) }
-          }
-          .pickerStyle(.segmented)
         }
 
-        CtoSectionTitle(title: "Personality")
-        ADESettingsRows {
-          ForEach(CtoPersonality.allCases) { personality in
-            personalityRow(personality)
+        CtoSectionTitle(title: "Colour")
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 12) {
+          ForEach(ctoAvatarSwatches) { swatch in
+            Button {
+              change { $0.hex = swatch.hex }
+            } label: {
+              Circle()
+                .fill(ctoColor(hex: swatch.hex))
+                .frame(width: 34, height: 34)
+                .overlay(
+                  Circle().strokeBorder(ADEColor.textPrimary.opacity(look.hex == swatch.hex ? 0.9 : 0), lineWidth: 2).padding(-4)
+                )
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(swatch.name)
+            .accessibilityAddTraits(look.hex == swatch.hex ? .isSelected : [])
           }
+        }
+        HStack(spacing: 10) {
+          Circle().fill(ctoColor(hex: ctoNormalizedHex(hexDraft) ?? look.hex)).frame(width: 22, height: 22)
+          TextField("#7c9cff", text: $hexDraft, prompt: Text("#7c9cff").foregroundStyle(ADEColor.textSecondary))
+            .font(.body.monospaced())
+            .foregroundStyle(ADEColor.textPrimary)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .onSubmit { saveHex() }
+            .accessibilityLabel("Custom colour")
+        }
+        .padding(.horizontal, ADEKit.inset)
+        .frame(minHeight: 48)
+        .adeKitCard(padding: nil)
+        .padding(.top, 10)
+
+        CtoSectionTitle(title: "Eyes")
+        LazyVGrid(columns: tileColumns, spacing: 10) {
+          ForEach(CtoAvatarEyes.allCases) { eyes in
+            tile(selected: look.eyes == eyes, label: eyes.label) {
+              CtoAvatarView(look: lookWith(eyes: eyes), state: .idle, size: 46, motion: .still)
+            } action: { change { $0.eyes = eyes } }
+          }
+        }
+
+        CtoSectionTitle(title: "Energy")
+        Picker("Energy", selection: Binding(get: { look.energy }, set: { value in change { $0.energy = value } })) {
+          ForEach(CtoAvatarEnergy.allCases) { energy in Text(energy.label).tag(energy) }
+        }
+        .pickerStyle(.segmented)
+      }
+
+      CtoSectionTitle(title: "Personality")
+      ADESettingsRows {
+        ForEach(CtoPersonality.allCases) { personality in
+          personalityRow(personality)
         }
       }
-      .ctoReadingColumn()
-      .padding(.horizontal, 20)
-      .padding(.bottom, 44)
     }
-    .scrollIndicators(.hidden)
-    .scrollDismissesKeyboard(.interactively)
-    .adeAtmosphericBackground(.subtle, accent: ctoBot?.look.tintColor ?? accent)
-    .ctoSettingsPage(title: "Look", store: store)
     .environment(\.ctoBotAvatar, ctoBot.map {
       CtoBotAvatarContext(look: $0.look, cloudHome: $0.home?.isCloud == true, homeOffline: SyncService.shared?.ctoHomeIsOffline == true)
     })
@@ -342,11 +326,10 @@ struct CtoLookPage: View {
   }
 
   private var preview: some View {
-    VStack(spacing: 12) {
-      CtoAvatarView(look: live.look, state: previewState, size: 132, motion: .live, label: "\(live.name), \(previewState.label.lowercased())", blips: false)
+    HStack(spacing: 16) {
+      CtoAvatarView(look: live.look, state: previewState, size: 72, motion: .live, label: "\(live.name), \(previewState.label.lowercased())", blips: false)
         .id(previewToken)
-        .background { CtoAvatarHalo(color: ctoBot?.look.tintColor ?? accent, diameter: 264) }
-        .frame(height: 170)
+        .background { CtoAvatarHalo(color: ctoBot?.look.tintColor ?? accent, diameter: 140) }
       ScrollView(.horizontal) {
         HStack(spacing: 6) {
           ForEach(CtoAvatarState.allCases) { state in
@@ -368,15 +351,15 @@ struct CtoLookPage: View {
             .accessibilityAddTraits(previewState == state ? .isSelected : [])
           }
         }
-        .padding(.horizontal, 20)
+        .padding(.trailing, 20)
       }
       .scrollIndicators(.hidden)
       .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-      .defaultScrollAnchor(.center, for: .alignment)
-      .padding(.horizontal, -20)
+      // The strip runs to the screen's edge, past the page's margin.
+      .padding(.trailing, -20)
     }
-    .frame(maxWidth: .infinity)
-    .padding(.top, 8)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.vertical, 4)
   }
 
   private func tile<Content: View>(selected: Bool, label: String, @ViewBuilder content: () -> Content, action: @escaping () -> Void) -> some View {

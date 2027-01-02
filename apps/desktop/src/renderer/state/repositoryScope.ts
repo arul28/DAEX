@@ -24,6 +24,7 @@ import {
 import type { OpenProjectBinding } from "../../shared/types";
 import { useAppStore } from "./appStore";
 import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
+import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { sameMachineKey } from "../../shared/machineAddress";
 import { THIS_MACHINE_NAME } from "../../shared/machineIdentity";
 import { arePathsEqual, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
@@ -101,18 +102,26 @@ function tabIdentity(tab: RepositoryTab | null): string {
 function useBindingMachineKey(binding: OpenProjectBinding | null): string | null {
   const thisMachineKey = useThisMachineKey(binding?.kind === "local");
   const targetKey = useRemoteTargetMachineKey(binding?.kind === "remote" ? binding.targetId : null);
-  return binding?.kind === "local" ? thisMachineKey : targetKey;
+  return binding?.kind === "local"
+    ? thisMachineKey
+    : (targetKey ?? (binding?.kind === "remote" ? savedChatsMachineKey(binding.targetId) : null));
 }
 
-/** The repository the window shows, held by identity so effects keyed on it do not restart. */
-export function useActiveRepositoryTab(): RepositoryTab | null {
-  const binding = useAppStore((state) => state.projectBinding);
-  const list = useAccountProjectList();
-  // The origin memory fills from the recents after the tab opens; a local
-  // binding has no origin of its own, so the tab follows the memory. Only a
-  // change to this binding's origin renders the caller again.
+/**
+ * The address of a binding's repository. The origin memory fills from the
+ * recents after the tab opens; a local binding has no origin of its own, so
+ * this follows the memory. Only a change to this binding's origin renders the
+ * caller again.
+ */
+export function useBindingOriginUrl(binding: OpenProjectBinding | null): string | null {
   const readOrigin = useCallback(() => originUrlForBinding(binding), [binding]);
-  const originUrl = useSyncExternalStore(subscribeProjectOriginMemory, readOrigin, readOrigin);
+  return useSyncExternalStore(subscribeProjectOriginMemory, readOrigin, readOrigin);
+}
+
+/** The repository of a binding, held by identity so effects keyed on it do not restart. */
+export function useRepositoryTabForBinding(binding: OpenProjectBinding | null): RepositoryTab | null {
+  const list = useAccountProjectList();
+  const originUrl = useBindingOriginUrl(binding);
   const machineKey = useBindingMachineKey(binding);
   const tab = useMemo(
     () => repositoryTabForBinding(binding, list, originUrl, machineKey),
@@ -121,6 +130,11 @@ export function useActiveRepositoryTab(): RepositoryTab | null {
   const held = useRef(tab);
   if (tabIdentity(held.current) !== tabIdentity(tab)) held.current = tab;
   return held.current;
+}
+
+/** The repository the window shows. */
+export function useActiveRepositoryTab(): RepositoryTab | null {
+  return useRepositoryTabForBinding(useAppStore((state) => state.projectBinding));
 }
 
 /**

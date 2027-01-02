@@ -1,3 +1,4 @@
+import { crashExit, reportChildExit } from "../../sentry/childExit";
 import { notCheckedEffect } from "../../../shared/agentObservation";
 import { findRemoteWorkCopyForLane, isRemoteWorkLaneId, onRemoteWorkCopyReleased, registerRemoteWorkDeviceCheck } from "../remoteWork/remoteWorkCopyService";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
@@ -213,6 +214,7 @@ import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedDat
 import { looksLikeAdeDeviceName, readAppleDeviceMarker } from "./appleDeviceMarker";
 
 import { withDeadline } from "../shared/withTimeout";
+import { overflowMissingBuildData } from "./buildDataOverflow";
 import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import {
   CODESIGN_DETRITUS_NEXT_ACTION,
@@ -267,6 +269,7 @@ import {
   makeAbortError,
   raceWithAbort,
   sharedXcodeBuildGate,
+  XCODE_TEST_RUN_WAIT_DEFAULT_MS,
   type XcodeBuildGateOwner,
 } from "./xcodeBuildGate";
 import { runStreamedCommand, StalledCommandError, XCODEBUILD_STALL_MS } from "./xcodebuildProcess";
@@ -306,6 +309,8 @@ const SIMCTL_MISSING_RECHECK_MS = 60_000;
 const STATUS_THROTTLE_MS = 500;
 const DEVICE_LIST_THROTTLE_MS = 500;
 const SIMCTL_BOOTSTATUS_TIMEOUT_MS = 90_000;
+/** Cold first boot of a freshly created simulator initializes its data volume and takes longer than warm boots. */
+const SIMCTL_FIRST_BOOTSTATUS_TIMEOUT_MS = 180_000;
 const SIMCTL_INSTALL_TIMEOUT_MS = 180_000;
 /** Bounded best-effort terminate before `simctl install` so a wedged app does not stall install for 180s. */
 const SIMCTL_PRE_INSTALL_TERMINATE_TIMEOUT_MS = 10_000;
@@ -2666,7 +2671,8 @@ async function findAppBundles(root: string): Promise<string[]> {
         found.push(next);
         continue;
       }
-      if (entry.isDirectory()) {
+      // `Build` may be a link (`buildDataOverflow.ts`).
+      if (entry.isDirectory() || (depth === 0 && entry.name === "Build" && entry.isSymbolicLink())) {
         await walk(next, depth + 1);
       }
     }
@@ -3521,6 +3527,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         resolveBuildRoot: (scope) => resolveScopedRootForSession(scope, runtime),
         getAppSessionOwner: () => runtime.activeSession?.chatSessionId ?? null,
         getAppSessionDeviceUdid: () => runtime.activeSession?.deviceUdid ?? null,
+        releaseAppSession: async (releaseArgs) => {
+          await shutdown({
+            laneId: runtime.laneId,
+            chatSessionId: releaseArgs.chatSessionId,
+            force: releaseArgs.force,
+            ignoreOwnership: releaseArgs.ignoreOwnership,
+          });
+        },
         emit,
         logger: args.logger,
       });
@@ -3789,6 +3803,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // renderer; with no capture behind it the mark describes nothing.
     localViewerLanes.clear();
     const endedRecordings = recordings.helperExited();
+    // The in-flight command's rejection already reaches RPC/IPC reporting.
+    if (event.hadPending === false && (stopped > 0 || endedRecordings.length > 0)) {
+      const reason = crashExit(event.code, event.signal);
+      if (reason) reportChildExit(`simulator_${reason}`);
+    }
     args.logger.warn("apple.sim_helper_exited", {
       pid: deadPid,
       code: event.code ?? null,
@@ -3931,7 +3950,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     try {
       const { stdout } = await run("xcrun", ["simctl", "list", "devices", "available", "--json"], { timeoutMs: 30_000 });
       simctlMissingAt = 0;
-      return appleInstalledSimulatorsFrom(parseSimctlDevices(stdout));
+      const listed = parseSimctlDevices(stdout);
+      // CoreSimulator emits `lastBootedAt`/`lastUsedAt` on modern Xcode once a
+      // simulator has booted at least once; when any listed device reports a
+      // timestamp, shut-down devices without one have never booted yet.
+      const hasBootTimestamps = [...listed.values()].some((d) => d.lastBootedAtMs !== null);
+      if (hasBootTimestamps) {
+        for (const device of listed.values()) {
+          if (device.lastBootedAtMs === null && device.state === "Shutdown") {
+            neverBootedUdids.add(device.udid);
+          } else {
+            neverBootedUdids.delete(device.udid);
+          }
+        }
+      }
+      return appleInstalledSimulatorsFrom(listed);
     } catch (error) {
       // Killed at the deadline: the bare "Command failed" said nothing. The
       // Mac's simulator service stopped answering, not ADE.
@@ -4403,12 +4436,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
   };
 
-  const waitForSimulatorBootStatus = (device: Pick<IosSimulatorDevice, "udid" | "name">) =>
-    runSimctlWithTimeout(
+  /** Simulators created in this session (or reported by simctl as never booted) get a longer first-boot timeout. */
+  const freshlyCreatedUdids = new Set<string>();
+  const neverBootedUdids = new Set<string>();
+
+  const waitForSimulatorBootStatus = async (device: Pick<IosSimulatorDevice, "udid" | "name">) => {
+    const firstBoot = freshlyCreatedUdids.has(device.udid) || neverBootedUdids.has(device.udid);
+    const timeoutMs = firstBoot ? SIMCTL_FIRST_BOOTSTATUS_TIMEOUT_MS : SIMCTL_BOOTSTATUS_TIMEOUT_MS;
+    await runSimctlWithTimeout(
       ["bootstatus", device.udid, "-b"],
-      SIMCTL_BOOTSTATUS_TIMEOUT_MS,
-      `Simulator ${device.name} did not become ready within ${Math.round(SIMCTL_BOOTSTATUS_TIMEOUT_MS / 1000)}s. CoreSimulator may be stuck; shut down that simulator and launch again.`,
+      timeoutMs,
+      `Simulator ${device.name} did not become ready within ${Math.round(timeoutMs / 1000)}s. CoreSimulator may be stuck; run \`${BRAND.CLI} apple stop\` and launch again.`,
     );
+    freshlyCreatedUdids.delete(device.udid);
+    neverBootedUdids.delete(device.udid);
+  };
 
   /**
    * Simulators booted here for a work copy (a chat on another machine), by
@@ -6144,6 +6186,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // A DerivedData copied from another folder (an older project move)
       // names the old paths; drop that package state so the build resolves.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
+      overflowMissingBuildData(derivedDataPath, args.logger);
       const buildLogPath = xcodebuildLogPath(derivedDataPath);
       args.logger.info("ios_simulator.build.start", {
         projectRoot,
@@ -9872,6 +9915,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Extras queue per lane: two at once would both pass the limit check
     // before either row is written.
     const device = deviceArgs.extra === true ? await serializeDeviceLifecycle(runtime, create) : await create();
+    freshlyCreatedUdids.add(device.udid);
     invalidateDeviceList();
     invalidateStatus(runtime);
     // An extra device has no pane or `start` of its own: it comes up booted,
@@ -10054,6 +10098,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         );
       }
       laneDeviceAction = isAdeOwnedLaneDevice(laneDevice.origin) ? "created" : "attached";
+      if (laneDeviceAction === "created") freshlyCreatedUdids.add(laneDevice.udid);
       // A new device is a simulator the cached device list has never seen.
       invalidateDeviceList();
       invalidateStatus(runtime);
@@ -10236,6 +10281,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const existing = laneDevices.get(runtime.key);
     if (existing) return existing;
     const created = await laneDevices.ensure({ laneId: runtime.key });
+    if (isAdeOwnedLaneDevice(created.origin)) freshlyCreatedUdids.add(created.udid);
     invalidateDeviceList();
     invalidateStatus(runtime);
     return created;
@@ -10509,31 +10555,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   /**
    * `xcodebuild test` on the lane's own device (`appleTestRun.ts` runs it).
    *
-   * One run at a time across the entire brain process (`APPLE_TEST_RUN_BUSY`),
-   * and serialized behind any active `xcodebuild` build via `sharedXcodeBuildGate`.
+   * One run at a time across the entire brain process (FIFO queued via
+   * `sharedXcodeBuildGate.claimTestRun`, falling back to `APPLE_TEST_RUN_BUSY`
+   * if the wait timeout expires), and serialized behind any active `xcodebuild`
+   * build via `sharedXcodeBuildGate.acquire`.
    */
   const runTests = async (testArgs: AppleRunTestsArgs = {}): Promise<AppleTestRunOutcome> => {
     assertDarwin();
     const runtime = requireLaneScope(testArgs);
-    const initialLabel = `lane ${runtime.key}`;
-    const testClaim = sharedXcodeBuildGate.claimTestRun(initialLabel);
-    if (!testClaim) {
-      const busyLabel = sharedXcodeBuildGate.activeTestRun()?.label ?? initialLabel;
-      throw new Error(
-        `${APPLE_TEST_RUN_BUSY_CODE}: a test run is already going in this ${BRAND.NAME} runtime (${busyLabel}). `
-          + "xcodebuild test runs one at a time; wait for it to finish, then run again.",
-      );
-    }
-    // Claimed before the first await. A device boot takes tens of seconds, and
-    // a second run that slipped in behind it ran a second xcodebuild into the
-    // same DerivedData, which broke package resolution for both.
-    if (laneInstallControllers.has(runtime.key)) {
-      testClaim.release();
-      throw new AdeExpectedError(
-        `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
-        "user",
-      );
-    }
     const testController = new AbortController();
     const unlinkTestDispose = linkAbortSignal(disposeController.signal, testController);
     // A stopped `daex apple test` leaves nobody to read the result, and its
@@ -10544,16 +10573,100 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     ));
     if (request?.aborted) stopForCaller();
     else request?.addEventListener("abort", stopForCaller, { once: true });
-    testRunInFlight = { laneKey: runtime.key, controller: testController };
-    try {
-      return await runTestsClaimed(testArgs, runtime, testController.signal, testClaim.updateLabel);
-    } finally {
-      unlinkTestDispose();
-      request?.removeEventListener("abort", stopForCaller);
+
+    const assertTestActive = (): void => {
+      if (disposed) throw new Error("iOS simulator service has been disposed.");
+      if (testController.signal.aborted) {
+        throw abortErrorFromSignal(testController.signal, "xcodebuild test was aborted.");
+      }
+    };
+
+    let testClaim: Awaited<ReturnType<typeof sharedXcodeBuildGate.claimTestRun>> = null;
+    let testOwnershipDeferred = false;
+    const releaseTestOwnership = (): void => {
       if (testRunInFlight?.controller === testController) {
         testRunInFlight = null;
       }
-      testClaim.release();
+      testClaim?.release();
+      testClaim = null;
+    };
+    try {
+      // Validate scope, XcodeGen, and scheme/target BEFORE claiming the test lock
+      // so invalid `--scheme`/`--project` calls fail immediately without queueing.
+      assertTestActive();
+      const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
+      assertTestActive();
+      const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
+      const projectRoot = folder ?? scopeRoot;
+      const resolvedTestArgs = folder ? { ...testArgs, projectRoot, projectPath: null } : testArgs;
+      // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
+      const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(resolvedTestArgs));
+      assertTestActive();
+      const { projectPath, scheme, bundleId } = await resolveTestTarget(resolvedTestArgs, projectRoot);
+      assertTestActive();
+
+      if (laneInstallControllers.has(runtime.key)) {
+        throw new AdeExpectedError(
+          `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
+          "user",
+        );
+      }
+
+      const label = `lane ${runtime.key}, scheme ${scheme}`;
+      const waitTimeoutMs = typeof resolvedTestArgs.timeoutMs === "number" && Number.isFinite(resolvedTestArgs.timeoutMs)
+        ? Math.min(XCODE_TEST_RUN_WAIT_DEFAULT_MS, Math.max(1_000, resolvedTestArgs.timeoutMs))
+        : XCODE_TEST_RUN_WAIT_DEFAULT_MS;
+      const testWaitFlags = resolvedTestArgs as AppleRunTestsArgs & { noWait?: boolean | null; wait?: boolean | null };
+      const noWait = testWaitFlags.noWait === true || testWaitFlags.wait === false;
+      testClaim = await sharedXcodeBuildGate.claimTestRun(label, {
+        signal: testController.signal,
+        waitTimeoutMs,
+        ...(noWait ? { noWait: true } : {}),
+        onWaiting: (active) => {
+          args.logger.info("apple.tests.waiting", {
+            laneId: runtime.key,
+            scheme,
+            activeTestRun: active.label,
+          });
+        },
+      });
+      if (!testClaim) {
+        const busyLabel = sharedXcodeBuildGate.activeTestRun()?.label ?? label;
+        throw new Error(
+          `${APPLE_TEST_RUN_BUSY_CODE}: a test run is already going in this ${BRAND.NAME} runtime (${busyLabel}). `
+            + "xcodebuild test runs one at a time; wait for it to finish, then run again.",
+        );
+      }
+      // Re-check after waiting in queue: an install on this lane could have started meanwhile.
+      if (laneInstallControllers.has(runtime.key)) {
+        throw new AdeExpectedError(
+          `${APPLE_BUILD_BUSY_CODE}: an \`daex apple install\` is building in this lane's DerivedData. Wait for it, then run the tests again.`,
+          "user",
+        );
+      }
+      testRunInFlight = { laneKey: runtime.key, controller: testController };
+      return await runTestsClaimed({
+        testArgs: resolvedTestArgs,
+        runtime,
+        scopeRoot,
+        projectRoot,
+        projectPath,
+        scheme,
+        bundleId,
+        generatedXcodeProjects,
+        label,
+        testSignal: testController.signal,
+        deferTestOwnershipRelease: () => {
+          testOwnershipDeferred = true;
+          return releaseTestOwnership;
+        },
+      });
+    } finally {
+      unlinkTestDispose();
+      request?.removeEventListener("abort", stopForCaller);
+      if (!testOwnershipDeferred) {
+        releaseTestOwnership();
+      }
     }
   };
 
@@ -10620,12 +10733,32 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return { projectPath, scheme, bundleId };
   };
 
-  const runTestsClaimed = async (
-    testArgs: AppleRunTestsArgs,
-    runtime: LaneRuntime,
-    testSignal: AbortSignal,
-    updateTestLabel: (label: string) => void,
-  ): Promise<AppleTestRunOutcome> => {
+  const runTestsClaimed = async (claimed: {
+    testArgs: AppleRunTestsArgs;
+    runtime: LaneRuntime;
+    scopeRoot: string;
+    projectRoot: string;
+    projectPath: string;
+    scheme: string;
+    bundleId: string | null;
+    generatedXcodeProjects: string[];
+    label: string;
+    testSignal: AbortSignal;
+    deferTestOwnershipRelease: () => () => void;
+  }): Promise<AppleTestRunOutcome> => {
+    const {
+      testArgs,
+      runtime,
+      scopeRoot,
+      projectRoot,
+      projectPath,
+      scheme,
+      bundleId,
+      generatedXcodeProjects,
+      label,
+      testSignal,
+      deferTestOwnershipRelease,
+    } = claimed;
     const assertTestActive = (): void => {
       if (disposed) throw new Error("iOS simulator service has been disposed.");
       if (testSignal.aborted) {
@@ -10633,20 +10766,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       }
     };
     assertTestActive();
-    const scopeRoot = await resolveScopedRootForSession(testArgs, runtime);
-    assertTestActive();
-    const folder = nativeAppFolder(scopeRoot, testArgs.projectPath);
-    const projectRoot = folder ?? scopeRoot;
-    if (folder) testArgs = { ...testArgs, projectRoot, projectPath: null };
-    // A `project.yml` with no project gets one from XcodeGen first, as for a launch.
-    const generatedXcodeProjects = await generateXcodeGenProjects(projectRoot, xcodeGenOptions(testArgs));
-    assertTestActive();
-    const { projectPath, scheme, bundleId } = await resolveTestTarget(testArgs, projectRoot);
-    assertTestActive();
     const derivedDataPath = await prepareBuildCache(projectRoot, testArgs.laneId, scopeRoot);
     assertTestActive();
-    const label = `lane ${runtime.key}, scheme ${scheme}`;
-    updateTestLabel(label);
     // The DerivedData is the run's from here, before the device boot, which
     // takes tens of seconds: an install or a cleaner during the boot sees it.
     const releaseBuildPath = claimBuildDataPath(derivedDataPath);
@@ -10665,38 +10786,54 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const target = await resolveDevice(laneDevice.udid, runtime);
       assertTestActive();
       device = target;
-      await ensureDeviceBooted(target, runtime.laneId);
-      assertTestActive();
+      if (testArgs.buildOnly !== true) {
+        await ensureDeviceBooted(target, runtime.laneId);
+        assertTestActive();
+      }
       activeTestUdids.set(target.udid, (activeTestUdids.get(target.udid) ?? 0) + 1);
       markedActiveTest = true;
       args.logger.info("apple.tests.start", { laneId: runtime.key, udid: target.udid, projectPath, scheme, derivedDataPath });
       // Same guard as a launch build: package state that names another folder goes first.
       healMovedDerivedData(derivedDataPath, projectRoot, args.logger);
+      overflowMissingBuildData(derivedDataPath, args.logger);
       releaseGate = await sharedXcodeBuildGate.acquire({
         kind: "test",
         label,
         signal: testSignal,
         onWaiting: logXcodeBuildWaiting("test", runtime.key),
       });
-      // xcodebuild installs the app under test; on an attached device it is
-      // ADE's to remove later only when it was not there before.
-      result = await installTracked(target.udid, bundleId, () => (
-        runXcodebuildTests({
-          projectRoot,
-          projectPath,
-          scheme,
-          device: target,
-          derivedDataPath,
-          testArgs,
-          spawnProcess,
-          logger: args.logger,
-          signal: testSignal,
-          onTeardownPending: notePendingTeardown,
-        })
-      ));
+      const executeTests = () => runXcodebuildTests({
+        projectRoot,
+        projectPath,
+        scheme,
+        device: target,
+        derivedDataPath,
+        testArgs,
+        spawnProcess,
+        logger: args.logger,
+        signal: testSignal,
+        onTeardownPending: notePendingTeardown,
+        onXcodebuildFinished: () => {
+          // Release the cross-lane build gate once xcodebuild has cleanly exited
+          // (never while a killed process group is still tearing down) so other
+          // lanes' builds do not wait behind `.xcresult` parsing. Keep `testClaim`
+          // held until `finally` so queued same-lane tests cannot clobber
+          // `testRunInFlight`, prune `.xcresult`, or race `installTracked`.
+          if (pendingTeardowns.length === 0) {
+            releaseGate?.();
+            releaseGate = null;
+          }
+        },
+      });
+      // `build-for-testing` compiles without installing onto the simulator;
+      // full `test` runs install the app under test.
+      result = testArgs.buildOnly === true
+        ? await executeTests()
+        : await installTracked(target.udid, bundleId, executeTests);
     } finally {
-      const releaseAll = (): void => {
+      const releaseAll = (releaseOwnership?: () => void): void => {
         releaseGate?.();
+        releaseGate = null;
         releaseBuildPath();
         if (device) {
           if (markedActiveTest) {
@@ -10706,9 +10843,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           }
           maintenance?.touch(device.udid);
         }
+        releaseOwnership?.();
       };
       if (pendingTeardowns.length > 0) {
-        void Promise.all(pendingTeardowns).finally(releaseAll);
+        const releaseOwnership = deferTestOwnershipRelease();
+        void Promise.all(pendingTeardowns).finally(() => releaseAll(releaseOwnership));
       } else {
         releaseAll();
       }
@@ -10860,6 +10999,30 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   };
 
   const laneMaintenance = () => {
+    const isLaneBusyForMaintenance = (device: AppleLaneDevice): boolean => {
+      const key = laneKey(device.laneId);
+      if (!key) return false;
+      const leaseKey = appleDeviceLeaseKey(key, device.extra ? device.udid : null);
+      if (deviceLeases.status(leaseKey).held) return true;
+      if (testRunInFlight?.laneKey === key) return true;
+      if (laneInstallControllers.has(key)) return true;
+      const runtime = runtimes.get(key);
+      if (!runtime) return false;
+      if (runtime.activeLaunchDeviceUdid === device.udid || (Boolean(runtime.activeLaunchId) && !device.extra)) return true;
+      if (runtime.activeSession?.chatSessionId && (!runtime.activeSession.deviceUdid || runtime.activeSession.deviceUdid === device.udid)) {
+        return true;
+      }
+      if (runtime.hub?.getDeviceSession()?.deviceUdid === device.udid) return true;
+      if (runtime.localStreamPendingStarts > 0 && (!runtime.localStreamTargetUdid || runtime.localStreamTargetUdid === device.udid)) {
+        return true;
+      }
+      if (runtime.remoteStreamPendingStarts > 0 && (!runtime.remoteStreamTargetUdid || runtime.remoteStreamTargetUdid === device.udid)) {
+        return true;
+      }
+      const recording = recordings.active({ laneId: key });
+      if (recording && recording.udid === device.udid) return true;
+      return false;
+    };
     maintenance ??= createLaneDeviceMaintenance({
       laneDevices,
       run: (command, commandArgs, options) => run(command, commandArgs, options),
@@ -10875,6 +11038,28 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         await deviceStop({ laneId: device.laneId, udid: device.udid, ignoreOwnership: true });
       },
       isBusyHere,
+      isLaneBusy: isLaneBusyForMaintenance,
+      deleteDevice: async (device, beforeDelete) => {
+        const deleteStep = async (): Promise<boolean> => {
+          if (isBusyHere(device.udid) || isLaneBusyForMaintenance(device)) return false;
+          const deleted = await laneDevices.deviceDeleteIdle({
+            laneId: device.laneId,
+            udid: device.udid,
+            extra: device.extra === true,
+            beforeDelete: async () => {
+              if (isBusyHere(device.udid) || isLaneBusyForMaintenance(device)) return false;
+              return await beforeDelete();
+            },
+          });
+          if (!deleted) return false;
+          invalidateDeviceList();
+          const rt = runtimes.get(laneKey(device.laneId));
+          if (rt) invalidateStatus(rt);
+          return true;
+        };
+        const runtime = runtimeForKey(laneKey(device.laneId));
+        return await serializeDeviceLifecycle(runtime, deleteStep);
+      },
       projectRoot: args.projectRoot,
       logger: args.logger,
     });

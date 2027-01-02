@@ -1,3 +1,4 @@
+import { deliveryFailed } from "./deliveryIssues";
 import * as Sentry from "@sentry/cloudflare";
 import {
   type AccountMappingRow,
@@ -26,6 +27,7 @@ import {
   verifyGitHubSignature,
 } from "./shared";
 import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
+import { withCloudflareRetry } from "../../worker-common/src/cloudflareTransient";
 import { authenticateAccount, hasValidBearerAccountToken, readBearerToken } from "./auth";
 import { handleLinearAgentRequest } from "./linearAgent";
 import {
@@ -46,15 +48,21 @@ import {
   handleLinearWebhook,
   handleListLinearEvents,
 } from "./linearEvents";
-import { handleCursorRegister, handleCursorWebhook, handleListCursorEvents } from "./cursorEvents";
 import { githubEventFacts, githubRepoTopic, wakeCloudComputersForTopics } from "./cloudEventWakes";
-import { heldGitHubHistory, insertGitHubEvent, pruneEventsAfterDelivery } from "./eventRetention";
+import {
+  gitHubHistoryBoundsStatement,
+  insertGitHubEvent,
+  parseGitHubHistoryBounds,
+  pruneEventsAfterDelivery,
+  readGitHubPageWithHistory,
+  type GitHubHistoryBoundsRow,
+} from "./eventRetention";
 
 export type { RelayEnv } from "./shared";
 export { verifyAccountToken } from "./auth";
 export { signLinearWebhookBody } from "./linearEvents";
-export { signCursorWebhookBody } from "./cursorEvents";
 export { signGitHubWebhookBody } from "./shared";
+export { resetWebhookIpRateLimitsForTests } from "./ipRateLimit";
 
 const GITHUB_REST_API_VERSION = "2026-03-10";
 
@@ -369,14 +377,20 @@ type InstalledGitHubAccountMappingRow = AccountMappingRow & {
   account_verified_at: string | null;
 };
 
+function installedGitHubRepositoryAccountStatement(
+  env: RelayEnv,
+  repo: { owner: string; name: string },
+): D1PreparedStatement {
+  return env.DB
+    .prepare("select account_id, account_verified_at from github_app_repositories where repository_key = ? and installed = 1 limit 1")
+    .bind(`${repo.owner}/${repo.name}`.toLowerCase());
+}
+
 async function readInstalledGitHubRepositoryAccount(
   env: RelayEnv,
   repo: { owner: string; name: string },
 ): Promise<InstalledGitHubAccountMappingRow | null> {
-  return await env.DB
-    .prepare("select account_id, account_verified_at from github_app_repositories where repository_key = ? and installed = 1 limit 1")
-    .bind(`${repo.owner}/${repo.name}`.toLowerCase())
-    .first<InstalledGitHubAccountMappingRow>();
+  return await installedGitHubRepositoryAccountStatement(env, repo).first<InstalledGitHubAccountMappingRow>();
 }
 
 async function githubRepositoryAccountMatches(
@@ -1199,12 +1213,16 @@ async function fetchGitHubAppApiStatus(
 ): Promise<GitHubAppApiStatus> {
   const appId = env.GITHUB_APP_ID?.trim();
   const privateKey = env.GITHUB_APP_PRIVATE_KEY?.trim();
-  if (!appId || !privateKey) return { configured: false };
+  if (!appId || !privateKey) {
+    if (appId || privateKey) deliveryFailed("github", "configure", "invalid_config", "none");
+    return { configured: false };
+  }
 
   let jwt: string;
   try {
     jwt = await createGitHubAppJwt(appId, privateKey);
   } catch (error) {
+    deliveryFailed("github", "sign", "invalid_config", "none");
     return {
       configured: true,
       installed: false,
@@ -1519,7 +1537,10 @@ async function notifyRepoEvents(env: RelayEnv, repoFullName: string): Promise<vo
 async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: string, ctx?: ExecutionContext): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   const webhookSecret = String(env.GITHUB_WEBHOOK_SECRET ?? "").trim();
-  if (!webhookSecret) return json({ ok: false, error: "GitHub webhook secret is not configured" }, { status: 503 });
+  if (!webhookSecret) {
+    deliveryFailed("github", "configure", "unconfigured", "none");
+    return json({ ok: false, error: "GitHub webhook secret is not configured" }, { status: 503 });
+  }
   const githubEvent = request.headers.get("x-github-event")?.trim() || "";
   const githubDelivery = request.headers.get("x-github-delivery")?.trim() || "";
   if (!githubEvent) return json({ ok: false, error: "missing x-github-event" }, { status: 400 });
@@ -1551,18 +1572,25 @@ async function handleGitHubWebhook(request: Request, env: RelayEnv, projectId: s
   // Compute full-payload JSON lazily only when x-github-delivery is missing.
   const eventId = githubDelivery
     || `sha256:${(await sha256Hex(`${githubEvent}:${JSON.stringify(payload)}`)).slice(0, 32)}`;
-  const [existing, appRepo] = await Promise.all([
+  // Batch the pre-insert dedupe + app-repo reads into 1 D1 RTT, and keep bounded jittered retry on
+  // `d1-overloaded` here because GitHub does not automatically redeliver failed webhook deliveries.
+  const preInsertStmts: D1PreparedStatement[] = [
     env.DB
       .prepare("select event_id from github_events where project_id = ? and event_id = ? limit 1")
-      .bind(projectId, eventId)
-      .first<{ event_id: string }>(),
-    repoFullName
-      ? env.DB
+      .bind(projectId, eventId),
+  ];
+  if (repoFullName) {
+    preInsertStmts.push(
+      env.DB
         .prepare("select account_id, installed, installation_id, removed_at, last_seen_at from github_app_repositories where repository_key = ? limit 1")
-        .bind(repoFullName.toLowerCase())
-        .first<GitHubAppRepoWebhookRow>()
-      : Promise.resolve(null),
-  ]);
+        .bind(repoFullName.toLowerCase()),
+    );
+  }
+  const preInsertResults = await withCloudflareRetry(() => env.DB.batch(preInsertStmts), { retryOverloaded: true });
+  const existing = (preInsertResults[0]?.results?.[0] as { event_id: string } | undefined) ?? null;
+  const appRepo = repoFullName
+    ? ((preInsertResults[1]?.results?.[0] as GitHubAppRepoWebhookRow | undefined) ?? null)
+    : null;
   if (existing) return json({ ok: true, duplicate: true, eventId }, { status: 202 });
   const receivedAt = new Date().toISOString();
   const insertResult = await insertGitHubEvent(env, env.DB
@@ -1738,26 +1766,40 @@ type RepoEventReadAuthorization =
   | { authorized: true; accountId: string | null }
   | { authorized: false; response: Response };
 
+function isFreshAccountRepoMapping(
+  mapping: InstalledGitHubAccountMappingRow | null | undefined,
+  accountId: string,
+  nowMs = Date.now(),
+): boolean {
+  if (mapping?.account_id !== accountId) return false;
+  // Never fall back to `last_seen_at` (which incoming GitHub webhooks keep
+  // refreshing): only an explicit provider re-attestation timestamp holds.
+  const verifiedAtMs = typeof mapping.account_verified_at === "string"
+    ? Date.parse(mapping.account_verified_at)
+    : NaN;
+  return Number.isFinite(verifiedAtMs) && nowMs - verifiedAtMs <= ACCOUNT_MAPPING_VERIFY_TTL_MS;
+}
+
 async function authorizeRepoEventRead(
   request: Request,
   env: RelayEnv,
   repo: { owner: string; name: string },
+  preloaded?: { accountId?: string | null; mapping?: InstalledGitHubAccountMappingRow | null },
 ): Promise<RepoEventReadAuthorization> {
   // Signed-in ADE clients already have a relay account identity whose repo
   // binding was established during GitHub App setup. Check that first so every
   // event poll and WebSocket reconnect does not spend a GitHub REST request on
   // re-proving repository access. The GitHub-token path remains for legacy
   // clients that do not send an ADE account token.
-  const accountId = await authenticateAccount(request, env);
+  const accountId = preloaded && "accountId" in preloaded
+    ? (preloaded.accountId ?? null)
+    : await authenticateAccount(request, env);
   if (accountId) {
-    const mapping = await readInstalledGitHubRepositoryAccount(env, repo);
+    const mapping = preloaded && "mapping" in preloaded
+      ? (preloaded.mapping ?? null)
+      : await readInstalledGitHubRepositoryAccount(env, repo);
     if (mapping?.account_id === accountId) {
-      // Never fall back to `last_seen_at` (which incoming GitHub webhooks keep
-      // refreshing): only an explicit provider re-attestation timestamp holds.
-      const verifiedAtMs = typeof mapping.account_verified_at === "string"
-        ? Date.parse(mapping.account_verified_at)
-        : NaN;
-      if (Number.isFinite(verifiedAtMs) && Date.now() - verifiedAtMs <= ACCOUNT_MAPPING_VERIFY_TTL_MS) {
+      if (isFreshAccountRepoMapping(mapping, accountId)) {
         return { authorized: true, accountId };
       }
       // Bounded post-offboarding TTL expired (or unverified row): re-attest live GitHub access.
@@ -1800,9 +1842,6 @@ async function authorizeRepoEventRead(
 
 async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { owner: string; name: string }): Promise<Response> {
   if (request.method !== "GET") return text("method not allowed", 405);
-  const authorization = await authorizeRepoEventRead(request, env, repo);
-  if (!authorization.authorized) return authorization.response;
-  const accountId = authorization.accountId;
 
   const url = new URL(request.url);
   const limit = parseLimit(url);
@@ -1811,6 +1850,77 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
   const queryLimit = ascending ? limit + 1 : limit;
   let after = url.searchParams.get("after")?.trim() || "";
   const repoFullName = `${repo.owner}/${repo.name}`.toLowerCase();
+  const parsedSeqCursor = after ? parseSequenceCursor(after) : null;
+
+  // Steady-state account-authenticated polling path: batch the repo-account mapping check
+  // together with the event page (and history/start bounds) into 1 single D1 RTT.
+  const preAuthAccountId = await authenticateAccount(request, env);
+  if (preAuthAccountId && (!after || parsedSeqCursor != null)) {
+    const afterSeq = parsedSeqCursor;
+    const cursorPredicate = afterSeq === null ? "" : ` and rowid > ${pageStartSql("github_events")}`;
+    const pageStmt = env.DB
+      .prepare(`
+        select rowid as event_seq, event_id, github_event, github_delivery, repository_full_name,
+               summary, payload_json, received_at
+          from github_events
+         where repository_full_name = ? collate nocase and account_id = ?${cursorPredicate}
+         order by rowid ${order}
+         limit ?
+      `)
+      .bind(
+        repoFullName,
+        preAuthAccountId,
+        ...(afterSeq === null ? [] : [afterSeq, afterSeq]),
+        queryLimit,
+      );
+    const batchStmts: D1PreparedStatement[] = [installedGitHubRepositoryAccountStatement(env, repo), pageStmt];
+    if (ascending) {
+      batchStmts.push(gitHubHistoryBoundsStatement(env, afterSeq));
+    } else if (afterSeq !== null) {
+      batchStmts.push(env.DB.prepare(`select ${pageStartSql("github_events")} as seq`).bind(afterSeq, afterSeq));
+    }
+    const batch = await env.DB.batch(batchStmts);
+    const mapping = (batch[0]?.results?.[0] as InstalledGitHubAccountMappingRow | undefined) ?? null;
+    if (isFreshAccountRepoMapping(mapping, preAuthAccountId)) {
+      let rows = (batch[1]?.results ?? []) as GitHubEventRow[];
+      let retention: { retentionMs: number; retentionDays: number } | undefined;
+      if (ascending) {
+        const parsed = parseGitHubHistoryBounds(env, batch[2] as D1Result<GitHubHistoryBoundsRow>);
+        after = parsed.after ?? after;
+        retention = parsed.retention;
+      } else if (afterSeq !== null) {
+        const startRow = (batch[2]?.results?.[0] as { seq?: number } | undefined);
+        if (startRow?.seq != null) after = `seq:${startRow.seq}`;
+      }
+      const hasMore = ascending && rows.length > limit;
+      if (hasMore) rows = rows.slice(0, limit);
+      return json({
+        events: rows.map(rowToEvent),
+        nextCursor: nextCursorForRows(rows, after),
+        cursorExpired: false,
+        ...(ascending ? { hasMore, ...retention } : {}),
+      });
+    }
+    // Mapping missing, stale, or mismatched: discard speculative page rows and run full authorization.
+    const authorization = await authorizeRepoEventRead(request, env, repo, { accountId: preAuthAccountId, mapping });
+    if (!authorization.authorized) return authorization.response;
+    // Authorized after re-attestation or association: re-run page query cleanly below.
+    return await readAuthorizedRepoEventsResponse(env, repoFullName, authorization.accountId, { limit, ascending, order, queryLimit, after });
+  }
+
+  const authorization = await authorizeRepoEventRead(request, env, repo, { accountId: preAuthAccountId });
+  if (!authorization.authorized) return authorization.response;
+  return await readAuthorizedRepoEventsResponse(env, repoFullName, authorization.accountId, { limit, ascending, order, queryLimit, after });
+}
+
+async function readAuthorizedRepoEventsResponse(
+  env: RelayEnv,
+  repoFullName: string,
+  accountId: string | null,
+  params: { limit: number; ascending: boolean; order: "asc" | "desc"; queryLimit: number; after: string },
+): Promise<Response> {
+  const { limit, ascending, order, queryLimit } = params;
+  let { after } = params;
   const accountPredicate = accountId ? " and account_id = ?" : "";
   const accountBinding = accountId ? [accountId] : [];
   let afterSequence: number | null = null;
@@ -1850,7 +1960,13 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
       queryLimit,
     );
   let rows: GitHubEventRow[];
-  if (afterSequence === null) rows = (await page.all<GitHubEventRow>()).results ?? [];
+  let retention;
+  if (ascending) {
+    const result = await readGitHubPageWithHistory<GitHubEventRow>(env, page, afterSequence);
+    rows = result.rows;
+    after = result.after ?? after;
+    retention = result.retention;
+  } else if (afterSequence === null) rows = (await page.all<GitHubEventRow>()).results ?? [];
   else ({ rows, after } = await readPageAfter<GitHubEventRow>(env.DB, "github_events", afterSequence, page));
 
   const hasMore = ascending && rows.length > limit;
@@ -1860,7 +1976,7 @@ async function handleListRepoEvents(request: Request, env: RelayEnv, repo: { own
     events: rows.map(rowToEvent),
     nextCursor: nextCursorForRows(rows, after),
     cursorExpired,
-    ...(ascending ? { hasMore, ...await heldGitHubHistory(env) } : {}),
+    ...(ascending ? { hasMore, ...retention } : {}),
   });
 }
 
@@ -1891,6 +2007,7 @@ async function createAppJwtOrErrorResponse(env: RelayEnv): Promise<{ jwt: string
   const appId = env.GITHUB_APP_ID?.trim();
   const privateKey = env.GITHUB_APP_PRIVATE_KEY?.trim();
   if (!appId || !privateKey) {
+    if (appId || privateKey) deliveryFailed("github", "configure", "invalid_config", "none");
     return { response: json({ ok: false, error: "GitHub App credentials are not configured on the relay." }, { status: 503 }) };
   }
   try {
@@ -1913,7 +2030,10 @@ async function createAppJwtOrErrorResponse(env: RelayEnv): Promise<{ jwt: string
 async function handleWebhookHeal(request: Request, env: RelayEnv, repo: { owner: string; name: string }): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   const webhookSecret = String(env.GITHUB_WEBHOOK_SECRET ?? "").trim();
-  if (!webhookSecret) return json({ ok: false, error: "GitHub webhook secret is not configured" }, { status: 503 });
+  if (!webhookSecret) {
+    deliveryFailed("github", "configure", "unconfigured", "none");
+    return json({ ok: false, error: "GitHub webhook secret is not configured" }, { status: 503 });
+  }
 
   const auth = await assertGitHubRepoAuthorized(request, env, repo, "admin");
   if (!auth.authorized) return auth.response;
@@ -2279,9 +2399,6 @@ export async function handleRequest(request: Request, env: RelayEnv, ctx?: Execu
   if (url.pathname === "/hooks/email-domain") return handleInboundEmailDomain(request, env);
   const customHook = routeCustomHookDelivery(url.pathname);
   if (customHook) return await handleCustomHookDelivery(request, env, customHook, ctx);
-  if (url.pathname === "/cursor/register") return await handleCursorRegister(request, env);
-  if (url.pathname === "/cursor/webhook") return await handleCursorWebhook(request, env, ctx);
-  if (url.pathname === "/cursor/events") return await handleListCursorEvents(request, env);
   if (url.pathname === "/linear/orgs/register") return await handleLinearOrganizationRegister(request, env);
   if (url.pathname === "/linear/webhook") return await handleLinearWebhook(request, env, ctx);
   if (url.pathname === "/linear/oauth/callback") return handleLinearOAuthCallback(request);

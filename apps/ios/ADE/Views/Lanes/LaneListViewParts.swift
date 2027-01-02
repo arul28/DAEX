@@ -20,7 +20,7 @@ private extension View {
 /// Which machines' lanes the Lanes tab shows.
 enum LaneMachineFilter: Equatable {
   case all
-  case focused
+  case projectLink
   case machine(String)
 }
 
@@ -30,7 +30,7 @@ struct LaneListPresentation: Equatable {
   var lanePrTagsByLaneId: [String: LanePrTag]
   /// Rows each quick filter would show (before search), for its chip.
   var quickFilterCounts: [LaneQuickFilter: Int] = [:]
-  /// State grouping over the focused machine's rows and every listed machine's,
+  /// State grouping over the workspace owner's rows and every listed machine's,
   /// built once here so the list body does no classification.
   var stateGrouping = LaneStateGroupingResult(primary: [], groups: [])
 
@@ -87,16 +87,7 @@ extension LanesTabView {
           ForEach(openLaneSnapshots) { snapshot in
             let pinned = pinnedLaneIds.contains(snapshot.lane.id)
             let tint = openLaneChipTint(snapshot)
-            Button {
-              openLane(snapshot.lane.id)
-            } label: {
-              LaneOpenChip(snapshot: snapshot, isPinned: pinned)
-                .overlay(Capsule().strokeBorder(tint.opacity(pinned ? 0.52 : 0.22), lineWidth: 1))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ADEPressableCardStyle())
-            .adeContextMenu {
+            ADEMenu {
               manageLaneButton(snapshot)
               Button {
                 togglePin(snapshot.lane.id)
@@ -113,7 +104,16 @@ extension LanesTabView {
               } label: {
                 Label("Close others", systemImage: "rectangle.on.rectangle.slash")
               }
+            } label: {
+              LaneOpenChip(snapshot: snapshot, isPinned: pinned)
+                .overlay(Capsule().strokeBorder(tint.opacity(pinned ? 0.52 : 0.22), lineWidth: 1))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            } primaryAction: {
+              openLane(snapshot.lane.id)
             }
+            .menuStyle(.button)
+            .buttonStyle(ADEPressableCardStyle())
           }
         }
       }
@@ -146,18 +146,18 @@ extension LanesTabView {
 
   func machineFilterKeeps(_ machineKey: String) -> Bool { model.machineFilterKeeps(machineKey) }
 
-  /// The focused machine's name for its chip and filter.
-  var focusedMachineName: String {
-    syncService.focusedMachineDisplayName
+  /// The workspace owner's name for its chip and filter.
+  var workspaceMachineName: String {
+    syncService.workspaceMachineDisplayName
   }
 
   var laneMachineChips: LaneMachineChips {
     guard !remoteLanes.machines.isEmpty else { return .none }
     return LaneMachineChips(
-      // The focused machine's rows keep their saved data and stay open while
+      // The workspace owner's rows keep their saved data and stay open while
       // its link reconnects.
-      focused: LaneMachineChip(name: focusedMachineName, isLive: true),
-      focusedMachineKey: syncService.focusedMachineKey,
+      projectLink: LaneMachineChip(name: workspaceMachineName, isLive: true),
+      workspaceMachineKey: syncService.workspaceMachineKey,
       byMachineKey: Dictionary(
         remoteLanes.otherMachines.map { machine in
           (machine.machineKey, LaneMachineChip(
@@ -173,7 +173,7 @@ extension LanesTabView {
   private var laneReconnectNotes: [String: LaneReconnectNote] {
     var waiting: [String: LaneReconnectNote] = [:]
     for machine in remoteLanes.otherMachines where machine.rowState != .connected {
-      waiting[machine.machineKey] = LaneReconnectNote(updatedAt: machine.lastUpdateAt)
+      waiting[machine.machineKey] = LaneReconnectNote(updatedAt: machine.lastUpdateAt, offline: machine.rowState == .cached)
     }
     guard !waiting.isEmpty else { return [:] }
     var notes: [String: LaneReconnectNote] = [:]
@@ -214,10 +214,10 @@ extension LanesTabView {
     return chips
   }
 
-  var showsFocusedMachineLanes: Bool { model.showsFocusedMachineLanes }
+  var showsWorkspaceMachineLanes: Bool { model.showsWorkspaceMachineLanes }
 
   /// The other machines the filter shows, each with its rows filtered and
-  /// ordered the same way as the focused list. DAEX Cloud computers at rest
+  /// ordered the same way as the workspace list. DAEX Cloud computers at rest
   /// come last. A link that drops moves no rows.
   var visibleRemoteMachineLanes: [(machine: LaneRemoteMachinesModel.MachineLanes, snapshots: [LaneListSnapshot])] {
     let machines = remoteLanes.machines.filter { !$0.isAtRest } + remoteLanes.machines.filter(\.isAtRest)
@@ -246,15 +246,15 @@ extension LanesTabView {
         ) {
           machineFilter = .all
         }
-        // A project with no computer's copy (account scope) has no focused machine.
-        if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+        // A project with no computer's copy (account scope) has no workspace owner.
+        if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.workspaceMachineKey) {
           LaneMachineFilterChip(
-            title: focusedMachineName,
-            symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: focusedMachineName),
+            title: workspaceMachineName,
+            symbol: machineSymbol(machineKey: syncService.workspaceMachineKey, name: workspaceMachineName),
             liveDot: syncService.presentedConnectionState == .connected,
-            selected: machineFilter == .focused
+            selected: machineFilter == .projectLink
           ) {
-            machineFilter = machineFilter == .focused ? .all : .focused
+            machineFilter = machineFilter == .projectLink ? .all : .projectLink
           }
         }
         ForEach(remoteLanes.otherMachines.filter { !syncService.isCloudFleetKey($0.machineKey) }) { machine in
@@ -269,13 +269,13 @@ extension LanesTabView {
         }
         // Every cloud lane's computer under one chip.
         let cloudMachines = remoteLanes.machines.filter { syncService.isCloudFleetKey($0.machineKey) }
-        let focusedIsCloud = syncService.isCloudFleetKey(syncService.focusedMachineKey)
-        if !cloudMachines.isEmpty || syncService.isAccountProjectScope || focusedIsCloud {
+        let workspaceLinkIsCloud = syncService.isCloudFleetKey(syncService.workspaceMachineKey)
+        if !cloudMachines.isEmpty || syncService.isAccountProjectScope || workspaceLinkIsCloud {
           let cloudFilter = LaneMachineFilter.machine(ADECloudMachine.id)
           LaneMachineFilterChip(
             title: ADECloudMachine.name,
             symbol: ADECloudMachine.symbol,
-            liveDot: (focusedIsCloud && syncService.presentedConnectionState == .connected) || cloudMachines.contains(where: \.countsOnline),
+            liveDot: (workspaceLinkIsCloud && syncService.presentedConnectionState == .connected) || cloudMachines.contains(where: \.countsOnline),
             selected: machineFilter == cloudFilter
           ) {
             machineFilter = machineFilter == cloudFilter ? .all : cloudFilter
@@ -292,12 +292,12 @@ extension LanesTabView {
 
   /// "Show only <machine>" for a lane's machine, from its long-press menu.
   func showOnlyMachine(ofLaneId laneId: String) {
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != syncService.focusedMachineKey {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != syncService.workspaceMachineKey {
       machineFilter = .machine(syncService.isCloudFleetKey(remote.machineKey) ? ADECloudMachine.id : remote.machineKey)
-    } else if syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+    } else if syncService.isCloudFleetKey(syncService.workspaceMachineKey) {
       machineFilter = .machine(ADECloudMachine.id)
     } else {
-      machineFilter = .focused
+      machineFilter = .projectLink
     }
   }
 
@@ -311,10 +311,10 @@ extension LanesTabView {
   @ViewBuilder
   func laneDestination(_ laneId: String, showsBackButton: Bool = true) -> some View {
     if let snapshot = laneSnapshots.first(where: { $0.lane.id == laneId }) {
-      if let fleetKey = syncService.focusedMachineKey,
+      if let fleetKey = syncService.workspaceMachineKey,
          cloudLaneShowsAtRest(fleetKey: fleetKey, sync: syncService),
          let subject = cloudLaneAtRestSubject(fleetKey: fleetKey, lane: snapshot.lane, sync: syncService) {
-        // The focused computer is an ADE Cloud computer that is not up: what
+        // The workspace owner is an ADE Cloud computer that is not up: what
         // the account keeps for the lane, with no wake.
         CloudLaneAtRestScreen(subject: subject, onAwake: { await reload(refreshRemote: true) }, onAwakeToMove: {
           moveAfterWakeLaneId = laneId
@@ -323,13 +323,13 @@ extension LanesTabView {
           .showsCloudLaneState(fleetKey: fleetKey, context: .lane, onAwake: { await reload(refreshRemote: true) })
       } else {
         laneDetail(
-          snapshot, siblings: laneSnapshots, machineName: focusedMachineName, showsBackButton: showsBackButton
+          snapshot, siblings: laneSnapshots, machineName: workspaceMachineName, showsBackButton: showsBackButton
         ) {
           await reload(refreshRemote: true)
         }
-        // The focused computer can be an ADE Cloud computer that is asleep.
+        // The workspace owner can be an ADE Cloud computer that is asleep.
         .showsCloudLaneState(
-          fleetKey: syncService.focusedMachineKey,
+          fleetKey: syncService.workspaceMachineKey,
           context: .lane,
           onAwake: { await reload(refreshRemote: true) }
         )
@@ -470,12 +470,17 @@ extension LanesTabView {
       }
     }
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-      // Archive runs on the lane's computer: none for a lane whose ADE Cloud computer is asleep.
-      if actionable, !laneRestsOnCloud(laneId, sync: syncService) {
+      if canChangeArchive(of: laneId) {
         archiveOrRestoreButton(snapshot)
           .tint(snapshot.lane.archivedAt == nil ? ADEColor.warning : ADEColor.success)
       }
     }
+  }
+
+  /// The account archives a cloud lane that nothing runs for now; any other
+  /// lane's computer has to answer.
+  func canChangeArchive(of laneId: String) -> Bool {
+    syncService.accountArchives(laneId) || canRunLiveActions(for: laneId)
   }
 
   /// Archive for an active lane, Restore for an archived one; nothing for the
@@ -484,18 +489,19 @@ extension LanesTabView {
   /// its tint instead.
   @ViewBuilder
   func archiveOrRestoreButton(_ snapshot: LaneListSnapshot, archiveRole: ButtonRole? = nil) -> some View {
-    let laneLive = canRunLiveActions(for: snapshot.lane.id)
+    let laneLive = canChangeArchive(of: snapshot.lane.id)
+    let place = Result { try syncService.place(ofLane: snapshot.lane.id) }
     if snapshot.lane.laneType != "primary" {
       if snapshot.lane.archivedAt == nil {
         Button(role: archiveRole) {
-          archiveLane(snapshot)
+          setLane(snapshot, archived: true, at: place)
         } label: {
           Label("Archive", systemImage: "archivebox")
         }
         .disabled(!laneLive)
       } else {
         Button {
-          restoreLane(snapshot)
+          setLane(snapshot, archived: false, at: place)
         } label: {
           Label("Restore", systemImage: "tray.and.arrow.up")
         }
@@ -504,32 +510,48 @@ extension LanesTabView {
     }
   }
 
-  /// "Manage lane"; for a lane whose ADE Cloud computer is asleep, "Manage
-  /// computer" (size, free, delete: none of them wakes it).
+  /// "Manage lane", for every lane. One whose DAEX Cloud computer sleeps can
+  /// be woken from here too.
   @ViewBuilder
   func manageLaneButton(_ snapshot: LaneListSnapshot) -> some View {
-    if laneRestsOnCloud(snapshot.lane.id, sync: syncService) {
-      if let instanceId = cloudLaneComputer(snapshot.lane.id, sync: syncService)?.id {
-        if let fleetKey = cloudLaneFleetKey(snapshot.lane.id, sync: syncService) {
-          Button {
-            wakeCloudLaneComputer(fleetKey: fleetKey, sync: syncService)
-          } label: {
-            Label("Wake computer", systemImage: "sun.max")
-          }
-        }
-        Button {
-          CloudLaneActions.shared.manageComputer(instanceId: instanceId, fromMenu: true)
-        } label: {
-          Label("Manage computer", systemImage: "slider.horizontal.3")
-        }
-      }
-    } else {
+    let laneId = snapshot.lane.id
+    if laneRestsOnCloud(laneId, sync: syncService),
+       cloudLaneComputer(laneId, sync: syncService) != nil,
+       let fleetKey = cloudLaneFleetKey(laneId, sync: syncService) {
       Button {
-        detailSheetTarget = LaneDetailSheetTarget(laneId: snapshot.lane.id, snapshot: snapshot)
+        wakeCloudLaneComputer(fleetKey: fleetKey, sync: syncService)
       } label: {
-        Label("Manage lane", systemImage: "slider.horizontal.3")
+        Label("Wake computer", systemImage: "sun.max")
       }
     }
+    Button {
+      manageLane(snapshot)
+    } label: {
+      Label("Manage lane", systemImage: "slider.horizontal.3")
+    }
+  }
+
+  /// Opens the one Manage lane sheet for a row of this list.
+  func manageLane(_ snapshot: LaneListSnapshot, tab: ManageLaneTab = .delete, fromMenu: Bool = true) {
+    let laneId = snapshot.lane.id
+    var request: LaneManageRequest
+    if syncService.accountArchives(laneId) {
+      request = LaneManageRequest(savedLane: snapshot.lane, sync: syncService)
+    } else {
+      // A lane of another copy: its siblings are that copy's.
+      let own = remoteLanes.lane(laneId)
+      request = LaneManageRequest(snapshot: own?.1 ?? snapshot, siblings: own?.0.snapshots ?? laneSnapshots)
+    }
+    request.tab = tab
+    request.onDeleted = {
+      if openLaneId == laneId { model.closeLane() }
+      openLaneIds.removeAll { $0 == laneId }
+      await reloadAfterLaneAction(laneId, refreshRemote: true)
+    }
+    request.onRenamed = { await reloadAfterLaneAction(laneId, refreshRemote: true) }
+    request.onChange = changeLane
+    request.onComplete = { await reloadAfterLaneAction(laneId, refreshRemote: true) }
+    CloudLaneActions.shared.manageLane(request, fromMenu: fromMenu)
   }
 
   /// "Share lane…" (or "Manage sharing…" once it is shared): the lane's
@@ -537,10 +559,10 @@ extension LanesTabView {
   /// shared too (its sheet says agents run in the repo root). None for an
   /// archived lane, or a computer that is not live or can't take shares
   /// from the phone. Another computer's lane needs that computer's link,
-  /// not the focused one.
+  /// not the workspace owner.
   @ViewBuilder
   func shareLaneButton(_ snapshot: LaneListSnapshot) -> some View {
-    if syncService.canShareLane(snapshot.lane, focusedLive: canRunLiveActions),
+    if syncService.canShareLane(snapshot.lane, workspaceLinkLive: canRunLiveActions),
        let target = syncService.laneShareTarget(for: snapshot.lane) {
       let shared = LaneShareStatusStore.shared.shares(laneId: target.laneId, on: target.machine, sync: syncService).contains(where: \.isLive)
       Button {
@@ -551,23 +573,8 @@ extension LanesTabView {
     }
   }
 
-  /// "Delete lane" for a lane on its own ADE Cloud computer, awake or
-  /// asleep: the account deletes the computer, with no wake.
-  @ViewBuilder
-  func cloudLaneDeleteButton(_ snapshot: LaneListSnapshot) -> some View {
-    if let target = cloudLaneDeleteTarget(laneId: snapshot.lane.id, laneName: snapshot.lane.name, sync: syncService, onDeleted: {
-      await reloadAfterLaneAction(snapshot.lane.id, refreshRemote: true)
-    }) {
-      Button(role: .destructive) {
-        CloudLaneActions.shared.delete(target, fromMenu: true)
-      } label: {
-        Label("Delete lane", systemImage: "trash")
-      }
-    }
-  }
-
   /// The lane rows of every listed machine with a copy, in one list: the
-  /// focused machine's lanes (primary first, then the rest oldest first),
+  /// workspace owner's lanes (primary first, then the rest oldest first),
   /// then each other machine's lanes. A row never names its machine. Which
   /// computers' lanes are listed, and which are dimmed, is
   /// `MachineFleet.Machine.rowState`'s to say.
@@ -581,11 +588,12 @@ extension LanesTabView {
       && remoteLanes.machines.allSatisfy { $0.snapshots.isEmpty && $0.error == nil }
     // Lanes ADE Cloud kept without a computer are rows too: with any, no
     // "no lanes" state shows, only the filter's.
-    let hasKept = !inputs.keptCloudLanes.isEmpty
+    let hasKept = !inputs.keptCloudLanes.isEmpty || !inputs.archivedCloudLanes.isEmpty
+    let archivedCloudRows = archivedCloudLaneRows
     let keptRows = keptCloudLaneRows
     // The open computer's own lanes are still to come; other computers' may
     // be listed already.
-    let firstLanesAreLoading = showsFocusedMachineLanes && showsLaneLoadingSkeletons
+    let firstLanesAreLoading = showsWorkspaceMachineLanes && showsLaneLoadingSkeletons
     if !model.hasRead {
       // Nothing has been read yet, so there is nothing true to say.
       EmptyView()
@@ -603,7 +611,7 @@ extension LanesTabView {
       // Nothing to list until a computer is back: say so, not "No lanes".
       emptyStateCard(noComputerOnlinePresentation)
         .laneStateRow()
-    } else if !hasKept, showsFocusedMachineLanes, laneSnapshots.isEmpty, remoteLanes.machines.isEmpty {
+    } else if !hasKept, showsWorkspaceMachineLanes, laneSnapshots.isEmpty, remoteLanes.machines.isEmpty {
       if let emptyStatePresentation {
         emptyStateCard(emptyStatePresentation)
           .laneStateRow()
@@ -617,9 +625,9 @@ extension LanesTabView {
         )
         .laneStateRow()
       }
-    } else if firstLanesAreLoading, remoteSections.isEmpty, keptRows.isEmpty {
+    } else if firstLanesAreLoading, remoteSections.isEmpty, keptRows.isEmpty, archivedCloudRows.isEmpty {
       laneSkeletonRows
-    } else if (!showsFocusedMachineLanes || filteredSnapshots.isEmpty) && remoteSections.isEmpty && keptRows.isEmpty {
+    } else if (!showsWorkspaceMachineLanes || filteredSnapshots.isEmpty) && remoteSections.isEmpty && keptRows.isEmpty && archivedCloudRows.isEmpty {
       ADEEmptyStateView(
         symbol: "square.stack.3d.up.slash",
         title: quickFilter.emptyTitle,
@@ -641,7 +649,7 @@ extension LanesTabView {
          !laneListPresentation.stateGrouping.groups.isEmpty {
         stateGroupedLaneSections(chips: chips, onScreen: onScreen)
       } else {
-        if showsFocusedMachineLanes, !orderedSnapshots.isEmpty {
+        if showsWorkspaceMachineLanes, !orderedSnapshots.isEmpty {
           ForEach(orderedSnapshots) { snapshot in
             laneListRow(
               snapshot,
@@ -665,6 +673,9 @@ extension LanesTabView {
       ForEach(keptRows) { lane in
         keptCloudLaneRow(lane)
       }
+      ForEach(archivedCloudRows) { lane in
+        archivedCloudLaneRow(lane)
+      }
     }
   }
 
@@ -682,7 +693,7 @@ extension LanesTabView {
       return grouping.primary.map(\.id)
         + grouping.groups.filter { !laneStateGroupIsCollapsed($0.id) }.flatMap { $0.snapshots.map(\.id) }
     }
-    return (showsFocusedMachineLanes ? orderedSnapshots.map(\.id) : [])
+    return (showsWorkspaceMachineLanes ? orderedSnapshots.map(\.id) : [])
       + visibleRemoteMachineLanes.flatMap { $0.snapshots.map(\.id) }
   }
 
@@ -770,6 +781,7 @@ extension LanesTabView {
             }
           },
           manageableCount: laneStateGroupLocalIds(bucket).count,
+          machineName: workspaceMachineName,
           onManage: { manageLaneStateGroup(bucket) }
         )
         .textCase(nil)
@@ -853,8 +865,8 @@ extension LanesTabView {
       ADEFlatInlineNotice(message: hydrationNotice.title, retry: { Task { await reload(refreshRemote: true) } })
         .adeFlatRow(separator: .hidden)
     }
-    if let focusedOfflineLine {
-      ADEFlatInlineNotice(message: focusedOfflineLine, tint: ADEColor.textMuted)
+    if let workspaceOfflineLine {
+      ADEFlatInlineNotice(message: workspaceOfflineLine, tint: ADEColor.textMuted)
         .adeFlatRow(separator: .hidden)
     }
     // With no computer connected too: this read goes to the account server.
@@ -891,7 +903,7 @@ extension LanesTabView {
         .adeFlatRow(separator: .hidden)
     }
     // It speaks of the open computer's lanes, so not once they are gone.
-    if hostReachable, syncService.focusedMachineListsWork, let liveActionNoticePresentation {
+    if hostReachable, syncService.workspaceMachineListsWork, let liveActionNoticePresentation {
       ADENoticeCard(
         title: liveActionNoticePresentation.title,
         message: liveActionNoticePresentation.message,
@@ -906,12 +918,8 @@ extension LanesTabView {
     }
   }
 
-  func archiveLane(_ snapshot: LaneListSnapshot) {
-    changeLane(laneArchiveChange(snapshot.lane.id, archived: true, sync: syncService))
-  }
-
-  func restoreLane(_ snapshot: LaneListSnapshot) {
-    changeLane(laneArchiveChange(snapshot.lane.id, archived: false, sync: syncService))
+  func setLane(_ snapshot: LaneListSnapshot, archived: Bool, at place: Result<SyncPlace, Error>) {
+    changeLane(laneArchiveChange(snapshot.lane.id, archived: archived, at: place, sync: syncService))
   }
 
   /// The row changes with the tap; a refusal puts it back and says why.
@@ -928,117 +936,162 @@ extension LanesTabView {
 
   @ViewBuilder
   func laneContextMenu(snapshot: LaneListSnapshot) -> some View {
-    // A tap opens the lane's newest saved chat: the lane page is here.
-    if laneComputerDeleted(snapshot.lane.id) {
+    let laneId = snapshot.lane.id
+    let pullRequest = model.pullRequests.first { $0.laneId == laneId }
+    let resting = laneRestsOnCloud(laneId, sync: syncService)
+    let laneLive = canRunLiveActions(for: laneId)
+    Section {
+      // A tap opens the lane's newest saved chat: the lane page is here.
+      if laneComputerDeleted(laneId) {
+        Button {
+          openLane(laneId)
+        } label: {
+          Label("Open lane", systemImage: "square.stack.3d.up")
+        }
+      }
+      if laneLive, !resting {
+        Button {
+          syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: laneId, startsChat: true)
+        } label: {
+          Label("Start chat in lane", systemImage: "plus.bubble")
+        }
+      }
       Button {
-        openLane(snapshot.lane.id)
+        toggleOpenLane(laneId)
       } label: {
-        Label("Open lane", systemImage: "square.stack.3d.up")
+        let isOpen = openLaneIds.contains(laneId)
+        Label(
+          isOpen ? "Remove from open lanes" : "Add to open lanes",
+          systemImage: isOpen ? "xmark.rectangle" : "rectangle.badge.plus"
+        )
+      }
+      Button {
+        togglePin(laneId)
+      } label: {
+        LanePinLabel(pinned: pinnedLaneIds.contains(laneId))
+      }
+      if let chip = laneMachineChips.chip(forLaneId: laneId) {
+        Button {
+          showOnlyMachine(ofLaneId: laneId)
+        } label: {
+          Label("Show only \(chip.name)", systemImage: "desktopcomputer")
+        }
       }
     }
-    if let chip = laneMachineChips.chip(forLaneId: snapshot.lane.id) {
-      Button {
-        showOnlyMachine(ofLaneId: snapshot.lane.id)
-      } label: {
-        Label("Show only \(chip.name)", systemImage: "desktopcomputer")
-      }
-    }
-    manageLaneButton(snapshot)
-    shareLaneButton(snapshot)
-    // The branch list belongs to the focused machine's primary lane.
-    if snapshot.lane.laneType == "primary", !isWorkRemoteLaneId(snapshot.lane.id), !primaryBranches.isEmpty {
-      ADEMenu {
-        ForEach(primaryBranches) { branch in
-          Button(branch.name) {
-            Task {
-              do {
-                try await syncService.checkoutPrimaryBranch(
-                  laneId: snapshot.lane.id,
-                  branchName: branch.name,
-                  mode: "existing",
-                  startPoint: nil,
-                  baseRef: nil,
-                  acknowledgeActiveWork: false
-                )
-                await reload(refreshRemote: true)
-                await refreshPrimaryBranches(force: true)
-              } catch {
-                ADEHaptics.error()
-                primaryBranchError = error.localizedDescription
+
+    Section {
+      manageLaneButton(snapshot)
+      shareLaneButton(snapshot)
+      // The branch list belongs to the workspace owner's primary lane.
+      if snapshot.lane.laneType == "primary", !isWorkRemoteLaneId(laneId), !primaryBranches.isEmpty {
+        ADEMenu {
+          ForEach(primaryBranches) { branch in
+            Button(branch.name) {
+              Task {
+                do {
+                  try await syncService.checkoutPrimaryBranch(
+                    laneId: laneId,
+                    branchName: branch.name,
+                    mode: "existing",
+                    startPoint: nil,
+                    baseRef: nil,
+                    acknowledgeActiveWork: false
+                  )
+                  await reload(refreshRemote: true)
+                  await refreshPrimaryBranches(force: true)
+                } catch {
+                  ADEHaptics.error()
+                  primaryBranchError = error.localizedDescription
+                }
               }
             }
+            .disabled(!laneLive)
           }
-          .disabled(!canRunLiveActions)
+        } label: {
+          Label("Switch primary branch", systemImage: "arrow.triangle.branch")
         }
-      } label: {
-        Label("Switch primary branch", systemImage: "arrow.triangle.branch")
       }
     }
-    Button {
-      toggleOpenLane(snapshot.lane.id)
-    } label: {
-      let isOpen = openLaneIds.contains(snapshot.lane.id)
-      Label(
-        isOpen ? "Remove from open lanes" : "Add to open lanes",
-        systemImage: isOpen ? "xmark.rectangle" : "rectangle.badge.plus"
-      )
-    }
-    Button {
-      togglePin(snapshot.lane.id)
-    } label: {
-      LanePinLabel(pinned: pinnedLaneIds.contains(snapshot.lane.id))
-    }
-    // Color and archive run on the lane's computer.
-    let resting = laneRestsOnCloud(snapshot.lane.id, sync: syncService)
+
+    // Appearance runs on the lane's computer.
     if !resting {
-      let laneLive = canRunLiveActions(for: snapshot.lane.id)
-      ADEMenu {
-        ForEach(LaneColorPalette.entries) { entry in
-          let used = LaneColorPalette.colorsInUse(amongLanes: laneSnapshots.map(\.lane), excluding: snapshot.lane.id)
-          let isTaken = used.contains(entry.hex.lowercased()) && snapshot.lane.color?.lowercased() != entry.hex.lowercased()
-          Button {
-            applyLaneColor(entry.hex, to: snapshot.lane.id)
-          } label: {
-            Label(entry.name, systemImage: snapshot.lane.color?.lowercased() == entry.hex.lowercased() ? "checkmark.circle.fill" : "circle.fill")
+      Section {
+        ADEMenu {
+          let used = LaneColorPalette.colorsInUse(amongLanes: laneSnapshots.map(\.lane), excluding: laneId)
+          ForEach(LaneColorPalette.entries) { entry in
+            let isTaken = used.contains(entry.hex.lowercased()) && snapshot.lane.color?.lowercased() != entry.hex.lowercased()
+            Button {
+              applyLaneColor(entry.hex, to: laneId)
+            } label: {
+              Label(entry.name, systemImage: snapshot.lane.color?.lowercased() == entry.hex.lowercased() ? "checkmark.circle.fill" : "circle.fill")
+            }
+            .disabled(isTaken || !laneLive)
           }
-          .disabled(isTaken || !laneLive)
+        } label: {
+          Label("Color", systemImage: "paintpalette")
         }
-      } label: {
-        Label("Color", systemImage: "paintpalette")
+        if laneLive {
+          LaneEmojiMenu(
+            lane: snapshot.lane,
+            onSet: { applyLaneEmoji($0, to: laneId) },
+            onAsk: { menuQuestion = .emoji(snapshot.lane) }
+          )
+          if syncService.canRenameBranch(of: snapshot.lane) {
+            Button {
+              Task { menuQuestion = await LaneBranchRenaming.ask(snapshot.lane, sync: syncService) }
+            } label: {
+              Label("Rename branch…", systemImage: "arrow.triangle.branch")
+            }
+          }
+        }
       }
     }
-    Button {
-      openLaneIds = [snapshot.lane.id]
-    } label: {
-      Label("Close others", systemImage: "rectangle.on.rectangle.slash")
+
+    Section {
+      LaneOpenInWebMenuItem(lane: snapshot.lane, pullRequest: pullRequest)
+      LaneCopyMenu(lane: snapshot.lane, pullRequest: pullRequest)
     }
-    if !manageableVisibleLaneIds.isEmpty {
+
+    Section {
       Button {
-        batchManageLaneIds = manageableVisibleLaneIds
-        batchManagePresented = true
+        openLaneIds = [laneId]
       } label: {
-        Label("Select all active visible lanes", systemImage: "checkmark.rectangle.stack")
+        Label("Close others", systemImage: "rectangle.on.rectangle.slash")
       }
-      .disabled(!canRunLiveActions)
-    }
-    if manageableVisibleLaneIds.count > 1 {
-      Button {
-        batchManageLaneIds = manageableVisibleLaneIds
-        batchManagePresented = true
-      } label: {
-        Label("Manage \(manageableVisibleLaneIds.count) visible lanes", systemImage: "square.grid.2x2")
+      if !manageableVisibleLaneIds.isEmpty {
+        Button {
+          batchManageLaneIds = manageableVisibleLaneIds
+          batchManagePresented = true
+        } label: {
+          Label("Select all active visible lanes", systemImage: "checkmark.rectangle.stack")
+        }
+        .disabled(!canRunLiveActions)
       }
-      .disabled(!canRunLiveActions)
+      if manageableVisibleLaneIds.count > 1 {
+        Button {
+          batchManageLaneIds = manageableVisibleLaneIds
+          batchManagePresented = true
+        } label: {
+          Label("Manage \(manageableVisibleLaneIds.count) visible lanes", systemImage: "square.grid.2x2")
+        }
+        .disabled(!canRunLiveActions)
+      }
     }
-    if !resting {
-      archiveOrRestoreButton(snapshot, archiveRole: .destructive)
+
+    if snapshot.lane.laneType != "primary" {
+      Section {
+        archiveOrRestoreButton(snapshot, archiveRole: .destructive)
+      }
     }
-    cloudLaneDeleteButton(snapshot)
-    Button {
-      UIPasteboard.general.string = snapshot.lane.worktreePath
-    } label: {
-      Label("Copy path", systemImage: "doc.on.doc")
-    }
+  }
+
+  func applyLaneEmoji(_ emoji: String?, to laneId: String) {
+    changeLane(LaneChange(
+      laneId: laneId,
+      failure: "Couldn’t change the emoji",
+      draw: { $0.emoji = emoji },
+      send: { try await syncService.updateLaneAppearance(laneId, emoji: .some(emoji)) }
+    ))
   }
 
   func applyLaneColor(_ hex: String, to laneId: String) {
@@ -1165,7 +1218,6 @@ extension LanesTabView {
     if !openLaneIds.contains(laneId) {
       openLaneIds.insert(laneId, at: 0)
     }
-    detailSheetTarget = nil
     model.openLane(laneId, onGit: true)
     syncService.requestedLaneNavigation = nil
   }
@@ -1180,11 +1232,11 @@ extension LanesTabView {
     return ids.count == 1 ? ids[0] : nil
   }
 
-  /// The request names the focused computer but no copy, and that computer has
+  /// The request names the workspace owner but no copy, and that computer has
   /// not sent the open project's lanes yet.
   private func requestCanMeanUnreadLane(_ requestedId: String) -> Bool {
     guard let request = workParseRemoteLaneId(requestedId), request.checkoutProjectId == nil,
-          request.machineKey == syncService.focusedMachineKey else { return false }
+          request.machineKey == syncService.workspaceMachineKey else { return false }
     return !model.lanesAreSent && !laneSnapshots.contains { $0.lane.id == request.laneId }
   }
 
@@ -1203,7 +1255,7 @@ extension LanesTabView {
     // The open project's row, when the id means this computer. Beside another
     // copy's, its lane counts before this tab lists it.
     let isListed = laneSnapshots.contains { $0.lane.id == request.laneId }
-    let isOwn = request.machineKey == syncService.focusedMachineKey
+    let isOwn = request.machineKey == syncService.workspaceMachineKey
       && (others.isEmpty
         ? isListed && !syncService.isLaneOfOtherCheckout(requestedId)
         : isListed || syncService.openProjectLaneIds().contains(request.laneId))
@@ -1225,7 +1277,7 @@ extension LanesTabView {
       // machine once when missing, and wait briefly if its fleet link is still
       // coming up.
       let remoteMachineKey = workParseRemoteLaneId(request.laneId)?.machineKey
-      if laneId == nil, remoteMachineKey == syncService.focusedMachineKey {
+      if laneId == nil, remoteMachineKey == syncService.workspaceMachineKey {
         // It can be the open project's own lane, which only this read lists.
         await reload(refreshRemote: syncService.presentedConnectionState == .connected)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
@@ -1327,16 +1379,18 @@ extension LanesTabView {
 
   @MainActor
   func refreshFromPullGesture() async {
-    async let focused: Bool = reload(refreshRemote: true)
+    async let projectLink: Bool = reload(refreshRemote: true)
     // The ADE Cloud lanes kept without a computer, from the account.
     async let kept: Void = AccountCloudStore.shared.refreshLanesWithoutComputer(using: syncService, force: true)
+    async let launches: Void = AccountCloudLaunchStore.shared.refreshActive(using: syncService, force: true)
     // A computer made since the last look lists once the account's machines
     // and ADE Cloud computers are read again; then the other machines are
     // read now, not on their 30-second beat.
     let cloudRead = await syncService.readCloudForPull()
     await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
-    _ = await focused
+    _ = await projectLink
     await kept
+    await launches
     if cloudReadFailed == cloudRead { cloudReadFailed = !cloudRead }
     if errorMessage == nil {
       withAnimation(ADEMotion.emphasis(reduceMotion: reduceMotion)) {

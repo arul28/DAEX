@@ -12,11 +12,13 @@ import type { SignInMethodRow } from "../SignInMethodRows";
 import type { OpenCodeHostSignIn } from "./openCodeHostSignIn";
 
 const LEGACY = /\blegacy\b/iu;
-const CODE_PROVIDER_IDS: ReadonlySet<string> = new Set(["opencode", "opencode-go", "xai", "github-copilot"]);
+const CODE_PROVIDER_IDS: ReadonlySet<string> = new Set(["xai", "github-copilot"]);
 
 const CLOUD_METHOD_NAMES: Record<string, string> = {
   "google-adc": "Google Cloud login",
   "aws-profile": "AWS profile",
+  "azure-cli": "Azure CLI login",
+  "claude-login": "Claude Code login",
 };
 
 export function cloudMethodName(methodId: string | undefined): string {

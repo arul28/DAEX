@@ -54,6 +54,14 @@ private func pickScopes(_ raw: [String]) -> [WorkDevicePickScope] {
 
 // MARK: - The card
 
+/// A new approval starts at this chat, the smallest reach, whatever an older
+/// brain suggests; a wider one is the person's own choice. Where a chat can't
+/// keep a pick, the brain's default holds.
+private func startingScope(_ offered: [WorkDevicePickScope], suggested: String?) -> WorkDevicePickScope? {
+  if offered.contains(.chat) { return .chat }
+  return suggested.flatMap(WorkDevicePickScope.init).flatMap { offered.contains($0) ? $0 : nil } ?? offered.first
+}
+
 /// What the card says beside the places (`ApplePlanCardMetadata.where`).
 struct WorkDevicePickCardInfo: Hashable {
   let kind: WorkDevicePickKind
@@ -71,14 +79,14 @@ struct WorkDevicePickCardInfo: Hashable {
     guard let raw = value as? [String: Any],
           let kind = (raw["kind"] as? String).flatMap(WorkDevicePickKind.init) else { return nil }
     let scopes = pickScopes(((raw["scopes"] as? [Any]) ?? []).compactMap { $0 as? String })
-    guard let first = scopes.first else { return nil }
+    guard let start = startingScope(scopes, suggested: raw["defaultScope"] as? String) else { return nil }
     self.kind = kind
     helper = (raw["helper"] as? Bool) == true
     askerName = pickText(raw["askerName"])
     reason = pickText(raw["reason"])
     notice = pickText(raw["notice"])
     self.scopes = scopes
-    defaultScope = (raw["defaultScope"] as? String).flatMap(WorkDevicePickScope.init).flatMap { scopes.contains($0) ? $0 : nil } ?? first
+    defaultScope = start
   }
 }
 
@@ -168,9 +176,11 @@ struct WorkDevicePickPanel: Decodable, Equatable {
     return known.isEmpty ? [.chat] : known
   }
 
+  /// Changing a saved pick starts at that pick's own reach; a first one starts at this chat.
   var startScope: WorkDevicePickScope {
     let offered = offeredScopes
-    return defaultScope.flatMap(WorkDevicePickScope.init).flatMap { offered.contains($0) ? $0 : nil } ?? offered[0]
+    if let saved = current?.scope.flatMap(WorkDevicePickScope.init), offered.contains(saved) { return saved }
+    return startingScope(offered, suggested: defaultScope) ?? .chat
   }
 
   var options: [WorkApplePlanOption] {
@@ -204,7 +214,7 @@ extension SyncService {
     return try await devicePickCommand("chat.getDevicePick", sessionId: sessionId, args: ["kind": kind.rawValue])
   }
 
-  /// `confirmedPrice`: the place's `price`. The button named it, so pressing it was the yes.
+  /// `confirmedPrice`: the place's `price`. It was shown right above the button, so pressing it was the yes.
   @discardableResult
   func setChatDevicePick(
     sessionId: String,

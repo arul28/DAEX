@@ -10,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
 import { resolveNpmInvocation } from "../../../scripts/dev-shared.mjs";
 
-const VALID_PROVIDERS = ["claude", "codex", "muse", "opencode", "cursor", "droid"];
+const VALID_PROVIDERS = ["claude", "codex", "muse", "opencode", "droid"];
 const DEFAULT_CODEX_REASONING_EFFORT = "medium";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -34,7 +34,7 @@ Catalog sources:
   --source=auto         registry for list/dry-run, chat-models for smoke.
 
 Filters and limits:
-  --providers=claude,codex,opencode,cursor,droid
+  --providers=claude,codex,opencode,grok,droid
   --provider=claude                 May be repeated.
   --max-per-provider=2              Limit models per provider.
   --max-reasoning-per-model=1       Limit reasoning efforts per model.

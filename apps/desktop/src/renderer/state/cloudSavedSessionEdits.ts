@@ -72,11 +72,26 @@ export class PartialSavedChatsSettleError extends Error {
 }
 
 /** The slices that show a cloud computer's rows, by its account key. */
+type CloudSliceEntry = {
+  machineKey: string;
+  gone: boolean;
+  entry: ReturnType<typeof rootAppStoreApi.getState>["crossMachineLanesByMachineId"][string];
+};
+
+function allCloudSlices(): CloudSliceEntry[] {
+  const out: CloudSliceEntry[] = [];
+  for (const [sliceId, entry] of Object.entries(rootAppStoreApi.getState().crossMachineLanesByMachineId)) {
+    const goneKey = goneCloudMachineKey(sliceId);
+    const key = savedChatsMachineKey(sliceId) ?? cloudConnectionMachineKey(sliceId) ?? goneKey;
+    if (!key) continue;
+    out.push({ machineKey: key.toLowerCase(), gone: goneKey != null || entry.computerGone === true, entry });
+  }
+  return out;
+}
+
 function slicesOfCloudMachine(machineKey: string) {
   const wanted = machineKey.toLowerCase();
-  return Object.entries(rootAppStoreApi.getState().crossMachineLanesByMachineId)
-    .filter(([sliceId]) => (savedChatsMachineKey(sliceId) ?? cloudConnectionMachineKey(sliceId) ?? goneCloudMachineKey(sliceId))?.toLowerCase() === wanted)
-    .map(([, entry]) => entry);
+  return allCloudSlices().filter((slice) => slice.machineKey === wanted).map((slice) => slice.entry);
 }
 
 /** Shows a change in this window's rows of a cloud computer now, without waiting for the next read. */
@@ -201,18 +216,47 @@ export async function editRestingWorkGroup(
 
 /** Takes deleted rows out of this window with the subagents that go with each, and keeps a late list from bringing any back. */
 function hideDeleted(machineKey: string, roots: readonly SavedAddress[]): void {
-  const sessions = slicesOfCloudMachine(machineKey).flatMap((entry) => entry.sessions);
+  const slices = allCloudSlices();
+  const originKey = machineKey.toLowerCase();
+  // Traverse descendants across every cloud slice (matching account-directory
+  // `withSubagents`), then hide only rows on the deleting computer or a gone
+  // computer so protected descendants on other existing computers stay visible
+  // while grandchildren back on the deleting/gone computer are still removed.
+  const allSessions = slices.flatMap((slice) => slice.entry.sessions);
   const gone = new Set<string>();
+  const hiddenRowIdsBySlice = new Map<CloudSliceEntry["entry"], Set<string>>();
   for (const root of roots) {
-    for (const rowId of withSubagents(sessions, new Set([root.rowId]))) {
-      const sessionId = savedTerminalAddress(rowId)?.sessionId ?? rowId;
-      gone.add(sessionId);
-      deletesWaiting.set(sessionId, { machineKey: root.machineKey.toLowerCase(), answeredAt: null, deletedWith: rowId === root.rowId ? null : root.sessionId });
+    const rootKey = root.machineKey.toLowerCase();
+    gone.add(root.sessionId);
+    deletesWaiting.set(root.sessionId, { machineKey: rootKey, answeredAt: null, deletedWith: null });
+    const allFamily = withSubagents(allSessions, new Set([root.rowId]));
+    for (const slice of slices) {
+      if (!slice.gone && slice.machineKey !== originKey && slice.machineKey !== rootKey) continue;
+      let removedForSlice = hiddenRowIdsBySlice.get(slice.entry);
+      for (const session of slice.entry.sessions) {
+        if (!allFamily.has(session.id)) continue;
+        const sessionId = savedTerminalAddress(session.id)?.sessionId ?? session.id;
+        gone.add(sessionId);
+        deletesWaiting.set(sessionId, {
+          machineKey: slice.machineKey,
+          answeredAt: null,
+          deletedWith: session.id === root.rowId ? null : root.sessionId,
+        });
+        if (!removedForSlice) {
+          removedForSlice = new Set<string>();
+          hiddenRowIdsBySlice.set(slice.entry, removedForSlice);
+        }
+        removedForSlice.add(session.id);
+      }
     }
   }
   noteCloudSavedChatsDeleted({ chatIds: gone });
-  const rowIds = new Set(roots.map((root) => root.rowId));
-  patchSavedRows(machineKey, (rows) => withoutDeleted(rows, rowIds));
+  for (const [entry, rowIds] of hiddenRowIdsBySlice) {
+    const kept = entry.sessions.filter((session) => !rowIds.has(session.id));
+    if (kept.length !== entry.sessions.length) {
+      rootAppStoreApi.getState().mergeCrossMachineLanes({ ...entry, sessions: kept });
+    }
+  }
 }
 
 /** Nothing changed: the server's own sentence says why. Some did: the caller keeps those. */

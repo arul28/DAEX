@@ -44,6 +44,8 @@ import { SolidLogo } from "../providers/ProviderHero";
 import { useMcpSignIn } from "../mcp/mcpSignIn";
 import type { McpRegistryApi } from "../mcp/useMcpRegistry";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
+import { MCP_CHATS_PICK_UP } from "../mcp/mcpChatsPickUp";
+import { McpRegistryUnavailableBanner } from "../mcp/McpRegistryUnavailableBanner";
 import { McpServerDialog } from "../mcp/McpServerDialog";
 import { showToast } from "../../app/toast/toastStore";
 import { requirePin } from "../../../state/repositoryScope";
@@ -54,6 +56,7 @@ import { Banner } from "../../ui/notice";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useAnchoredActionMenu } from "../../remoteTargets/MachineActionsMenu";
 import { Z_LAYERS } from "../../ui/zLayers";
+import { SettingsHeaderActions } from "../primitives";
 import { ComposioAppIcon, MacAppIcon } from "./appIcons";
 import type { ComposioConnectionsState } from "./useComposioConnections";
 import type { AllMacAppsState } from "./useAllMacApps";
@@ -396,7 +399,8 @@ export function IntegrationsHome({
     const map = new Map<string, McpRegistryServer[]>();
     for (const server of servers) {
       const entry = matchMcpCatalogue(server);
-      const key = entry?.id ?? server.name;
+      if (!entry || entry.native) continue;
+      const key = entry.id;
       const list = map.get(key) ?? [];
       list.push(server);
       map.set(key, list);
@@ -417,6 +421,7 @@ export function IntegrationsHome({
     navigate({ pathname: location.pathname, search: `?${params.toString()}`, hash: "" }, { replace: true });
   }, [linkedEntry, location.pathname, location.search, navigate]);
 
+  const searching = needle.length > 0;
   const allRows = useMemo<UnifiedRow[]>(() => buildUnifiedIntegrationRows({
     integrations,
     summaries,
@@ -424,7 +429,7 @@ export function IntegrationsHome({
     macApps,
     composioBySlug,
     remoteCatalog: composio.remoteCatalog,
-    needle,
+    searching,
     vendorServersByEntry,
     isWeb,
     servers,
@@ -437,7 +442,7 @@ export function IntegrationsHome({
     macApps,
     composioBySlug,
     composio.remoteCatalog,
-    needle,
+    searching,
     vendorServersByEntry,
     isWeb,
     servers,
@@ -507,10 +512,7 @@ export function IntegrationsHome({
 
   return (
     <div id="connect-apps" data-settings-anchor="connect-apps" className="ade-ig-home ade-ca-home">
-      <MachineIntegrationWarning />
-
-      <div className="ade-ca-header">
-        <h3 className="ade-ca-title">Connect apps</h3>
+      <SettingsHeaderActions>
         <button
           type="button"
           className="ade-ca-connected"
@@ -531,7 +533,9 @@ export function IntegrationsHome({
             {attentionCount > 0 ? <span className="ade-ca-attention">, {attentionCount} {attentionCount === 1 ? "needs" : "need"} you</span> : null}
           </span>
         </button>
-      </div>
+      </SettingsHeaderActions>
+
+      <MachineIntegrationWarning />
 
       <label className="ade-ca-search">
         <MagnifyingGlass size={15} aria-hidden />
@@ -570,28 +574,38 @@ export function IntegrationsHome({
         </div>
       ) : null}
 
-      {composio.phase === "error" && composio.error ? (
-        <Banner
-          layout="inline"
-          model={{
-            id: "composio-load-error",
-            tone: "warning",
-            title: composio.error,
-            actions: [{ label: "Retry", variant: "secondary", onClick: () => void composio.reload(true) }],
-          }}
-        />
-      ) : null}
+      {composio.phase === "error" && composio.error ? (() => {
+        const isAccountBlocked = composio.errorCode === "account_blocked"
+          || /turned off for this account|suspended/i.test(composio.error);
+        const isPolicy = isAccountBlocked || composio.errorCode === "rate_limited";
+        return (
+          <Banner
+            layout="inline"
+            model={{
+              id: "composio-load-error",
+              tone: "warning",
+              title: composio.error,
+              ...(!isAccountBlocked
+                ? { actions: [{ label: "Retry", variant: "secondary", onClick: () => void composio.reload(true) }] }
+                : {}),
+              ...(isPolicy ? { report: false } : {}),
+            }}
+          />
+        );
+      })() : null}
 
       {shownGroups.length === 0 ? (
-        <div className="ade-ca-empty">
-          {needle
-            ? `No apps match "${query.trim()}".`
-            : activeTab === "connected" && connectedFilter === "here"
-              ? "No connected apps are active on this computer and project."
-              : activeTab === "connected"
-                ? "No apps connected yet. Pick one from Popular to connect it."
-                : "No apps here yet."}
-        </div>
+        composio.phase === "error" ? null : (
+          <div className="ade-ca-empty">
+            {needle
+              ? `No apps match "${query.trim()}".`
+              : activeTab === "connected" && connectedFilter === "here"
+                ? "No connected apps are active on this computer and project."
+                : activeTab === "connected"
+                  ? "No apps connected yet. Pick one from Popular to connect it."
+                  : "No apps here yet."}
+          </div>
+        )
       ) : (
         shownGroups.map((group) => (
           <section key={group.label ?? "apps"} className="ade-ca-group">
@@ -624,7 +638,7 @@ export function IntegrationsHome({
                       <i className="ade-ig-dot" data-tone="warn" aria-hidden />
                       <span>{row.statusLabel ?? "Needs attention"}</span>
                     </span>
-                  ) : row.statusKind === "waiting" || row.statusKind === "unavailable" || row.statusKind === "on" ? (
+                  ) : row.statusKind === "waiting" || row.statusKind === "unavailable" || row.statusKind === "on" || row.statusKind === "off" ? (
                     <span className="ade-ca-row-waiting">
                       {row.statusKind === "waiting" ? <i className="ade-ig-dot" data-tone="checking" aria-hidden /> : null}
                       <span>{row.statusLabel ?? "Waiting…"}</span>
@@ -639,10 +653,15 @@ export function IntegrationsHome({
                     className="ade-modern-btn"
                     data-tone="primary"
                     data-testid={`${row.testId ?? row.key}-sign-in`}
-                    disabled={signingIn != null || registry.phase !== "ready"}
-                    onClick={() => { if (row.signIn) void signInFromGrid(row.signIn); }}
+                    aria-label={`${signingIn === row.signIn.name ? "Cancel sign-in for" : "Sign in to"} ${row.signIn.label || row.signIn.name}`}
+                    disabled={(signingIn != null && signingIn !== row.signIn.name) || registry.phase !== "ready"}
+                    onClick={() => {
+                      if (!row.signIn) return;
+                      if (signingIn === row.signIn.name) registry.cancelSignIn(row.signIn.name);
+                      else void signInFromGrid(row.signIn);
+                    }}
                   >
-                    {signingIn === row.signIn.name ? "Waiting for browser…" : "Sign in"}
+                    {signingIn === row.signIn.name ? "Cancel sign-in" : "Sign in"}
                   </button>
                 ) : null}
                 </div>
@@ -651,6 +670,9 @@ export function IntegrationsHome({
           </section>
         ))
       )}
+
+      {/* Beside the button it explains: "Add a custom connector" is off until the registry answers. */}
+      {!isWeb ? <McpRegistryUnavailableBanner registry={registry} /> : null}
 
       {!isWeb ? (
         <div className="ade-ca-footer">
@@ -664,7 +686,8 @@ export function IntegrationsHome({
               <DownloadSimple size={14} weight="bold" />
               Import {registry.found.length} from your other tools
             </button>
-          ) : servers.length > 0 ? (
+          ) : null}
+          {servers.length > 0 ? (
             <button
               type="button"
               className="ade-ca-footer-btn"
@@ -690,15 +713,16 @@ export function IntegrationsHome({
 
       {addingOwn ? (
         <McpServerDialog
+          index={registry.index}
           editing={null}
           existingNames={servers.map((server) => server.name)}
           heldSecretKeys={registry.check?.heldSecretKeys ?? null}
           scopes={scopes}
           onClose={() => setAddingOwn(false)}
-          onSave={async (server, secrets) => {
-            const error = await registry.saveServer(server, secrets, "create");
+          onSave={async (server, secrets, choice) => {
+            const error = await registry.saveServer(server, secrets, "create", { choice });
             if (error) return error;
-            showToast({ tone: "success", title: `Added ${server.name}`, message: "New chats get it within the scope you chose." });
+            showToast({ tone: "success", title: `Added ${server.name}`, message: MCP_CHATS_PICK_UP });
             setAddingOwn(false);
             return null;
           }}

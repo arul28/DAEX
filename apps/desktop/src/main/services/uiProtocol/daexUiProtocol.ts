@@ -17,6 +17,8 @@ export const DAEX_UI_ORIGIN = `${DAEX_UI_SCHEME}://${DAEX_UI_HOST}`;
 export const DAEX_UI_INDEX_URL = `${DAEX_UI_ORIGIN}/index.html`;
 export const DAEX_UI_ORIGIN_MIGRATE_URL = `${DAEX_UI_ORIGIN}/origin-migrate.html`;
 
+const MAX_BUFFERED_ASAR_ASSET_BYTES = 8 * 1024 * 1024;
+
 export const DAEX_UI_SCHEME_PRIVILEGES = {
   standard: true,
   secure: true,
@@ -555,7 +557,20 @@ export function createDaexUiProtocolHandler(
       });
     };
 
+    // Electron extracts packed files to a temporary path for stream opens.
+    // On Windows that copy can fail at startup or disappear later. readFile
+    // reads the archive directly. Keep large assets and range requests streamed.
+    const isShell = resolved.relativePath === "index.html";
+    const readArchive = platform === "win32" && method === "GET" && !range
+      && length <= MAX_BUFFERED_ASAR_ASSET_BYTES
+      && /\.asar[\\/]/i.test(realFilePath) && (isShell || /\.(?:[cm]?js|css)$/i.test(realFilePath));
     try {
+      if (readArchive) {
+        if (request.signal.aborted) return Response.error();
+        const bytes = await fsp.readFile(realFilePath);
+        if (request.signal.aborted) return Response.error();
+        return respondWithBytes(bytes, resolved.relativePath, rangeHeader, method);
+      }
       if (!range) {
         return new Response(
           method === "HEAD" ? null : fileRangeWebStream(realFilePath, { onReadError: reportStreamReadError }),
@@ -577,15 +592,18 @@ export function createDaexUiProtocolHandler(
         { status: 206, headers },
       );
     } catch (error) {
-      options.logger?.warn("ui_protocol.stream_failed", {
+      if (readArchive && isNormalStreamCancelError(error)) return Response.error();
+      options.logger?.warn(readArchive ? "ui_protocol.asar_read_failed" : "ui_protocol.stream_failed", {
         error: scrubFreeTextThenCut(error instanceof Error ? error.message : String(error), 200),
       });
       captureError(error, {
         handled: true,
         level: "warning",
-        tags: { area: "ui_protocol", step: "stream" },
+        tags: { area: "ui_protocol", step: readArchive ? "asar_read" : "stream" },
         fingerprint: ["ui_protocol", "read_failed"],
       });
+      // A 500 page can commit as the main document and skip loadURL's startup recovery.
+      if (readArchive && isShell) return Response.error();
       return new Response("Internal Server Error", { status: 500 });
     }
   };

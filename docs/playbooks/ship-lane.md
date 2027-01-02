@@ -79,7 +79,7 @@ push. Ordinary `/ship` targets `main` and uses Phase 3c to land.
   CI or declaring a PR clean. If genuinely blocked, preserve state and list
   the unresolved checks, decisions and findings.
 - **Scoped checks and one combined push.** Apply Fix discipline below.
-- **Absence is not a running review.** A review bot is pending only when the current head has positive start evidence: a queued/pending/in-progress check, review, trigger acknowledgement, or bot comment. Give bots one full 12-minute post-push grace window to appear. After that window, if every available DAEX and GitHub surface has zero evidence for a bot, classify it as `inactive` / `not-triggered`, treat it as terminal-neutral, and continue. Put it in `inactiveReviewBots`, not `pendingReviewBots`; never schedule a second wait solely for an unobserved bot. A branch-protection rule that requires the absent check is handled later as merge policy, not invented as bot activity.
+- **Wait only for active optional reviews.** Follow Phase 1. Never delay a push or merge for an optional bot to start or regain quota.
 - **Wait only when needed.** Follow Phase 5 for durable wakes. When both
   signals have settled, act on the full result.
 - **Token-idle waits.** Waiting is done by DAEX's durable scheduler (`daex chat scheduled-work create` / `ScheduleWakeup`) and optional `daex prs watch` wakes — never by foreground shell `sleep` loops. Between wake-ups, agents end the turn and stay idle, not consuming model context or tokens.
@@ -97,8 +97,8 @@ Therefore:
 
 - **Wait for both signals before editing.** Every required check must have
   a conclusion. Reviews with current-head start evidence must have posted
-  or settled. Allow expected bots their grace window. When a signal is
-  pending, investigate its finished counterpart if useful, then schedule
+  or settled. When a signal is pending, investigate its finished
+  counterpart if useful, then schedule
   a wake and end the turn.
 - **Group by cause.** A failing test and an inline report about the same
   condition usually share a fix. Keep them with one owner. Parallelize
@@ -152,11 +152,9 @@ These are operational mistakes this playbook explicitly guards against:
 5. **Do not commit scheduler lock drift.** If a stale
    `.claude/scheduled_tasks.lock` blocks rebase or checkout, stash that
    file instead of committing it into the lane.
-6. **Do not wait forever for a bot that never started.** After one full
-   12-minute grace window, zero check/review/acknowledgement/comment evidence
-   means the integration is off or did not trigger for that head. Classify it
-   inactive and continue; only explicit in-flight evidence belongs in
-   `pendingReviewBots`.
+6. **Skip inactive optional bots immediately.** Record them under
+   `inactiveReviewBots`. Reserve `pendingReviewBots` for active reviews
+   and checks whose optional status has not been verified.
 7. **Do not escalate work the lane owns.** In stack mode, a failing check or a
    valid review comment on this layer's own code is a Phase 3b iteration, not a
    coordinator handoff. Reserve `stack-coordinator-*` for a restack, a base
@@ -216,8 +214,7 @@ Keep the command results and proof links available across wakes. Set
 record a handled comment ID in `addressedCommentIds` or a finding key
 in `addressedReviewFindings` after a verified fix or reasoned response.
 Reopen the issue if later evidence invalidates the disposition.
-`lastPushAt` is the UTC time of the last push; the push rule's 12-minute grace
-window counts from it. Every push in any phase updates both `lastPushSha` and
+`lastPushAt` is the UTC time of the last push. Every push updates both `lastPushSha` and
 `lastPushAt`. `mode` is `merge` for ordinary `/ship` and `stack` only when
 `--stack-ready` was explicitly supplied. A resumed run must reject mode/base
 changes rather than accidentally switching lifecycle semantics.
@@ -347,15 +344,25 @@ check passes.
    Verify accepted fixes and follow each new delta until clean. Reuse a
    review when the tree and its inputs are unchanged.
 
-   When `qualityReviewedSha` is not usable, widen the review:
-   - **After a Phase 3a rebase or merge** (`qualityReviewedSha` is no longer an
-     ancestor of HEAD): set `OLD_BASE` to the merge-base before the rebase,
-     `NEW_BASE` to the fetched base, and `ORIG_HEAD` to the pre-rebase head.
-     Review every file with a resolved conflict, every file whose branch-side
-     change differs in `git range-diff "$OLD_BASE"..ORIG_HEAD "$NEW_BASE"..HEAD`,
-     and every branch file that `git diff --name-only "$OLD_BASE" "$NEW_BASE"`
-     also lists. The last group catches code on the base that now interacts
+   When `qualityReviewedSha` is not usable — or after a Phase 3a rebase or
+   merge from base — widen the review:
+   - **After a Phase 3a rebase** (`qualityReviewedSha` is no longer an ancestor
+     of HEAD): set `OLD_BASE` to the merge-base before the rebase, `NEW_BASE`
+     to the fetched base, and `ORIG_HEAD` to the pre-rebase head. Review every
+     file with a resolved conflict, every file whose branch-side change differs
+     in `git range-diff "$OLD_BASE"..ORIG_HEAD "$NEW_BASE"..HEAD`, and every
+     branch file that `git diff --name-only "$OLD_BASE" "$NEW_BASE"` also
+     lists. The last group catches code on the base that now interacts with
+     this branch.
+   - **After a merge from base** (`git merge`, where `qualityReviewedSha`
+     remains an ancestor of HEAD): review the merge delta, every resolved
+     conflict, and every upstream change in `OLD_BASE..NEW_BASE` that interacts
      with this branch.
+   - **Shared-flow reassessment after rebase or merge:** whenever either side
+     touches a shared flow (navigation, identity, status, entry points, or
+     shared client surfaces), reassess **Shared-flow parity** across desktop,
+     hosted Web, and native iPhone and capture fresh same-state per-client
+     proof on the resulting commit — even if git merged without conflicts.
    - **Missing field** (an older state file): use `qualityValidatedSha` when it
      is an ancestor of HEAD.
    - **Anything else** (no usable SHA, or a non-ancestor outside Phase 3a, such
@@ -409,10 +416,16 @@ tree rather than claiming to know or validate that future commit OID.
 
 Read the saved binding and compare local HEAD and tree, the PR branch and
 head, `qualityReviewedSha` and `testEvidenceSha`. Require a clean working
-tree, explicitly empty quality gate, current test and proof results and the
-expected base branch. A newer nonconflicting `main` is allowed in ordinary
-mode. In stack mode require the exact parent. On a mismatch clear the
-binding and route back to revalidation or the relevant stack escalation.
+tree, explicitly empty quality gate, current test and proof results (including
+fresh same-state per-client proof for desktop, hosted Web, and native iPhone
+whenever **Shared-flow parity** applies) and the expected base branch. A newer
+nonconflicting `main` is allowed in ordinary mode **except** when
+`git diff --name-only "$QUALITY_VALIDATED_BASE_SHA" "origin/$SHIP_BASE_BRANCH"`
+touched the same shared flow — in that case reassess shared-flow parity against
+the moved base (syncing and refreshing per-client proof if combined behavior
+changed) before merging. In stack mode require the exact parent. On a mismatch
+clear the binding and route back to revalidation or the relevant stack
+escalation.
 
 ### Confirm the validated merge result
 
@@ -431,6 +444,13 @@ merged behind a base that advanced cleanly, it is the tree GitHub should have
 written, so other PRs landing meanwhile do not read as a mismatch. A rebase
 merge replays each commit, which a merge of the tips does not always
 reproduce: when the base moved, record it as `merged-unvalidated-tree`.
+
+When **Shared-flow parity** applies and `$MERGE_COMMIT_OID^1` moved past
+`qualityValidatedBaseSha` in the same shared flow
+(`git diff --name-only "$QUALITY_VALIDATED_BASE_SHA" "$MERGE_COMMIT_OID^1"`),
+reassess shared-flow parity on the merged tree before reporting `done-clean`
+and flag any newly exposed drift or stale client proof explicitly rather than
+silently marking parity unchanged.
 
 Only then may state become `done-clean`. A head mismatch is
 `merged-unvalidated-head`; a tree mismatch, or a merge-tree that exits non-zero
@@ -463,7 +483,7 @@ mode. Verify the remote result with step 5 of **Commit-bound quality
 revalidation**. Each new head requires fresh CI and review evidence.
 Only update `lastPushSha` and `lastPushAt` after an actual push. If
 recovering a missing timestamp, prefer GitHub's earliest run or check on
-that head, or conservatively start the grace window at observation time.
+that head, or use the observation time if neither is available.
 Read earlier feedback too.
 
 ### Labels
@@ -483,9 +503,16 @@ missed, send `@greptileai trex` once when authorized.
 
 ### Visual proof on the PR
 
-Include final visual proof in the PR Brief under the
-`daex-pr-workflows` skill. Use `daex proof publish --pr <n> <artifact-id>...`
-for later evidence. Refresh proof when its commit binding changes.
+Include final visual proof in the PR Brief under the `daex-pr-workflows` skill.
+Whenever **Shared-flow parity** applies (including shared navigation, identity,
+status, or entry points — even with zero `apps/ios/` or `webclient/` files and
+even when a client is marked `already equal`), include fresh same-state
+per-client proof for **desktop**, **hosted Web**, and **native iPhone**
+(captured via real navigation, covering connected, no computer, and
+offline/reconnect/sleep including no-wake where relevant, and distinguishing
+underlying runtime/auth from reachability/UI). Use `daex proof publish --pr <n>
+<artifact-id>...` for later evidence. Refresh proof whenever its commit binding
+changes or after a merge from base invalidates shared-flow parity.
 
 ---
 
@@ -557,7 +584,7 @@ Verify the remote result before updating state.
 
 1. **Why** — the problem, one or two plain sentences.
 2. **What changed** — what is different for the person who uses it, and what deliberately did not move.
-3. **Evidence** — how you checked it and what you saw: the exact focused tests/typechecks and their counts (mirror the quality/test summaries), and the checks in the running app.
+3. **Evidence** — how you checked it and what you saw: the exact focused tests/typechecks and their counts (mirror the quality/test summaries), the checks in the running app, and — whenever **Shared-flow parity** applies — fresh same-state per-client proof for **desktop**, **hosted Web**, and **native iPhone** (noting the real navigation path, states covered, and runtime/auth vs reachability/UI checks).
 4. **Not checked** — what you could not check, or "Nothing".
 5. **Choices I made** — only when you settled a trade-off alone.
 6. Final line — the model and harness that did the work (e.g. `Authored with <model> via <harness>.`).
@@ -656,16 +683,14 @@ This is a one-shot poll. Do not use `gh pr checks --watch`, shell `while` loops,
 **Wait for both CI and review bots before iterating.** The poll must treat these as two independent signals and only report "ready to fix" when **both** are terminal:
 
 - **CI terminal** = every required check has a final conclusion (`success`, `failure`, `cancelled`, `skipped`, `neutral`). If any required check is still `QUEUED` or `IN_PROGRESS`, CI is not terminal.
-- **Review bots terminal** = every bot that started for the current head has
-  either posted its review or has a settled status check. A bot has started only
-  when there is positive current-head evidence: a queued/pending/in-progress
-  check, a review, a trigger acknowledgement, or a bot comment. Give expected
-  bots one full 12-minute post-push grace window to produce that evidence. After
-  the grace window, zero evidence across the available DAEX and GitHub surfaces
-  means `inactive` / `not-triggered`, which is terminal-neutral and must not
-  block the loop. Expected integrations for this repo include **Greptile** and
-  **CodeRabbit**, but configuration can disable or skip either one. GitHub
-  Copilot is neither pinged nor expected, so its events never gate the loop.
+- **Review bots terminal** = no optional review is active and all required
+  reviews have settled. For optional reviews, wait only
+  for an in-progress check or a bot message that says it is reviewing this
+  head. Continue immediately for absent, queued, stale or bare pending checks
+  and trigger acknowledgements. A newer rate limit, skip or pause from the
+  same bot ends the wait. Report the missed review. A later active run on
+  the same head counts again. Keep enforcing required checks and reading
+  all threads and findings. Copilot is never expected or pinged.
 
 If either signal is still in flight, return "still waiting" and let Phase 5 schedule the next wake (Section 5.3) and end the turn. **Do not push a fix on a partial signal, and never run a foreground `sleep` loop.**
 
@@ -797,10 +822,7 @@ or `ready-stacked`. Handle open threads and other findings independently.
 running while `ciRunning` lists any check. It also lists each Actions run on
 the head commit that is not completed: a run GitHub queued behind a full runner
 queue has no checks yet, so `gh pr checks` alone reads it as done.
-Populate `pendingReviewBots` only for bots with explicit current-head in-flight
-evidence. Populate `inactiveReviewBots` when the 12-minute grace window has
-elapsed and every available surface has zero evidence for that bot. Do not infer
-that a bot is running merely because it is usually expected in this repository.
+Record inactive optional bots immediately under `inactiveReviewBots`.
 
 `conflicting` (`mergeStateStatus` is `DIRTY`) is the only poll field that sends
 the loop to Phase 3a. `behindBase` is informational: it is true when the base has
@@ -823,7 +845,7 @@ external movement through the stack escalation rules before any mutation.
 | `threadsUnavailable` or an incomplete read | Wait for recovery or report a blocker. Never act as though there were zero threads. |
 | `rebase` | Real conflict only. Ordinary mode uses 3a. A stack reports `stack-coordinator-sync-required`. |
 | `dispatch-ci` | Confirm that the expected non-main base needs CI. Dispatch once on the current branch and go to Phase 5. |
-| `wait`, missing CI, active checks, reviews or a bot still within its grace window | Phase 5. Wait for both signals before corrections. |
+| `wait`, missing CI, active reviews or unverified required checks | Phase 5. Wait for both signals before corrections. |
 | `rerun` | Rerun interrupted runs once using `ciReruns`. A repeated failure goes to 3b. |
 | `resolve-threads` | Verify each disposition, reply with evidence and resolve. Any actual gap goes to 3b. Poll again. |
 | `fix` or held local commits | Phase 3b. Combine the corrections and held commits. |
@@ -874,9 +896,11 @@ Resolve merge conflicts the same way. If the merge is **still** unrecoverable, e
 
 Revalidate the resolved delta with the canonical procedure, using the
 saved pre-rebase head for `QUALITY_DIFF_BASE`. Include the affected
-contracts, tests for conflict resolutions, touched package typechecks
-and refreshed host proof. Keep the result local if no PR yet exists,
-then resume Phase 0. For an existing PR, use the **Push rule**. If an
+contracts, tests for conflict resolutions, touched package typechecks,
+shared-flow parity reassessment across desktop, hosted Web, and native iPhone
+(whenever either side touched a shared flow), and refreshed host and
+per-client proof bound to the new commit. Keep the result local if no PR yet
+exists, then resume Phase 0. For an existing PR, use the **Push rule**. If an
 authorized history rewrite is necessary, scope the lease to this branch
 and the previously verified remote SHA. A changed remote stops the push.
 After a push continue through Phases 4 and 5.
@@ -1016,12 +1040,29 @@ ingestion remain supported and independently tested. Clean-host Stable/Beta
 coexistence, second-account pipe denial, reboot/restart recovery,
 signed/installed update proof, and real GUI captures are external host evidence;
 list missing artifacts as blockers rather than claiming them from mocks.
-"External" names the host, not who captures it: before listing one as missing,
-run `daex machines list --projects --text` and `daex devices --text`, and when
-a suitable machine is online, capture it there with `--machine` after one
-`daex chat ask` for that machine. Only steps that need a person's hands (a
-keypress no DAEX surface can make, a permission or password prompt, a
+Before listing external proof as missing, inspect permitted machines with
+`daex machines list --projects --capabilities --text` and `daex devices --text`.
+Follow the [machine choice and approval rules](../features/sync-and-multi-device/devices-and-machines.md#where-iphone-android-and-mac-app-work-runs-the-persons-pick).
+Route with `--machine`, keep the active session through proof and cleanup,
+and report what ran where. Only steps that need a person's hands
+(a keypress no DAEX surface can make, a permission or password prompt, a
 clean-host install) stay with the owner, as a short concrete list.
+
+**Shared-flow per-client proof gate.** Whenever `/quality`'s **Shared-flow
+parity** applies (including shared navigation, identity, status, or entry points
+— even with zero `apps/ios/` or `apps/desktop/src/renderer/webclient/` files and
+even when a client is marked `already equal`), require fresh same-state
+per-client proof for **desktop**, **hosted Web**, and **native iPhone** bound to
+`qualityValidatedSha` and cited/published on the PR (and linked in
+`requiredProofScenarioIds` / `proofLinks` in stack mode), captured via real
+navigation across relevant states (connected, no computer, offline/reconnect/
+sleep including no-wake) and distinguishing underlying runtime/auth from
+reachability/UI. Never waive this gate because a change is a small fix, has zero
+Swift/`webclient` edits, or was marked `already equal`. Missing, stale, or
+unaccepted `NOT PROVEN` client evidence exits `blocked`. If `origin/<base>`
+moved in the same shared flow since `qualityValidatedBaseSha`, reassess parity
+before merging.
+
 Cumulative full-system scenarios are assigned to the top proof PR, and a lower
 layer records that assignment in `deferredProofScenarios` rather than dropping
 the scenario. A scenario required at the current stack position and still
@@ -1161,16 +1202,14 @@ the next poll for the end of that minute if this is the only wait.
 
 Agent-CLI-agnostic guidance. Never sleep-poll inside a DAEX Work chat:
 
-- **Any DAEX Work chat (Claude Agent SDK, Codex, Antigravity, Cursor, etc.):** Do **not** run foreground `sleep`, `Start-Sleep`, `until ... ; do sleep N; done`, `gh run watch`, `gh pr checks --watch`, or `tool:sleep` loops — mid-turn sleeps waste wall time and hold DAEX PR-watch wakes until the turn finishes. Poll once with `node scripts/ship-poll.mjs --pr <n> --text`, then arm an async wake and **end the turn immediately**:
+- **Any DAEX Work chat (Claude Agent SDK, Codex, Antigravity, etc.):** Do **not** run foreground `sleep`, `Start-Sleep`, `until ... ; do sleep N; done`, `gh run watch`, `gh pr checks --watch`, or `tool:sleep` loops — mid-turn sleeps waste wall time and hold DAEX PR-watch wakes until the turn finishes. Poll once with `node scripts/ship-poll.mjs --pr <n> --text`, then arm an async wake and **end the turn immediately**:
   - For pending CI or review bots: **always** arm a durable timer `daex chat scheduled-work create --in 12m --prompt "/ship <original-args>" --text` (4m just after push, 12m while CI/bots run, 30m waiting on a human; in Claude Code, `ScheduleWakeup` also routes to DAEX's durable scheduler), preserving ALL original `/ship` flags (including `--stack-ready --base <parent>`). You may also arm `daex prs watch <pr>` for faster event wakes, but never rely on `daex prs watch` alone — it does not wake when a review bot (like Greptile) finishes clean with zero comments, and never use `daex prs ship <pr>` in `--stack-ready` mode.
   - For an exhausted GitHub GraphQL rate limit (`threadsUnavailable` / `resets <ISO>`): schedule one wake past reset (`daex chat scheduled-work create --in <mins+1>m --prompt "/ship <original-args>" --text` or `ScheduleWakeup`, preserving all original `/ship` flags) and **end the turn** — never sleep until reset or merge with unread threads.
 - **Standalone terminal outside DAEX:** Use `ScheduleWakeup` in Claude Code CLI; if no scheduler exists, write the state file and stop with the next intended wake time rather than running a foreground sleep loop.
 
 Use one pending timer. Cancel a superseded timer if an event wakes
 the loop early. Once CI is registered, allow the active checks and
-reviews to settle. Keep the original 12-minute grace deadline for an
-unobserved bot. If it is the only pending signal, schedule the remaining
-time instead of restarting its grace period at every wake.
+reviews to settle. Never schedule a grace period for an inactive bot.
 
 If a delivered Greptile review is the only wait, recheck one minute
 after submission so inline comments have time to arrive. If the poll

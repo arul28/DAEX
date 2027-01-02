@@ -4,7 +4,7 @@ import type { OpenCodeClient } from "@opencode/client";
 import { resolveAdeOpenCodeStoreDir } from "../../../shared/opencodeDataHome";
 import type { HarnessSourceSignInKind } from "../../../shared/harnessRoutes";
 import { loadNodeSqlite, openReadOnlyDatabase } from "../projects/readOnlySqlite";
-import { OPENCODE_HOUSE_PROVIDER_IDS, openCodeSignInViaProvider } from "../../../shared/opencodeProviders";
+import { isOpenCodeHouseProvider, openCodeSignInViaProvider } from "../../../shared/opencodeProviders";
 
 /**
  * Non-secret facts about the credentials in an OpenCode 2.0 store.
@@ -94,9 +94,17 @@ export function readOpenCodeDb<T>(dbPath: string, fallback: T, read: (db: ReadOn
   }
 }
 
+// The server parks Console OAuth and native keys here. Only the OAuth prompt
+// needs the original provider id. Neither alias is a launchable integration.
+const RETIRED_CONSOLE_IDS = new Map([
+  ["daex-retired-opencode", "opencode"],
+  ["daex-retired-opencode-go", "opencode-go"],
+]);
+
 /**
- * Every credential row, active ones first. A missing, locked, or older store
- * (no `credential` table) reads as none — never an error.
+ * Native credentials, active ones first. For Zen and Go keep only the legacy
+ * OAuth notice, even before the server has parked old credentials. A missing,
+ * locked, or older store (no `credential` table) reads as none.
  */
 export function readOpenCodeCredentials(dbPath: string = resolveAdeOpenCodeDbPath()): OpenCodeCredentialSummary[] {
   return readOpenCodeDb(dbPath, [], (db) => {
@@ -112,13 +120,20 @@ export function readOpenCodeCredentials(dbPath: string = resolveAdeOpenCodeDbPat
              CASE WHEN json_extract(value, '$.type') = 'external'
                   THEN json_extract(value, '$.metadata') END AS externalMetadata
         FROM credential
+       WHERE json_valid(value)
        ORDER BY (active = 1) DESC, time_updated DESC
     `).all() as Array<Record<string, unknown>>;
     const out: OpenCodeCredentialSummary[] = [];
     for (const row of rows) {
       const id = textOrNull(row.id);
-      const integrationId = textOrNull(row.integrationId);
-      if (!id || !integrationId) continue;
+      const storedId = textOrNull(row.integrationId);
+      if (!id || !storedId) continue;
+      const lowerId = storedId.toLowerCase();
+      const retiredId = RETIRED_CONSOLE_IDS.get(lowerId);
+      if (retiredId && row.integrationId !== lowerId) continue;
+      const houseId = retiredId ?? (isOpenCodeHouseProvider(lowerId) ? lowerId : null);
+      if (houseId && row.type !== "oauth") continue;
+      const integrationId = houseId ?? storedId;
       const type = row.type === "key" || row.type === "oauth" || row.type === "external" ? row.type : null;
       out.push({
         id,
@@ -128,7 +143,7 @@ export function readOpenCodeCredentials(dbPath: string = resolveAdeOpenCodeDbPat
         type,
         accountId: textOrNull(row.accountId),
         externalDetails: type === "external" ? externalDetailsFrom(row.externalMetadata) : {},
-        active: row.active === 1 || row.active === 1n,
+        active: !houseId && (row.active === 1 || row.active === 1n),
         updatedAt: typeof row.updatedAt === "number" ? row.updatedAt : Number(row.updatedAt ?? 0) || 0,
       });
     }
@@ -139,10 +154,8 @@ export function readOpenCodeCredentials(dbPath: string = resolveAdeOpenCodeDbPat
 /**
  * The secret a launch needs to call an OpenCode-connected provider directly.
  *
- * One of two places ADE reads a token out of OpenCode's store (the other is
- * the carry's `readOpenCodeCarryCredential`), and it stays in the main
- * process: the value goes into a child process's environment (or ADE's
- * private proxy config) and nowhere else — never IPC, sync, logs, or a preset.
+ * Stays in the main process or the launched child's private configuration.
+ * Never send it over IPC or sync, or include it in logs or a preset.
  * `expiresAt` is only set for OAuth logins; a saved key never expires.
  */
 export type OpenCodeLaunchSecret = {
@@ -157,10 +170,7 @@ export type OpenCodeLaunchSecret = {
   methodType: HarnessSourceSignInKind | null;
 };
 
-/**
- * The OpenCode integration whose credential signs a provider in. OpenCode Go
- * has no sign-in of its own: it rides the opencode.ai account (`opencode`).
- */
+/** The OpenCode integration whose credential signs a provider in. */
 export function openCodeIntegrationForProvider(providerId: string): string {
   const id = providerId.trim();
   return openCodeSignInViaProvider(id) ?? id;
@@ -174,15 +184,20 @@ export function readOpenCodeLaunchSecret(
   dbPath: string = resolveAdeOpenCodeDbPath(),
 ): OpenCodeLaunchSecret | null {
   const integrationId = openCodeIntegrationForProvider(providerId);
+  // Paid Console launches require an explicitly chosen DAEX connection.
+  const lowerId = integrationId.toLowerCase();
+  if (isOpenCodeHouseProvider(lowerId) || RETIRED_CONSOLE_IDS.has(lowerId)) return null;
   return readOpenCodeDb<OpenCodeLaunchSecret | null>(dbPath, null, (db) => {
     const row = db.prepare(`
       SELECT json_extract(value, '$.type') AS type,
-             json_extract(value, '$.access') AS access,
+             CASE WHEN json_extract(value, '$.type') = 'oauth'
+                  THEN json_extract(value, '$.access') END AS access,
              json_extract(value, '$.key') AS key,
              json_extract(value, '$.expires') AS expires,
              json_extract(value, '$.metadata.orgID') AS orgId
         FROM credential
-       WHERE integration_id = ? AND COALESCE(json_extract(value, '$.methodID'), '') <> '${DETACHED_METHOD_ID}'
+       WHERE integration_id = ? AND json_valid(value)
+         AND COALESCE(json_extract(value, '$.methodID'), '') <> '${DETACHED_METHOD_ID}'
        ORDER BY (active = 1) DESC, time_updated DESC
        LIMIT 1
     `).get(integrationId) as Record<string, unknown> | undefined;
@@ -199,88 +214,6 @@ export function readOpenCodeLaunchSecret(
   });
 }
 
-/**
- * The opencode.ai sign-in (`integration_id = 'opencode'`) the carry copies to
- * ADE Cloud and the person's other computers (`providerLoginCarry.ts`). The
- * second place ADE reads a token out of OpenCode's store; it stays in the
- * brain and goes only into the account vault, encrypted.
- *
- * The same first-row rule as a launch: active first, newest first. Only an
- * OAuth login or a key: an external login holds no secret to carry.
- */
-export type OpenCodeCarryCredential = {
-  id: string;
-  label: string;
-  value: Record<string, unknown>;
-};
-
-const CARRY_INTEGRATION = "opencode";
-
-/** A row's `value` column as an object; "unreadable" when it is not one. */
-function credentialValueOf(raw: unknown): Record<string, unknown> | "unreadable" {
-  try {
-    const value = typeof raw === "string" ? JSON.parse(raw) as unknown : null;
-    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : "unreadable";
-  } catch {
-    return "unreadable";
-  }
-}
-
-export function readOpenCodeCarryCredential(
-  dbPath: string,
-): OpenCodeCarryCredential | null | "unreadable" {
-  if (!fs.existsSync(dbPath)) return null;
-  return readOpenCodeDb<OpenCodeCarryCredential | null | "unreadable">(dbPath, "unreadable", (db) => {
-    const row = db.prepare(`
-      SELECT id AS id, label AS label, value AS value
-        FROM credential
-       WHERE integration_id = ?
-       ORDER BY (active = 1) DESC, time_updated DESC
-       LIMIT 1
-    `).get(CARRY_INTEGRATION) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    const id = textOrNull(row.id);
-    const value = credentialValueOf(row.value);
-    if (!id || value === "unreadable") return "unreadable";
-    return { id, label: textOrNull(row.label) ?? "default", value };
-  });
-}
-
-/**
- * What changes when the opencode.ai sign-in changes, with no secret: the row
- * in use, its last write, and how many such rows there are. Null when there
- * is no store or no such row; "unreadable" when the store cannot be read now
- * (a lock, a damaged file).
- */
-export function readOpenCodeCarryMark(
-  dbPath: string,
-): { id: string; updatedAt: number; rows: number } | null | "unreadable" {
-  if (!fs.existsSync(dbPath)) return null;
-  return readOpenCodeDb<{ id: string; updatedAt: number; rows: number } | null | "unreadable">(dbPath, "unreadable", (db) => {
-    const row = db.prepare(`
-      SELECT id AS id, time_updated AS updatedAt,
-             (SELECT COUNT(*) FROM credential WHERE integration_id = ?) AS rows
-        FROM credential
-       WHERE integration_id = ?
-       ORDER BY (active = 1) DESC, time_updated DESC
-       LIMIT 1
-    `).get(CARRY_INTEGRATION, CARRY_INTEGRATION) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    const id = textOrNull(row.id);
-    if (!id) return "unreadable";
-    return { id, updatedAt: Number(row.updatedAt ?? 0) || 0, rows: Number(row.rows ?? 0) || 0 };
-  });
-}
-
-/** The stored value of one credential row, or null when it is gone. For apply's "is it still the one ADE wrote". */
-export function readOpenCodeCredentialValue(dbPath: string, id: string): Record<string, unknown> | null | "unreadable" {
-  if (!fs.existsSync(dbPath)) return null;
-  return readOpenCodeDb<Record<string, unknown> | null | "unreadable">(dbPath, "unreadable", (db) => {
-    const row = db.prepare("SELECT value AS value FROM credential WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-    return row ? credentialValueOf(row.value) : null;
-  });
-}
-
 /** One write to one credential row; waits up to 2 s for a server's lock. Answers whether a row changed. */
 function writeCredentialRow(dbPath: string, sql: string, id: string): boolean {
   const { DatabaseSync } = loadNodeSqlite();
@@ -293,27 +226,10 @@ function writeCredentialRow(dbPath: string, sql: string, id: string): boolean {
   }
 }
 
-/** One row out by SQL, for a store whose OpenCode cannot be asked. */
-export function deleteOpenCodeCredentialRow(dbPath: string, id: string): void {
-  writeCredentialRow(dbPath, "DELETE FROM credential WHERE id = ?", id);
-}
-
-/** A row `removeOpenCodeCredentialHere` detached and then did not get to delete. */
-export function isDetachedOpenCodeCredential(value: Record<string, unknown>): boolean {
-  return value.methodID === DETACHED_METHOD_ID;
-}
-
 /**
- * Remove one login from this computer's store and end it nowhere else. Only
- * "Sign out everywhere" ends an opencode.ai login (`endOpenCodeLogin`).
- *
- * Since 2.6.0 OpenCode revokes an opencode.ai login at the server when its row
- * is removed, which would sign out every other computer that shares it. It
- * finds the revoke by the row's method id, so the row is detached first: with
- * no known method id and no refresh token there is nothing to revoke. Other
- * providers' logins are never copied between computers and keep OpenCode's own
- * removal. When OpenCode cannot remove a detached row, SQL does: it can no
- * longer renew, and a carried copy's row would read as changed by the person.
+ * On explicit local removal, detach a legacy Console login before asking
+ * OpenCode to remove it. Its normal removal would revoke the upstream session.
+ * Other providers keep OpenCode's own removal.
  */
 export async function removeOpenCodeCredentialHere(
   client: OpenCodeClient,
@@ -323,68 +239,15 @@ export async function removeOpenCodeCredentialHere(
   const detached = writeCredentialRow(dbPath, `
     UPDATE credential
        SET value = json_set(value, '$.methodID', '${DETACHED_METHOD_ID}', '$.refresh', '')
-     WHERE id = ? AND integration_id = '${CARRY_INTEGRATION}' AND json_extract(value, '$.type') = 'oauth'
+     WHERE id = ? AND json_extract(value, '$.type') = 'oauth'
+       AND lower(integration_id) IN ('opencode', 'opencode-go', 'daex-retired-opencode', 'daex-retired-opencode-go')
   `, id);
   try {
     await client.credential.remove({ credentialID: id });
   } catch (error) {
     if (!detached) throw error;
-    deleteOpenCodeCredentialRow(dbPath, id);
+    writeCredentialRow(dbPath, "DELETE FROM credential WHERE id = ?", id);
   }
-}
-
-/** Where an opencode.ai login with no server of its own signs in, and the client id OpenCode uses there (2.6.7). */
-const OPENCODE_CONSOLE_URL = "https://opencode.ai/console";
-const OPENCODE_CLIENT_ID = "opencode-cli";
-/** One try to end a login gives up after this long, as OpenCode's own does. */
-const REVOKE_TIMEOUT_MS = 5_000;
-
-/**
- * End one opencode.ai login at its server ("Sign out everywhere"), from its
- * full saved value. True once the server confirmed.
- *
- * The request OpenCode 2.6.7 sends when it removes a row it can revoke
- * (compared on the real binary). DAEX sends it itself because OpenCode's
- * removal answers the same whether the server heard it or not. Nothing else in
- * DAEX ends this login: see `removeOpenCodeCredentialHere`.
- */
-export async function endOpenCodeLogin(value: Record<string, unknown>): Promise<boolean> {
-  const token = value.type === "oauth" ? textOrNull(value.refresh) : null;
-  if (!token) return false;
-  const metadata = value.metadata as Record<string, unknown> | null | undefined;
-  const server = (textOrNull(metadata?.server) ?? OPENCODE_CONSOLE_URL)
-    .replace(/^https:\/\/console\.opencode\.ai(?=\/|$)/, OPENCODE_CONSOLE_URL);
-  if (!/^https?:\/\//i.test(server)) return false;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const response = await fetch(`${server}/auth/oauth/revoke`, {
-        method: "POST",
-        body: new URLSearchParams({ token, token_type_hint: "refresh_token", client_id: OPENCODE_CLIENT_ID }),
-        // The token goes to the server that made it, never on to another one.
-        redirect: "manual",
-        signal: AbortSignal.timeout(REVOKE_TIMEOUT_MS),
-      });
-      await response.body?.cancel().catch(() => undefined);
-      // RFC 7009: 200 also for a token that had already ended.
-      if (response.ok) return true;
-      if (response.status < 500) return false;
-    } catch {
-      // No answer: one more try.
-    }
-  }
-  return false;
-}
-
-/** OpenCode provider ids to offer for a set of signed-in integrations. */
-function providerIdsForIntegrations(integrations: ReadonlySet<string>): string[] {
-  // The house services ride the opencode.ai sign-in. OpenCode Go first: it is
-  // the flat subscription people route; Zen bills a separate balance that is
-  // often empty.
-  const ids: string[] = integrations.has("opencode")
-    ? ["opencode-go", ...OPENCODE_HOUSE_PROVIDER_IDS.filter((id) => id !== "opencode-go")]
-    : [];
-  for (const id of integrations) if (id !== "opencode") ids.push(id);
-  return ids;
 }
 
 /**
@@ -398,19 +261,23 @@ function providerIdsForIntegrations(integrations: ReadonlySet<string>): string[]
  */
 export type OpenCodeSignedInSource = {
   providerId: string;
-  /** The integration that holds the sign-in; OpenCode Go rides `opencode`. */
+  /** The integration that holds the sign-in. */
   integrationId: string;
   signInKind: HarnessSourceSignInKind | null;
 };
 
-/** The rows that still sign a provider in: not one a sign-out detached and did not get to delete. */
+/** Keep retired Console login metadata for account prompts only. */
 function usableOpenCodeCredentials(dbPath: string): OpenCodeCredentialSummary[] {
-  return readOpenCodeCredentials(dbPath).filter((row) => row.methodId !== DETACHED_METHOD_ID);
+  return readOpenCodeCredentials(dbPath).filter((row) =>
+    row.methodId !== DETACHED_METHOD_ID
+    && !RETIRED_CONSOLE_IDS.has(row.integrationId.toLowerCase())
+    && !isOpenCodeHouseProvider(row.integrationId.toLowerCase()),
+  );
 }
 
 /** OpenCode provider ids with a usable sign-in on this machine (no secrets). */
 export function readOpenCodeSignedInProviderIds(dbPath: string = resolveAdeOpenCodeDbPath()): string[] {
-  return providerIdsForIntegrations(new Set(usableOpenCodeCredentials(dbPath).map((row) => row.integrationId)));
+  return [...new Set(usableOpenCodeCredentials(dbPath).map((row) => row.integrationId))];
 }
 
 /**
@@ -426,7 +293,7 @@ export function readOpenCodeSignedInSources(
       signInKindByIntegration.set(row.integrationId, row.type);
     }
   }
-  return providerIdsForIntegrations(new Set(signInKindByIntegration.keys())).map((providerId) => {
+  return [...signInKindByIntegration.keys()].map((providerId) => {
     const integrationId = openCodeIntegrationForProvider(providerId);
     return {
       providerId,

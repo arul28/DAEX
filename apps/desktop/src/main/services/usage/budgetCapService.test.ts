@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createChatSpendCapGate } from "../chat/chatSpendCapGate";
 import { createBudgetCapService, type SpendCapAccountSource } from "./budgetCapService";
 import { createSpendCapAccount, type SpendCapAccountApi } from "./spendCapAccount";
 import type { AccountSpendTotals } from "../../../../../account-directory/src/cloud/contract";
@@ -291,6 +292,26 @@ describe("checkSpendCap", () => {
     expect((await env.service.checkSpendCap({ surface: "chat", provider: "claude", billing: "plan" })).action).toBe("allow");
   });
 
+  it("matches Antigravity spend caps to the model's quota pool so an exhausted Claude & GPT pool does not block Gemini", async () => {
+    const resetsAt = new Date(NOW + 86_400_000).toISOString();
+    const env = setup({
+      windows: [
+        { provider: "antigravity", windowType: "weekly", label: "Weekly · Gemini", accountId: "antigravity:a@example.com", percentUsed: 2, resetsAt, resetsInMs: 86_400_000 },
+        { provider: "antigravity", windowType: "weekly", label: "Weekly · Claude & GPT", accountId: "antigravity:a@example.com", percentUsed: 100, resetsAt, resetsInMs: 86_400_000 },
+        { provider: "antigravity", windowType: "five_hour", label: "5-hour · Claude & GPT", accountId: "antigravity:a@example.com", percentUsed: 100, resetsAt, resetsInMs: 18_000_000 },
+      ],
+    });
+    env.setCaps([rule({ kind: "weekly-percent", provider: "antigravity", limit: 80 })]);
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/gemini-4-neon-high", billing: "plan" })).action).toBe("allow");
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/claude-opus-5-5-high", billing: "plan" })).action).toBe("block");
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", billing: "plan" })).action).toBe("block");
+    // When Gemini omits a 5h bucket while Claude & GPT's 5h bucket is at 100%,
+    // a 5h cap still must not fall back onto Claude & GPT and block Gemini.
+    env.setCaps([rule({ kind: "five-hour-percent", provider: "antigravity", limit: 80 })]);
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/gemini-4-neon-high", billing: "plan" })).action).toBe("allow");
+    expect((await env.service.checkSpendCap({ surface: "chat", provider: "antigravity", modelId: "antigravity/claude-opus-5-5-high", billing: "plan" })).action).toBe("block");
+  });
+
   it("counts every project for an all-projects cap, and only this computer's cap when signed out", async () => {
     const env = setup({
       local: { spendCap: { v: 1, caps: [rule({ limit: 5 })] } },
@@ -333,5 +354,39 @@ describe("moveLocalCapToAccount", () => {
     const third = setup({ local: old, rows: { [`${REPO}|${SPEND_CAP_SETTING_KEY}`]: { v: 1, caps: [rule({ limit: 90, kind: "weekly-percent" })] } } });
     expect(third.service.moveLocalCapToAccount()).toEqual({ moved: false, merged: false });
     expect((third.rows.get(`${REPO}|${SPEND_CAP_SETTING_KEY}`) as { caps: SpendCapRule[] }).caps[0]?.limit).toBe(90);
+  });
+});
+
+describe("spend cap billing", () => {
+  it("classifies Codex spend-cap billing as unknown when OPENAI_API_KEY is present", async () => {
+    const seen: string[] = [];
+    const check = vi.fn(async ({ billing }: { billing: string }) => {
+      seen.push(billing);
+      return { action: "allow" as const, message: null, noticeKey: null, capSource: "none" as const };
+    });
+    const signedInInstance = {
+      id: "codex",
+      provider: "codex" as const,
+      label: "me@example.com",
+      configHome: path.join(os.tmpdir(), "codex-billing-home"),
+      isDefault: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      signedIn: true,
+      account: { email: "me@example.com" },
+    };
+    const makeGate = (env: NodeJS.ProcessEnv) => createChatSpendCapGate({
+      check,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      env,
+      resolveLaunchPlan: () => null,
+      lookupInstance: () => signedInInstance,
+      emitEvent: vi.fn(),
+      emitRefusedUserMessage: vi.fn(),
+      persist: vi.fn(),
+    });
+    const session = { id: "chat-billing", model: "gpt-5.4", provider: "codex" as const, surface: "work" as const };
+    await makeGate({}).refuse({ session }, null);
+    await makeGate({ OPENAI_API_KEY: "sk-openai" }).refuse({ session }, null);
+    expect(seen).toEqual(["plan", "unknown"]);
   });
 });

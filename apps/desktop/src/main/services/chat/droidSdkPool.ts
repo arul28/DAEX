@@ -1,4 +1,4 @@
-import { captureWorkerFailure } from "../../sentry/workerFailures";
+import { trackWorkerExits } from "../../sentry/workerFailures";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -213,6 +213,7 @@ async function createDroidSdkConnection(args: Parameters<typeof acquireDroidSdkC
     env: sanitizeEnv(args.baseEnv ?? process.env),
   });
   const pending = new Map<string, PendingRpc>();
+  const exits = trackWorkerExits("droid");
   const bridge: DroidSdkBridge = {
     onEvent: null,
     onPermissionRequest: null,
@@ -419,7 +420,7 @@ async function createDroidSdkConnection(args: Parameters<typeof acquireDroidSdkC
         message: message.message,
         detail: message.detail,
       });
-      captureWorkerFailure("droid", message);
+      exits.log(message);
     }
   });
 
@@ -429,6 +430,7 @@ async function createDroidSdkConnection(args: Parameters<typeof acquireDroidSdkC
   });
 
   child.on("exit", (code, signal) => {
+    if (!retiredPooled.has(pooled) && !child.killed) exits.exit(code, signal, pending.size);
     rejectPending(new Error(`Droid SDK worker exited (${code ?? signal ?? "unknown"}).`));
     cleanupPoolEntry(pooled);
     bridge.onExit?.();
@@ -461,6 +463,7 @@ async function createDroidSdkConnection(args: Parameters<typeof acquireDroidSdkC
     throw error;
   }
   pooled.sdkSessionId = ready.sessionId;
+  exits.ready = true;
   pooled.systemPromptAppend = ready.systemPromptAppend ?? null;
   pooled.currentModelId = ready.currentModelId;
   pooled.availableModels = ready.availableModels;

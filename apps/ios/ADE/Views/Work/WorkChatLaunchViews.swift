@@ -91,6 +91,7 @@ enum WorkChatLaunchTone {
   /// A launch phase as a stage status, for the header tile. It stays working
   /// until the start is done: a ready lane under "Starting chat…" is not a check.
   static func phaseStatus(_ launch: ChatLaunchSnapshot) -> ChatLaunchStageStatus {
+    if chatLaunchLaneDeleted(launch) { return .skipped }
     switch launch.phase {
     case .failed: return .failed
     case .cancelled: return .skipped
@@ -410,14 +411,15 @@ struct WorkChatLaunchStageRow: View {
   var onToggle: () -> Void = {}
 
   var body: some View {
+    let background = chatLaunchIsEnvironmentInBackground(stage, kind: kind)
     WorkChatLaunchStageLine(
       symbol: chatLaunchStageSymbol(stage.id, kind: kind, templateName: templateName),
-      status: stage.status,
+      status: background ? .done : stage.status,
       label: chatLaunchStageLabel(stage.id, kind: kind, templateName: templateName),
-      detail: stage.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
+      detail: background ? chatLaunchEnvironmentBackgroundText(stage) : stage.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
       percent: stage.id == .checkout && stage.status == .running ? stage.percent : nil,
-      startedAt: stage.startedAt,
-      endedAt: stage.endedAt,
+      startedAt: background ? nil : stage.startedAt,
+      endedAt: background ? nil : stage.endedAt,
       compact: compact,
       isExpandable: isExpandable,
       isExpanded: isExpanded
@@ -431,7 +433,13 @@ struct WorkChatLaunchStageRow: View {
   }
 
   private var accessibilityText: String {
+    let background = chatLaunchIsEnvironmentInBackground(stage, kind: kind)
     var parts = [chatLaunchStageLabel(stage.id, kind: kind, templateName: templateName)]
+    if background {
+      parts.append("done")
+      parts.append(chatLaunchEnvironmentBackgroundText(stage))
+      return parts.joined(separator: ", ")
+    }
     switch stage.status {
     case .pending: parts.append("waiting")
     case .running: parts.append("in progress")
@@ -539,6 +547,8 @@ struct WorkChatLaunchQueuedMessageView: View {
   let message: ChatLaunchQueuedMessage
   /// The host sends a failed message again; ADE Cloud does not.
   var retries = true
+  /// The launch's computer is gone: nothing sends it again, and nobody knows that it was not sent.
+  var computerGone = false
   /// `sending` while the phone's send has no answer yet; `queued` after.
   var deliveryState = "queued"
 
@@ -559,7 +569,7 @@ struct WorkChatLaunchQueuedMessageView: View {
       )
       WorkChatLaunchIssueChips(issues: message.contextAttachments)
       if let error = message.deliveryError {
-        WorkChatLaunchDeliveryFailureNote(error: error, retries: retries)
+        WorkChatLaunchDeliveryFailureNote(error: computerGone ? cloudLaunchCheckTheChat : error, retries: retries, computerGone: computerGone)
       }
     }
     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -605,12 +615,13 @@ struct WorkChatLaunchIssueChips: View {
 struct WorkChatLaunchDeliveryFailureNote: View {
   let error: String
   var retries = true
+  var computerGone = false
 
-  private var title: String { retries ? chatLaunchDeliveryFailureTitle : "Couldn't send" }
+  private var title: String { computerGone ? "The computer was deleted" : retries ? chatLaunchDeliveryFailureTitle : "Couldn't send" }
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 5) {
-      Image(systemName: retries ? "arrow.clockwise" : "exclamationmark.triangle.fill")
+      Image(systemName: retries && !computerGone ? "arrow.clockwise" : "exclamationmark.triangle.fill")
         .font(.system(size: 9, weight: .bold))
       VStack(alignment: .leading, spacing: 1) {
         Text(title)

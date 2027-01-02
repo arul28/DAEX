@@ -62,7 +62,8 @@ export type ProcessTreeFailureDetail = {
 };
 
 export function processOutputToString(value: Buffer | string | null | undefined): string {
-  return Buffer.isBuffer(value) ? value.toString("utf8") : String(value ?? "");
+  if (value == null) return "";
+  return Buffer.isBuffer(value) ? value.toString("utf8") : String(value);
 }
 
 /**

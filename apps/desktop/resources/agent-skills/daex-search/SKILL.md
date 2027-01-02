@@ -5,7 +5,7 @@ description: "Search DAEX chats across projects or project terminals, PRs, commi
 
 # DAEX search
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## What it is
 
@@ -18,16 +18,12 @@ Personal chats stay on the separate personal-chat surface.
 
 It searches this machine only (other machines' chats: `daex chat list
 --all-machines --text`). Run from inside a chat, `--text` marks that chat's own
-hits `[this chat]`; they are not another chat's. It is
-not a grep over `.ade/`: the runtime keeps each project index fresh and the
-machine router combines bounded chat result pages. Each project contributes at
-most its first 200 matches to one aggregate query; `resultsTruncated: true` (and
-the text-mode `bounded:` line) means you should narrow the query rather than
-assuming the tail was exhaustive. Use a result’s deep link when present.
+hits `[this chat]`; they are not another chat's. A search that
+includes chats takes at most the first 200 matches of each project; with `resultsTruncated: true` (or
+a `bounded:` line in text mode), narrow the query. Use a result’s deep link when present.
 
 Use it instead of poking at `.ade/ade.db`, replaying `git log`, or asking the
-user "which chat was that in". It answers "where did this happen in DAEX" across
-kinds in one call.
+user "which chat was that in".
 
 ## Command forms
 
@@ -122,7 +118,3 @@ on a usage error such as an unknown `--kind`.
 - **Index looks stale or empty** → `daex search --status --text` to see
   `docCount`, per-kind counts, and `backfillComplete`; rebuild with
   `daex search --rebuild` only if backfill is genuinely broken.
-
-Reach for `daex search` before grepping `.ade/` internals or asking the user to
-locate something. Remember the boundary: chats span registered projects;
-non-chat kinds use the active project; personal chats are excluded.

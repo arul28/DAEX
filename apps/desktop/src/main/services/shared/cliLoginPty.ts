@@ -37,18 +37,12 @@ const DEVICE_CODE_EXACT = /^[A-Z0-9]{4}-[A-Z0-9]{4,6}$/;
  */
 export const CODE_PROMPT_PATTERN = /paste\s+(?:the\s+)?(?:authorization\s+)?code|enter\s+(?:the\s+)?(?:authorization\s+)?code|code\s+here/i;
 /**
- * The pause between a pasted code and its Enter. A CLI with a full-screen
- * input (Claude Code's `setup-token`) takes a long code and an Enter that
- * arrive in one read as a paste and never submits it; a key on its own is
- * read as Enter. Measured on Claude Code 2.1.322: 5 ms already works.
+ * Separate the pasted code from Enter. Full-screen CLIs can interpret
+ * a newline in the same read as part of the paste.
  */
 export const LOGIN_CODE_ENTER_DELAY_MS = 150;
 /**
- * A CLI refusing a pasted code. Each pattern ends the sign-in on the CLI's
- * output, at once, with its own reason: Claude Code's `setup-token` prints
- * "OAuth error: …" and waits on "Press Enter to retry", and CLIs that exit on
- * a bad code (`claude auth login`: "Login failed: …", Devin: "Error: Failed
- * to exchange code …") end here before their exit does. The first group is
+ * Catch a rejected code before the CLI exits or offers a retry. The first group is
  * the reason, read only once its line has ended, so a reason split across
  * two reads is never cut.
  */
@@ -72,7 +66,7 @@ function loadPty(): Pick<typeof NodePty, "spawn"> {
 }
 
 /** What a sign-in runner uses of its PTY. */
-export type LoginPty = Pick<IPty, "pid" | "write" | "onData" | "onExit" | "kill"> & {
+export type LoginPty = Pick<IPty, "pid" | "write" | "resize" | "onData" | "onExit" | "kill"> & {
   /**
    * Settles once the CLI runs; rejects with why it could not start. A hosted
    * PTY starts after `spawnLoginPty` returns, so a failed start lands here,
@@ -104,6 +98,7 @@ function loginPtyOf(pty: IPty): LoginPty {
     },
     started,
     write: (data) => pty.write(data),
+    resize: (cols, rows) => pty.resize(cols, rows),
     kill: (signal) => pty.kill(signal),
     onData: (listener) => pty.onData(listener),
     // After `started` settles, so a runner hears why a start failed before it
@@ -122,7 +117,7 @@ function loginPtyOf(pty: IPty): LoginPty {
  * PTY host. Throws when it cannot even ask (the spawn helper is broken, or an
  * in-process spawn fails); a start the host then fails rejects `started`.
  */
-export function spawnLoginPty(command: string, args: string[], env: NodeJS.ProcessEnv): LoginPty {
+export function spawnLoginPty(command: string, args: string[], env: NodeJS.ProcessEnv, nativeSize?: { cols: number; rows: number }): LoginPty {
   // The same repair a terminal makes first: a helper that lost its execute
   // bit fails every sign-in with "posix_spawnp failed".
   const spawnHelperRepair = ensureNodePtySpawnHelperExecutable();
@@ -137,14 +132,15 @@ export function spawnLoginPty(command: string, args: string[], env: NodeJS.Proce
       `${BRAND.NAME}'s terminal helper (${spawnHelperRepair.path ?? "node-pty spawn-helper"}) is not executable and could not be fixed: ${spawnHelperRepair.error}`,
     );
   }
-  const invocation = resolveCliSpawnInvocation(command, args, env);
+  // A native auth terminal is already pinned. Never wrap it in a shell.
+  const invocation = nativeSize ? { command, args, windowsVerbatimArguments: false } : resolveCliSpawnInvocation(command, args, env);
   // A cmd.exe wrapper carries one pre-quoted command line; node-pty must not
   // quote it again.
   const ptyArgs = invocation.windowsVerbatimArguments ? invocation.args.join(" ") : invocation.args;
   const pty = loadPty().spawn(invocation.command, ptyArgs, {
     name: "xterm-256color",
-    cols: PTY_COLS,
-    rows: PTY_ROWS,
+    cols: nativeSize?.cols ?? PTY_COLS,
+    rows: nativeSize?.rows ?? PTY_ROWS,
     cwd: os.homedir(),
     env: env as Record<string, string>,
   });

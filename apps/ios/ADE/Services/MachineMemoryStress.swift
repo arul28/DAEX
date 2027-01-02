@@ -125,7 +125,7 @@ extension SyncService {
   /// Whether the machine behind `fleetKey` can be asked. A resting
   /// DAEX Cloud computer is not, and nothing here ever wakes or dials one.
   func machineMemoryStressReachable(fleetKey: String) -> Bool {
-    if fleetKey == focusedMachineKey { return canAskForLiveRequests() }
+    if fleetKey == workspaceMachineKey { return canAskForLiveRequests() }
     return machineFleet?.isLive(fleetKey) == true
   }
 
@@ -176,7 +176,7 @@ extension SyncService {
         NSLocalizedDescriptionKey: "That computer is not connected right now.",
       ])
     }
-    if fleetKey != focusedMachineKey {
+    if fleetKey != workspaceMachineKey {
       return try await sendMachineCommand(action: action, args: args, timeoutNanoseconds: timeoutNanoseconds, onMachine: fleetKey)
     }
     return try await sendCommand(

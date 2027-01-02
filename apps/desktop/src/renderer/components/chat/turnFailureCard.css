@@ -117,6 +117,13 @@
 }
 .ade-tfc-foot-label { margin-right: 4px; }
 
+/* Above the prompt box, over whatever is behind the chat: solid, and as wide as its column. */
+.ade-tfc-dock > .ade-tfc {
+  width: 100%;
+  max-width: none;
+  background: color-mix(in srgb, var(--color-fg) 5%, var(--color-bg));
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ade-tfc-caret { transition: none; }
 }

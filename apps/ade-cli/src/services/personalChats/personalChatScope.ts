@@ -28,6 +28,7 @@ import {
 } from "../../../../desktop/src/main/services/chat/personalHostPaths";
 import type { AdeRuntime } from "../../bootstrap";
 import type { AccountSettingsStore } from "../account/accountSettingsStore";
+import type { AccountVaultStore } from "../account/accountVaultStore";
 import type { BufferedEvent, EventBufferDrainResult } from "../../eventBuffer";
 import { resolveMachineAdeLayout, resolvePersonalChatsStateRoot } from "../projects/machineLayout";
 import { asObject, requiredString, type ObjectArgs } from "./rpcArgs";
@@ -95,6 +96,8 @@ type PersonalChatScopeOptions = {
   runtimeProfile?: "chat" | "embedded";
   /** The account settings store, or null on a brain that does not sync. */
   computerSettings?: () => AccountSettingsStore | null;
+  /** The account vault for the process's API key store, or null on a brain that does not sync. */
+  computerKeyVault?: () => AccountVaultStore | null;
 };
 
 
@@ -332,6 +335,11 @@ export class PersonalChatScope {
     const callerSessionId = signalOrOptions && !("aborted" in signalOrOptions) ? signalOrOptions.callerSessionId : null;
     const action = actionValue;
     const args = asObject(argsValue);
+    // Personal RPC calls do not pass through the project controller's
+    // confirmation and replay checks. Refuse before loading any credentials.
+    if (Object.hasOwn(args, "openCodeReconnect")) {
+      throw new Error("OpenCode reconnect is available for project chats only.");
+    }
     const runtime = await this.getRuntime();
     const service = runtime.agentChatService;
     if (!service) throw new Error("Personal chat service is not available.");
@@ -596,6 +604,12 @@ export class PersonalChatScope {
         await this.requirePersonalSession(service, readSessionId(args));
         result = await service.dispatchSteer(args as never);
         break;
+      case "refreshIntegrations": {
+        const sessionId = readSessionId(args);
+        await this.requirePersonalSession(service, sessionId);
+        result = await service.refreshIntegrations({ sessionId });
+        break;
+      }
       case "cancelDispatchedSteer":
         await this.requirePersonalSession(service, readSessionId(args));
         result = await service.cancelDispatchedSteer(args as never);
@@ -1099,6 +1113,7 @@ export class PersonalChatScope {
       publishPushEvents: false,
       syncRuntime: { enabled: false },
       ...(this.options.computerSettings ? { computerSettings: this.options.computerSettings } : {}),
+      ...(this.options.computerKeyVault ? { computerKeyVault: this.options.computerKeyVault } : {}),
     });
   }
 

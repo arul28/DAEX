@@ -99,19 +99,18 @@ export function SignInBrandLogo({ providerId, size, turn = false, brand = provid
  * `titleInBody`: its heading is the dialog's title.
  */
 function SignInSheetHeader({
+  logoSize,
   providerId,
   brand,
-  art,
   title,
   place,
   turn,
   onClose,
   closeLabel,
 }: {
+  logoSize: number;
   providerId: string;
   brand: ProviderBrand;
-  /** Drawn art, in place of the brand's banner image. */
-  art?: React.ReactNode;
   title: React.ReactNode;
   /** "on Mac Studio", or null on this computer. */
   place: string | null;
@@ -120,7 +119,7 @@ function SignInSheetHeader({
   closeLabel: string;
 }) {
   return (
-    <div className="ade-sis-banner" data-light={brand.lightBanner ? "true" : undefined} style={brand.banner}>
+    <div className="ade-sis-banner" data-provider={providerId} data-light={brand.lightBanner ? "true" : undefined} style={brand.banner}>
       {brand.bannerArt ? (
         <img
           className="ade-sis-banner-art"
@@ -129,9 +128,9 @@ function SignInSheetHeader({
           draggable={false}
           style={{ opacity: brand.bannerArt.opacity ?? 1 }}
         />
-      ) : art ?? null}
+      ) : null}
       <div className="ade-sis-banner-shade" aria-hidden />
-      <SignInBrandLogo providerId={providerId} brand={brand} size={34} turn={turn} />
+      <SignInBrandLogo providerId={providerId} brand={brand} size={logoSize} turn={turn} />
       <div className="ade-sis-heading">
         <DialogTitle asChild>
           <h2 className="ade-sis-title">{title}</h2>
@@ -154,7 +153,6 @@ function SignInSheetHeader({
 export function SignInSheetDialog({
   providerId,
   brand = providerBrand(providerId),
-  art,
   title,
   place,
   turn,
@@ -165,6 +163,7 @@ export function SignInSheetDialog({
   footerStatus,
   actions,
   width = 540,
+  terminal = false,
   rootRef,
   testId,
   children,
@@ -172,7 +171,6 @@ export function SignInSheetDialog({
   providerId: string;
   /** The look of a provider with no page of its own (`openCodeProviderBrand`). */
   brand?: ProviderBrand;
-  art?: React.ReactNode;
   title: string;
   place: string | null;
   /** The logo turns once (the success moment). */
@@ -185,6 +183,7 @@ export function SignInSheetDialog({
   footerStatus: React.ReactNode;
   actions: DialogAction[];
   width?: number;
+  terminal?: boolean;
   rootRef?: React.Ref<HTMLDivElement>;
   testId?: string;
   children: React.ReactNode;
@@ -202,7 +201,8 @@ export function SignInSheetDialog({
       closeLabel={closeLabel}
       closeOnScrimClick={closeOnScrimClick}
       width={width}
-      placement="top"
+      placement={terminal ? "center" : "top"}
+      panelClassName={terminal ? "ade-sis-terminal-panel" : undefined}
       preventAutoFocus
       bodyPadding={false}
       // The sheet scrolls its own body under a fixed header, so the
@@ -221,7 +221,7 @@ export function SignInSheetDialog({
     >
       {/* The header stays put; only the part under it scrolls (`data-sheet`). */}
       <div className="ade-sis" data-sheet="true" ref={rootRef} data-testid={testId}>
-        <SignInSheetHeader providerId={providerId} brand={brand} art={art} title={title} place={place} turn={turn} onClose={onClose} closeLabel={closeLabel} />
+        <SignInSheetHeader logoSize={terminal ? 21 : 34} providerId={providerId} brand={brand} title={title} place={place} turn={turn} onClose={onClose} closeLabel={closeLabel} />
         <div className="ade-sis-body">{children}</div>
       </div>
     </Dialog>

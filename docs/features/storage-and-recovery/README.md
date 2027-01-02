@@ -77,7 +77,11 @@ Brain resilience (`apps/ade-cli/src/services/runtime/`):
 
 Storage (`apps/desktop/src/main/services/storage/`):
 
-- `diskPressure.ts`, `volume.ts` — pressure monitor and volume reads.
+- `diskPressure.ts`, `volume.ts` — pressure monitor and volume reads. The
+  monitor grades each drive separately. The most severe reading supplies
+  the folder, free bytes and percentage, with the fewest bytes free breaking
+  ties. With multiple drives, Disk space identifies the affected folder and
+  separates its warning from computer-wide cleanup options.
 - `storageErrnoClassifier.ts`, `cloudPlaceholder.ts` — "this computer cannot
   read its own bytes".
 - `storageInsightsService.ts` — snapshots, cleanup plans, the storage doctor.
@@ -568,9 +572,8 @@ column < ?`, so digit epochs and `''` defaults are not "born expired".
 
 `RETAINED_EVENT_LOG_TABLES`: `linear_sync_events`, `linear_workflow_run_events`,
 `worker_agent_cost_events` (on `created_at`, **not** the backdatable
-`occurred_at`), `pack_events`. Exempt: `linear_ingress_events` and
-`cursor_cloud_ingress_events` (webhook replay guards), `cto_session_logs`
-(dormant CRR), `worker_agent_runs` (live references).
+`occurred_at`), `pack_events`. Exempt: `linear_ingress_events` (webhook replay
+guard), `cto_session_logs` (dormant CRR), `worker_agent_runs` (live references).
 
 ### Maintenance journal, diagnostics, and runtime health
 
@@ -705,7 +708,7 @@ failure code):
 redacted collection, writes `context.md` and `PLAYBOOK.md`
 ([docs/triage/PLAYBOOK.md](../../triage/PLAYBOOK.md), fetched from `main` with
 the local copy as fallback) into a fresh temp folder, and launches the first
-DAEX-pinned agent on disk (`claude`, `codex`, `cursor-agent`, `opencode`,
+DAEX-pinned agent on disk (`claude`, `codex`, `opencode`,
 `droid`, `muse`; never a PATH CLI, never a download). Every collector may fail
 into a section; the whole document is redacted; with no agent the files are the
 deliverable (exit 0). CLI only: the other clients need the brain it repairs.

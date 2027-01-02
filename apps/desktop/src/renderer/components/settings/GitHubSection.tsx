@@ -78,6 +78,7 @@ import { isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { requirePin } from "../../state/repositoryScope";
 import { onAccountScopeChange } from "../../state/accountScopedStorage";
 import { useProjectPageShown } from "../../lib/projectPageShown";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 
 type TokenType = "classic" | "fine-grained" | "unknown";
@@ -490,6 +491,8 @@ export function GitHubSection() {
     if (repoName && projectRoot) migrateGithubReminder(repoName, projectRoot, machineId);
   }, [repoName, projectRoot, machineId]);
   const remindersDismissed = repoName ? dismissals.isDismissed(githubReminderKey(repoName), "setup") : false;
+  // Dismissals live in localStorage, and nothing syncs them from a browser.
+  const reminderScope = isWebClientMode() ? "in this browser" : "across your account";
   const writeCredentialState = credentialStates.find((credential) => credential.source === effectiveWriteAuthSource) ?? null;
   const writeCredentialMissing = writeCredentialState != null && !writeCredentialState.available;
   const writesWith = outage && effectiveWriteAuthSource === "none"
@@ -785,8 +788,8 @@ export function GitHubSection() {
       {repoName ? (
         <IntegrationCard anchor="github-reminders" icon={<Bell size={16} weight="duotone" />} title="Reminders"
           hint={remindersDismissed
-            ? "Setup reminders are dismissed across your account."
-            : "Setup reminders are enabled across your account. Credential and Git transport failures are reported separately."}
+            ? `Setup reminders are dismissed ${reminderScope}.`
+            : `Setup reminders are enabled ${reminderScope}. Credential and Git transport failures are reported separately.`}
           actions={(
             <button type="button" className="ade-modern-btn" onClick={() => {
               if (remindersDismissed) resetGithubReminders(repoName, projectRoot);

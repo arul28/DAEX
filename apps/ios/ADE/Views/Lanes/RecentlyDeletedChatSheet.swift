@@ -245,9 +245,9 @@ struct RecentlyDeletedChatSheet: View {
     lanesError = nil
     do {
       var next: [LaneSummary]
-      if machine.isFocused {
+      if machine.usesProjectLink {
         next = try await syncService.fetchLanes(includeArchived: false)
-        if syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+        if syncService.isCloudFleetKey(syncService.workspaceMachineKey) {
           next.removeAll { $0.laneType == "primary" }
         }
       } else {

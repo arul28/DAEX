@@ -1,3 +1,4 @@
+import type { CloudKeyStatus } from "../../lib/readCloudKeys";
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { describeMachineUpdatingDetail, type MachineUpdatingVerdict } from "../../../shared/machineUpdating";
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
@@ -18,15 +19,13 @@ import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { toneText } from "../lanes/laneDesignTokens";
-import { ArrowBendDownRight, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, UserCircle, X } from "@phosphor-icons/react";
+import { ArrowBendDownRight, ArrowClockwise, ArrowUp, At, Bug, CaretDown, Check, CircleNotch, Clock, CloudArrowUp, Desktop, DesktopTower, DeviceMobile, DotsSixVertical, DotsThree, GithubLogo, Globe, Image, Lightning, LockKey, MagnifyingGlass, MicrophoneSlash, Paperclip, PencilSimple, Plus, RocketLaunch, Square, SquareSplitHorizontal, Trash, X } from "@phosphor-icons/react";
 import {
   inferAttachmentType,
   PARALLEL_CHAT_MAX_ATTACHMENTS,
   type AgentChatApprovalDecision,
   type AgentChatContextAttachment,
   type AgentChatClaudePermissionMode,
-  type AgentChatCursorConfigOption,
-  type AgentChatCursorModeSnapshot,
   type AgentChatDroidPermissionMode,
   type AgentChatDevinPermissionMode,
   type AgentChatMusePermissionMode,
@@ -75,14 +74,6 @@ import {
 import { jiraIssueToLaneIssue } from "../../../shared/laneJiraIssue";
 import type { LaneJiraIssue } from "../../../shared/types/jira";
 import {
-  isProviderInstanceProvider,
-  providerAccountCanTakeChats,
-  providerAccountDisplayName,
-  type ProviderInstance,
-  type ProviderInstanceProvider,
-} from "../../../shared/types/providerInstances";
-import { pinnedProviderInstances } from "../settings/providers/accounts/useProviderInstances";
-import {
   getModelById,
   modelSupportsFastMode,
   resolveOpenCodeFastEffortSelection,
@@ -92,6 +83,7 @@ import {
 } from "../../../shared/modelRegistry";
 import { codexDaybreakBlocked, codexDaybreakProgram } from "../../../shared/codexDaybreak";
 import {
+  composerTriggerEnd,
   composerTriggerForSelection,
   composerTriggerHasConfirmedPrefix,
   composerTriggerSpansWholeDraft,
@@ -127,21 +119,35 @@ import { chipDisplayLabel, chipFromPath, chipFromSmartLink, chipGlyph } from "..
 import { composerCursorOffsetAt, composerPointAtCursorOffset, editableTextNodes, editorHasKeywordAction, serializeComposerDom, serializedComposerOffsetAt, setMessageActionInEditor } from "./composerChipDom";
 import type { MessageActionChipId, PickerMessageAction } from "../shared/ModelPicker/MessageActionChips";
 import {
-  composerModelInfo,
+  composerModelMentions,
+  composerModelSuggestion,
   composerModelSuggestionsFor,
   createModelChipNode,
   initialModelMention,
+  initialOpenModelChipSegment,
   modelChipOptions,
   modelChipSegments,
+  modelMentionPreview,
+  payerOptionsForModelGroup,
   renderModelChip,
+  resolveComposerChipModelInfo,
   type ComposerModelInfo,
+  type ComposerModelSuggestion,
   type ModelChipSegment,
 } from "./composerModelChip";
 import { ModelChipSegmentMenu } from "./ModelChipSegmentMenu";
 import {
+  groupPayerOptionsBySource,
+  ModelChipPayerMenu,
+  type ModelChipPayerOption,
+} from "./ModelChipPayerMenu";
+import { useCrossMachineModelAvailability } from "../../hooks/useCrossMachineModelAvailability";
+import { useStreamerMode } from "../../lib/streamerMode";
+import {
   applyCloudMentionSegment,
   cloudChipOptions,
   cloudChipSegments,
+  cloudChipValue,
   composerCloudInfo,
   createCloudChipNode,
   initialCloudMention,
@@ -157,6 +163,16 @@ import { ComposerModelHintChip } from "./ComposerModelHintChip";
 import { useComposerModelHint, type ComposerModelHintArgs } from "./useComposerModelHint";
 import { useQuickSlotComposerTarget } from "../../quickSlots/useQuickSlotComposerTarget";
 import { formatModelMentionToken, parseModelMentionToken, parseModelMentions } from "../../../shared/modelMentions";
+import {
+  encodeMentionConnection,
+  encodeMentionModelRef,
+  isBoundMentionConnection,
+  isMentionConnection,
+} from "../../../shared/mentionConnection";
+import { isConnectionHarness } from "../../../shared/connectionPreferences";
+import { selectSupportedReasoningEffort } from "../../../shared/modelRegistry";
+import { isFreeModel } from "../../../shared/freeModels";
+import { defaultModelPermission } from "../../../shared/modelPermissions";
 import {
   activeTurnDispatchModes,
   activeTurnInlineAttachmentBlock,
@@ -178,7 +194,7 @@ import {
   type PermissionModePickerOption,
 } from "../shared/PermissionModePicker";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
-import type { AuthStatus } from "../shared/ModelPicker/ModelPickerRail";
+import type { AuthStatus, ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPickerRail";
 import { ensureRuntimeCatalogDescriptors, resolveModelDescriptorWithRuntimeCatalog } from "../shared/ModelPicker/modelCatalog";
 import { fetchSharedRuntimeCatalog, refreshRuntimeCatalogScope } from "../shared/ModelPicker/sharedCatalogFetch";
 import { getSharedRuntimeCatalog, runtimeCatalogScopeNeedsRefresh } from "../shared/ModelPicker/runtimeCatalogCache";
@@ -204,7 +220,6 @@ import {
   setMessageActionInDraft,
 } from "../../../shared/composerMessageActions";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
-import type { CursorCloudServiceTier } from "../../../shared/types/config";
 import { ContextUsageDial } from "./usage/ContextUsageDial";
 import { resolveContextCompactControl } from "../../../shared/contextCompaction";
 import type { ContextUsageViewModel } from "./usage/contextUsageModel";
@@ -236,6 +251,9 @@ import {
   rememberAttachmentMachine,
   rememberDraftAttachmentSource,
 } from "./draftAttachmentSources";
+import { isPortableDraftAttachment } from "./draftAttachmentTransfer";
+import { personalAttachmentMachineId } from "../personalChats/personalAttachmentMachine";
+import { onAccountScopeChange } from "../../state/accountScopedStorage";
 import {
   holdAttachmentBytes,
   isHeldAttachmentPath,
@@ -246,6 +264,7 @@ import {
   restoreCopiedComposerAttachments,
 } from "./composerAttachmentClipboard";
 import { ChatComposerShell } from "./ChatComposerShell";
+import { COMPOSER_EDITOR_CAP_VAR } from "./DraftComposerFit";
 import { ComposerSmartLinkMenu } from "./ComposerSmartLinkMenu";
 import { smartLinkChipMarkSvg } from "./smartLinkChipMark";
 import {
@@ -308,6 +327,7 @@ import {
   projectSecretComposerNote,
 } from "../../../shared/projectSecretRequest";
 import { IntegrationConnectComposer } from "./IntegrationConnectCard";
+import { claudeCloudSignInTarget, CloudClaudeSignIn } from "./launch/CloudSignInStep";
 import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { ApplePlanComposer } from "./ApplePlanCard";
 import { PublishProjectCard } from "./PublishProjectCard";
@@ -324,13 +344,13 @@ import {
   isRedirectablePendingRequest,
   pendingInputRedirectPlaceholder,
 } from "../../../shared/pendingInputAnswers";
-import { formatCursorModeLabel } from "../../../shared/cursorModes";
 import { ChatProposedPlanCard } from "./ChatProposedPlanCard";
 import { ChatCommandMenu, type ChatCommandMenuItem, type ChatCommandMenuHandle, type ComposerPrSuggestion } from "./ChatCommandMenu";
 import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
 import { eventKeyCandidates, type LayoutKeyEvent } from "../../lib/keybindings";
 import { openLinkFromUi } from "../../lib/openExternal";
 import { checkWebHostActionSupport } from "../../webclient/adapter/hostCapabilities";
+import { useDesktopHomeWithoutProject } from "../../lib/desktopHome";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { fixedMenuAboveAnchorStyle } from "../../lib/fixedMenuPlacement";
 import {
@@ -349,6 +369,14 @@ import { countCommentsForNextSend } from "./threadCommentsSend";
 import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
+import { useProjectPageShown } from "../../lib/projectPageShown";
+import { useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import {
+  accountReadStamp,
+  isAccountReadCurrent,
+  useAccountScope,
+  type AccountReadStamp,
+} from "../../state/accountScopedStorage";
 import { VoiceDictationButton } from "./VoiceDictationButton";
 import { DictationDune } from "../ui/dictation-dune";
 import { openChatInWork } from "../../lib/workSessionRequests";
@@ -374,14 +402,20 @@ import {
   projectStateKeyForBinding,
   selectActiveProjectStateKey,
   useAppStore,
+  rootAppStoreApi,
   useRootAppStore,
 } from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
-import type { AccountModelsSource, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { AccountModelsSource, GrokBillingControl, ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
+import type { ModelPickerConnections } from "../shared/ModelPicker/pickerConnections";
+import { refreshConnectionPreferences } from "../../hooks/useConnectionPreferences";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
+import { useAgentToolPrefetch } from "../../hooks/useAgentToolPrefetch";
 import { useVoiceModelInstalled } from "../../hooks/useVoiceModelInstalled";
 import {
   ComposerDrafts,
+  isDraftOperationSupersededError,
   type ComposerDraftsHandle,
 } from "./ComposerDrafts";
 import {
@@ -389,30 +423,34 @@ import {
   type DraftScheduleConfig,
   type DraftScheduleTargets,
 } from "./DraftSchedulePopover";
+import {
+  draftVersionGuard,
+  formatDraftActionError,
+  rescheduleDraftWithGuards,
+  type DraftVersionGuard,
+} from "./draftUpdateGuard";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { isPromptSearchShortcut, type AgentChatPromptHistoryEntry } from "./chatPromptHistory";
 import { PromptHistorySearch } from "./PromptHistorySearch";
 import type { ContextWindowChoice } from "./modelHint";
 import type { OutgoingMessage } from "./outgoingMessages";
 import { PENDING_STEER_DND_MIME, usePendingSteerReorder, type PendingSteerReorder } from "./usePendingSteerReorder";
+import { ActiveTurnStopButton } from "./ActiveTurnStopButton";
 import { ChatAttachmentDropOverlay } from "./ChatAttachmentDropOverlay";
 import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
 import {
   AttachmentConversionError,
   attachmentPlanRejection,
   CONSERVATIVE_ATTACHMENT_STAGING_MODE,
-  normalizeImageAttachmentFilename,
   planAttachmentStaging,
   readAttachmentStagingMode,
-  stageAttachmentBytesFromFile,
+  stageComposerFile,
   uploadChatAttachment,
-  type StagedAttachment,
 } from "./chatAttachmentStaging";
 import {
   CLAUDE_MODE_OPTIONS,
   CODEX_PERMISSION_OPTIONS,
   COPILOT_PERMISSION_OPTIONS,
-  cursorPermissionPickerOption,
   DEVIN_CHAT_PERMISSION_OPTIONS,
   DEVIN_CLI_PERMISSION_OPTIONS,
   DROID_PERMISSION_OPTIONS,
@@ -433,7 +471,7 @@ import {
 } from "../../lib/nativeLaunchControls";
 import { devinChatPermissionMode, type PiPermissionMode } from "../../../shared/modelPermissions";
 import { isAttachmentConnectionError } from "../../lib/attachmentRetry";
-import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
+import { chatApiPin, chatAttachmentPin, requireChatPin, withChatPin } from "./chatMachinePin";
 
 /** The Devin modes a parallel slot's OpenCode word carries without loss. */
 const DEVIN_PARALLEL_SLOT_MODES: ReadonlySet<AgentChatDevinPermissionMode> = new Set(["plan", "accept-edits", "bypass"]);
@@ -455,6 +493,11 @@ const MAX_PLAIN_ULTRATHINK_OVERLAY_CHARS = 2_048;
 // leg the bytes take, which depends on the machine that owns the chat. See
 // `chatAttachmentStaging.ts` and `shared/chatAttachmentLimits.ts`.
 const CLIPBOARD_IMAGE_PASTE_FALLBACK_DELAY_MS = 80;
+/** Scrolls the textarea only when its text is taller than the box it got (one pixel of rounding aside). */
+function syncFallbackOverflow(el: HTMLTextAreaElement): void {
+  el.style.overflowY = el.scrollHeight > el.clientHeight + 1 ? "auto" : "hidden";
+}
+
 /** The plain composer sizes itself with CSS; older web-client browsers measure instead. */
 const TEXTAREA_FIELD_SIZING_SUPPORTED =
   typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
@@ -462,22 +505,6 @@ const TEXTAREA_FIELD_SIZING_SUPPORTED =
 const EMPTY_THREAD_COMMENTS: readonly ChatThreadComment[] = [];
 const ISSUE_CONTEXT_MENU_WIDTH = 180;
 const ISSUE_CONTEXT_MENU_GAP = 8;
-const EMPTY_PROVIDER_INSTANCES: readonly ProviderInstance[] = [];
-
-
-/**
- * Shown when cloud mode is on but the draft's model is not one Cursor Cloud runs.
- * The send is blocked, never rerouted to the local runtime.
- */
-export const CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE = "Choose a Cursor Cloud model first";
-/**
- * Shown when cloud mode is on and this machine reports NO model Cursor Cloud can
- * run. Asking the user to choose a different model would point at an empty list,
- * so it names the real cause: opening the model picker is what loads the catalog.
- */
-export const CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE =
-  "Cursor's model list has not loaded yet. Open the model picker to load it, then try again.";
-export const CURSOR_CLOUD_SEND_EMPTY_CONTENT_MESSAGE = "Add a message or issue context";
 
 export type CloudSendBlock = {
   reason: string;
@@ -485,8 +512,7 @@ export type CloudSendBlock = {
 };
 
 /**
- * The cloud run the composer's next send can target (Cursor Cloud or Devin
- * Cloud). Null when no cloud target applies.
+ * The cloud run the composer's next send can target (Devin Cloud). Null when no cloud target applies.
  * - `canLaunch`: this chat can still start a cloud run. Only true for fresh
  *   chats with no events and no existing cloud agent — once a chat has turns,
  *   the cloud toggle goes disabled rather than disappearing, so the affordance
@@ -526,16 +552,16 @@ export function resolveCloudSendBlock(input: {
   unsupportedAttachmentReason?: string | null;
 }): CloudSendBlock | null {
   if (!input.hasEligibleModels) {
-    return { reason: CURSOR_CLOUD_MODELS_NOT_LOADED_MESSAGE, notify: true };
+    return { reason: "Cloud models are still loading.", notify: true };
   }
   if (!input.modelReady) {
-    return { reason: CURSOR_CLOUD_MODEL_BLOCKED_MESSAGE, notify: true };
+    return { reason: "Choose an available cloud model.", notify: true };
   }
   if (input.unsupportedAttachmentReason) {
     return { reason: input.unsupportedAttachmentReason, notify: true };
   }
   if (!input.hasContent) {
-    return { reason: CURSOR_CLOUD_SEND_EMPTY_CONTENT_MESSAGE, notify: false };
+    return { reason: "Enter a message.", notify: false };
   }
   return null;
 }
@@ -787,11 +813,14 @@ type SlashCommandEntry = {
 
 type CommandMenuAnchor = { top: number; left: number; bottom: number };
 
-function getCommandMenuAnchor(element: HTMLElement | null): CommandMenuAnchor | null {
+function getCommandMenuAnchor(element: HTMLElement | null, notice: HTMLElement | null): CommandMenuAnchor | null {
   if (!element) return null;
   const rect = element.getBoundingClientRect();
+  // Keep the entire sign-in strip visible between the suggestions and the
+  // prompt instead of leaving a sliver of its buttons below the menu.
+  const strip = notice?.querySelector(".ade-psi-strip");
   return {
-    top: rect.top,
+    top: strip ? Math.min(rect.top, strip.getBoundingClientRect().top) : rect.top,
     bottom: rect.bottom,
     left: rect.left + 16,
   };
@@ -907,7 +936,6 @@ export type ParallelComposerControlSlot = {
   opencodePermissionMode: AgentChatOpenCodePermissionMode;
   droidPermissionMode: AgentChatDroidPermissionMode;
   musePermissionMode: AgentChatMusePermissionMode;
-  cursorModeSnapshot: AgentChatCursorModeSnapshot | null;
   onInteractionModeChange: (mode: AgentChatInteractionMode) => void;
   onClaudeModeChange: (mode: AgentChatClaudePermissionMode) => void;
   onClaudePermissionModeChange: (mode: AgentChatClaudePermissionMode) => void;
@@ -922,7 +950,6 @@ export type ParallelComposerControlSlot = {
   onOpenCodePermissionModeChange: (mode: AgentChatOpenCodePermissionMode) => void;
   onDroidPermissionModeChange: (mode: AgentChatDroidPermissionMode) => void;
   onMusePermissionModeChange: (mode: AgentChatMusePermissionMode) => void;
-  onCursorModeChange: (modeId: string) => void;
   /** `null` hands the option back to Cursor's default. */
 };
 
@@ -1038,8 +1065,10 @@ function buildSlashCommands(
   return result;
 }
 
-// Clipped when it gives up width, so its label never runs over the next chip.
-const COMPOSER_TOOLBAR_PICKER_TRIGGER = "max-w-[min(9.5rem,34vw)] shrink min-w-0 overflow-hidden";
+// Kept shrink-0 so flex pressure from a long model name does not clip the
+// effort caret and force `useComposerControlsFit` to collapse the whole row;
+// narrow composers collapse effort cleanly via `[data-composer-fit="tight"]`.
+const COMPOSER_TOOLBAR_PICKER_TRIGGER = "max-w-[min(9.5rem,34vw)] shrink-0 min-w-0 overflow-hidden";
 // Its width limit follows the width of the prompt box (`.ade-chat-composer-model-trigger` in `index.css`).
 const COMPOSER_MODEL_TRIGGER = "ade-chat-composer-model-trigger shrink min-w-[4.5rem]";
 
@@ -1082,7 +1111,7 @@ export type ComposerMachineChipAction = {
  */
 // Clips the label as the chip shrinks; the button draws an inset focus ring
 // so the clip cannot cut it off.
-const MACHINE_CHIP_WRAPPER = "min-w-[1.5rem] shrink-[8] overflow-hidden";
+const MACHINE_CHIP_WRAPPER = "min-w-[1.5rem] shrink-[2] overflow-hidden";
 /** A machine chip that does something when pressed: its action, or "Move this lane to". */
 const PRESSABLE_MACHINE_CHIP = cn(
   "inline-flex h-6 min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-md px-1 transition-colors",
@@ -1182,7 +1211,7 @@ function ComposerMachineChip({
       content={{
         label: machineName,
         description: cloud
-          ? "This chat is a live view of a Cursor Cloud agent. Replies run in cloud."
+          ? "This chat runs on the cloud computer that owns its lane."
           : onAdeCloud
             ? `This chat runs on its lane's own ${BRAND.CLOUD_NAME} computer, which is being set up.`
             : "This chat runs on the machine that owns its lane. To move it, open the session menu and choose Hand off… → Another machine.",
@@ -1400,9 +1429,10 @@ function ComposerIdleSendButton({
   launchBlockedReason?: string | null;
 }) {
   const { caretRef, menuOpen, setMenuOpen } = useComposerSplitMenu("[data-idle-send-menu]");
+  const idleSendMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!menuOpen) return;
-    const first = document.querySelector<HTMLElement>("[data-idle-send-menu]")
+    const first = idleSendMenuRef.current
       ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
       ?? null;
     (first ?? caretRef.current)?.focus();
@@ -1494,6 +1524,7 @@ function ComposerIdleSendButton({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={idleSendMenuRef}
               data-idle-send-menu
               role="menu"
               aria-label="Send options"
@@ -1597,9 +1628,10 @@ function ComposerOverflowMenu({
   // at the prompt box edge and simply cannot be read. Every other composer
   // popover portals to the body for this reason; this one now does too.
   const { caretRef, menuOpen: open, setMenuOpen: setOpen } = useComposerSplitMenu("[data-composer-overflow-menu]");
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!open) return;
-    const menu = document.querySelector<HTMLElement>("[data-composer-overflow-menu]");
+    const menu = overflowMenuRef.current;
     const preferred = menu?.querySelector<HTMLButtonElement>(
       '[role="menuitemcheckbox"][aria-checked="true"]:not(:disabled)',
     );
@@ -1694,6 +1726,7 @@ function ComposerOverflowMenu({
         ? (
           <ViewportOverlayPortal layer="popover">
             <ComposerFixedMenu
+              menuRef={overflowMenuRef}
               data-composer-overflow-menu
               role="menu"
               aria-label="More composer controls"
@@ -1746,20 +1779,14 @@ function ComposerOverflowMenu({
   );
 }
 
-
-
-function resolveCursorModeOption(snapshot: AgentChatCursorModeSnapshot | null | undefined): AgentChatCursorConfigOption | null {
-  if (!snapshot?.configOptions?.length) return null;
-  return snapshot.configOptions.find((option) => option.id === snapshot.modeConfigId || option.category === "mode") ?? null;
-}
-
 const NO_OUTGOING_MESSAGES: readonly OutgoingMessage[] = [];
 
 /** Inline display of a single pending (queued) steer message with cancel and edit controls. */
-function PendingSteerItem({
+export function PendingSteerItem({
   steer,
   capability,
   onCancel,
+  onRetry,
   onEdit,
   onSendNow,
   onInterrupt,
@@ -1775,7 +1802,9 @@ function PendingSteerItem({
     contextAttachments: AgentChatContextAttachment[];
   };
   capability: ActiveTurnSendCapability;
-  onCancel: () => void;
+  /** A CLI send already being typed cannot be recalled. */
+  onCancel?: () => void;
+  onRetry?: () => void;
   /** Left out while the message is still on its way: there is nothing to edit yet. */
   onEdit?: () => void;
   onSendNow?: () => void;
@@ -1856,14 +1885,18 @@ function PendingSteerItem({
         {/* The hint sits on the text: the status tag hides under the actions on hover. */}
         <SmartTooltip forceEnabled content={{ label: statusLabel, description: statusHint }} wrapperStyle={{ display: "flex", minWidth: 0 }}>
           <div className="min-w-0 flex-1 truncate text-[length:calc(var(--chat-font-size)*12.5/14)] leading-[1.5] text-fg/80">
-            {steer.text}
+            {modelMentionPreview(steer.text).text}
           </div>
         </SmartTooltip>
         {attachmentTray}
+        {onRetry ? <div role="alert" className="break-words text-xs text-amber-500">{statusHint}</div> : null}
       </div>
       <span
         data-testid="pending-steer-status"
-        className="shrink-0 rounded-full bg-fg/[0.05] px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/45 [@media(hover:hover)]:group-hover:hidden [@media(hover:hover)]:group-focus-within:hidden"
+        className={cn(
+          "shrink-0 rounded-full bg-fg/[0.05] px-2 py-0.5 font-sans text-[length:calc(var(--chat-font-size)*10.5/14)] text-fg/45",
+          onCancel && "[@media(hover:hover)]:group-hover:hidden [@media(hover:hover)]:group-focus-within:hidden",
+        )}
       >
         {statusLabel}
       </span>
@@ -1874,10 +1907,22 @@ function PendingSteerItem({
           specificity, so the reveal never depends on stylesheet order. With a
           pointer the actions sit over the status tag, which hides on hover, so
           every tag lines up at the row's right edge. */}
-      <div
+      {onCancel ? <div
         data-testid="pending-steer-actions"
         className="flex shrink-0 items-center gap-0.5 transition-opacity [@media(hover:hover)]:absolute [@media(hover:hover)]:right-2 [@media(hover:hover)]:top-1/2 [@media(hover:hover)]:-translate-y-1/2 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
       >
+          {onRetry ? (
+            <SmartTooltip forceEnabled content={{ label: "Send again", description: statusHint }}>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-fg/50 hover:bg-fg/[0.06] hover:text-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--chat-accent)]/40"
+                aria-label="Send again"
+              >
+                <ArrowClockwise size={11} weight="bold" />
+              </button>
+            </SmartTooltip>
+          ) : null}
           {onSendNow ? (
             <SmartTooltip forceEnabled content={{ label: "Send during turn", description: `${capability.agentLabel} picks this up after the current tool step, before continuing.` }}>
               <button
@@ -1896,7 +1941,7 @@ function PendingSteerItem({
               content={{
                 label: interruptCopy.label,
                 description: capability.interruptContinues
-                  ? `Stop the current ${capability.agentLabel} turn and continue this thread with this message.`
+                  ? `Stop the current ${capability.agentLabel} turn and continue this chat with this message.`
                   : `Stop ${capability.agentLabel}'s current model step and redirect it to this message now.`,
               }}
             >
@@ -1932,7 +1977,7 @@ function PendingSteerItem({
               <X size={11} weight="bold" />
             </button>
           </SmartTooltip>
-      </div>
+      </div> : null}
     </div>
   );
 }
@@ -2045,10 +2090,15 @@ function ActiveTurnSendIcon({ mode, size = 14 }: { mode: ActiveTurnSendMode; siz
 }
 
 function useComposerSplitMenu(menuSelector: string) {
+  const pageShown = useProjectPageShown();
   const [menuOpen, setMenuOpen] = useState(false);
   const caretRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!pageShown) setMenuOpen(false);
+  }, [pageShown]);
+  const visibleMenuOpen = pageShown && menuOpen;
+  useEffect(() => {
+    if (!visibleMenuOpen) return;
     const handleDown = (event: MouseEvent) => {
       const target = event.target as Element | null;
       if (caretRef.current?.contains(target as Node)) return;
@@ -2064,8 +2114,8 @@ function useComposerSplitMenu(menuSelector: string) {
       window.removeEventListener("mousedown", handleDown);
       window.removeEventListener("keydown", handleKey);
     };
-  }, [menuOpen, menuSelector]);
-  return { caretRef, menuOpen, setMenuOpen };
+  }, [menuSelector, visibleMenuOpen]);
+  return { caretRef, menuOpen: visibleMenuOpen, setMenuOpen };
 }
 
 /** A composer menu whose top edge would land closer than this to the window's top opens below its anchor instead. */
@@ -2083,8 +2133,21 @@ const COMPOSER_MENU_GAP = 8;
  * `PermissionModePicker` and `AnchoredMenu` do, so a box low in a DAEX window
  * keeps its menus above and a menu flipped below goes back once there is room.
  */
-function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttributes<HTMLDivElement> & { anchor: HTMLElement }) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
+function ComposerFixedMenu({
+  anchor,
+  menuRef: externalMenuRef,
+  style,
+  children,
+  ...rest
+}: React.HTMLAttributes<HTMLDivElement> & {
+  anchor: HTMLElement;
+  menuRef?: React.MutableRefObject<HTMLDivElement | null>;
+}) {
+  const internalMenuRef = useRef<HTMLDivElement | null>(null);
+  const setMenuNode = useCallback((node: HTMLDivElement | null) => {
+    internalMenuRef.current = node;
+    if (externalMenuRef) externalMenuRef.current = node;
+  }, [externalMenuRef]);
   const [below, setBelow] = useState(false);
   const [placement, setPlacement] = useState(0);
   useEffect(() => {
@@ -2095,7 +2158,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   // At each placement (its content drawn again, a resize) the anchor and the
   // menu's height are read where they are now.
   useLayoutEffect(() => {
-    const menu = menuRef.current;
+    const menu = internalMenuRef.current;
     if (!menu) return;
     const rect = anchor.getBoundingClientRect();
     const topIfAbove = rect.top - COMPOSER_MENU_GAP - menu.getBoundingClientRect().height;
@@ -2103,7 +2166,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
   }, [anchor, children, placement]);
   return (
     <div
-      ref={menuRef}
+      ref={setMenuNode}
       {...rest}
       style={{
         ...fixedMenuAboveAnchorStyle(anchor.getBoundingClientRect(), { width: COMPOSER_COMPACT_MENU_WIDTH, align: "end", gap: COMPOSER_MENU_GAP, below }),
@@ -2116,7 +2179,7 @@ function ComposerFixedMenu({ anchor, style, children, ...rest }: React.HTMLAttri
 }
 
 
-function ActiveTurnSendButton({
+export function ActiveTurnSendButton({
   enabled,
   mode,
   capability,
@@ -2270,7 +2333,7 @@ function ActiveTurnSendButton({
 
 const ACTIVE_TURN_STOP_MODES = AGENT_CHAT_STOP_MODES;
 
-function ActiveTurnStopButton({
+function ActiveTurnStopControl({
   mode,
   allowQueueChoice,
   backgroundJobCount,
@@ -2294,19 +2357,7 @@ function ActiveTurnStopButton({
   const visibleModes = ACTIVE_TURN_STOP_MODES.filter((option) => childChatCount > 0 || !stopModeStopsChildren(option));
 
   if (!allowQueueChoice) {
-    return (
-      <SmartTooltip forceEnabled content={{ label: "Stop active turn", description: "Interrupt only the current model turn for this chat.", shortcut: `${modifierKeyLabel}+.` }}>
-        <button
-          type="button"
-          data-stop-shell=""
-          className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-red-500/25 bg-red-500/[0.08] text-red-400/80 transition-all hover:border-red-500/40 hover:bg-red-500/[0.14] hover:text-red-400"
-          aria-label="Stop active turn"
-          onClick={onStop}
-        >
-          <Square size={9} weight="fill" />
-        </button>
-      </SmartTooltip>
-    );
+    return <ActiveTurnStopButton onStop={onStop} shortcut={`${modifierKeyLabel}+.`} />;
   }
 
   return (
@@ -2566,7 +2617,7 @@ function PromptSuggestionHint({ text }: { text: string }) {
       className="pointer-events-none absolute inset-x-4 top-2.5 flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-muted-fg/40"
       data-chat-prompt-suggestion=""
     >
-      <span className="min-w-0 truncate">{text}</span>
+      <span className="min-w-0 truncate">{modelMentionPreview(text).text}</span>
       <kbd className="shrink-0 rounded-[4px] border border-border/60 px-1 font-sans text-[10px] leading-[1.5] text-muted-fg/45">Tab</kbd>
     </div>
   );
@@ -2599,6 +2650,7 @@ function AgentChatComposerImpl({
   layoutVariant = "standard",
   composerMaxHeightPx = null,
   isActive = false,
+  isVisible = true,
   shouldAutofocus = isActive,
   caretToEndRequest = 0,
   focusRequest = 0,
@@ -2611,19 +2663,16 @@ function AgentChatComposerImpl({
   modelId,
   modelEmptyLabel,
   activeHarnessPresetId = null,
-  launchAccountId = null,
-  launchAccountDisabled = false,
-  onLaunchAccountChange,
   availableModelIds,
   mentionModelIds,
   constrainModelSelection = false,
   skipRuntimeCatalogFilter = false,
-  cursorAvailabilityMode,
   modelUnavailableMessage,
   providerAuthStatus,
   providerRuntimeMissing,
   allowCliOnlyModels = false,
   offersAdeFreeModels = false,
+  onSwitchToChat,
   adeFreeModelsBlockedInChat = false,
   modelsFromAccount = false,
   accountModels = null,
@@ -2631,6 +2680,7 @@ function AgentChatComposerImpl({
   onOpenHarnessSettings,
   reasoningEffort,
   effectiveReasoningEffort,
+  reasoningEffortLoading = false,
   fastMode = false,
   fastTier = null,
   codexDaybreak = false,
@@ -2639,7 +2689,6 @@ function AgentChatComposerImpl({
   fastModeAllowed = true,
   onFastModeLocked,
   effectiveFastTier = null,
-  cursorCloudServiceTier = null,
   usageViewModel = null,
   compactionPulse = false,
   onCompactContext,
@@ -2663,16 +2712,17 @@ function AgentChatComposerImpl({
   scheduledSendContext = null,
   machineChipAction = null,
   laneMove = null,
-  cursorRuntime = null,
   modelRuntimePin = null,
   catalogScopeKey,
   attachmentPersistenceUnavailableReason = null,
-  attachmentTransferPending = false,
+  attachmentTransferPaths = null,
+  draftAttachmentOwner,
   onUseThisComputer,
   contextAttachments = [],
   allowAttachmentOnlySubmit = false,
   pinnedLinearIssue = null,
   pendingInput,
+  rejectedCloudKey,
   timedOutInput,
   timedOutError,
   onRetryTimedOut,
@@ -2705,7 +2755,6 @@ function AgentChatComposerImpl({
   devinPermissionSurface = "chat",
   onDevinPermissionModeChange,
   musePermissionMode,
-  cursorModeSnapshot,
   iosElementContextItems = [],
   appControlContextItems = [],
   builtInBrowserContextItems = [],
@@ -2713,6 +2762,7 @@ function AgentChatComposerImpl({
   effortSelectionLocked,
   contextTierSelectionLocked,
   modelPickerOpenRequestKey,
+  modelPickerOpenRequestTarget,
   onModelPickerOpenRequestHandled,
   onOpenModelPickerRequest,
   permissionModeLocked = false,
@@ -2721,10 +2771,9 @@ function AgentChatComposerImpl({
   hideModelControls = false,
   messagePlaceholder,
   inputLockMessage,
-  onModelChange,
+  onModelChange: applyModelChange,
   onReasoningEffortChange,
   onFastModeChange,
-  onCursorCloudServiceTierChange,
   onDraftChange,
   mentionLabels,
   onMentionLabelChange,
@@ -2758,7 +2807,6 @@ function AgentChatComposerImpl({
   onOpenCodePermissionModeChange,
   onDroidPermissionModeChange,
   onMusePermissionModeChange,
-  onCursorModeChange,
   onRemoveIosElementContext,
   onRemoveAppControlContext,
   onRemoveBuiltInBrowserContext,
@@ -2777,6 +2825,14 @@ function AgentChatComposerImpl({
   onSendSteerInterrupt,
   onOpenAiSettings,
   aboveComposerSlot,
+  connections,
+  cloudChatMode = false,
+  cloudKeyScope,
+  cloudClaudeKeyStatus = "unknown",
+  cloudCodexKeyStatus = "unknown",
+  cloudClaudeKeyDefault = false,
+  cloudCodexKeyDefault = false,
+  grokBilling = null,
   sendBlockedReason = null,
   onSendBlocked,
   sendBlockExempt,
@@ -2794,7 +2850,7 @@ function AgentChatComposerImpl({
   onParallelConfiguringIndexChange,
   onParallelAddModel,
   onParallelRemoveModel,
-  onParallelSlotModelChange,
+  onParallelSlotModelChange: applyParallelSlotModelChange,
   onParallelSlotReasoningChange,
   onParallelSlotFastModeChange,
   parallelLaunchBusy = false,
@@ -2810,8 +2866,6 @@ function AgentChatComposerImpl({
   cloudLaunch = null,
   cloudSessionLinked = false,
   onSubmitToCloud,
-  cursorCloudPanelAvailable = false,
-  onToggleCursorCloudPanel,
   devinCloudPanelAvailable = false,
   onToggleDevinCloudPanel,
   devinCloudHandoffAvailable = false,
@@ -2834,6 +2888,8 @@ function AgentChatComposerImpl({
   layoutVariant?: "standard" | "grid-tile";
   composerMaxHeightPx?: number | null;
   isActive?: boolean;
+  /** False while this composer is parked behind another project or open chat. */
+  isVisible?: boolean;
   shouldAutofocus?: boolean;
   /**
    * Bumped when something outside the composer adds to the draft for the user
@@ -2865,19 +2921,8 @@ function AgentChatComposerImpl({
    * the permission mode at once. The model id stays in the trigger's tooltip.
    */
   activeHarnessPresetId?: string | null;
-  /**
-   * The provider account the next launch runs on (Claude and Codex only),
-   * chosen from the composer's ⋯ menu. Absent/null means the machine picks its
-   * default, exactly what every launch did before the choice existed.
-   */
-  launchAccountId?: string | null;
-  /**
-   * The launch already carries its own sign-in (a stored key, or a surface
-   * that cannot send an account). Hide the choice and clear any old pick.
-   */
-  launchAccountDisabled?: boolean;
-  /** Sets that account. Absent on surfaces that never choose one (a running chat). */
-  onLaunchAccountChange?: (instanceId: string | null) => void;
+  /** The accounts and keys the model picker offers. Absent: the picker keeps its form without sources. */
+  connections?: ModelPickerConnections;
   availableModelIds?: string[];
   /**
    * Every model a new chat could start on, for `@` model chips. Wider than
@@ -2887,8 +2932,6 @@ function AgentChatComposerImpl({
   constrainModelSelection?: boolean;
   /** Passed to ModelPicker when the constrained allow-list belongs to a cloud catalog. */
   skipRuntimeCatalogFilter?: boolean;
-  /** Overrides ModelPicker's Cursor mode filter (e.g. `"all"` for DAEX Cloud's `cursor/auto`). */
-  cursorAvailabilityMode?: "chat" | "cli" | "all";
   modelUnavailableMessage?: string;
   providerAuthStatus?: Partial<Record<ProviderFamily, AuthStatus>>;
   /** Passed to the model pickers with `providerAuthStatus` (see ModelPicker). */
@@ -2896,6 +2939,7 @@ function AgentChatComposerImpl({
   allowCliOnlyModels?: boolean;
   /** The model picker may offer ADE Free Models (a chat a person watches; see ModelPicker). */
   offersAdeFreeModels?: boolean;
+  onSwitchToChat?: () => void;
   /** The chat reports to its parent: its picker shows ADE Free Models as unavailable (see ModelPicker). */
   adeFreeModelsBlockedInChat?: boolean;
   /** The models come from the account, and this composer asks its machine for none (see ModelPicker). */
@@ -2914,6 +2958,8 @@ function AgentChatComposerImpl({
    * `reasoningEffort`.
    */
   effectiveReasoningEffort?: string | null;
+  /** The open chat's own effort is not known yet, so the control names no level. */
+  reasoningEffortLoading?: boolean;
   fastMode?: boolean;
   /**
    * Whether this ADE account allows Fast at all. False never turns Fast on:
@@ -2931,7 +2977,6 @@ function AgentChatComposerImpl({
    * visible; see `ModelListRow`.
    */
   effectiveFastTier?: string | null;
-  cursorCloudServiceTier?: CursorCloudServiceTier | null;
   usageViewModel?: ContextUsageViewModel | null;
   compactionPulse?: boolean;
   /** Sends `/compact` without replacing the unsent draft. */
@@ -2987,8 +3032,6 @@ function AgentChatComposerImpl({
   machineChipAction?: ComposerMachineChipAction | null;
   /** The open chat's lane, which the machine chip can move to another computer. */
   laneMove?: LaneMoveSource | null;
-  /** Cloud chats run on Cursor Cloud, not on this computer or a paired machine. */
-  cursorRuntime?: "local" | "cloud" | null;
   /**
    * Machine whose model catalog this composer should show. Work always passes
    * the prompt-box / chat machine, including when it equals the global project
@@ -3003,13 +3046,16 @@ function AgentChatComposerImpl({
   catalogScopeKey?: string;
   /** Fail-closed reason shown when the selected runtime cannot own new attachments. */
   attachmentPersistenceUnavailableReason?: string | null;
-  attachmentTransferPending?: boolean;
+  attachmentTransferPaths?: ReadonlySet<string> | null;
+  /** Undefined outside machine-switchable drafts, null while the file owner is unknown. */
+  draftAttachmentOwner?: OpenProjectBinding | null;
   /** Clears an unavailable draft machine without changing the project tab. */
   onUseThisComputer?: () => void;
   contextAttachments?: AgentChatContextAttachment[];
   allowAttachmentOnlySubmit?: boolean;
   pinnedLinearIssue?: LaneLinearIssue | null;
   pendingInput: PendingInputRequest | null;
+  rejectedCloudKey?: boolean;
   /**
    * Every blocking card waiting in this chat, in order. With more than one,
    * the composer lists them (who asks, what) and `onSelectPendingInput` opens
@@ -3063,7 +3109,6 @@ function AgentChatComposerImpl({
   devinPermissionMode?: AgentChatDevinPermissionMode;
   devinPermissionSurface?: "chat" | "cli";
   onDevinPermissionModeChange?: (mode: AgentChatDevinPermissionMode) => void;
-  cursorModeSnapshot?: AgentChatCursorModeSnapshot | null;
   executionMode?: AgentChatExecutionMode | null;
   computerUseSnapshot?: ComputerUseOwnerSnapshot | null;
   iosElementContextItems?: IosElementContextItem[];
@@ -3079,6 +3124,7 @@ function AgentChatComposerImpl({
    */
   contextTierSelectionLocked?: boolean;
   modelPickerOpenRequestKey?: number;
+  modelPickerOpenRequestTarget?: ModelPickerOpenTarget | null;
   onModelPickerOpenRequestHandled?: () => void;
   /** Open the model picker from outside the control (a quick slot). */
   onOpenModelPickerRequest?: () => void;
@@ -3093,8 +3139,7 @@ function AgentChatComposerImpl({
   /** The lane this chat runs in. Lane quick slots follow it, not the sidebar. */
   sessionLaneId?: string | null;
   /**
-   * `options` is the picker's own selection shape: fast mode, a Cursor Cloud
-   * service tier, and — when the row came from the harnesses tab or from a
+   * `options` is the picker's own selection shape: fast mode and — when the row came from the harnesses tab or from a
    * stored key's declared models — the brain that row names.
    * False when the pick is refused; `"pending"` while a question about it is
    * open (the pick then applies, or not, on the answer). `onApplied` runs
@@ -3111,7 +3156,6 @@ function AgentChatComposerImpl({
   codexDaybreak?: boolean;
   /** Absent hides the Daybreak switch. */
   onCodexDaybreakChange?: (enabled: boolean) => void;
-  onCursorCloudServiceTierChange?: (tier: CursorCloudServiceTier | null) => void;
   /** `fromBox`: the box rewrote its own text around a chip (a space, a token); the person typed nothing. */
   onDraftChange: (value: string, editIntent?: ComposerDraftEditIntent, fromBox?: boolean) => void;
   /** Persisted display labels keyed by their canonical mention token. */
@@ -3147,7 +3191,7 @@ function AgentChatComposerImpl({
   ) => void | Promise<boolean>;
   onImplementPlanInNewChat?: () => void;
   planHandoffResponding?: boolean;
-  onAddAttachment: (attachment: AgentChatFileRef) => void;
+  onAddAttachment: (attachment: AgentChatFileRef) => boolean | void;
   /** Register this composer's attachment pipeline with its larger chat shell. */
   onRegisterDropTarget?: (target: AgentChatAttachmentDropTarget | null) => void;
   onRemoveAttachment: (path: string) => void;
@@ -3178,7 +3222,6 @@ function AgentChatComposerImpl({
   onDroidPermissionModeChange?: (mode: AgentChatDroidPermissionMode) => void;
   /** Muse's plan rung is an interaction mode plus `denyUnmatched`, so both travel in one change. */
   onMusePermissionModeChange?: (mode: AgentChatMusePermissionMode, interactionMode: AgentChatInteractionMode) => void;
-  onCursorModeChange?: (modeId: string) => void;
   /** `null` hands the option back to Cursor's default. */
   onComputerUsePolicyChange?: (policy: unknown) => void;
   onRemoveIosElementContext?: (id: string) => void;
@@ -3233,6 +3276,13 @@ function AgentChatComposerImpl({
    * It never hides what the person typed.
    */
   aboveComposerSlot?: React.ReactNode;
+  cloudChatMode?: boolean;
+  cloudKeyScope?: string;
+  cloudClaudeKeyStatus?: CloudKeyStatus;
+  cloudCodexKeyStatus?: CloudKeyStatus;
+  cloudClaudeKeyDefault?: boolean;
+  cloudCodexKeyDefault?: boolean;
+  grokBilling?: GrokBillingControl | null;
   /**
    * Send is off for this reason (the target can't take the message now, e.g.
    * its provider is not signed in). The typed text stays; Enter does nothing
@@ -3283,7 +3333,7 @@ function AgentChatComposerImpl({
   onParallelSlotModelChange?: (
     index: number,
     modelId: string,
-    options?: { fastMode: boolean },
+    options?: ModelPickerSelection,
   ) => void;
   onParallelSlotReasoningChange?: (index: number, effort: string | null) => void;
   onParallelSlotFastModeChange?: (index: number, enabled: boolean, tier?: FastTier) => void;
@@ -3308,9 +3358,6 @@ function AgentChatComposerImpl({
    */
   cloudSessionLinked?: boolean;
   onSubmitToCloud?: (promptText: string) => Promise<boolean> | boolean;
-  /** Whether the Cursor Cloud all-agents panel can be opened for this lane. */
-  cursorCloudPanelAvailable?: boolean;
-  onToggleCursorCloudPanel?: () => void;
   /** Whether the Devin Cloud sessions panel can be opened for this lane. */
   devinCloudPanelAvailable?: boolean;
   onToggleDevinCloudPanel?: () => void;
@@ -3358,20 +3405,37 @@ function AgentChatComposerImpl({
   const cloudHasEligibleModels = cloudLaunch?.hasEligibleModels ?? true;
   const cloudModeActive = cloudLaunch?.active ?? false;
   const cloudTargetLabel = cloudLaunch ? CLOUD_LANE_LABELS[cloudLaunch.provider] : "the cloud";
-  // Neither Cursor Cloud nor Devin Cloud launch APIs accept file/image attachments yet.
+  // The Devin Cloud launch API does not accept file/image attachments yet.
   const cloudLaunchUnsupportedAttachmentReason = cloudCanLaunch && cloudModeActive && attachments.length > 0
     ? `${cloudTargetLabel} doesn't support file or image attachments on launch. Remove them to send this chat.`
     : null;
-  // Cursor-only controls (the service-tier picker) key off this, so a Devin
-  // cloud chat must not turn it on.
-  const cursorCloudSessionActive = (cloudModeActive || cursorRuntime === "cloud") && cloudLaunch?.provider !== "devin";
   const draftsRef = useRef<ComposerDraftsHandle>(null);
   const draftsButtonEnabled = useRootAppStore((state) => state.draftsButtonEnabled);
-  const [scheduleRequest, setScheduleRequest] = useState<
-    { mode: "composer" } | { mode: "draft"; entry: DraftEntry } | null
-  >(null);
+  type ScheduleOwner = {
+    sessionId: string | null;
+    draftScopeKey: string | null;
+    laneId: string | null;
+    bindingKey: string | null;
+    accountStamp: AccountReadStamp;
+  };
+  type PendingScheduleRequest = (
+    | { mode: "composer" }
+    | { mode: "draft"; entry: DraftEntry; expectedVersion: DraftVersionGuard }
+  ) & {
+    owner: ScheduleOwner;
+    targets: DraftScheduleTargets;
+    config: DraftScheduleConfig;
+    binding: OpenProjectBinding | null;
+  };
+  const [scheduleRequest, setScheduleRequest] = useState<PendingScheduleRequest | null>(null);
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  // Bounded per-owner map so a late schedule failure on Owner A is preserved
+  // even if Owner B later fails, and never leaks across owners or accounts.
+  const [deferredScheduleFailures, setDeferredScheduleFailures] = useState<
+    Record<string, { owner: ScheduleOwner; message: string }>
+  >({});
+  const scheduleRequestIdRef = useRef(0);
   const [attachmentPickerOpen, setAttachmentPickerOpen] = useState(false);
   const [attachmentQuery, setAttachmentQuery] = useState("");
   const [attachmentBusy, setAttachmentBusy] = useState(false);
@@ -3428,6 +3492,7 @@ function AgentChatComposerImpl({
   // send created is the same chat, so that is not a switch. Opening another
   // chat from the draft is one: the draft's upload must not land there.
   const attachmentSessionRef = useRef(sessionId ?? null);
+  const attachmentDraftKeyRef = useRef(dictationDraftKey);
   const attachmentSessionEpochRef = useRef(0);
   // Set when this draft hands its text to a send that opens a new chat; the
   // next session the composer shows is then that chat.
@@ -3437,12 +3502,13 @@ function AgentChatComposerImpl({
   // below. A commit and its layout effects run in one task, so an upload that
   // settles right after a switch already sees the new epoch.
   useLayoutEffect(() => {
-    if ((sessionId ?? null) === attachmentSessionRef.current) return;
+    if ((sessionId ?? null) === attachmentSessionRef.current && dictationDraftKey === attachmentDraftKeyRef.current) return;
     const draftBecameItsChat = attachmentSessionRef.current === null && draftSendOpensSessionRef.current;
     if (!draftBecameItsChat) attachmentSessionEpochRef.current += 1;
     draftSendOpensSessionRef.current = false;
     attachmentSessionRef.current = sessionId ?? null;
-  }, [sessionId]);
+    attachmentDraftKeyRef.current = dictationDraftKey;
+  }, [dictationDraftKey, sessionId]);
   const handledAttachmentSessionEpochRef = useRef(0);
   // An upload still out when the composer goes away belongs to nothing on
   // screen: the bump makes it drop its result instead of reaching the pane.
@@ -3471,12 +3537,26 @@ function AgentChatComposerImpl({
   } | null>(null);
   // Hover peek for an image chip: the tray's preview when it has one, else one
   // read through the machine that owns the attachment.
-  const peekAttachment = attachmentChipPeek
+  // Old personal drafts saved a project pin instead of a file owner. Even a
+  // thumbnail would read a guessed path on whichever machine is selected now.
+  const unverifiedPaths = useMemo(() => {
+    if (chatPaneScope?.kind !== "personal" || sessionId || personalAttachmentMachineId(draftAttachmentOwner)) return null;
+    return new Set(attachments.filter((file) => !isPortableDraftAttachment(file)).map((file) => file.path));
+  }, [attachments, chatPaneScope?.kind, draftAttachmentOwner, sessionId]);
+  const peekAttachment = attachmentChipPeek && !unverifiedPaths?.has(attachmentChipPeek.path)
     ? attachments.find((entry) => entry.path === attachmentChipPeek.path && isImageAttachmentRef(entry)) ?? null
     : null;
+  const previewOwner = useCallback((path: string) => {
+    const saved = attachmentMachine(path);
+    if (saved || !draftAttachmentOwner) return saved;
+    // After a reload only the draft owner survives. Relative project
+    // references still resolve on the selected machine.
+    const file = attachments.find((entry) => entry.path === path);
+    return file && !isPortableDraftAttachment(file) ? draftAttachmentOwner : null;
+  }, [attachments, draftAttachmentOwner]);
   const peekThumbnail = useAttachmentThumbnail(
     peekAttachment,
-    (peekAttachment && attachmentMachine(peekAttachment.path)) ?? composerMachineBinding ?? null,
+    (peekAttachment && previewOwner(peekAttachment.path)) ?? composerMachineBinding,
     peekAttachment ? imagePreviewUrls[peekAttachment.path] ?? null : null,
   );
 
@@ -3486,7 +3566,6 @@ function AgentChatComposerImpl({
     return () => window.clearTimeout(timer);
   }, [attachNotice]);
   const [issueContextMenuOpen, setIssueContextMenuOpen] = useState(false);
-  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [addSecretOpen, setAddSecretOpen] = useState(false);
   const [linearIssuePickerOpen, setLinearIssuePickerOpen] = useState(false);
   const [githubIssuePickerOpen, setGitHubIssuePickerOpen] = useState(false);
@@ -3610,7 +3689,7 @@ function AgentChatComposerImpl({
       // Menu order decides the fallback, and that is load-bearing: "queue"
       // precedes "interrupt" for every provider that has both, so an unwired
       // inline handler degrades to queue rather than promoting the user into a
-      // cancel they did not pick. A Cursor cloud session lands here. Reordering
+      // cancel they did not pick. Reordering
       // a provider's modes so interrupt comes first would silently change that.
       //
       // One exception, by design: the CTO composer filters "queue" out of
@@ -3655,10 +3734,6 @@ function AgentChatComposerImpl({
     setIssueContextMenuOpen(false);
     requestAnimationFrame(() => issueContextButtonRef.current?.focus());
   }, []);
-  const closeAccountMenu = useCallback(() => {
-    setAccountMenuOpen(false);
-    requestAnimationFrame(() => issueContextButtonRef.current?.focus());
-  }, []);
   const [dragActive, setDragActive] = useState<false | "files" | "reference">(false);
   // Each keystroke without a trigger closes the menu twice (change, then
   // select). A plain `useState` rendered the composer again for that
@@ -3666,6 +3741,7 @@ function AgentChatComposerImpl({
   const [commandMenuTrigger, setCommandMenuTrigger] = useStateSkippingSameValue<ComposerTrigger | null>(null);
   const [commandMenuAnchor, setCommandMenuAnchor] = useState<CommandMenuAnchor | null>(null);
   const commandMenuRef = useRef<ChatCommandMenuHandle | null>(null);
+  const composerNoticeRef = useRef<HTMLDivElement | null>(null);
   // The last trigger the user dismissed (Escape) or that died on a no-match
   // query. Held in a ref because it only gates the next open, never a render.
   const dismissedTriggerRef = useRef<ComposerTriggerDismissal | null>(null);
@@ -3690,7 +3766,13 @@ function AgentChatComposerImpl({
   /** Close the menu and keep it closed while the user extends this query. */
   const dismissCommandMenu = useCallback((trigger: ComposerTrigger | null, noMatch = false) => {
     dismissedTriggerRef.current = trigger
-      ? { type: trigger.type, start: trigger.start, query: trigger.query, ...(noMatch ? { noMatch: true } : {}) }
+      ? {
+          type: trigger.type,
+          start: trigger.start,
+          query: trigger.query,
+          ...(trigger.modelsOnly ? { modelsOnly: true } : {}),
+          ...(noMatch ? { noMatch: true } : {}),
+        }
       : null;
     setCommandMenuTrigger(null);
   }, [setCommandMenuTrigger]);
@@ -3703,6 +3785,9 @@ function AgentChatComposerImpl({
    * covered by the dismissal clears it, so the next dead query starts fresh.
    */
   const allowCommandMenuTrigger = useCallback((trigger: ComposerTrigger): boolean => {
+    // A pasted connection token is already complete. Don't search files or
+    // mention services for its opaque ID while the chip is hydrating.
+    if (trigger.type === "at" && trigger.query.startsWith("model:pick.")) return false;
     if (isComposerTriggerDismissed(trigger, dismissedTriggerRef.current)) return false;
     dismissedTriggerRef.current = null;
     return true;
@@ -3710,7 +3795,65 @@ function AgentChatComposerImpl({
 
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const composerPageShown = useProjectPageShown();
+  const composerVisible = composerPageShown && isVisible;
+  const composerVisibleRef = useRef(composerVisible);
+  composerVisibleRef.current = composerVisible;
+  const currentAccountScope = useAccountScope();
+  // Global account-drop counter (same for local & remote bindings, so
+  // switching local <-> remote on the same account never drops pending state).
+  const globalAccountDropEpoch = useAccountOwnedDropEpoch(true);
+  const currentScheduleOwner = useMemo((): ScheduleOwner => ({
+    sessionId: sessionId ?? null,
+    draftScopeKey: dictationDraftKey ?? null,
+    laneId: scheduledSendContext?.laneId ?? null,
+    bindingKey: composerMachineBinding?.key ?? null,
+    accountStamp: accountReadStamp(),
+    // Re-snapshot `accountReadStamp()` whenever account scope moves.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [composerMachineBinding?.key, currentAccountScope, dictationDraftKey, globalAccountDropEpoch, scheduledSendContext?.laneId, sessionId]);
+  const latestScheduleOwnerRef = useRef<ScheduleOwner>(currentScheduleOwner);
+  latestScheduleOwnerRef.current = currentScheduleOwner;
+  const scheduleOwnerKey = (owner: Pick<ScheduleOwner, "bindingKey" | "sessionId" | "draftScopeKey" | "laneId">): string => (
+    `${owner.bindingKey ?? ""}\0${owner.sessionId ?? ""}\0${owner.draftScopeKey ?? ""}\0${owner.laneId ?? ""}`
+  );
+  const sameScheduleOwner = (a: ScheduleOwner, b: ScheduleOwner): boolean => (
+    a.sessionId === b.sessionId
+    && a.draftScopeKey === b.draftScopeKey
+    && a.laneId === b.laneId
+    && a.bindingKey === b.bindingKey
+    && isAccountReadCurrent(a.accountStamp)
+    && isAccountReadCurrent(b.accountStamp)
+  );
+  const currentOwnerScheduleKey = scheduleOwnerKey(currentScheduleOwner);
+  const currentDeferredScheduleFailure = (() => {
+    const candidate = deferredScheduleFailures[currentOwnerScheduleKey];
+    if (!candidate) return null;
+    if (!sameScheduleOwner(candidate.owner, currentScheduleOwner)) return null;
+    return candidate;
+  })();
+  const setDeferredScheduleFailureForOwner = useCallback((owner: ScheduleOwner, message: string | null) => {
+    const key = scheduleOwnerKey(owner);
+    setDeferredScheduleFailures((prev) => {
+      if (message === null) {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      const next = { ...prev };
+      delete next[key];
+      next[key] = { owner, message };
+      const keys = Object.keys(next);
+      while (keys.length > 16) {
+        const oldest = keys.shift();
+        if (oldest !== undefined) delete next[oldest];
+      }
+      return next;
+    });
+  }, []);
   const attachmentTrayRef = useRef<HTMLDivElement | null>(null);
+  const composerFooterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const richEditorRef = useRef<HTMLDivElement | null>(null);
   // Closes on every draft change; a plain `useState` rendered the composer a
@@ -3719,6 +3862,41 @@ function AgentChatComposerImpl({
   useEffect(() => {
     setMachineChipPopover(null);
   }, [draft, setMachineChipPopover]);
+  // Dismiss body-portaled transient popovers when parked OR when composer
+  // ownership changes (e.g. A -> B in the reused single-session composer, lane,
+  // draft scope, machine binding, or account), preserving the composer draft.
+  useEffect(() => {
+    if (!composerVisible) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+      setAttachmentPickerOpen(false);
+      setMachineChipPopover(null);
+      return;
+    }
+    if (scheduleRequest && !sameScheduleOwner(scheduleRequest.owner, currentScheduleOwner)) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+    }
+  }, [composerVisible, currentScheduleOwner, scheduleRequest, setMachineChipPopover]);
+  // Drop any retained deferred schedule failures whose account ownership ended.
+  useEffect(() => {
+    setDeferredScheduleFailures((prev) => {
+      let changed = false;
+      const next: Record<string, { owner: ScheduleOwner; message: string }> = {};
+      for (const [key, entry] of Object.entries(prev)) {
+        if (isAccountReadCurrent(entry.owner.accountStamp)) {
+          next[key] = entry;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [currentAccountScope, globalAccountDropEpoch]);
   const richSelectionRef = useRef<Range | null>(null);
   const richInitializedRef = useRef(false);
   // Which DOM node the editor was last seeded into. The editor has two homes —
@@ -3799,9 +3977,19 @@ function AgentChatComposerImpl({
   // wakes a sleeping cloud computer or hangs 30 s waiting on a dropped link.
   const holdWritesOnDevice = holdFilesOnDevice
     || ((chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId));
-  const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
+  const attachmentMachineBinding = chatPaneScope?.attachmentBinding ?? composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
+  // No machine at all is a link that dropped, not a move: the upload goes on to
+  // the machine it started for, and fails with Retry if that one is gone. Read
+  // as a move, a short reconnect took the picture out of the box.
+  const attachmentMachineMoved = (startedOn: OpenProjectBinding | null | undefined) => {
+    const current = latestComposerMachineBindingRef.current;
+    // An idle personal draft stays mounted. Its upload finishes through the
+    // original adapter, and the pane moves that path with the other files.
+    if (chatPaneScope?.kind === "personal" && !sessionId && chatPaneScope.attachmentBinding) return false;
+    return current != null && current.key !== startedOn?.key;
+  };
   // Read when an attachment fails: "<machine> is updating" instead of "the
   // connection dropped" while that machine installs an update.
   const composerMachineLabelRef = useRef(composerMachineLabel);
@@ -3809,14 +3997,6 @@ function AgentChatComposerImpl({
   // Catalog bucket for every model-derived control in this composer (picker
   // rows, availability, thinking levels). Empty only when no machine is known.
   const modelCatalogScopeKey = catalogScopeKey ?? modelRuntimePin?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
-  const describeChipModel = useCallback((modelId: string): ComposerModelInfo | null => {
-    // Warm the scope's runtime descriptors first: without this the chip fell
-    // back to the static descriptor and lost an OpenCode model's reasoning tiers.
-    ensureRuntimeCatalogDescriptors(modelCatalogScopeKey);
-    return composerModelInfo(
-      resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(modelId),
-    );
-  }, [modelCatalogScopeKey, modelsFromAccount]);
   // The runtime catalog (OpenCode/DeepSeek reasoning tiers, aliases) is loaded by
   // the model picker on open. The `@model` menu and chip read it without the
   // picker ever opening, so fetch it here once per scope. The tick is the
@@ -3826,6 +4006,8 @@ function AgentChatComposerImpl({
   const runtimeCatalogTick = useRuntimeCatalogVersion(modelCatalogScopeKey);
   const modelRuntimePinRef = useRef(modelRuntimePin);
   modelRuntimePinRef.current = modelRuntimePin;
+  // On Home an unpinned read has no project to answer it, so read when one opens.
+  const homeWithoutProject = useDesktopHomeWithoutProject();
   useEffect(() => {
     if (modelsFromAccount || getSharedRuntimeCatalog(modelCatalogScopeKey)) return;
     const pin = modelRuntimePinRef.current;
@@ -3834,26 +4016,118 @@ function AgentChatComposerImpl({
       mode: "cached",
       ...(pin ? { pin } : {}),
     });
-  }, [modelCatalogScopeKey, modelsFromAccount]);
-  // DOM callbacks (chip hydration) read the latest lookup without re-binding.
-  const describeChipModelRef = useRef(describeChipModel);
-  describeChipModelRef.current = describeChipModel;
+  }, [modelCatalogScopeKey, modelsFromAccount, homeWithoutProject]);
+  // A pick or an `@` model mention gets that model's agent ready on the chat's
+  // machine before Send. Never on a computer that rests, is out of reach or
+  // does not exist yet (a new DAEX Cloud lane gets its agent when it starts).
+  const prefetchAgentTool = useAgentToolPrefetch(
+    modelRuntimePin ?? null,
+    sessionId ?? null,
+    !modelsFromAccount
+      && !chatRuntimeScope.machineRests
+      && (modelRuntimePin != null || chatRuntimeScope.online),
+  );
+  const prefetchForModel = useCallback((nextModelId: string, presetId?: string) => {
+    const harness = resolveHarnessLaunchTarget(presetId, rootAppStoreApi.getState().harnessPresets, modelCatalogScopeKey)?.harness;
+    const descriptor = harness
+      ? null
+      : resolveModelDescriptorWithRuntimeCatalog(nextModelId, modelCatalogScopeKey, modelsFromAccount) ?? getModelById(nextModelId);
+    prefetchAgentTool(
+      harness ?? (descriptor ? resolveProviderGroupForModel(descriptor) : null),
+      { cli: allowCliOnlyModels },
+    );
+  }, [allowCliOnlyModels, modelCatalogScopeKey, modelsFromAccount, prefetchAgentTool]);
+  const onModelChange = useCallback<typeof applyModelChange>((nextModelId, options, onApplied) => {
+    const prefetch = () => prefetchForModel(nextModelId, options?.presetId);
+    const result = applyModelChange(nextModelId, options, () => {
+      prefetch();
+      onApplied?.();
+    });
+    if (result !== false && result !== "pending") prefetch();
+    return result;
+  }, [applyModelChange, prefetchForModel]);
+  const onParallelSlotModelChange = useCallback<NonNullable<typeof applyParallelSlotModelChange>>((index, nextModelId, options) => {
+    applyParallelSlotModelChange?.(index, nextModelId, options);
+    prefetchForModel(nextModelId, options?.presetId);
+  }, [applyParallelSlotModelChange, prefetchForModel]);
   // The model picker's synced recents (desktop, iOS); the `@` menu leads with them.
   const { recents: modelRecents, recordUsage: recordModelRecent } = useModelRecents();
+  const streamerMode = useStreamerMode();
+  const streamerModeRef = useRef(streamerMode);
+  streamerModeRef.current = streamerMode;
+  const [promptSearchOpen, setPromptSearchOpen] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [localModelPickerOpenRequest, setLocalModelPickerOpenRequest] = useState<{
+    key: number;
+    target: ModelPickerOpenTarget;
+  } | null>(null);
+  const pendingBrowseTagTriggerRef = useRef<ComposerTrigger | null>(null);
+  const handleModelPickerOpenChange = useCallback((nextOpen: boolean) => {
+    setModelPickerOpen((wasOpen) => {
+      if (wasOpen && !nextOpen) pendingBrowseTagTriggerRef.current = null;
+      return nextOpen;
+    });
+  }, []);
+  const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
+  const needsModelChoices = modelMentionMenuOpen || modelPickerOpen || promptSearchOpen || localModelPickerOpenRequest != null || draft.includes("@model:");
+  const canReadLocalProviderLogins = !modelsFromAccount
+    && !cloudChatMode
+    && !chatRuntimeScope.machineRests
+    && (modelRuntimePin?.kind === "local"
+      || (modelRuntimePin == null && !isWebClientMode())
+      || (modelRuntimePin?.kind === "remote" && modelRuntimePin.key === chatRuntimeScope.binding?.key && chatRuntimeScope.online));
+  const crossMachineAvailability = useCrossMachineModelAvailability({
+    enabled: needsModelChoices,
+    currentMachineKey: connections?.machineKey ?? null,
+    localProviderLoginsPin: modelRuntimePin,
+    // Never contact or wake a sleeping/offline/unresolved remote computer from `@`.
+    canReadLocalProviderLogins,
+  });
   const modelMentionOptions = useMemo(() => {
+    if (!needsModelChoices) return [];
     ensureRuntimeCatalogDescriptors(modelCatalogScopeKey, true);
-    return composerModelSuggestionsFor(mentionModelIds ?? availableModelIds ?? [], modelCatalogScopeKey, modelsFromAccount);
+    const choices = composerModelSuggestionsFor(
+      mentionModelIds ?? availableModelIds ?? [],
+      modelCatalogScopeKey,
+      modelsFromAccount,
+      connections,
+      providerAuthStatus,
+      providerRuntimeMissing,
+      crossMachineAvailability,
+    );
+    // A Cloud surface without a Work picker cannot authorize native billing.
+    if (cloudChatMode && !connections) {
+      return choices.filter(row => row.provider !== "claude" && row.provider !== "codex" && row.provider !== "antigravity");
+    }
+    return choices;
     // runtimeCatalogTick is not read here: it changes when the runtime catalog
     // loads, which the descriptor lookups above read from module state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModelIds, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, runtimeCatalogTick]);
+  }, [availableModelIds, cloudChatMode, connections, crossMachineAvailability, mentionModelIds, modelCatalogScopeKey, modelsFromAccount, needsModelChoices, providerAuthStatus, providerRuntimeMissing, runtimeCatalogTick]);
+  const modelMentionOptionsRef = useRef(modelMentionOptions);
+  modelMentionOptionsRef.current = modelMentionOptions;
+  const pickedModels = useMemo(() => new Map(modelMentionOptions
+    .filter(row => isMentionConnection(row.modelId)).map(row => [row.modelId, row])), [modelMentionOptions]);
+  const describeChipModel = useCallback((modelId: string): ComposerModelInfo | null => resolveComposerChipModelInfo({
+    modelId,
+    scopeKey: modelCatalogScopeKey,
+    preferAccount: modelsFromAccount,
+    pickedModels,
+    allSuggestions: modelMentionOptions,
+    crossMachine: crossMachineAvailability,
+    currentMachineKey: connections?.machineKey ?? null,
+    privateMode: streamerMode,
+  }), [connections?.machineKey, crossMachineAvailability, modelCatalogScopeKey, modelMentionOptions, modelsFromAccount, pickedModels, streamerMode]);
+  // DOM callbacks (chip hydration) read the latest lookup without re-binding.
+  const describeChipModelRef = useRef(describeChipModel);
+  describeChipModelRef.current = describeChipModel;
   // "@" lists this machine's models. When its catalog was never read (an
   // asleep computer, a cold start) or something on the machine changed since
   // (a provider set up), read it again while the menu is open and say so in a
   // quiet row. A read only: it never wakes a sleeping computer, whose saved
   // list answers instead. A list that may lack some models says so.
-  const modelMentionMenuOpen = commandMenuTrigger?.type === "at";
   const [modelMentionsLoading, setModelMentionsLoading] = useState(false);
+  const loadingMentionChoices = modelMentionsLoading || connections?.loading === true;
   const [modelMentionsPartial, setModelMentionsPartial] = useState(false);
   const readAccountModels = accountModels?.read;
   useEffect(() => {
@@ -3891,6 +4165,7 @@ function AgentChatComposerImpl({
     chip: HTMLElement;
     segment: ModelChipSegment;
     index: number;
+    sourceIndex?: number;
     engaged: boolean;
   } | null>(null);
   // Mirror of `modelChipEdit` for the catalog-refresh effect, so re-rendering a
@@ -3901,16 +4176,21 @@ function AgentChatComposerImpl({
   // The runtime catalog (which carries reasoning tiers) usually arrives after
   // the chip, so without this the chip showed no thinking level while the
   // footer — which reads the catalog live — did. Re-render existing chips when
-  // the catalog scope or its model list changes.
+  // the catalog scope, connections, cross-machine metadata, or streamer mode changes.
   useEffect(() => {
     const editor = richEditorRef.current;
     if (!editor) return;
     editor.querySelectorAll<HTMLElement>("[data-composer-chip='model']").forEach((chip) => {
-      if (modelChipEditRef.current === chip) return;
       const mention = parseModelMentionToken(chip.dataset.composerChipText ?? "");
-      if (mention) renderModelChip(chip, mention, describeChipModelRef.current(mention.modelId), null);
+      if (!mention) return;
+      const info = describeChipModelRef.current(mention.modelId);
+      if (modelChipEditRef.current === chip) {
+        if (info) return;
+        setModelChipEdit(null);
+      }
+      renderModelChip(chip, mention, info, null, streamerMode);
     });
-  }, [modelMentionOptions, modelCatalogScopeKey]);
+  }, [modelMentionOptions, modelCatalogScopeKey, crossMachineAvailability, streamerMode]);
   // Set when a model is picked in the plain textarea: the chip only exists
   // after the switch to the rich editor, which then opens its first part.
   const pendingModelChipTokenRef = useRef<string | null>(null);
@@ -3926,7 +4206,7 @@ function AgentChatComposerImpl({
   const cloudChipDirtyWhileOpenRef = useRef(false);
   const hasCloudChipInDraft = draft.includes("@cloud:");
   const cloudAccountForMention = useCloudAccount(
-    Boolean(cloudEnabledForMention && (cloudChipEdit || commandMenuTrigger?.type === "at" || hasCloudChipInDraft)),
+    Boolean(cloudEnabledForMention && (cloudChipEdit || (commandMenuTrigger?.type === "at" && !commandMenuTrigger.modelsOnly) || hasCloudChipInDraft)),
   );
   const cloudChipInfo = useMemo(() => composerCloudInfo(cloudAccountForMention, hostCloudOs), [cloudAccountForMention, hostCloudOs]);
   const cloudChipInfoRef = useRef(cloudChipInfo);
@@ -3970,7 +4250,6 @@ function AgentChatComposerImpl({
   const promptHistoryDraftBeforeRef = useRef<string | null>(null);
   const promptHistoryAppliedDraftRef = useRef<string | null>(null);
   const promptHistoryObservedDraftRef = useRef(draft);
-  const [promptSearchOpen, setPromptSearchOpen] = useState(false);
   const clearPromptHistory = useCallback(() => {
     const wasNavigating = promptHistoryIndexRef.current !== null;
     promptHistoryIndexRef.current = null;
@@ -4032,13 +4311,9 @@ function AgentChatComposerImpl({
    * prompt box inside the same frame, and the model / permission / effort row
    * is hidden until it resolves.
    *
-   * Computed up here, ahead of `composerInputLocked`, because it is the one
-   * blocking request that does NOT lock the input. The answer field IS this
-   * composer's editor, re-homed inside the card — locking it would lock the
-   * thing the user is being asked to type into. Approvals leave the input open
-   * too, for a different reason (see `pendingRedirectActive`). For a question
-   * the send path stays closed: `submitComposerDraft` returns on
-   * `pendingInput.blocking`, and the footer that owns Send is not rendered.
+   * Keep the editor live inside the card so the person can type an answer.
+   * The usual Send footer is hidden and `submitComposerDraft` guards sends.
+   * Redirectable approvals have their own input path (see `pendingRedirectActive`).
    */
   const askQuestionActive = Boolean(
     pendingInput
@@ -4048,6 +4323,7 @@ function AgentChatComposerImpl({
   // Answer mode is rich mode, always: the whole point is that the answer gets
   // chips, mentions and smart links, and the plain textarea has none of them.
   const useRichComposer = smartLinkEditorEnabled
+    || draft.includes("@model:pick.")
     || askQuestionActive
     || iosElementContextItems.length > 0
     || appControlContextItems.length > 0
@@ -4097,6 +4373,12 @@ function AgentChatComposerImpl({
   // is not a question, or an external `inputLockMessage` — letting files be
   // staged into a composer that refuses text and sending, to ride some later
   // turn the user never connected them to.
+  const attachmentTransferPending = Boolean(attachmentTransferPaths);
+  // Save, history stash and scheduling read images through the selected machine.
+  // Its binding can change a render before the transfer starts.
+  const draftImageSaveBlocked = attachments.some((file) => file.type === "image" && !isPortableDraftAttachment(file))
+    && (attachmentTransferPending || Boolean(attachmentPersistenceUnavailableReason)
+      || (draftAttachmentOwner !== undefined && (!draftAttachmentOwner || draftAttachmentOwner.key !== composerMachineBinding?.key)));
   const canAttach = !attachmentTransferPending && !attachmentPersistenceUnavailableReason
     && !composerInputLocked
     && (!parallelChatMode || attachmentSlotsUsed < PARALLEL_CHAT_MAX_ATTACHMENTS);
@@ -4106,7 +4388,7 @@ function AgentChatComposerImpl({
   useLayoutEffect(() => {
     const scope = uploadScopeRef;
     return () => { scope.current += 1; };
-  }, [sessionId, sessionLaneId, draftStore, agentChatApi, attachmentMachineBinding?.key]);
+  }, [sessionId, sessionLaneId, dictationDraftKey, draftStore, agentChatApi, attachmentMachineBinding?.key]);
   const canRetryUpload = useLatestCallback((scope: number, pendingId?: string) =>
     scope === uploadScopeRef.current
     && !holdWritesOnDevice
@@ -4115,13 +4397,14 @@ function AgentChatComposerImpl({
     && !attachmentPersistenceUnavailableReason
     && (!pendingId || !cancelledPendingImageAttachmentsRef.current.has(pendingId))
     && !attachmentMachineUpdatingNow(attachmentMachineBinding, composerMachineLabelRef.current));
-  const transferProgress = attachmentTransferPending ? "Moving attached images to the selected machine." : null;
-  const attachBlockedReason = transferProgress ?? attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
-    composerInputLocked,
-    composerInputLockMessage,
-    parallelChatMode,
-    attachmentCount: attachmentSlotsUsed,
-  });
+  const attachBlockedReason = attachmentTransferPending
+    ? "Wait for attachments to finish copying."
+    : attachmentPersistenceUnavailableReason ?? getAttachBlockedReason({
+      composerInputLocked,
+      composerInputLockMessage,
+      parallelChatMode,
+      attachmentCount: attachmentSlotsUsed,
+    });
   const contextAttachmentCount = contextAttachments.length;
   const canAttachIssueContext = !composerInputLocked && typeof onAddContextAttachment === "function";
   const showLaunchClipboardNotice =
@@ -4286,6 +4569,11 @@ function AgentChatComposerImpl({
     if (daexVoiceReady || (codexAuth === "ok" && !voiceHostEligible)) return null;
     if (!daexVoiceStatus.signedIn) return `Sign in to ${BRAND.NAME} to use voice calls.`;
     if (!daexVoiceStatus.eligible) {
+      if (daexVoiceStatus.reason === "account_blocked") {
+        return webVoice
+          ? `${BRAND.NAME} Voice is turned off for this account. Contact support.`
+          : `${BRAND.NAME} Voice is turned off for this account. Contact support, or use ChatGPT or your own Gemini key in Settings → Voice.`;
+      }
       return webVoice
         ? `Voice calls need a paid ${BRAND.NAME} plan.`
         : `Voice calls need a paid ${BRAND.NAME} plan, your own Gemini key, or ChatGPT Plus or Pro. See Settings → Voice.`;
@@ -4337,29 +4625,16 @@ function AgentChatComposerImpl({
     };
   }, [sessionId, voiceBotId]);
 
+  // A new chat in a short window lowers this (`DraftComposerFit`).
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
-  const resizeTextarea = useCallback(() => {
-    // Where `field-sizing: content` works (Electron's Chromium) the textarea
-    // grows in the browser's own layout pass. Measuring it here set the height
-    // to 0 and read scrollHeight on every keystroke, twice: two forced layouts
-    // of the whole window per key.
-    if (useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED) return;
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "0px";
-    const next = Math.min(Math.max(el.scrollHeight, 28), textareaMaxHeightPx);
-    el.style.height = `${next}px`;
-    el.style.overflowY = el.scrollHeight > textareaMaxHeightPx ? "auto" : "hidden";
-  }, [textareaMaxHeightPx, useRichComposer]);
   useEffect(() => {
-    resizeTextarea();
     if (!shouldAutofocus) return;
     if (useRichComposer) {
       richEditorRef.current?.focus({ preventScroll: true });
       return;
     }
     textareaRef.current?.focus({ preventScroll: true });
-  }, [resizeTextarea, shouldAutofocus, useRichComposer]);
+  }, [shouldAutofocus, useRichComposer]);
   useEffect(() => {
     const objectPreviewUrls = objectPreviewUrlsRef.current;
     return () => {
@@ -4385,11 +4660,6 @@ function AgentChatComposerImpl({
     // something. The files stay staged and ride the next turn, which is also
     // how a file reaches an answer: no provider adapter accepts one inline.
   }, [closeCommandMenu, composerInputLocked]);
-  const fallbackResizeDraft = useRichComposer || TEXTAREA_FIELD_SIZING_SUPPORTED ? null : draft;
-  useLayoutEffect(() => {
-    if (fallbackResizeDraft === null) return;
-    resizeTextarea();
-  }, [fallbackResizeDraft, resizeTextarea]);
 
   const attachedPaths = useMemo(() => new Set(attachments.map((a) => a.path)), [attachments]);
   const effectiveSlashCommands = useMemo(
@@ -4441,123 +4711,6 @@ function AgentChatComposerImpl({
       : null,
     [activeHarnessTarget],
   );
-  /**
-   * The account a new launch can run on. Claude and Codex keep one config home
-   * per login, so they are the only providers with a real choice; every other
-   * provider has exactly one identity and gets no menu. A Custom pick brings its
-   * own sign-in, and a running chat changes account from Chat Info.
-   */
-  const launchAccountProvider = useMemo<ProviderInstanceProvider | null>(() => {
-    if (sessionId || !onLaunchAccountChange || activeHarnessPreset) return null;
-    // The descriptor's `family` is the model vendor (anthropic, openai); the
-    // provider group is what a launch runs (claude, codex, opencode...).
-    const descriptor = resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey, modelsFromAccount);
-    const provider = descriptor ? resolveProviderGroupForModel(descriptor) : null;
-    return provider && isProviderInstanceProvider(provider) ? provider : null;
-  }, [activeHarnessPreset, modelCatalogScopeKey, modelId, modelsFromAccount, onLaunchAccountChange, sessionId]);
-  const [launchAccountRows, setLaunchAccountRows] = useState<readonly ProviderInstance[]>(EMPTY_PROVIDER_INSTANCES);
-  const [launchAccountsLoadedFor, setLaunchAccountsLoadedFor] = useState<ProviderInstanceProvider | null>(null);
-  const [launchAccountsError, setLaunchAccountsError] = useState(false);
-  const [launchAccountsReloadKey, setLaunchAccountsReloadKey] = useState(0);
-  const launchAccountsScopeRef = useRef<string | null>(null);
-  const launchAccountPinRef = useRef(modelRuntimePin?.key ?? null);
-  const launchAccountProviderRef = useRef(launchAccountProvider);
-  const launchAccountsPinKey = modelRuntimePin?.key ?? null;
-  const launchAccountsScopeKey = `${launchAccountsPinKey ?? "local"}|${launchAccountProvider ?? "none"}`;
-  // An account id names a login on one machine. A pin change is a different
-  // machine (or a different project's runtime), so the old pick is never valid.
-  useEffect(() => {
-    if (launchAccountPinRef.current === launchAccountsPinKey) return;
-    launchAccountPinRef.current = launchAccountsPinKey;
-    if (launchAccountId && onLaunchAccountChange) onLaunchAccountChange(null);
-  }, [launchAccountId, launchAccountsPinKey, onLaunchAccountChange]);
-  // An account id also names one provider's login. Clear it before the new
-  // provider's read, so a failed read cannot send a stale id to the host.
-  useEffect(() => {
-    if (launchAccountProviderRef.current === launchAccountProvider) return;
-    launchAccountProviderRef.current = launchAccountProvider;
-    if (launchAccountId && onLaunchAccountChange) onLaunchAccountChange(null);
-  }, [launchAccountId, launchAccountProvider, onLaunchAccountChange]);
-  // The machine that owns the model read owns the accounts: an id from this
-  // computer does not resolve on another one.
-  useEffect(() => {
-    if (!launchAccountProvider) {
-      launchAccountsScopeRef.current = null;
-      setLaunchAccountRows(EMPTY_PROVIDER_INSTANCES);
-      setLaunchAccountsLoadedFor(null);
-      setLaunchAccountsError(false);
-      return;
-    }
-    // A new provider or machine must never show the previous scope's rows while
-    // its own read is in flight.
-    if (launchAccountsScopeRef.current !== launchAccountsScopeKey) {
-      launchAccountsScopeRef.current = launchAccountsScopeKey;
-      setLaunchAccountRows(EMPTY_PROVIDER_INSTANCES);
-      setLaunchAccountsLoadedFor(null);
-    }
-    setLaunchAccountsError(false);
-    const api = pinnedProviderInstances(modelRuntimePinRef.current ?? null);
-    if (!api) {
-      setLaunchAccountsError(true);
-      return;
-    }
-    let alive = true;
-    void api.list({ provider: launchAccountProvider }).then(
-      (rows) => {
-        if (!alive) return;
-        setLaunchAccountRows(rows);
-        setLaunchAccountsLoadedFor(launchAccountProvider);
-      },
-      () => {
-        if (!alive) return;
-        // A failed read is not a machine with no accounts. Keep the pick and
-        // surface the error with a retry; clearing it would silently launch on
-        // a different account.
-        setLaunchAccountsError(true);
-      },
-    );
-    return () => { alive = false; };
-  }, [launchAccountProvider, launchAccountsPinKey, launchAccountsReloadKey, launchAccountsScopeKey]);
-  const launchAccountChoices = useMemo(
-    () => launchAccountRows.filter(providerAccountCanTakeChats),
-    [launchAccountRows],
-  );
-  const selectedLaunchAccount = launchAccountChoices.find((row) => row.id === launchAccountId) ?? null;
-  const showLaunchAccountMenu = Boolean(
-    onLaunchAccountChange
-    && launchAccountProvider
-    // The pick is kept while these hide the row, so turning Parallel off or
-    // clearing a stored key brings the same account back; the launch payload
-    // already declines to send it while the key/preset owns the sign-in.
-    && !launchAccountDisabled
-    && !parallelChatMode
-    && (
-      launchAccountsError
-      || launchAccountChoices.length > 1
-      // One working login is still a choice when the machine default is not
-      // usable; otherwise the default would be unavoidable.
-      || (launchAccountChoices.length === 1 && launchAccountChoices.some((row) => !row.isDefault))
-    ),
-  );
-  // A hidden row must not leave a portal open behind the trigger, nor report an
-  // expanded submenu after it returns.
-  useEffect(() => {
-    if (!showLaunchAccountMenu) setAccountMenuOpen(false);
-  }, [showLaunchAccountMenu]);
-  // A pick that no longer names an account here (the provider changed, a preset
-  // took over, or the account was removed) goes back to "the machine picks",
-  // never a stale id. Waits for this provider's read so a remount keeps a pick,
-  // and leaves a pick alone when the read failed.
-  useEffect(() => {
-    if (!launchAccountId || !onLaunchAccountChange || launchAccountsError) return;
-    if (!launchAccountProvider) {
-      onLaunchAccountChange(null);
-      return;
-    }
-    if (launchAccountsLoadedFor !== launchAccountProvider) return;
-    if (launchAccountChoices.some((row) => row.id === launchAccountId)) return;
-    onLaunchAccountChange(null);
-  }, [launchAccountChoices, launchAccountId, launchAccountProvider, launchAccountsError, launchAccountsLoadedFor, onLaunchAccountChange]);
   // A Custom pick runs another source's model (DeepSeek in Claude Code), so the
   // effort ladder belongs to the source model, not to the harness's own rows.
   const reasoningModelId = activeHarnessTarget
@@ -4711,18 +4864,19 @@ function AgentChatComposerImpl({
 
   const plainOverlayShown = plainOverlayContent != null;
   const plainTextareaStyle = useMemo<React.CSSProperties>(
-    () => ({ maxHeight: textareaMaxHeightPx, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
+    () => ({ maxHeight: `min(${textareaMaxHeightPx}px, var(${COMPOSER_EDITOR_CAP_VAR}, ${textareaMaxHeightPx}px))`, ...(plainOverlayShown ? { caretColor: "var(--color-fg)" } : {}) }),
     [plainOverlayShown, textareaMaxHeightPx],
   );
 
   // Pre-warm the lane's quick-open file index as soon as the composer is
   // bound to a session so the first "@" query is served from a warm index.
-  // The empty-query fileSearch is a cheap warm ping: it returns [] right away
-  // and kicks the name-index build in the background.
+  // Skip on remote/web pins: over the relay each empty-query fileSearch costs a
+  // round-trip file request on every thread switch and contends with chat history.
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || isWebClientMode()) return;
     try {
       const warmPin = requireChatPin(chatApiPin(chatRuntimePinRef.current, !projectChatPane));
+      if (warmPin?.kind === "remote") return;
       void agentChatApiRef.current?.fileSearch?.({ sessionId, query: "" }, warmPin)?.catch?.(() => {});
     } catch {
       // warming is best-effort
@@ -4847,7 +5001,7 @@ function AgentChatComposerImpl({
   // the editor drops once its record is gone and every send strips), the
   // Retry closures, and the attach error. Their uploads see the new epoch and
   // drop their results.
-  useEffect(() => {
+  const clearPendingUploads = useCallback(() => {
     if (handledAttachmentSessionEpochRef.current === attachmentSessionEpochRef.current) return;
     handledAttachmentSessionEpochRef.current = attachmentSessionEpochRef.current;
     pendingImageRetriesRef.current.clear();
@@ -4860,7 +5014,13 @@ function AgentChatComposerImpl({
     setPendingImageAttachments((current) => (current.length ? [] : current));
     setAttachErrorState(null);
     setAttachRetryFiles(null);
-  }, [sessionId]);
+  }, []);
+  useEffect(clearPendingUploads, [clearPendingUploads, dictationDraftKey, sessionId]);
+  useLayoutEffect(() => onAccountScopeChange(() => {
+    attachmentSessionEpochRef.current += 1;
+    uploadScopeRef.current += 1;
+    clearPendingUploads();
+  }), [clearPendingUploads]);
 
   const handleRemoveAttachment = useCallback((path: string) => {
     clearPreviewForPath(path);
@@ -5017,7 +5177,7 @@ function AgentChatComposerImpl({
       setAttachError(`You can attach up to ${PARALLEL_CHAT_MAX_ATTACHMENTS} files for parallel launch.`);
       return;
     }
-    onAddAttachment(attachment);
+    if (onAddAttachment(attachment) === false) return;
     // A picked attachment has no caret position to belong to: its chip goes
     // at the end of the prompt.
     if (!attachedPaths.has(attachment.path)) queueAttachmentChip(attachment.path, { kind: "end" });
@@ -5075,9 +5235,11 @@ function AgentChatComposerImpl({
     const retryable: File[] = [];
     let chipPlacement: AttachmentChipPlacement = options.chipPlacement ?? { kind: "end" };
     const attachmentOwnerBinding = attachmentMachineBinding;
-    const attachmentApi = agentChatApiRef.current;
+    // A file kept on this device goes with the draft to any machine.
+    const uploadMachineMoved = () => !holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding);
+    const attachmentApi = chatPaneScope?.agentChat ?? agentChatApiRef.current;
     // A personal pane's adapter knows its computer; it has no binding when no project is open.
-    const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
+    const attachmentApiPin = chatAttachmentPin(attachmentOwnerBinding, chatPaneScope);
     try {
       let addedInBatch = 0;
       const initialSlotCount = attachmentSlotsUsed;
@@ -5090,7 +5252,7 @@ function AgentChatComposerImpl({
         : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
         if (sessionSwitched()) break;
-        if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+        if (uploadMachineMoved()) {
           noteAttachmentMachineChange();
           if (retryPending) dropPendingImageAttachment(retryPending.id);
           break;
@@ -5134,52 +5296,19 @@ function AgentChatComposerImpl({
           ? undefined
           : () => canRetryUpload(uploadScope, pendingImage?.id);
         try {
-          // The transports differ only in HOW the bytes reach the host.
-          // Each yields the same three facts, and everything after — the
-          // binding-changed guard, the cancelled-pending guard, the preview and
-          // size bookkeeping, the hand-off to the parent — is identical, so it
-          // is written once below. Duplicating it is how the two branches drift.
-          let staged: StagedAttachment;
-          if (plan.transport === "path") {
-            const { path: stagedPath } = await uploadChatAttachment(attachmentApiPin, (chatPin) => attachmentApi.stageFileAttachment(
-              {
-                sourcePath: plan.sourcePath,
-                filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
-              },
-              chatPin,
-            ), canRetry);
-            staged = { path: stagedPath, mimeType: file.type || null, previewDataUrl: null };
-            rememberDraftAttachmentSource(stagedPath, {
-              kind: "local",
-              // Staged on this computer, the copy is a snapshot: a later edit
-              // or delete of the original cannot change what moves.
-              sourcePath: attachmentOwnerBinding?.kind === "local" ? stagedPath : plan.sourcePath,
-              filename: normalizeImageAttachmentFilename(sourceAttachmentName, file.type),
-            });
-          } else if (plan.transport === "chunked") {
-            const upload = attachmentApi.stageBrowserAttachment;
-            if (!upload) throw new Error("Browser upload is unavailable.");
-            const filename = normalizeImageAttachmentFilename(sourceAttachmentName, file.type);
-            const result = await withChatPin(attachmentApiPin, (pin) => upload({
-              file, filename, canRetry: attachmentApiPin ? canRetry : undefined,
-              cancelled: () => sessionSwitched()
-                || latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key
-                || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
-            }, pin));
-            staged = { ...result, previewDataUrl: null };
-            rememberDraftAttachmentSource(result.path, { kind: "browser", filename, file });
-          } else {
-            staged = await stageAttachmentBytesFromFile({
-              api: attachmentApi,
-              file,
-              filename: sourceAttachmentName,
-              requiresHeicConversion: isHeicUpload,
-              pin: attachmentApiPin,
-              canRetry,
-              // The chat's computer rests: the bytes wait here for the send.
-              holdOnDevice: holdWritesOnDevice,
-            });
-          }
+          const staged = await stageComposerFile({
+            api: attachmentApi,
+            file,
+            plan,
+            pin: attachmentApiPin,
+            sourceName: sourceAttachmentName,
+            requiresHeicConversion: isHeicUpload,
+            canRetry,
+            cancelled: () => sessionSwitched()
+              || uploadMachineMoved()
+              || Boolean(pendingImage && cancelledPendingImageAttachmentsRef.current.has(pendingImage.id)),
+            holdOnDevice: holdWritesOnDevice,
+          });
 
           // Not attached after all: bytes held for it may go.
           const notAttached = () => {
@@ -5190,7 +5319,8 @@ function AgentChatComposerImpl({
             notAttached();
             break;
           }
-          if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+          // No room to hold it: it went to the machine after all.
+          if (!isHeldAttachmentPath(staged.path) && attachmentMachineMoved(attachmentOwnerBinding)) {
             notAttached();
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
@@ -5220,18 +5350,24 @@ function AgentChatComposerImpl({
               rememberDraftAttachmentSource(staged.path, { ...source, pastedLines: pastedLineCount });
             }
           }
-          onAddAttachment({
+          const accepted = onAddAttachment({
             path: staged.path,
             type: attachmentType,
             ...(isPastedTextAttachmentFile(file) ? { intent: "user_prompt" as const } : {}),
           });
+          if (accepted === false) {
+            notAttached();
+            if (chatPaneScope?.kind === "personal") throw new Error("The draft moved. Retry on the selected computer.");
+            if (pendingImage) dropPendingImageAttachment(pendingImage.id);
+            break;
+          }
           queueAttachmentChip(staged.path, fileChipPlacement);
           chipPlacement = { kind: "afterChip", path: staged.path, fallback: chipPlacement };
           if (pendingImage) dropPendingImageAttachment(pendingImage.id);
           addedInBatch += 1;
         } catch (error) {
           if (sessionSwitched()) break;
-          if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+          if (uploadMachineMoved()) {
             if (pendingImage) dropPendingImageAttachment(pendingImage.id);
             noteAttachmentMachineChange();
             break;
@@ -5260,7 +5396,7 @@ function AgentChatComposerImpl({
     } catch (error) {
       // Only a retry has a tile to mark; a batch's probe failing reads as before.
       if (sessionSwitched()) return;
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (uploadMachineMoved()) {
         if (retryPending) dropPendingImageAttachment(retryPending.id);
         noteAttachmentMachineChange();
         return;
@@ -5316,7 +5452,7 @@ function AgentChatComposerImpl({
     try {
       const image = await window.ade.app.readClipboardImage();
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
-      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;
@@ -5333,13 +5469,13 @@ function AgentChatComposerImpl({
       setPendingImageAttachments((current) => current.map((entry) => (
         entry.id === pendingImage.id ? { ...entry, previewUrl: localPreview } : entry
       )));
-      await uploadClipboardImage(image, localPreview, pendingImage, pendingChipPlacement,
+      await uploadClipboardImageRef.current(image, localPreview, pendingImage, pendingChipPlacement,
         () => canRetryUpload(uploadScope, pendingImage.id));
     } catch (error) {
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
       // Reading this computer's clipboard failed: nothing to retry with.
       dropPendingImageAttachment(pendingImage.id);
-      if (latestComposerMachineBindingRef.current?.key !== attachmentMachineBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentMachineBinding)) {
         noteAttachmentMachineChange();
         return;
       }
@@ -5364,8 +5500,8 @@ function AgentChatComposerImpl({
     canRetry?: () => boolean,
   ) => {
     const attachmentOwnerBinding = attachmentMachineBinding;
-    const attachmentApi = agentChatApiRef.current;
-    const attachmentApiPin = chatApiPin(attachmentOwnerBinding, !projectChatPane);
+    const attachmentApi = chatPaneScope?.agentChat ?? agentChatApiRef.current;
+    const attachmentApiPin = chatAttachmentPin(attachmentOwnerBinding, chatPaneScope);
     const filename = image.filename || "clipboard.png";
     const ownerEpoch = attachmentSessionEpochRef.current;
     const retry = () => void uploadClipboardImageRef.current(image, localPreview, pendingImage, pendingChipPlacement);
@@ -5409,7 +5545,7 @@ function AgentChatComposerImpl({
         if (heldPath) releaseHeldAttachments([heldPath]);
       };
       if (attachmentSessionEpochRef.current !== ownerEpoch) return notAttached();
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         notAttached();
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
@@ -5422,11 +5558,18 @@ function AgentChatComposerImpl({
       }
       rememberPreviewUrl(tempPath, localPreview);
       if (!heldPath) {
-        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
         rememberAttachmentMachine(tempPath, attachmentApiPin);
+        rememberDraftAttachmentSource(tempPath, { kind: "bytes", data: image.data, filename });
       }
-      onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) });
-      queueAttachmentChip(tempPath, pendingChipPlacement);
+      if (onAddAttachment({ path: tempPath, type: inferAttachmentType(tempPath, image.mimeType) }) === false) {
+        notAttached();
+        if (chatPaneScope?.kind === "personal") {
+          failPendingImageAttachment(pendingImage.id, "The draft moved. Retry on the selected computer.", retry);
+          return;
+        }
+      } else {
+        queueAttachmentChip(tempPath, pendingChipPlacement);
+      }
       dropPendingImageAttachment(pendingImage.id);
     } catch (error) {
       if (attachmentSessionEpochRef.current !== ownerEpoch) return;
@@ -5434,7 +5577,7 @@ function AgentChatComposerImpl({
         cancelledPendingImageAttachmentsRef.current.delete(pendingImage.id);
         return;
       }
-      if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
+      if (!holdWritesOnDevice && attachmentMachineMoved(attachmentOwnerBinding)) {
         dropPendingImageAttachment(pendingImage.id);
         noteAttachmentMachineChange();
         return;
@@ -6041,19 +6184,27 @@ function AgentChatComposerImpl({
     if (!openIfNew) {
       setCommandMenuTrigger((current) => {
         if (!current) return current;
-        return trigger.type !== current.type || trigger.start !== current.start || trigger.query !== current.query
+        return trigger.type !== current.type
+          || trigger.start !== current.start
+          || trigger.query !== current.query
+          || Boolean(trigger.modelsOnly) !== Boolean(current.modelsOnly)
           ? trigger
           : current;
       });
       return;
     }
     setCommandMenuTrigger(trigger);
-    const anchor = getCommandMenuAnchor(node);
+    const anchor = getCommandMenuAnchor(node, composerNoticeRef.current);
     if (anchor) setCommandMenuAnchor(anchor);
   }, [allowCommandMenuTrigger, attachedPaths, closeCommandMenu, closeCommandMenuKeepingDismissal, setCommandMenuTrigger]);
 
-  const restoreTextareaCaret = useCallback((caret: number) => {
+  const restoreTextareaCaret = useCallback((caret: number, nextDraft?: string) => {
     lastPlainSelectionRef.current = caret;
+    if (nextDraft?.includes("@model:pick.")) {
+      richPromotionCaretRef.current = caret;
+      setSmartLinkEditorEnabled(true);
+      return;
+    }
     requestAnimationFrame(() => {
       const node = textareaRef.current;
       if (!node) return;
@@ -6063,9 +6214,8 @@ function AgentChatComposerImpl({
       } catch {
         // selection may not apply if the node is detached; ignore
       }
-      resizeTextarea();
     });
-  }, [resizeTextarea]);
+  }, []);
 
   const createComposerTokenChipNode = useCallback((
     kind: "file" | "command" | "mention",
@@ -6635,10 +6785,10 @@ function AgentChatComposerImpl({
           })),
         // A model token needs no label table: the catalog names it. An unknown
         // model still becomes a chip, drawn as unavailable.
-        ...parseModelMentions(text).map((mention) => ({
+        ...composerModelMentions(text).map((mention) => ({
           start: mention.start,
           end: mention.end,
-          build: () => createModelChipNode(mention, describeChipModelRef.current(mention.modelId)),
+          build: () => createModelChipNode(mention, describeChipModelRef.current(mention.modelId), streamerModeRef.current),
         })),
         ...parseCloudMentions(text).map((mention) => ({
           start: mention.start,
@@ -6717,7 +6867,7 @@ function AgentChatComposerImpl({
       remaining -= length;
     }
 
-    let endRemaining = trigger.start + 1 + trigger.query.length;
+    let endRemaining = composerTriggerEnd(trigger);
     let endNode: Text = caretNode;
     let endOffset = caretOffset;
     for (const node of runNodes) {
@@ -6841,18 +6991,73 @@ function AgentChatComposerImpl({
     onDraftChange(`${head}${inserted}${tail}`);
   }, [browserTabInsertRequest, draft, draftStore, onDraftChange, placeCaretAfterChip, syncRichDraft, useRichComposer]);
 
+  const payerGroupsForModelChip = useCallback((info: ComposerModelInfo | null) => (
+    info
+      ? groupPayerOptionsBySource(
+          payerOptionsForModelGroup(
+            modelMentionOptionsRef.current,
+            info.provider,
+            info.canonicalModelId,
+            streamerModeRef.current,
+            info.title,
+          ),
+        )
+      : []
+  ), []);
+
   /** Light up one part of a model chip and open its list. */
   const openModelChipSegment = useCallback((chip: HTMLElement, segment: ModelChipSegment, engaged = true) => {
     const mention = parseModelMentionToken(chip.dataset.composerChipText ?? "");
     if (!mention) return;
     const info = describeChipModelRef.current(mention.modelId);
+    if (segment === "payer") {
+      const groups = payerGroupsForModelChip(info);
+      if (!groups.length) return;
+      let sourceIndex = 0;
+      let index = 0;
+      for (let gi = 0; gi < groups.length; gi += 1) {
+        const oi = groups[gi]!.options.findIndex((opt) => opt.modelId === mention.modelId);
+        if (oi >= 0) {
+          sourceIndex = gi;
+          index = oi;
+          break;
+        }
+      }
+      renderModelChip(chip, mention, info, "payer", streamerModeRef.current);
+      placeCaretAfterChip(chip);
+      setModelChipEdit({ chip, segment: "payer", index, sourceIndex, engaged });
+      return;
+    }
     const options = modelChipOptions(segment, info);
     const current = segment === "effort" ? mention.effort : mention.permission;
     const index = Math.max(0, options.findIndex((option) => option.value === current));
-    renderModelChip(chip, mention, info, segment);
+    renderModelChip(chip, mention, info, segment, streamerModeRef.current);
     placeCaretAfterChip(chip);
     setModelChipEdit({ chip, segment, index, engaged });
-  }, [placeCaretAfterChip]);
+  }, [payerGroupsForModelChip, placeCaretAfterChip]);
+
+  /** Write a switched payer (source/account/key or re-bound local connection) into the chip. */
+  const applyModelChipPayerOption = useCallback((
+    chip: HTMLElement,
+    option: ModelChipPayerOption,
+    active: ModelChipSegment | null,
+  ) => {
+    const mention = parseModelMentionToken(chip.dataset.composerChipText ?? "");
+    if (!mention) return;
+    const nextInfo = describeChipModelRef.current(option.modelId);
+    const nextEffort = nextInfo && nextInfo.reasoningTiers.length > 0
+      ? (mention.effort && nextInfo.reasoningTiers.includes(mention.effort)
+          ? mention.effort
+          : selectSupportedReasoningEffort({ tiers: nextInfo.reasoningTiers, advertisedDefault: null }))
+      : null;
+    const next = {
+      modelId: option.modelId,
+      effort: nextEffort,
+      permission: mention.permission ?? (nextInfo ? defaultModelPermission(nextInfo.provider) : null),
+    };
+    renderModelChip(chip, next, nextInfo, active, streamerModeRef.current);
+    syncRichDraft();
+  }, [syncRichDraft]);
 
   /** Write one option into the chip's token and redraw it. */
   const applyModelChipOption = useCallback((
@@ -6861,6 +7066,7 @@ function AgentChatComposerImpl({
     index: number,
     active: ModelChipSegment | null,
   ) => {
+    if (segment === "payer") return;
     const mention = parseModelMentionToken(chip.dataset.composerChipText ?? "");
     if (!mention) return;
     const info = describeChipModelRef.current(mention.modelId);
@@ -6868,7 +7074,7 @@ function AgentChatComposerImpl({
     const next = option
       ? { ...mention, ...(segment === "effort" ? { effort: option.value } : { permission: option.value }) }
       : mention;
-    renderModelChip(chip, next, info, active);
+    renderModelChip(chip, next, info, active, streamerModeRef.current);
     syncRichDraft();
   }, [syncRichDraft]);
 
@@ -6876,7 +7082,7 @@ function AgentChatComposerImpl({
     setModelChipEdit((current) => {
       if (current) {
         const mention = parseModelMentionToken(current.chip.dataset.composerChipText ?? "");
-        if (mention) renderModelChip(current.chip, mention, describeChipModelRef.current(mention.modelId), null);
+        if (mention) renderModelChip(current.chip, mention, describeChipModelRef.current(mention.modelId), null, streamerModeRef.current);
       }
       return null;
     });
@@ -6903,13 +7109,48 @@ function AgentChatComposerImpl({
   /** Keys while a chip part is open. Returns true when the key was used. */
   const handleModelChipEditKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
     if (!modelChipEdit) return false;
-    const { chip, segment, index, engaged } = modelChipEdit;
+    const { chip, segment, index, sourceIndex = 0, engaged } = modelChipEdit;
     if (!richEditorRef.current?.contains(chip)) {
       setModelChipEdit(null);
       return false;
     }
     const mention = parseModelMentionToken(chip.dataset.composerChipText ?? "");
-    const options = modelChipOptions(segment, mention ? describeChipModelRef.current(mention.modelId) : null);
+    const info = mention ? describeChipModelRef.current(mention.modelId) : null;
+    if (segment === "payer") {
+      const groups = payerGroupsForModelChip(info);
+      const safeSourceIdx = Math.min(Math.max(0, sourceIndex), Math.max(0, groups.length - 1));
+      const activeGroup = groups[safeSourceIdx];
+      if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && groups.length > 1) {
+        event.preventDefault();
+        const nextSourceIdx = (safeSourceIdx + (event.key === "ArrowRight" ? 1 : -1) + groups.length) % groups.length;
+        const firstOpt = groups[nextSourceIdx]?.options[0];
+        if (firstOpt) applyModelChipPayerOption(chip, firstOpt, "payer");
+        setModelChipEdit({ chip, segment: "payer", sourceIndex: nextSourceIdx, index: 0, engaged: true });
+        return true;
+      }
+      if ((event.key === "ArrowDown" || event.key === "ArrowUp") && activeGroup?.options.length) {
+        event.preventDefault();
+        const nextIdx = (index + (event.key === "ArrowDown" ? 1 : -1) + activeGroup.options.length) % activeGroup.options.length;
+        const nextOpt = activeGroup.options[nextIdx];
+        if (nextOpt) applyModelChipPayerOption(chip, nextOpt, "payer");
+        setModelChipEdit({ chip, segment: "payer", sourceIndex: safeSourceIdx, index: nextIdx, engaged: true });
+        return true;
+      }
+      if (event.key === "Tab") {
+        event.preventDefault();
+        stepModelChipEdit(event.shiftKey ? -1 : 1);
+        return true;
+      }
+      if (event.key === "Enter" || event.key === "Escape") {
+        event.preventDefault();
+        closeModelChipEdit();
+        placeCaretAfterChip(chip);
+        return true;
+      }
+      closeModelChipEdit();
+      return false;
+    }
+    const options = modelChipOptions(segment, info);
     const move = (nextIndex: number) => {
       const wrapped = (nextIndex + options.length) % options.length;
       applyModelChipOption(chip, segment, wrapped, segment);
@@ -6955,7 +7196,7 @@ function AgentChatComposerImpl({
     if (!mention) return;
     const info = cloudChipInfoRef.current;
     const options = cloudChipOptions(segment, info, mention);
-    const current = segment === "os" ? mention.os : (mention.size ?? "auto");
+    const current = cloudChipValue(mention, segment);
     const index = Math.max(0, options.findIndex((option) => option.value === current));
     cloudChipDirtyWhileOpenRef.current = false;
     renderCloudChip(chip, mention, info, segment);
@@ -6974,7 +7215,7 @@ function AgentChatComposerImpl({
     const info = cloudChipInfoRef.current;
     const option = cloudChipOptions(segment, info, mention)[index];
     if (!option || option.disabled) return;
-    const next = applyCloudMentionSegment(mention, segment, option.value);
+    const next = applyCloudMentionSegment(mention, segment, option.value, info);
     renderCloudChip(chip, next, info, active);
     syncRichDraft();
   }, [syncRichDraft]);
@@ -7109,10 +7350,9 @@ function AgentChatComposerImpl({
         } catch {
           // selection may not apply if the node is detached; ignore
         }
-        resizeTextarea();
       });
     }
-  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, resizeTextarea, useRichComposer]);
+  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, useRichComposer]);
 
   const dictationInstance = useId();
   const dictationOrigin = JSON.stringify([
@@ -7268,7 +7508,7 @@ function AgentChatComposerImpl({
       // removal from the tray, a machine switch). Bring the chips in step
       // first, so that draft reads as the editor's own text and the editor
       // keeps its nodes and caret instead of being rebuilt from text.
-      syncAttachmentChipNodes(editor);
+      const chipsSynced = syncAttachmentChipNodes(editor);
       const currentText = serializeRichEditor();
       let isStaleLocalDraft = false;
       if (draft === currentText) {
@@ -7280,10 +7520,17 @@ function AgentChatComposerImpl({
           isStaleLocalDraft = true;
         }
       }
-      const externalDraftChange = !isStaleLocalDraft
-        && shouldReconcileSmartLinkDraft(draft, currentText, lastSerializedDraftRef.current);
+      const hasUnackedLocalEdits = unackedLocalDraftsRef.current.length > 0;
+      const draftAuthoritativeAfterChipSync = chipsSynced
+        && draft !== currentText
+        && draft === lastSerializedDraftRef.current
+        && !hasUnackedLocalEdits;
+      const externalDraftChange = (!isStaleLocalDraft
+        && shouldReconcileSmartLinkDraft(draft, currentText, lastSerializedDraftRef.current))
+        || draftAuthoritativeAfterChipSync;
       if (externalDraftChange) {
         editor.textContent = draft;
+        lastSerializedDraftRef.current = draft;
         richSelectionRef.current = null;
         setSelectedSmartLinkNode(null);
         unackedLocalDraftsRef.current = [];
@@ -7424,7 +7671,7 @@ function AgentChatComposerImpl({
       const chips = Array.from(editor.querySelectorAll<HTMLElement>("[data-composer-chip='model']"))
         .filter((chip) => chip.dataset.composerChipText === pendingModelToken);
       const chip = chips[chips.length - 1];
-      const first = chip ? modelChipSegments(describeChipModelRef.current(chip.dataset.modelId ?? ""))[0] : null;
+      const first = chip ? initialOpenModelChipSegment(describeChipModelRef.current(chip.dataset.modelId ?? "")) : null;
       if (chip && first) openModelChipSegment(chip, first, false);
     }
 
@@ -7625,7 +7872,6 @@ function AgentChatComposerImpl({
     : devinPermissionMode ?? devinModeFromControls({ opencodePermissionMode: opencodePermissionMode ?? "edit" }, devinSurface);
   // A chat has no Normal; it starts as Ask, so the chip says Ask.
   const devinUse = devinSurface === "chat" ? devinChatPermissionMode(devinPicked) : devinPicked;
-  const cmsUse = slot?.cursorModeSnapshot ?? cursorModeSnapshot;
   const fastModeModelId =
     parallelChatMode && parallelConfiguringIndex != null
       ? (parallelModelSlots[parallelConfiguringIndex]?.modelId ?? "")
@@ -7680,19 +7926,17 @@ function AgentChatComposerImpl({
      drop actually lands. Its absence is meaningful rather than unknown: a chat
      with no remote binding is running on this Mac. */
   // A chat on an ADE Cloud lane says "ADE Cloud", not its computer's name, also once its lane has no computer.
-  const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId) && cursorRuntime !== "cloud");
+  const adeCloudLane = useComposerAdeCloudLane(composerMachineBinding, Boolean(sessionId));
   const copyComputerName = useChatLaunchCopyComputer(sessionId);
   const composerMachineName = sessionId
-    ? cursorRuntime === "cloud"
-      ? cloudTargetLabel
-      : adeCloudLane
+    ? (adeCloudLane
         ? ADE_CLOUD_NAME
         : copyComputerName
         ?? composerMachineLabel
         ?? chatPaneScope?.machineName
         ?? (composerMachineBinding?.kind === "remote"
           ? composerMachineBinding.runtimeName
-          : THIS_MACHINE_NAME)
+          : THIS_MACHINE_NAME))
     : null;
 
   const claudeSelectionMode = cpmUse === "plan" || im === "plan"
@@ -7792,10 +8036,6 @@ function AgentChatComposerImpl({
       if (parallelControlSlot) parallelControlSlot.onOpenCodePermissionModeChange(value);
       else onOpenCodePermissionModeChange?.(value);
     },
-    cursor: (value: string) => {
-      if (parallelControlSlot) parallelControlSlot.onCursorModeChange(value);
-      else onCursorModeChange?.(value);
-    },
     copilot: (mode: NonNullable<typeof copilotPermissionMode>) => onCopilotPermissionModeChange?.(mode),
     devin: (mode: AgentChatDevinPermissionMode) => {
       if (parallelControlSlot) parallelControlSlot.onOpenCodePermissionModeChange(openCodePermissionModeForDevin(mode));
@@ -7810,7 +8050,6 @@ function AgentChatComposerImpl({
     onMusePermissionModeChange,
     onDroidPermissionModeChange,
     onOpenCodePermissionModeChange,
-    onCursorModeChange,
     onCopilotPermissionModeChange,
   ]);
   const nativeControlPanel = useMemo(() => {
@@ -7912,32 +8151,6 @@ function AgentChatComposerImpl({
       );
     }
 
-    const cursorModeOption = resolveCursorModeOption(cmsUse);
-    if (sp === "cursor" && (cmsUse?.availableModeIds?.length || cursorModeOption)) {
-      const modeValue = typeof cursorModeOption?.currentValue === "string"
-        ? cursorModeOption.currentValue
-        : cmsUse?.currentModeId ?? "";
-      const modeChoices = cursorModeOption?.options?.length
-        ? cursorModeOption.options.map((option) => ({ value: option.value, label: option.label }))
-        : (cmsUse?.availableModeIds ?? []).map((modeId) => ({
-            value: modeId,
-            label: formatCursorModeLabel(modeId),
-          }));
-      const cursorModeOptions = modeChoices.map((option) => cursorPermissionPickerOption(option.value, option.label));
-      // Only the mode lives in the prompt box. Cursor's Fast is the model
-      // picker's Fast chip, and its other model options keep Cursor's default.
-      if (!modeChoices.length) return null;
-      return (
-        <PermissionModePicker
-          ariaLabel="Cursor mode"
-          selectedValue={modeValue || cursorModeOptions[0]?.value || ""}
-          options={withoutPlanning(cursorModeOptions)}
-          title={nativeLockTitle} disabled={nativeControlsDisabled || (!onCursorModeChange && !parallelControlSlot)}
-          onSelect={permissionAppliers.cursor}
-        />
-      );
-    }
-
     // Pi's "plan" tier is only its read-only tool set, not a planning mode,
     // so a personal pane keeps it (no `withoutPlanning`).
     if (sp === "pi") {
@@ -7971,14 +8184,12 @@ function AgentChatComposerImpl({
     nativeControlsDisabled,
     nativeLockTitle,
     hideNativeControls,
-    onCursorModeChange,
     onDroidPermissionModeChange,
     copilotPermissionMode,
     onCopilotPermissionModeChange,
     onMusePermissionModeChange,
     onOpenCodePermissionModeChange,
     permissionAppliers,
-    cmsUse,
     dpmUse,
     mpmUse,
     devinUse,
@@ -8018,8 +8229,6 @@ function AgentChatComposerImpl({
     musePermissionMode: mpmUse,
     devinPermissionMode: devinUse,
     devinPermissionSurface: devinSurface,
-    cursorModeSnapshot: cmsUse,
-    cursorModeOption: resolveCursorModeOption(cmsUse),
     codexPreset,
     onModelChange,
     onReasoningEffortChange,
@@ -8032,7 +8241,6 @@ function AgentChatComposerImpl({
     applyCopilotMode: permissionAppliers.copilot,
     applyMuseMode: permissionAppliers.muse,
     applyDevinMode: permissionAppliers.devin,
-    applyCursorMode: permissionAppliers.cursor,
     applyCodexPreset,
   }, {
     anchorElement: () => {
@@ -8094,7 +8302,7 @@ function AgentChatComposerImpl({
       requestAnimationFrame(() => richEditorRef.current?.focus({ preventScroll: true }));
     } else {
       onDraftChange(entry.text);
-      restoreTextareaCaret(entry.text.length);
+      restoreTextareaCaret(entry.text.length, entry.text);
     }
     onPromptHistoryNavigate?.(entry);
   }, [onDraftChange, onPromptHistoryNavigate, restoreTextareaCaret, setRichEditorText, useRichComposer]);
@@ -8130,7 +8338,7 @@ function AgentChatComposerImpl({
       requestAnimationFrame(() => richEditorRef.current?.focus({ preventScroll: true }));
     } else {
       onDraftChange(text);
-      restoreTextareaCaret(text.length);
+      restoreTextareaCaret(text.length, text);
     }
     onPromptHistoryNavigate?.(null);
     if (promptHistoryStash) {
@@ -8218,7 +8426,7 @@ function AgentChatComposerImpl({
   const acceptPromptSuggestion = (text: string) => {
     if (!useRichComposer) {
       onDraftChange(text);
-      restoreTextareaCaret(text.length);
+      restoreTextareaCaret(text.length, text);
       return;
     }
     setRichEditorText(text);
@@ -8368,6 +8576,8 @@ function AgentChatComposerImpl({
       if (event.key === "Escape") { event.preventDefault(); dismissCommandMenu(commandMenuTrigger); return; }
       if (event.key === "ArrowDown") { event.preventDefault(); commandMenuRef.current?.moveDown(); return; }
       if (event.key === "ArrowUp") { event.preventDefault(); commandMenuRef.current?.moveUp(); return; }
+      if (event.key === "ArrowRight" && commandMenuRef.current?.cycleRight?.()) { event.preventDefault(); return; }
+      if (event.key === "ArrowLeft" && commandMenuRef.current?.cycleLeft?.()) { event.preventDefault(); return; }
       if (event.key === "Enter" || event.key === "Tab") {
         if (commandMenuRef.current?.selectCurrent()) { event.preventDefault(); return; }
         // No matching row (e.g. "check /tmp"): close the menu and let
@@ -8468,9 +8678,11 @@ function AgentChatComposerImpl({
     const shouldSend = sendOnEnter ? !commandEnter : commandEnter;
     if (!shouldSend) return;
     event.preventDefault();
+    // A held send key repeats: only a fresh press sends. A repeat must not send
+    // what the first press just put here (a draft it opened from the list).
+    if (event.repeat) return;
     // Still transcribing: the send waits for the transcript to land.
     if (dictationPhase === "transcribing") {
-      if (event.repeat) return;
       sendAfterDictationRef.current = { sessionId: sessionId ?? null, inserted: false };
       return;
     }
@@ -8478,7 +8690,7 @@ function AgentChatComposerImpl({
   };
 
   const sendFromEnter = () => {
-    // During a Claude or Cursor turn, Enter follows the delivery mode selected
+    // During a Claude turn, Enter follows the delivery mode selected
     // from the split send button. Other providers keep queue-on-Enter.
     if (turnActive && activeTurnSendMenuEnabled) {
       if (activeSteerEnabled) submitActiveTurnDraft();
@@ -8524,9 +8736,51 @@ function AgentChatComposerImpl({
     draftStore ? draftStore.get() : latestDraftRef.current
   ), [draftStore]);
   const hasDraftText = draft.trim().length > 0;
-  const stableHandleRemoveAttachment = useLatestCallback(handleRemoveAttachment);
-  const stableOnDraftChange = useLatestCallback(onDraftChange);
-  const stableOnAddAttachment = useLatestCallback(onAddAttachment);
+  // Monotonic content edit revision: advances on every draft text edit (even
+  // delete + retype of identical text) and every attachment add/remove/replace.
+  // When `draftStore` is present, text edits are counted ONLY via
+  // `draftStore.subscribe` so a delayed render catching up to `draftStore.get()`
+  // never double-counts the same edit.
+  const composerContentEditRevRef = useRef(0);
+  const prevComposerDraftPropRef = useRef(draftProp);
+  const prevComposerAttachmentsPropRef = useRef(attachments);
+  if (!draftStore) {
+    if (prevComposerDraftPropRef.current !== draftProp) {
+      prevComposerDraftPropRef.current = draftProp;
+      composerContentEditRevRef.current += 1;
+    }
+  } else {
+    prevComposerDraftPropRef.current = draftProp;
+  }
+  const attachmentsChanged = prevComposerAttachmentsPropRef.current !== attachments && (
+    prevComposerAttachmentsPropRef.current.length !== attachments.length
+    || prevComposerAttachmentsPropRef.current.some((item, index) => item !== attachments[index])
+  );
+  if (attachmentsChanged) {
+    prevComposerAttachmentsPropRef.current = attachments;
+    composerContentEditRevRef.current += 1;
+  } else {
+    prevComposerAttachmentsPropRef.current = attachments;
+  }
+  useEffect(() => {
+    if (!draftStore) return undefined;
+    return draftStore.subscribe(() => {
+      composerContentEditRevRef.current += 1;
+    });
+  }, [draftStore]);
+  const getComposerContentEditRev = useCallback(() => composerContentEditRevRef.current, []);
+  const stableHandleRemoveAttachment = useLatestCallback((path: string) => {
+    composerContentEditRevRef.current += 1;
+    return handleRemoveAttachment(path);
+  });
+  const stableOnDraftChange = useLatestCallback((value: string) => {
+    composerContentEditRevRef.current += 1;
+    return onDraftChange(value);
+  });
+  const stableOnAddAttachment = useLatestCallback((attachment: AgentChatFileRef) => {
+    composerContentEditRevRef.current += 1;
+    return onAddAttachment(attachment);
+  });
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
   const questionSeenOpenRef = useRef(false);
@@ -9083,14 +9337,20 @@ function AgentChatComposerImpl({
         restoreTextareaCaret(next.caret);
       }
     } else if (item.type === "model" && commandMenuTrigger) {
-      // Shared with the model picker's Recents, so the next `@` leads with it.
-      recordModelRecent(item.model.modelId);
+      // A machine-specific bound choice never enters the synced model history.
+      if (isBoundMentionConnection(item.model.modelId)) {
+        if (!describeChipModelRef.current(item.model.modelId)) return;
+      } else {
+        recordModelRecent(item.model.searchModelId ?? item.model.modelId);
+      }
+      prefetchAgentTool(item.model.provider);
       const mention = initialModelMention(item.model);
       const token = formatModelMentionToken(mention);
       if (useRichComposer) {
-        const chip = createModelChipNode(mention, describeChipModelRef.current(mention.modelId));
+        const info = describeChipModelRef.current(mention.modelId);
+        const chip = createModelChipNode(mention, info, streamerModeRef.current);
         if (replaceRichTriggerWith({ node: chip, triggerLabel: item.model.title })) {
-          const first = modelChipSegments(describeChipModelRef.current(mention.modelId))[0];
+          const first = initialOpenModelChipSegment(info);
           if (first) openModelChipSegment(chip, first, false);
         } else {
           insertTextIntoRichEditor(`${token} `);
@@ -9102,7 +9362,7 @@ function AgentChatComposerImpl({
         const trigger = composerTriggerForSelection(commandMenuTrigger, item.model.title, "mention");
         const next = replaceComposerTriggerSpan(draft, trigger, `${token} `);
         onDraftChange(next.text);
-        restoreTextareaCaret(next.caret);
+        restoreTextareaCaret(next.caret, next.text);
       }
     } else if (item.type === "cloud" && commandMenuTrigger) {
       const info = cloudChipInfoRef.current;
@@ -9169,7 +9429,180 @@ function AgentChatComposerImpl({
       }
     }
     closeCommandMenu();
-  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openCloudChipSegment, openModelChipSegment, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
+  }, [attachmentTransferPending, attachBlockedReason, canAttach, closeCommandMenu, commandMenuTrigger, composerInputLocked, draft, effectiveSlashCommands, handleSlashSelect, insertTextIntoRichEditor, onAddAttachment, onDraftChange, onMentionLabelChange, openCloudChipSegment, openModelChipSegment, prefetchAgentTool, recordModelRecent, replaceRichTriggerWith, restoreTextareaCaret, setAttachError, useRichComposer]);
+
+  const handleBrowseAllModelsFromAtMenu = useCallback((query?: string) => {
+    pendingBrowseTagTriggerRef.current = commandMenuTrigger;
+    closeCommandMenu();
+    setLocalModelPickerOpenRequest((prev) => ({
+      key: (prev?.key ?? 0) + 1,
+      target: {
+        kind: "tag",
+        ...(query ? { query } : {}),
+      },
+    }));
+  }, [closeCommandMenu, commandMenuTrigger]);
+
+  const handleTagModelFromPicker = useCallback((pickedModelId: string, options?: ModelPickerSelection) => {
+    const browseTrigger = pendingBrowseTagTriggerRef.current;
+    pendingBrowseTagTriggerRef.current = null;
+    if (composerInputLocked) return;
+
+    ensureRuntimeCatalogDescriptors(modelCatalogScopeKey, true);
+    const descriptor = resolveModelDescriptorWithRuntimeCatalog(pickedModelId, modelCatalogScopeKey, modelsFromAccount)
+      ?? getModelById(pickedModelId);
+    const provider = options?.connection?.harness
+      ?? (descriptor ? resolveProviderGroupForModel(descriptor) : "other");
+
+    // Resolve the exact token: only accept a bound `pick.v1.*` that matches an
+    // already-validated ready entry in `modelMentionOptionsRef` (never synthesize
+    // a bound token for a disabled, unauthed, or blocked connection).
+    let suggestion: ComposerModelSuggestion | null = null;
+    if (options?.connection && connections?.machineKey) {
+      const pick = {
+        machineKey: connections.machineKey,
+        harness: options.connection.harness,
+        source: options.connection.source,
+        id: options.connection.id,
+        ...(options.connection.keyVersion ? { keyVersion: options.connection.keyVersion } : {}),
+        modelId: pickedModelId,
+      };
+      const encoded = encodeMentionConnection(pick);
+      if (encoded) {
+        suggestion = modelMentionOptionsRef.current.find((row) =>
+          row.modelId === encoded && (row.availability ?? "ready") === "ready",
+        ) ?? null;
+      }
+    }
+
+    if (!suggestion) {
+      // Only fall back to an existing ready option for non-connection harnesses or
+      // free models; for connection harnesses when `options?.connection` was omitted
+      // (disabled/blocked/unauthed row), never silently substitute a different payer.
+      const free = descriptor ? isFreeModel(descriptor) : false;
+      const matching = modelMentionOptionsRef.current.filter((row) =>
+        (row.provider ?? "other") === provider && (row.searchModelId ?? row.modelId) === pickedModelId,
+      );
+      if (free || !connections || !isConnectionHarness(provider)) {
+        suggestion = matching.find((row) => (row.availability ?? "ready") === "ready")
+          ?? matching.find((row) => row.availability === "other-machine")
+          ?? matching[0]
+          ?? null;
+      } else {
+        suggestion = matching.find((row) => row.availability === "other-machine")
+          ?? matching.find((row) => row.availability === "not-signed-in")
+          ?? null;
+      }
+    }
+
+    if (!suggestion) {
+      const base = descriptor
+        ? composerModelSuggestion(descriptor)
+        : {
+            modelId: pickedModelId,
+            title: pickedModelId,
+            subtitle: provider,
+            provider,
+            reasoningTiers: [],
+            defaultEffort: null,
+            defaultPermission: defaultModelPermission(provider),
+          };
+      const free = descriptor ? isFreeModel(descriptor) : false;
+      const familyUnauthed = !free && descriptor
+        && (providerAuthStatus?.[descriptor.family] === "unauthed" || providerRuntimeMissing?.[descriptor.family] === true);
+      // Never fall back to a bare unbound modelId for a non-free connection-harness
+      // model when no ready bound connection exists — emit `pick.ref.v1.*` instead.
+      const needsUnboundRef = familyUnauthed || (!free && Boolean(connections) && isConnectionHarness(provider));
+      if (needsUnboundRef) {
+        const machines = crossMachineAvailability.machinesForProvider(provider, pickedModelId);
+        const reason = machines.length > 0 ? "other-machine" : "not-signed-in";
+        const refToken = encodeMentionModelRef({
+          reason,
+          harness: provider,
+          modelId: pickedModelId,
+          machines: reason === "other-machine"
+            ? machines.slice(0, 16).map((m) => ({
+                ...(m.machineKey ? { machineKey: m.machineKey } : {}),
+                name: m.name,
+                online: m.online,
+              }))
+            : [],
+        });
+        if (refToken) {
+          suggestion = {
+            ...base,
+            modelId: refToken,
+            searchModelId: pickedModelId,
+            availability: reason,
+            ...(reason === "other-machine" ? { otherMachines: machines } : {}),
+          };
+        }
+      }
+      if (!suggestion) suggestion = base;
+    }
+
+    if (!isBoundMentionConnection(suggestion.modelId)) {
+      recordModelRecent(suggestion.searchModelId ?? suggestion.modelId);
+    }
+    prefetchAgentTool(suggestion.provider);
+
+    const mention = initialModelMention(suggestion);
+    const token = formatModelMentionToken(mention);
+    const currentDraft = getComposerDraft();
+
+    const browsePrefix = browseTrigger?.modelsOnly ? "@@" : "@";
+    const browseEnd = browseTrigger ? composerTriggerEnd(browseTrigger) : -1;
+    const liveBrowseTrigger = browseTrigger && browseEnd <= currentDraft.length
+      ? detectComposerTrigger(currentDraft, browseEnd)
+      : null;
+    if (
+      browseTrigger
+      && liveBrowseTrigger
+      && liveBrowseTrigger.type === browseTrigger.type
+      && liveBrowseTrigger.start === browseTrigger.start
+      && liveBrowseTrigger.query === browseTrigger.query
+      && Boolean(liveBrowseTrigger.modelsOnly) === Boolean(browseTrigger.modelsOnly)
+      && currentDraft.slice(browseTrigger.start, browseEnd) === `${browsePrefix}${browseTrigger.query}`
+    ) {
+      const trigger = composerTriggerForSelection(browseTrigger, suggestion.title, "mention");
+      const next = replaceComposerTriggerSpan(currentDraft, trigger, `${token} `);
+      pendingModelChipTokenRef.current = token;
+      onDraftChange(next.text);
+      if (!useRichComposer) restoreTextareaCaret(next.caret, next.text);
+      return;
+    }
+
+    if (useRichComposer && richEditorRef.current) {
+      const info = describeChipModelRef.current(mention.modelId);
+      const chip = createModelChipNode(mention, info, streamerModeRef.current);
+      const caret = Math.min(Math.max(0, getRichCursorTextOffset()), currentDraft.length);
+      const needsLeadingSpace = caret > 0 && !/\s$/.test(currentDraft.slice(0, caret));
+      const needsTrailingSpace = !/^\s/.test(currentDraft.slice(caret));
+      insertNodeAtTextOffset(richEditorRef.current, chip, caret);
+      if (needsLeadingSpace) chip.before(document.createTextNode(" "));
+      if (needsTrailingSpace) chip.after(document.createTextNode(" "));
+      syncRichDraft();
+      const first = initialOpenModelChipSegment(info);
+      if (first) openModelChipSegment(chip, first, false);
+      else placeCaretAfterChip(chip);
+      return;
+    }
+
+    const caret = Math.min(Math.max(0, lastPlainSelectionRef.current ?? currentDraft.length), currentDraft.length);
+    const head = currentDraft.slice(0, caret);
+    const tail = currentDraft.slice(caret);
+    const inserted = `${head && !/\s$/.test(head) ? " " : ""}${token}${/^\s/.test(tail) ? "" : " "}`;
+    pendingModelChipTokenRef.current = token;
+    onDraftChange(`${head}${inserted}${tail}`);
+    restoreTextareaCaret(head.length + inserted.length, `${head}${inserted}${tail}`);
+  }, [composerInputLocked, connections, crossMachineAvailability, getComposerDraft, getRichCursorTextOffset, insertNodeAtTextOffset, modelCatalogScopeKey, modelsFromAccount, onDraftChange, openModelChipSegment, placeCaretAfterChip, prefetchAgentTool, providerAuthStatus, providerRuntimeMissing, recordModelRecent, restoreTextareaCaret, syncRichDraft, useRichComposer]);
+
+  const effectiveModelPickerOpenRequestKey = localModelPickerOpenRequest?.key ?? modelPickerOpenRequestKey;
+  const effectiveModelPickerOpenRequestTarget = localModelPickerOpenRequest?.target ?? modelPickerOpenRequestTarget ?? null;
+  const handleEffectiveModelPickerOpenRequestHandled = useCallback(() => {
+    setLocalModelPickerOpenRequest(null);
+    onModelPickerOpenRequestHandled?.();
+  }, [onModelPickerOpenRequestHandled]);
 
   const handleRichEditorInput = useCallback((event?: React.FormEvent<HTMLDivElement>) => {
     if (suppressRichInputSyncRef.current) return;
@@ -9204,7 +9637,7 @@ function AgentChatComposerImpl({
       return;
     }
     setCommandMenuTrigger(context.trigger);
-    const anchor = getCommandMenuAnchor(editor);
+    const anchor = getCommandMenuAnchor(editor, composerNoticeRef.current);
     if (anchor) setCommandMenuAnchor(anchor);
     captureRichSelection();
   }, [allowCommandMenuTrigger, captureRichSelection, clearPromptHistory, closeCommandMenu, closeCommandMenuKeepingDismissal, disarmAttachmentChip, emitRichDraft, getRichTriggerContext, removeAttachmentsForDeletedChips, serializeRichEditor, setCommandMenuTrigger, tokenizeSmartLinksInEditor]);
@@ -9220,8 +9653,7 @@ function AgentChatComposerImpl({
   /**
    * Draft text, or any selected visual/issue context. This is the composer's one
    * content test, so the enable predicates and the submit guards cannot disagree.
-   * File attachments stay separate because local file-only sends are opt-in and
-   * Cursor Cloud validates its own file-delivery path.
+   * File attachments stay separate because local file-only sends are opt-in.
    */
   const threadCommentSendCount = threadCommentsSessionId ? countCommentsForNextSend(threadComments) : 0;
   /** Send, merged with the pending-comments pill when the chat has comments. */
@@ -9303,46 +9735,176 @@ function AgentChatComposerImpl({
     permissionMode: schedulePermissionMode,
     thinking: reasoningEffort ?? null,
   }), [modelId, reasoningEffort, schedulePermissionMode, sessionProvider, slot?.sessionProvider]);
+  const latestScheduleConfigRef = useRef(scheduleConfig);
+  latestScheduleConfigRef.current = scheduleConfig;
+  const latestScheduledSendContextRef = useRef(scheduledSendContext);
+  latestScheduledSendContextRef.current = scheduledSendContext;
 
   const openComposerSchedule = useCallback(() => {
+    const owner: ScheduleOwner = { ...latestScheduleOwnerRef.current, accountStamp: accountReadStamp() };
+    scheduleRequestIdRef.current += 1;
     setScheduleError(null);
-    setScheduleRequest({ mode: "composer" });
-  }, []);
+    setScheduleBusy(false);
+    setDeferredScheduleFailureForOwner(owner, null);
+    setScheduleRequest({
+      mode: "composer",
+      owner,
+      targets: scheduleTargets,
+      config: scheduleConfig,
+      binding: composerMachineBinding ?? null,
+    });
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const openDraftSchedule = useCallback((entry: DraftEntry) => {
+    const owner: ScheduleOwner = { ...latestScheduleOwnerRef.current, accountStamp: accountReadStamp() };
+    scheduleRequestIdRef.current += 1;
     setScheduleError(null);
-    setScheduleRequest({ mode: "draft", entry });
-  }, []);
+    setScheduleBusy(false);
+    setDeferredScheduleFailureForOwner(owner, null);
+    setScheduleRequest({
+      mode: "draft",
+      entry,
+      expectedVersion: draftVersionGuard(entry),
+      owner,
+      targets: scheduleTargets,
+      config: scheduleConfig,
+      binding: composerMachineBinding ?? null,
+    });
+  }, [composerMachineBinding, scheduleConfig, scheduleTargets, setDeferredScheduleFailureForOwner]);
 
   const submitSchedule = useCallback(async (input: DraftScheduleInput) => {
     const request = scheduleRequest;
     if (!request) return;
+    const liveOwner = latestScheduleOwnerRef.current;
+    const liveConfig = latestScheduleConfigRef.current;
+    const liveContext = latestScheduledSendContextRef.current;
+    // Hard ownership gate: never submit a stale schedule across chat A -> B,
+    // draft scope, lane, binding, or real account changes (local or remote).
+    if (
+      !sameScheduleOwner(request.owner, liveOwner)
+      || !isAccountReadCurrent(request.owner.accountStamp)
+      || (input.targetKind === "existing" && input.targetSessionId !== request.owner.sessionId)
+    ) {
+      scheduleRequestIdRef.current += 1;
+      setScheduleRequest(null);
+      setScheduleBusy(false);
+      setScheduleError(null);
+      return;
+    }
+    // Revalidate selected lane for new-chat schedules against the live lanes list.
+    if (input.targetKind === "new") {
+      const laneValid = Boolean(
+        liveContext
+        && input.targetLaneId
+        && (liveContext.lanes.length === 0 || liveContext.lanes.some((lane) => lane.id === input.targetLaneId)),
+      );
+      if (!laneValid) {
+        setScheduleError("That lane is no longer available.");
+        return;
+      }
+    }
+    // Revalidate effort/model/permission against the live composer config so
+    // an elevated permission change or model/effort switch never submits stale settings.
+    if (
+      (input.provider ?? null) !== (liveConfig.provider ?? null)
+      || (input.modelId ?? null) !== (liveConfig.modelId ?? null)
+      || (input.permissionMode ?? null) !== (liveConfig.permissionMode ?? null)
+      || (input.thinking ?? null) !== (liveConfig.thinking ?? null)
+    ) {
+      setScheduleRequest((prev) => (prev ? { ...prev, config: liveConfig } : prev));
+      setScheduleError("Composer settings changed. Review and schedule again.");
+      return;
+    }
+    const submitSeq = scheduleRequestIdRef.current;
+    const submitOwner = request.owner;
+    const editRevAtSubmit = composerContentEditRevRef.current;
     setScheduleBusy(true);
     setScheduleError(null);
     try {
       if (request.mode === "draft") {
+        const isRescheduleAuthorized = () => (
+          scheduleRequestIdRef.current === submitSeq
+          && isAccountReadCurrent(submitOwner.accountStamp)
+          && sameScheduleOwner(submitOwner, latestScheduleOwnerRef.current)
+        );
+        if (!isRescheduleAuthorized()) {
+          return;
+        }
         const draftsApi = agentChatApiRef.current?.drafts;
-        const updated = draftsApi && typeof draftsApi.update === "function"
-          ? await withChatPin(composerMachineBinding, (chatPin) => draftsApi.update({ id: request.entry.id, schedule: input }, chatPin))
-          : await withChatPin(composerMachineBinding, (chatPin) => window.ade.agentChat.drafts.update(
-            { id: request.entry.id, schedule: input },
-            chatPin,
-          ));
-        if (!updated) throw new Error("That draft was taken on another machine.");
+        const listDraftsForCheck = draftsApi && typeof draftsApi.list === "function"
+          ? () => withChatPin(request.binding, (chatPin) => draftsApi.list(chatPin))
+          : typeof window.ade?.agentChat?.drafts?.list === "function"
+            ? () => withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.list(chatPin))
+            : null;
+        const updateDraftGuarded = (payload: Parameters<typeof window.ade.agentChat.drafts.update>[0]) => (
+          draftsApi && typeof draftsApi.update === "function"
+            ? withChatPin(request.binding, (chatPin) => draftsApi.update(payload, chatPin))
+            : withChatPin(request.binding, (chatPin) => window.ade.agentChat.drafts.update(payload, chatPin))
+        );
+        const rescheduleResult = await rescheduleDraftWithGuards({
+          entryId: request.entry.id,
+          expected: request.expectedVersion,
+          schedule: input,
+          listDrafts: listDraftsForCheck,
+          updateDraft: updateDraftGuarded,
+          isStillAuthorized: isRescheduleAuthorized,
+        });
+        if (rescheduleResult.status === "superseded") {
+          return;
+        }
       } else {
-        const created = await draftsRef.current?.activateScheduled(input);
+        const created = await draftsRef.current?.activateScheduled(input, {
+          sessionId: submitOwner.sessionId,
+          draftScopeKey: submitOwner.draftScopeKey,
+          laneId: submitOwner.laneId,
+          bindingKey: submitOwner.bindingKey,
+          accountStamp: submitOwner.accountStamp,
+          contentEditRev: editRevAtSubmit,
+        });
         if (!created) throw new Error("There was nothing to schedule.");
       }
-      draftsRef.current?.reload();
-      setScheduleRequest(null);
+      if (
+        isAccountReadCurrent(submitOwner.accountStamp)
+        && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+      ) {
+        draftsRef.current?.reload();
+      }
+      if (scheduleRequestIdRef.current === submitSeq) {
+        setScheduleRequest(null);
+      }
     } catch (scheduleFailure) {
-      setScheduleError(scheduleFailure instanceof Error
-        ? scheduleFailure.message
-        : "Could not schedule this send.");
+      if (isDraftOperationSupersededError(scheduleFailure)) {
+        return;
+      }
+      if (!isAccountReadCurrent(submitOwner.accountStamp)) {
+        return;
+      }
+      const message = formatDraftActionError(scheduleFailure, "Could not schedule this send.");
+      if (
+        request.mode === "draft"
+        && isAccountReadCurrent(submitOwner.accountStamp)
+        && latestScheduleOwnerRef.current.bindingKey === submitOwner.bindingKey
+      ) {
+        draftsRef.current?.reload();
+      }
+      if (
+        scheduleRequestIdRef.current === submitSeq
+        && composerVisibleRef.current
+        && sameScheduleOwner(submitOwner, latestScheduleOwnerRef.current)
+      ) {
+        setScheduleError(message);
+      } else {
+        // The popover was dismissed while the save was in flight (parked or
+        // switched chats): retain a per-owner inline error so the right owner
+        // sees it on return without reopening any portal over another tab.
+        setDeferredScheduleFailureForOwner(submitOwner, message);
+      }
     } finally {
-      setScheduleBusy(false);
+      if (scheduleRequestIdRef.current === submitSeq) {
+        setScheduleBusy(false);
+      }
     }
-  }, [composerMachineBinding, scheduleRequest]);
+  }, [scheduleRequest, setDeferredScheduleFailureForOwner]);
 
   // A model with a context window choice (Copilot's long tier): the hint may
   // suggest the window too. Read from the model, so any provider that lists
@@ -9513,11 +10075,7 @@ function AgentChatComposerImpl({
   }, [dictationPhaseNow, sendFromEnterLatest, sessionId]);
 
   /**
-   * The request behind `askQuestionActive`, narrowed for the card. There is
-   * deliberately no second "answer the card above" banner — that banner sat on
-   * a composer `composerInputLocked` had already hard-locked, so the composer
-   * was dead and wearing a sign saying so. Now it is not locked at all: the
-   * editor moves into the card and stays fully live.
+   * A blocking question uses the editor in the card as its answer field.
    */
   const askQuestionRequest = askQuestionActive && pendingInput ? pendingInput : null;
   // With its chat: two chats can have a card of one id (`openAnswersKey`), and one pane shows both in turn.
@@ -9714,71 +10272,6 @@ function AgentChatComposerImpl({
           </button>
         </div>
       </ComposerAnchorMenu>
-  ) : null;
-
-  // The account menu. It sits above the same trigger the issue menu uses, and
-  // only ever lists accounts this machine can actually launch on — never a
-  // provider's own sign-ins dressed up as a choice.
-  const accountMenu = showLaunchAccountMenu && onLaunchAccountChange && accountMenuOpen ? (
-    <ComposerAnchorMenu
-      anchorRef={issueContextButtonRef}
-      ariaLabel="Account for the next launch"
-      onClose={() => setAccountMenuOpen(false)}
-      onCloseWithFocus={closeAccountMenu}
-      remeasureKey={`${launchAccountRows.length}:${launchAccountsError}`}
-    >
-        <div className="border-b border-fg/[0.04] px-3 py-2" role="presentation">
-          <div className="font-sans text-[length:calc(var(--chat-font-size)*11/14)] font-semibold text-fg/80">Account</div>
-        </div>
-        <div className="p-1" role="presentation">
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={launchAccountId == null}
-            className="ade-chat-drawer-row flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/75"
-            onClick={() => {
-              onLaunchAccountChange(null);
-              closeAccountMenu();
-            }}
-          >
-            <span className="min-w-0 flex-1">
-              <span className="block font-medium">Default (machine picks)</span>
-            </span>
-            {launchAccountId == null ? <Check className="h-3 w-3 shrink-0" size={12} weight="bold" aria-hidden /> : null}
-          </button>
-          {launchAccountsError ? (
-            <div className="px-3 py-2 font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-muted-fg/70">
-              <span className="block">Couldn't load accounts for this machine.</span>
-              <button
-                type="button"
-                role="menuitem"
-                className="mt-1 font-medium text-fg/80 underline-offset-2 hover:underline"
-                onClick={() => setLaunchAccountsReloadKey((key) => key + 1)}
-              >
-                Retry
-              </button>
-            </div>
-          ) : null}
-          {!launchAccountsError && launchAccountChoices.map((account) => (
-            <button
-              key={account.id}
-              type="button"
-              role="menuitemradio"
-              aria-checked={launchAccountId === account.id}
-              className="ade-chat-drawer-row flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left font-sans text-[length:calc(var(--chat-font-size)*11/14)] text-fg/75"
-              onClick={() => {
-                onLaunchAccountChange(account.id);
-                closeAccountMenu();
-              }}
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block truncate font-medium">{providerAccountDisplayName(account)}</span>
-              </span>
-              {launchAccountId === account.id ? <Check className="h-3 w-3 shrink-0" size={12} weight="bold" aria-hidden /> : null}
-            </button>
-          ))}
-        </div>
-    </ComposerAnchorMenu>
   ) : null;
 
   const selectedLinearContextIssue = contextAttachments.find(
@@ -10114,13 +10607,20 @@ function AgentChatComposerImpl({
       {!hideModelControls && parallelChatMode && parallelConfiguringIndex != null && parallelModelSlots[parallelConfiguringIndex] ? (
         <>
           <ModelPicker
+            cloudChatMode={cloudChatMode}
+            cloudKeyScope={cloudKeyScope}
+            cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+            cloudCodexKeyStatus={cloudCodexKeyStatus}
+            cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+            cloudCodexKeyDefault={cloudCodexKeyDefault}
+            grokBilling={grokBilling ? { ...grokBilling, appliesImmediately: false } : null}
+            {...(connections ? { connections } : {})}
             value={parallelModelSlots[parallelConfiguringIndex]!.modelId}
             onChange={(next, options) =>
-              onParallelSlotModelChange?.(parallelConfiguringIndex, next, options)}
+              onParallelSlotModelChange(parallelConfiguringIndex, next, options)}
             {...(availableModelIds ? { availableModelIds } : {})}
             constrainToAvailableModelIds={constrainModelSelection}
             {...(skipRuntimeCatalogFilter ? { skipRuntimeCatalogFilter: true } : {})}
-            {...(cursorAvailabilityMode ? { cursorAvailabilityMode } : {})}
             {...(providerAuthStatus ? { providerAuthStatus } : {})}
             {...(providerRuntimeMissing ? { providerRuntimeMissing } : {})}
             {...(onOpenAiSettings ? { onOpenSignIn: onOpenAiSettings } : {})}
@@ -10179,6 +10679,14 @@ function AgentChatComposerImpl({
             className="ade-chat-composer-model-slot shrink [&_button:disabled]:pointer-events-none"
           >
           <ModelPicker
+            cloudChatMode={cloudChatMode}
+            cloudKeyScope={cloudKeyScope}
+            cloudClaudeKeyStatus={cloudClaudeKeyStatus}
+            cloudCodexKeyStatus={cloudCodexKeyStatus}
+            cloudClaudeKeyDefault={cloudClaudeKeyDefault}
+            cloudCodexKeyDefault={cloudCodexKeyDefault}
+            grokBilling={grokBilling}
+            {...(connections ? { connections } : {})}
             // The picker's own box shrinks with the slot; without this it keeps
             // the whole name's width and spills under Copilot's mid-turn
             // context chip.
@@ -10186,14 +10694,16 @@ function AgentChatComposerImpl({
             value={modelId}
             emptyLabel={modelEmptyLabel}
             onChange={onModelChange}
-            {...(activeHarnessPreset ? { activePreset: activeHarnessPreset } : {})}
+            onOpenChange={handleModelPickerOpenChange}
+            {...(!composerInputLocked ? { onTagModel: handleTagModelFromPicker } : {})}
+            {...(activeHarnessPreset && !(connections && isConnectionRoute(activeHarnessPresetId)) ? { activePreset: activeHarnessPreset } : {})}
             activePresetId={activeHarnessPresetId}
-            openRequestKey={modelPickerOpenRequestKey}
-            onOpenRequestHandled={onModelPickerOpenRequestHandled}
+            openRequestKey={effectiveModelPickerOpenRequestKey}
+            openRequestTarget={effectiveModelPickerOpenRequestTarget}
+            onOpenRequestHandled={handleEffectiveModelPickerOpenRequestHandled}
             {...(availableModelIds ? { availableModelIds } : {})}
             constrainToAvailableModelIds={constrainModelSelection}
             {...(skipRuntimeCatalogFilter ? { skipRuntimeCatalogFilter: true } : {})}
-            {...(cursorAvailabilityMode ? { cursorAvailabilityMode } : {})}
             {...(providerAuthStatus ? { providerAuthStatus } : {})}
             {...(providerRuntimeMissing ? { providerRuntimeMissing } : {})}
             {...(onOpenAiSettings ? { onOpenSignIn: onOpenAiSettings } : {})}
@@ -10201,6 +10711,7 @@ function AgentChatComposerImpl({
             catalogScopeKey={modelCatalogScopeKey}
             allowCliOnlyModels={allowCliOnlyModels}
             offersAdeFreeModels={offersAdeFreeModels}
+            {...(onSwitchToChat ? { onSwitchToChat } : {})}
             adeFreeModelsBlockedInChat={adeFreeModelsBlockedInChat}
             {...(modelsFromAccount ? { modelsFromAccount, accountModels } : {})}
             listsHarnessPresets={listsHarnessPresets}
@@ -10215,11 +10726,7 @@ function AgentChatComposerImpl({
             fastModeUnavailableReason={fastModeUnavailableReason}
             fastModeAllowed={fastModeAllowed}
             {...(!fastModeAllowed && onFastModeLocked ? { onFastModeLocked } : {})}
-            {...(cursorCloudSessionActive ? {
-              serviceTierMode: true,
-              serviceTier: cursorCloudServiceTier,
-              onServiceTierChange: onCursorCloudServiceTierChange,
-            } : onFastModeChange ? { onFastModeChange } : {})}
+            {...((onFastModeChange ? { onFastModeChange } : {}))}
             copilotContextTier={copilotContextTier}
             {...(onCopilotContextTierChange ? { onCopilotContextTierChange } : {})}
           />
@@ -10255,6 +10762,7 @@ function AgentChatComposerImpl({
             reasoningEffort={reasoningEffort}
             // An open chat shows its own level: the family's memory is another chat's pick (B14-34).
             showFamilyDefault={!sessionId}
+            effortLoading={reasoningEffortLoading}
             squeezed={modelHintVisible}
             onChange={handleReasoningEffortPickerChange}
             disabled={effortSelectionLocked ?? modelSelectionLocked}
@@ -10277,9 +10785,9 @@ function AgentChatComposerImpl({
           chat's fallback chain mark: it says the chat is on a backup. */}
       {hideModelControls ? modelAccessory : null}
       {/* The harness a Custom pick runs in, next to the model it applies
-          to. Only a Custom pick gets one: every other model names its own
-          provider already, in the trigger beside this. */}
-      {activeHarnessPreset ? <ComposerHarnessChip harness={activeHarnessPreset.harness} /> : null}
+          to. Only a Custom pick gets one: every other model, and a saved API
+          connection, names its harness in the trigger beside this. */}
+      {activeHarnessPreset && !isConnectionRoute(activeHarnessPresetId) ? <ComposerHarnessChip harness={activeHarnessPreset.harness} /> : null}
       {/* Right of the thinking-level selector when controls are present:
           model, then how hard it thinks, then where it runs. It stays
           outside that conditional because host surfaces hide model
@@ -10287,14 +10795,14 @@ function AgentChatComposerImpl({
       {composerMachineName ? (
         <ComposerMachineChip
           machineName={composerMachineName}
-          cloud={cursorRuntime === "cloud"}
+          cloud={false}
           adeCloudLane={adeCloudLane}
-          action={cursorRuntime === "cloud" || adeCloudLane ? null : machineChipAction}
-          laneMove={cursorRuntime === "cloud" ? null : laneMove}
+          action={adeCloudLane ? null : machineChipAction}
+          laneMove={(laneMove)}
         />
       ) : null}
     </div>
-  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, cursorAvailabilityMode, cursorCloudServiceTier, cursorCloudSessionActive, cursorRuntime, daybreakControl, effectiveFastTier, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleReasoningEffortPickerChange, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelPickerOpenRequestKey, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onCursorCloudServiceTierChange, onFastModeChange, onFastModeLocked, onModelChange, onModelPickerOpenRequestHandled, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
+  ), [activeHarnessPreset, activeHarnessPresetId, adeCloudLane, composerControlsRowRef, composerInputLocked, cloudChatMode, cloudKeyScope, cloudClaudeKeyStatus, cloudCodexKeyStatus, cloudClaudeKeyDefault, cloudCodexKeyDefault, connections, grokBilling, allowCliOnlyModels, availableModelIds, composerMachineName, constrainModelSelection, copilotAutoTier, copilotAutoTierPending, copilotContextTier, daybreakControl, effectiveFastTier, effectiveModelPickerOpenRequestKey, effectiveModelPickerOpenRequestTarget, effortSelectionLocked, fastModeActive, fastModeAllowed, fastModeSupported, fastModeUnavailableReason, fastTier, fixedModelLabel, handleEffectiveModelPickerOpenRequestHandled, handleModelPickerOpenChange, handleReasoningEffortPickerChange, handleTagModelFromPicker, hideModelControls, laneMove, liveContextTier, modelAccessory, listsHarnessPresets, machineChipAction, modelCatalogScopeKey, modelEmptyLabel, modelHintBridge, modelHintVisible, modelId, modelRuntimePin, modelSelectionLocked, nativeControlPanel, offersAdeFreeModels, onSwitchToChat, adeFreeModelsBlockedInChat, modelsFromAccount, accountModels, onCopilotAutoTierChange, onCopilotContextTierChange, onFastModeChange, onFastModeLocked, onModelChange, onOpenAiSettings, onOpenHarnessSettings, onParallelSlotExecutionModeChange, onParallelSlotFastModeChange, onParallelSlotModelChange, onParallelSlotReasoningChange, parallelChatMode, parallelConfiguringIndex, parallelLaunchBusy, parallelModelSlots, parallelSlotExecutionMode, parallelSlotExecutionModeOptions, providerAuthStatus, providerRuntimeMissing, reasoningEffort, reasoningEffortLoading, reasoningModelId, reasoningTiers, runtimeCatalogTick, sessionId, skipRuntimeCatalogFilter, turnActive, messageActionsControl]);
   const contextUsageDial = useMemo(() => (!parallelChatMode && usageViewModel ? (
 
       <ContextUsageDial
@@ -10337,11 +10845,8 @@ function AgentChatComposerImpl({
           a control that would not have rendered does not become a row. */}
       <ComposerOverflowMenu
         triggerRef={issueContextButtonRef}
-        submenuOpen={issueContextMenuOpen || accountMenuOpen}
-        onCloseSubmenus={() => {
-          closeIssueContextMenu();
-          closeAccountMenu();
-        }}
+        submenuOpen={issueContextMenuOpen}
+        onCloseSubmenus={closeIssueContextMenu}
         items={[
           ...(hasPromptHistory && !composerInputLocked ? [{
             id: "prompt-history",
@@ -10350,26 +10855,6 @@ function AgentChatComposerImpl({
             restoreFocus: false,
             onSelect: () => setPromptSearchOpen(true),
           }] : []),
-          ...(showLaunchAccountMenu
-            ? [{
-                id: "launch-account",
-                label: launchAccountsError
-                  ? "Account: Couldn't load"
-                  : selectedLaunchAccount
-                    ? `Account: ${providerAccountDisplayName(selectedLaunchAccount)}`
-                    : "Account: Default",
-                icon: <UserCircle size={14} weight={launchAccountId ? "fill" : "regular"} />,
-                active: Boolean(launchAccountId),
-                opensMenu: true,
-                expanded: accountMenuOpen,
-                onSelect: () => {
-                  if (!onLaunchAccountChange) return;
-                  setAttachmentPickerOpen(false);
-                  setIssueContextMenuOpen(false);
-                  setAccountMenuOpen((open) => !open);
-                },
-              }]
-            : []),
           {
             id: "issue-context",
             label: "Issue context",
@@ -10384,7 +10869,6 @@ function AgentChatComposerImpl({
             onSelect: () => {
               if (!canAttachIssueContext) return;
               setAttachmentPickerOpen(false);
-              setAccountMenuOpen(false);
               setIssueContextMenuOpen((open) => !open);
             },
           },
@@ -10398,14 +10882,6 @@ function AgentChatComposerImpl({
             disabled: composerInputLocked,
             onSelect: () => setAddSecretOpen(true),
           },
-          ...(cursorCloudPanelAvailable && onToggleCursorCloudPanel
-            ? [{
-                id: "cursor-cloud-panel",
-                label: "Cursor Cloud agents…",
-                icon: <CloudArrowUp size={14} weight="regular" />,
-                onSelect: onToggleCursorCloudPanel,
-              }]
-            : []),
           ...(devinCloudPanelAvailable && onToggleDevinCloudPanel
             ? [{
                 id: "devin-cloud-panel",
@@ -10491,7 +10967,7 @@ function AgentChatComposerImpl({
         ) : null
       ) : null}
     </>
-  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
+  ), [addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, onHandoffToDevinCloud, onParallelChatModeChange, onToggleAppControl, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, showAppControlToggle, showIosSimulatorToggle, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
   // The recording's check mark is the only way to commit speech here.
   // Keep Stop available for a running agent, but never send a partial draft.
   const sendControls = useMemo(() => (turnActive ? (
@@ -10545,7 +11021,7 @@ function AgentChatComposerImpl({
               </SmartTooltip>
             ),
           ) : null}
-          <ActiveTurnStopButton
+          <ActiveTurnStopControl
             mode={effectiveStopMode}
             allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
             backgroundJobCount={backgroundJobCount}
@@ -10641,35 +11117,42 @@ function AgentChatComposerImpl({
       onMentionSearch={onSearchMentions}
       onPrSearch={onSearchPullRequests}
       modelOptions={modelMentionOptions}
-      modelsLoading={modelMentionsLoading}
+      modelsLoading={loadingMentionChoices}
+      retryConnections={connections?.error ? refreshConnectionPreferences : undefined}
+      machineRead={connections?.machineRead}
+      supportsConnectionRoutes={connections?.supportsConnectionRoutes}
       modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
       recentModelIds={modelRecents}
+      onBrowseAllModels={!hideModelControls && !parallelChatMode && !fixedModelLabel && !composerInputLocked
+        ? handleBrowseAllModelsFromAtMenu
+        : undefined}
       cloudOption={cloudEnabledForMention
         ? cloudChipInfo.hostCloudOs === "linux"
           ? (cloudChipInfo.macAvailable ? { subtitle: "Mac · macOS, Xcode & iOS" } : null)
           : cloudChipInfo.hostCloudOs === "mac"
             ? { subtitle: "Linux · pick size" }
-            : { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" }
+            : { subtitle: cloudChipInfo.macAvailable ? "Linux or Mac · type and size" : "Linux · type and size" }
         : null}
       anchor={commandMenuAnchor}
       onSelect={handleCommandMenuSelectLatest}
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, composerInputLocked, connections?.error, connections?.machineRead, connections?.supportsConnectionRoutes, dismissCommandMenuNoMatch, fixedModelLabel, handleBrowseAllModelsFromAtMenu, handleCommandMenuSelectLatest, hideModelControls, loadingMentionChoices, modelMentionOptions, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests, parallelChatMode]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {
     if (!attachmentChipPreview) return null;
     const index = attachmentChipPreview.id ? chipIds.indexOf(attachmentChipPreview.id) : -1;
     const attachment = index >= 0 ? attachments[index] : null;
+    if (unverifiedPaths?.has(attachment?.path ?? attachmentChipPreview.path)) return null;
     if (!attachment || attachment.path === attachmentChipPreview.path) return attachmentChipPreview;
     return {
       ...attachmentChipPreview,
       path: attachment.path,
       fallbackImageDataUrl: imagePreviewUrls[attachment.path] ?? null,
     };
-  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls]);
+  }, [attachmentChipPreview, attachments, chipIds, imagePreviewUrls, unverifiedPaths]);
   const attachmentPreviewAnnotation = useMemo((): ChatAttachmentAnnotateCallbacks | null => {
     if (!attachmentPreviewTarget || !annotationHandlers) return null;
     const attachment = attachments.find((entry) => entry.path === attachmentPreviewTarget.path);
@@ -10679,11 +11162,11 @@ function AgentChatComposerImpl({
   const attachmentPreviewDialog = useMemo(() => (
     <ChatAttachmentPreviewDialog
       target={attachmentPreviewTarget}
-      pin={(attachmentPreviewTarget && attachmentMachine(attachmentPreviewTarget.path)) ?? composerMachineBinding}
+      pin={(attachmentPreviewTarget && previewOwner(attachmentPreviewTarget.path)) ?? composerMachineBinding}
       annotation={attachmentPreviewAnnotation}
       onClose={() => setAttachmentChipPreview(null)}
     />
-  ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding]);
+  ), [attachmentPreviewAnnotation, attachmentPreviewTarget, composerMachineBinding, previewOwner]);
 
   /* Hiding the model / permission / effort row while a question blocks is the
      point; hiding the whole footer took the interrupt with it. A question always
@@ -10694,7 +11177,7 @@ function AgentChatComposerImpl({
   // Every card carries Stop itself but the texting one, which has its own frame.
   const stopInFooter = nativeCard?.kind === "scout-texting";
   const cardStopButton = askQuestionRequest && turnActive ? (
-    <ActiveTurnStopButton
+    <ActiveTurnStopControl
       mode={effectiveStopMode}
       allowQueueChoice={providerSupportsStopModeChoice(sessionProvider)}
       backgroundJobCount={backgroundJobCount}
@@ -10772,10 +11255,14 @@ function AgentChatComposerImpl({
         </>
       ) : undefined}
       trays={
-        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || transferProgress || attachError || attachNotice || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
+        promptSearchOpen || attachments.length || pendingImageAttachments.length || contextAttachmentCount || attachError || attachNotice || (composerVisible && currentDeferredScheduleFailure) || selectedIosContext || selectedAppControlContext || selectedBuiltInBrowserContext ? (
           <div className="space-y-2 px-1 py-2">
             {promptSearchOpen ? (
-              <PromptHistorySearch entries={promptHistory} onPick={pickPromptFromSearch} onClose={closePromptSearch} />
+              <PromptHistorySearch
+                entries={promptHistory.map(entry => ({ ...entry, text: modelMentionPreview(entry.text, pickedModels, streamerMode).text }))}
+                onPick={(_entry, index) => pickPromptFromSearch(promptHistory[index]!, index)}
+                onClose={closePromptSearch}
+              />
             ) : null}
             {selectedBuiltInBrowserContext ? (
               <div className="relative mx-3 grid grid-cols-[72px_minmax(0,1fr)] gap-2 rounded-md border border-teal-300/12 bg-black/20 p-2 pr-6">
@@ -10972,13 +11459,6 @@ function AgentChatComposerImpl({
                 </div>
               </div>
             ) : null}
-            {transferProgress ? (
-              <Banner
-                layout="inline"
-                style={{ margin: "0 12px" }}
-                model={{ id: "chat-composer-attachment-transfer", tone: "info", title: transferProgress, report: false }}
-              />
-            ) : null}
             {failedPendingImageAttachments.length ? (() => {
               // One line for the images that didn't attach; each tile and its
               // token in the prompt also has Retry and Remove.
@@ -11016,6 +11496,21 @@ function AgentChatComposerImpl({
                 />
               );
             })() : null}
+            {composerVisible && currentDeferredScheduleFailure ? (
+              <Banner
+                layout="inline"
+                style={{ margin: "0 12px" }}
+                model={{
+                  id: "chat-composer-schedule-error",
+                  tone: "error",
+                  title: currentDeferredScheduleFailure.message,
+                  dismiss: {
+                    label: "Dismiss error",
+                    onDismiss: () => setDeferredScheduleFailureForOwner(currentDeferredScheduleFailure.owner, null),
+                  },
+                }}
+              />
+            ) : null}
             {attachError ? (
               <Banner
                 layout="inline"
@@ -11092,12 +11587,15 @@ function AgentChatComposerImpl({
               ref={attachmentTrayRef}
               attachments={attachments}
               attachmentDraftIds={attachmentDraftIds}
+              transferPaths={attachmentTransferPaths}
+              unverifiedPaths={unverifiedPaths}
               annotationHandlers={annotationHandlers}
               contextAttachments={contextAttachments}
               pendingImageAttachments={pendingImageAttachments}
               imagePreviewUrls={imagePreviewUrls}
               attachmentSizes={attachmentSizes}
               machinePin={composerMachineBinding}
+              previewOwner={previewOwner}
               mode={surfaceMode}
               onRemove={handleRemoveAttachment}
               onRemoveContext={onRemoveContextAttachment}
@@ -11207,7 +11705,7 @@ function AgentChatComposerImpl({
           <div className="ade-chat-composer-footer flex items-center justify-end px-2 py-1 sm:px-2.5">{cardStopButton}</div>
         ) : undefined
       ) : (
-        <div className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
+        <div ref={composerFooterRef} className="ade-chat-composer-footer flex flex-col gap-2 px-2 py-1 sm:px-2.5">
           {parallelLaunchPanel}
           <div className="flex min-w-0 items-center gap-1">
           {/* Left: permission + model controls */}
@@ -11224,38 +11722,58 @@ function AgentChatComposerImpl({
             provider={sessionProvider}
             modelId={modelId}
             active={isActive}
+            isVisible={composerVisible}
+            sessionId={sessionId ?? null}
+            draftScopeKey={dictationDraftKey ?? null}
+            laneId={scheduledSendContext?.laneId ?? null}
+            getContentEditRev={getComposerContentEditRev}
             buttonVisible={draftsButtonEnabled && !parallelChatMode}
             shortcutLabel={`${modifierKeyLabel}+S`}
-            disabled={hasPendingAttachments}
+            disabled={hasPendingAttachments || draftImageSaveBlocked}
+            canAcceptAttachments={canAttach && !draftImageSaveBlocked}
+            attachBlockedReason={attachBlockedReason}
             onDraftChange={stableOnDraftChange}
             onAddAttachment={stableOnAddAttachment}
             onRemoveAttachment={stableHandleRemoveAttachment}
             onRequestSchedule={scheduledSendContext ? openDraftSchedule : undefined}
           /> : null}
 
-          {scheduleRequest && scheduledSendContext ? (() => {
-            // Anchored to the send caret, so scheduling reads as a send mode
-            // rather than a separate panel appearing from nowhere.
-            const anchor = document.querySelector<HTMLButtonElement>(
-              '[data-testid="composer-send-mode-button"]',
-            )
-              // The idle send caret does not exist during a running turn, and
-              // the wrapper only exists in the empty-state hero. The dock is
-              // present in the active-chat surface the drafts list is used from.
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-dock]')
-              ?? document.querySelector<HTMLElement>('[data-chat-composer-wrapper]');
+          {composerVisible && scheduleRequest && scheduledSendContext && sameScheduleOwner(scheduleRequest.owner, currentScheduleOwner) ? (() => {
+            // Anchored to this composer's own send caret (never a global query
+            // that could hit an earlier parked project surface).
+            const footer = composerFooterRef.current;
+            const editor = richEditorRef.current;
+            const textarea = textareaRef.current;
+            const composerContainer = footer?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? footer?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-dock]")
+              ?? editor?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? textarea?.closest<HTMLElement>("[data-chat-composer-wrapper]")
+              ?? footer;
+            const anchor = footer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer?.querySelector<HTMLButtonElement>('[data-testid="composer-send-mode-button"]')
+              ?? composerContainer
+              ?? null;
             if (!anchor) return null;
+            const schedulePopoverKey = `${scheduleRequest.owner.bindingKey ?? ""}:${scheduleRequest.owner.sessionId ?? ""}:${scheduleRequest.owner.draftScopeKey ?? ""}:${scheduleRequest.mode}:${scheduleRequest.mode === "draft" ? scheduleRequest.entry.id : ""}`;
             return (
               <ViewportOverlayPortal layer="popover">
                 <ComposerFixedMenu className="pointer-events-auto absolute" anchor={anchor}>
                   <DraftSchedulePopover
-                    targets={scheduleTargets}
+                    key={schedulePopoverKey}
+                    targets={scheduleRequest.targets}
                     config={scheduleConfig}
                     lanes={scheduledSendContext.lanes}
                     busy={scheduleBusy}
                     error={scheduleError}
                     onSubmit={(input) => { void submitSchedule(input); }}
-                    onClose={() => setScheduleRequest(null)}
+                    onClose={() => {
+                      scheduleRequestIdRef.current += 1;
+                      setScheduleRequest(null);
+                      setScheduleBusy(false);
+                      setScheduleError(null);
+                    }}
                   />
                 </ComposerFixedMenu>
               </ViewportOverlayPortal>
@@ -11307,13 +11825,39 @@ function AgentChatComposerImpl({
                 `[data-model-segment='${modelChipEdit.segment}']`,
               );
               const mention = parseModelMentionToken(modelChipEdit.chip.dataset.composerChipText ?? "");
-              const options = modelChipOptions(
-                modelChipEdit.segment,
-                mention ? describeChipModel(mention.modelId) : null,
-              );
-              return segmentNode ? (
+              const chipInfo = mention ? describeChipModel(mention.modelId) : null;
+              if (!segmentNode) return null;
+              if (modelChipEdit.segment === "payer") {
+                const groups = payerGroupsForModelChip(chipInfo);
+                return groups.length > 0 ? (
+                  <ModelChipPayerMenu
+                    anchor={segmentNode}
+                    notice={composerNoticeRef.current}
+                    groups={groups}
+                    activeSourceIndex={modelChipEdit.sourceIndex ?? 0}
+                    activeOptionIndex={modelChipEdit.index}
+                    currentModelId={mention?.modelId ?? ""}
+                    crossMachineNote={chipInfo?.crossMachineNote ?? null}
+                    onSelectSource={(nextSourceIndex) => {
+                      const firstOpt = groups[nextSourceIndex]?.options[0];
+                      if (firstOpt) applyModelChipPayerOption(modelChipEdit.chip, firstOpt, "payer");
+                      setModelChipEdit((cur) => cur
+                        ? { ...cur, sourceIndex: nextSourceIndex, index: 0, engaged: true }
+                        : null);
+                    }}
+                    onPick={(option) => {
+                      applyModelChipPayerOption(modelChipEdit.chip, option, "payer");
+                      stepModelChipEdit(1);
+                    }}
+                    onClose={closeModelChipEdit}
+                  />
+                ) : null;
+              }
+              const options = modelChipOptions(modelChipEdit.segment, chipInfo);
+              return (
                 <ModelChipSegmentMenu
                   anchor={segmentNode}
+                  notice={composerNoticeRef.current}
                   segment={modelChipEdit.segment}
                   options={options}
                   activeIndex={modelChipEdit.index}
@@ -11325,7 +11869,7 @@ function AgentChatComposerImpl({
                   }}
                   onClose={closeModelChipEdit}
                 />
-              ) : null;
+              );
             })() : null}
             {cloudChipEdit ? (() => {
               const segmentNode = cloudChipEdit.chip.querySelector<HTMLElement>(
@@ -11390,7 +11934,7 @@ function AgentChatComposerImpl({
                     // editor) makes the whole prompt box render and type centered.
                     // Start, not left, so a Hebrew or Arabic line (dir="auto",
                     // per-line `plaintext` direction) lines up on the right.
-                    "block max-h-[200px] min-h-[2.6rem] w-full overflow-auto whitespace-pre-wrap break-words bg-transparent px-4 py-2.5 text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors",
+                    "block max-h-[min(200px,var(--composer-editor-cap,200px))] min-h-[2.6rem] w-full overflow-auto whitespace-pre-wrap break-words bg-transparent px-4 py-2.5 text-start [unicode-bidi:plaintext] font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/88 outline-none transition-colors",
                     dragActive ? "opacity-30" : "",
                     parallelLaunchBusy || composerInputLocked ? "cursor-not-allowed opacity-50" : "",
                     // Re-homed inside the question card, the editor drops the
@@ -11584,7 +12128,8 @@ function AgentChatComposerImpl({
                     // so typing immediately after Ctrl+V lands after the chip instead of
                     // racing a deferred frame.
                     const endsWithWhitespace = val.length > 0 && /\s/.test(val[val.length - 1]);
-                    if ((pastedSmartLink || endsWithWhitespace) && val.includes("://") && findSmartLinks(val).length > 0) {
+                    if (val.includes("@model:pick.") ||
+                      ((pastedSmartLink || endsWithWhitespace) && val.includes("://") && findSmartLinks(val).length > 0)) {
                       richPromotionCaretRef.current = cursorPos;
                       setSmartLinkEditorEnabled(true);
                     }
@@ -11601,7 +12146,7 @@ function AgentChatComposerImpl({
                     }
                     evaluatePlainTrigger(event.currentTarget, cursorPos, true);
                   }}
-                  onInput={TEXTAREA_FIELD_SIZING_SUPPORTED ? undefined : resizeTextarea}
+                  maxHeightPx={textareaMaxHeightPx}
                   onScroll={(event) => {
                     if (plainOverlayTokenCount || plainUserShellChipRange) {
                       setPlainOverlayScrollTop(event.currentTarget.scrollTop);
@@ -11682,6 +12227,34 @@ function AgentChatComposerImpl({
         </div>
         );
 
+        const login = claudeCloudSignInTarget(askQuestionRequest);
+        if (askQuestionRequest && login) {
+          // An older Cloud host may already be waiting on an OAuth answer.
+          // Decline that obsolete request without waking a machine to sign in.
+          if (rejectedCloudKey && !login.launchId) {
+            return (
+              <div className="flex flex-wrap items-center gap-2 text-sm" role="status">
+                <span className="min-w-0 flex-1">The provider rejected the API key. Signing in again won’t fix it.</span>
+                <button type="button" className="rounded-md border border-border px-3 py-1.5 font-medium"
+                  disabled={approvalResponding}
+                  onClick={() => void onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}>
+                  Dismiss sign-in request
+                </button>
+                {pendingInputError && <span role="alert" className="basis-full">{pendingInputError}</span>}
+              </div>
+            );
+          }
+          return (
+            <CloudClaudeSignIn
+              key={pendingCardKey}
+              {...login}
+              onSignedIn={() => {
+                if (!login.launchId) void onApproval("accept", null, { login: ["verified"] }, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId);
+              }}
+            />
+          );
+        }
+
         if (askQuestionRequest && nativeCard?.kind === "secret") {
           const secretRequestCard = nativeCard.card;
           // The private secret card. Its value travels only as the answer to
@@ -11753,7 +12326,7 @@ function AgentChatComposerImpl({
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
-              onAdd={(answers) => { void onApproval("accept", null, answers); }}
+              onAdd={(answers) => onApproval("accept", null, answers, undefined, askQuestionRequest.itemId)}
               onDecline={() => { void onApproval("decline"); }}
             />
           );
@@ -11841,10 +12414,10 @@ function AgentChatComposerImpl({
             <ApplePlanComposer
               key={pendingCardKey}
               request={askQuestionRequest}
+              chatProvider={compactSessionProvider ?? sessionProvider ?? null}
               card={nativeCard.card}
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
-              chatProvider={sessionProvider}
               onAnswer={(answers) => { void onApproval("accept", null, answers, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId); }}
               onDecline={() => onApproval("decline", null, undefined, undefined, askQuestionRequest.itemId ?? askQuestionRequest.requestId)}
             />
@@ -12007,7 +12580,6 @@ function AgentChatComposerImpl({
   return (
     <>
       {issueContextMenu}
-      {accountMenu}
       {issuePickerModals}
       {showLaunchClipboardNotice && layoutVariant !== "grid-tile" ? (
         <div className="mx-auto mb-1.5 w-full max-w-[var(--chat-column,52rem)] px-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] text-muted-fg/45">
@@ -12048,6 +12620,7 @@ function AgentChatComposerImpl({
         // `mb-0`: a parent's `space-y-*` must not widen the gap the strips close to sit on the box.
         <div className={cn("mb-0 min-w-0", composerInsetClassName)}>
           <div
+            ref={composerNoticeRef}
             data-composer-above-slot="true"
             // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.
             // Its parts stack (a sign-in card above a cloud lane's card).
@@ -12166,8 +12739,8 @@ function PlainComposerTextareaField({
   textareaRef,
   draft,
   draftStore,
+  maxHeightPx,
   onChange,
-  onInput,
   onScroll,
   onCompositionStart,
   onCompositionEnd,
@@ -12186,8 +12759,8 @@ function PlainComposerTextareaField({
   textareaRef: React.RefObject<HTMLTextAreaElement>;
   draft: string;
   draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
+  maxHeightPx: number;
   onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
-  onInput?: React.FormEventHandler<HTMLTextAreaElement>;
   onScroll: React.UIEventHandler<HTMLTextAreaElement>;
   onCompositionStart: React.CompositionEventHandler<HTMLTextAreaElement>;
   onCompositionEnd: React.CompositionEventHandler<HTMLTextAreaElement>;
@@ -12203,21 +12776,69 @@ function PlainComposerTextareaField({
   onCopy: React.ClipboardEventHandler<HTMLTextAreaElement>;
   onCut: React.ClipboardEventHandler<HTMLTextAreaElement>;
 }) {
+  const pageShown = useProjectPageShown();
   const storeValue = useSyncExternalStore(
     draftStore ? draftStore.subscribe : NOOP_DRAFT_SUBSCRIBE,
     draftStore ? draftStore.get : () => draft,
   );
   const value = draftStore ? storeValue : draft;
+  // Once the textarea has held text, received edits, or started IME
+  // composition, keep it mounted across park/unpark cycles so selection ranges
+  // and native Undo/Redo survive warm project switches (even if cleared or
+  // undone back to empty). Only omit a never-edited empty textarea on parked
+  // web projects so Chromium Autofill does not unlock `content-visibility:
+  // hidden` DisplayLocks during cold project evictions.
+  const [keepMountedWhileParked, setKeepMountedWhileParked] = useState(() => value.length > 0);
+  const hasEdited = keepMountedWhileParked || value.length > 0;
+  useEffect(() => {
+    if (value.length > 0 && !keepMountedWhileParked) {
+      setKeepMountedWhileParked(true);
+    }
+  }, [keepMountedWhileParked, value]);
+  const omitWhileParked = isWebClientMode() && !pageShown && !hasEdited;
+  const markEdited = () => {
+    if (!keepMountedWhileParked) setKeepMountedWhileParked(true);
+  };
+  // On web browsers without `field-sizing: content` (Safari, Firefox), size the
+  // textarea right inside this leaf component
+  // so `LiveDraftComposer` can stay bailed out on plain typing instead of
+  // re-rendering the entire 205-hook `AgentChatComposerImpl` tree per keystroke.
+  useLayoutEffect(() => {
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked) return;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "0px";
+    const next = Math.min(Math.max(el.scrollHeight, 28), maxHeightPx);
+    el.style.height = `${next}px`;
+    syncFallbackOverflow(el);
+  }, [maxHeightPx, omitWhileParked, textareaRef, value]);
+  // The CSS cap also moves with the window, with no key pressed.
+  useEffect(() => {
+    if (TEXTAREA_FIELD_SIZING_SUPPORTED || omitWhileParked || typeof ResizeObserver === "undefined") return;
+    const el = textareaRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => syncFallbackOverflow(el));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [omitWhileParked, textareaRef]);
+  if (omitWhileParked) {
+    return <div className={className} style={style} aria-hidden="true" />;
+  }
   return (
     <textarea
       ref={textareaRef}
       dir="auto"
       value={value}
-      onChange={onChange}
+      onChange={(event) => {
+        markEdited();
+        onChange(event);
+      }}
       rows={1}
-      onInput={onInput}
       onScroll={onScroll}
-      onCompositionStart={onCompositionStart}
+      onCompositionStart={(event) => {
+        markEdited();
+        onCompositionStart(event);
+      }}
       onCompositionEnd={onCompositionEnd}
       onSelect={onSelect}
       disabled={disabled}
@@ -12232,9 +12853,16 @@ function PlainComposerTextareaField({
       data-chat-composer-text=""
       placeholder={placeholder}
       onKeyDown={onKeyDown}
-      onPaste={onPaste}
+      onPaste={(event) => {
+        markEdited();
+        onPaste(event);
+      }}
       onCopy={onCopy}
-      onCut={onCut}
+      onCut={(event) => {
+        markEdited();
+        onCut(event);
+      }}
+      onDrop={markEdited}
     />
   );
 }
@@ -12249,22 +12877,24 @@ const PlainComposerTextarea = memoWithLatestHandlers(PlainComposerTextareaField)
  */
 function isPlainNonEmptyDraft(text: string): boolean {
   if (!text) return false;
-  let hasNonWhitespace = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    // Special composer tokens: '@', '/', '$', '#', '<', '[', '!', ':' (for '://').
+  // Match JS `trim()` / `\s` semantics (including Unicode whitespace like U+3000)
+  // so empty-check and leading-`!` Codex/Muse shell detection (`^(\s*)!`) stay
+  // 100% aligned with `AgentChatComposerImpl`.
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.charCodeAt(0) === 33) return false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    // Special composer tokens: '@', '/', '$', '#', '<', '['.
+    // Note: ':' only matters for URLs ('://', already caught by '/') and '!'
+    // only triggers Codex/Muse user shell when it is the first non-whitespace char.
     if (
       code === 64 || code === 47 || code === 36 || code === 35
-      || code === 60 || code === 91 || code === 33 || code === 58
+      || code === 60 || code === 91
     ) {
       return false;
     }
-    if (!hasNonWhitespace && code > 32 && code !== 160) {
-      hasNonWhitespace = true;
-    }
   }
-  if (!hasNonWhitespace) return false;
-  if (text.length >= 9 && /(?:ultrathink|ultracode)/i.test(text)) return false;
+  if (trimmed.length >= 9 && /(?:ultrathink|ultracode)/i.test(trimmed)) return false;
   return true;
 }
 
@@ -12287,15 +12917,19 @@ export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftCompos
   const richModeActiveRef = useRef(false);
   const [richModeActive, setRichModeActive] = useState(false);
   const lastSyncedDraftRef = useRef<string>(draftStore.get());
+  // `sendBlockExempt` is only consulted when `sendBlockedReason` is truthy, and
+  // only its boolean outcome affects the Send button. Checking whether that
+  // boolean actually flipped inside `getSnapshot` lets plain typing bail out
+  // even on blocked/signed-out composers instead of re-rendering the entire
+  // 205-hook `AgentChatComposerImpl` tree on every keystroke.
   const mustSyncExactDraft = Boolean(
     richModeActive
-    || rest.sendBlockExempt
     || rest.pendingInput
-    || !TEXTAREA_FIELD_SIZING_SUPPORTED
     || rest.iosElementContextItems?.length
     || rest.appControlContextItems?.length
     || rest.builtInBrowserContextItems?.length,
   );
+  const sendBlockExemptWhenBlocked = rest.sendBlockedReason ? rest.sendBlockExempt : undefined;
   const getSnapshot = useCallback(() => {
     const live = draftStore.get();
     if (
@@ -12303,12 +12937,17 @@ export const LiveDraftComposer = memoWithLatestHandlers(function LiveDraftCompos
       || richModeActiveRef.current
       || !isPlainNonEmptyDraft(live)
       || !isPlainNonEmptyDraft(lastSyncedDraftRef.current)
+      || (
+        sendBlockExemptWhenBlocked != null
+        && Boolean(sendBlockExemptWhenBlocked(live.trim()))
+          !== Boolean(sendBlockExemptWhenBlocked(lastSyncedDraftRef.current.trim()))
+      )
     ) {
       lastSyncedDraftRef.current = live;
       return live;
     }
     return lastSyncedDraftRef.current;
-  }, [draftStore, mustSyncExactDraft]);
+  }, [draftStore, mustSyncExactDraft, sendBlockExemptWhenBlocked]);
   const draft = useSyncExternalStore(draftStore.subscribe, getSnapshot);
   return (
     <AgentChatComposerImpl

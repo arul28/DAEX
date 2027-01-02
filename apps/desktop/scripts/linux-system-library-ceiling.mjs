@@ -13,7 +13,7 @@ const CEILINGS = {
 };
 
 // Prebuilt by Cursor and used only by its provider's sandbox on arm64.
-const THIRD_PARTY_EXCEPTIONS = ["@cursor/sdk-linux-arm64/bin/cursorsandbox"];
+const THIRD_PARTY_EXCEPTIONS = [];
 
 function isElf(file) {
   const handle = fs.openSync(file, "r");

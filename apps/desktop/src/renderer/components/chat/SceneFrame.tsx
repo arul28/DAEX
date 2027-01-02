@@ -266,12 +266,12 @@ export function SceneFrame({
   // Up while on screen (during its own turn too: a scene drawn and then
   // scrolled past during a ten-minute turn must not run all that time), and
   // always as the expanded view. `nearScreen` starts `scene.prepare` and
-  // three.js prefetch as soon as the scene enters the 240 px margin, while the
-  // iframe itself mounts only once `onScreen` turns true.
+  // three.js prefetch as soon as the scene enters the 640 px prefetch runway,
+  // while the iframe itself mounts only once `onScreen` turns true (240 px).
   const { onScreen, nearScreen } = useSceneViewportState(
     wrapperRef,
     !expandedVariant && !failed && !streaming && !collapsed,
-    { ignoreScroll: live },
+    { ignoreScroll: live, hasStill: Boolean(pictureSrc) },
   );
   const wantsLive = (expandedVariant || onScreen) && !collapsed;
   const wantsPrepared = (expandedVariant || onScreen || nearScreen) && !collapsed;
@@ -484,11 +484,14 @@ export function SceneFrame({
   // URL it was written with, and pick which one, to spell out its data.
   const writtenUrls = useMemo(() => webUrlsIn(source), [source]);
   const openChatLink = useChatLinkOpener();
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key;
   const openFromScene = useCallback((url: string) => {
     if (!passFrameGate(frameRef.current, lastOpenRef, FRAME_OPEN_MIN_INTERVAL_MS)) return;
     const deeplink = parseDeeplink(url);
     if (deeplink.ok) {
-      openChatDeeplinkTarget(url, deeplink.target, { laneId, pin });
+      openChatDeeplinkTarget(url, deeplink.target, { laneId, pin: pinRef.current });
       return;
     }
     if (/^https?:\/\//i.test(url)) {
@@ -504,7 +507,7 @@ export function SceneFrame({
       return;
     }
     setSceneError(`A scene can open ${BRAND.NAME} links (ade://) and web pages only.`);
-  }, [failed, parsed, writtenUrls, pin, laneId, openChatLink]);
+  }, [failed, parsed, writtenUrls, pinKey, laneId, openChatLink]);
 
   /**
    * A scene's reply goes into the prompt box as a draft, under the rule links
@@ -961,7 +964,9 @@ export function SceneFrame({
             }}
           />
         ) : null}
-        {!frameMounted && !visiblePicture ? <div aria-hidden style={{ height }} /> : null}
+        {!frameMounted && !visiblePicture ? (
+          <div aria-hidden className="rounded-lg bg-fg/[0.025]" style={{ height }} />
+        ) : null}
       </div>
 
       {/* Hover toolbar: says what this is, expands it, files it as proof. */}

@@ -54,6 +54,20 @@ describe("isAllowedAdeAction", () => {
     expect(isCtoOnlyAdeAction("chat", "launchCli")).toBe(false);
   });
 
+  it.each([
+    "copilotAccountsReuseGithub", "copilotAccountsSignInStart", "copilotAccountsSetWhere",
+    "copilotAccountsRemove", "copilotAccountsSetDefault",
+  ])("allows only a privileged user client to call ai.%s", action => {
+    const caller = { role: "cto" as const, userClient: true, remoteBrain: false };
+    expect(isAllowedAdeAction("ai", action)).toBe(true);
+    expect(adeActionCallerRefusal("ai", action, caller)).toBeNull();
+    for (const role of ["agent", "cto"] as const) {
+      expect(adeActionCallerRefusal("ai", action, { ...caller, role, userClient: false })?.kind).toBe("policy");
+    }
+    expect(adeActionCallerRefusal("ai", action, { ...caller, role: "agent" })?.kind).toBe("policy");
+    expect(isAutomationAllowedAdeAction("ai", action)).toBe(false);
+  });
+
   it("gates every account-vault credential mutation and read behind the CTO", () => {
     // `remove` and `set` reach every machine the user signs in on, a strictly
     // larger blast radius than a project secret, so an ordinary agent session
@@ -359,7 +373,6 @@ describe("ADE_ACTION_ACCESS", () => {
     ["lane", "delete", false],
     ["chat", "sendMessage", false],
     ["file", "writeTextAtomic", false],
-    ["ai", "getCursorAgentUsage", false],
     ["automations", "webhookList", false],
     ["chat", "waitFor", false],
     ["lane", "getaway", false],
@@ -373,6 +386,7 @@ describe("ADE_ACTION_ACCESS", () => {
     ["lane", "list", null],
     ["file", "readFile", null],
     ["file", "stopWatching", null],
+    ["ai", "removeApiCredential", null],
     ["chat", "getChatEventHistory", null],
     ["chat", "updateSession", null],
     ["chat", "warmupModel", null],
@@ -384,9 +398,15 @@ describe("ADE_ACTION_ACCESS", () => {
     ["attention", "reportPresence", null],
     ["work_tools", "noteWatching", null],
     ["cloud_phone", "stop", null],
+    ["cloud_phone", "tunnelStop", null],
+    ["cloud_phone", "expoStop", null],
+    ["remote_work", "delete", null],
+    ["mac_desktop", "stopRecording", null],
     ["tests", "stop", null],
-    // Asleep, a cancel that is not delivered leaves the timer to fire at the next wake.
-    ["chat", "cancelScheduledWork", "user_command"],
+    ["chat", "cancelWait", null],
+    ["chat", "cancelCrossMachineHandoff", null],
+    ["chat", "cancelScheduledWork", null],
+    ["chat", "revokeMcpAppGrant", null],
     ["built_in_browser", "switchTab", null],
     ["layout", "set", null],
     ["cloud", "sleep", null],
@@ -445,10 +465,6 @@ describe("isCtoOnlyAdeAction", () => {
   it("keeps AI credential mutations CTO-only", () => {
     expect(isCtoOnlyAdeAction("ai", "storeApiKey")).toBe(true);
     expect(isCtoOnlyAdeAction("ai", "deleteApiKey")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthLogin")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthLogout")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthCancel")).toBe(true);
-    expect(isCtoOnlyAdeAction("ai", "cursorAuthStatus")).toBe(false);
     expect(isCtoOnlyAdeAction("ai", "listApiKeys")).toBe(false);
   });
 
@@ -470,6 +486,12 @@ describe("isCtoOnlyAdeAction", () => {
     expect(isAllowedAdeAction("chat", "removeDeletedChats")).toBe(true);
     expect(isUserOnlyAdeAction("chat", "removeDeletedChats")).toBe(true);
     expect(isAutomationAllowedAdeAction("chat", "removeDeletedChats")).toBe(false);
+  });
+
+  it("keeps starting the CTO thread user-only", () => {
+    expect(isAllowedAdeAction("chat", "ensureCtoSession")).toBe(true);
+    expect(isUserOnlyAdeAction("chat", "ensureCtoSession")).toBe(true);
+    expect(isAutomationAllowedAdeAction("chat", "ensureCtoSession")).toBe(false);
   });
 
   it("keeps archive deletion user-only and archive restore CTO-only", () => {
@@ -636,6 +658,7 @@ describe("ADE_ACTION_ALLOWLIST shape", () => {
     expect(actions).toEqual(expect.arrayContaining([
       "listDrafts",
       "createDraft",
+      "createDraftWithImages",
       "updateDraft",
       "deleteDraft",
       "claimDraft",

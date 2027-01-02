@@ -62,3 +62,38 @@ export const GROK_CLAUDE_MARKER_OVERRIDE_ENV = "_GROK_CLAUDE_MARKER_OVERRIDE";
 export function grokSupervisionEnv(): Record<string, string> {
   return { [GROK_CLAUDE_MARKER_OVERRIDE_ENV]: "1" };
 }
+
+/** Sign-in overrides understood by the unified CLI. Never infer model access from these. */
+export const GROK_SIGN_IN_ENV = ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "GROK_AUTH", "CURSOR_AUTH_TOKEN"] as const;
+
+/** Endpoint overrides understood by the unified CLI. */
+export const GROK_ENDPOINT_ENV = ["GROK_XAI_API_BASE_URL", "GROK_MODELS_BASE_URL", "GROK_MODELS_LIST_URL"] as const;
+
+const GROK_COMPETING_ENV = new Set<string>([
+  ...GROK_SIGN_IN_ENV,
+  ...GROK_ENDPOINT_ENV,
+  "GROK_BUILD_API_KEY",
+  "CURSOR_API_KEY",
+]);
+
+/**
+ * Strip ambient Grok auth and endpoint overrides before applying a
+ * DAEX-managed key or preset route, so inherited environment variables cannot
+ * authenticate another account or redirect a DAEX key to an unreviewed endpoint.
+ * Explicit route env vars are applied after this strip.
+ */
+export function stripCompetingGrokEnv(env: NodeJS.ProcessEnv): void {
+  for (const name of Object.keys(env)) {
+    if (GROK_COMPETING_ENV.has(name.toUpperCase())) delete env[name];
+  }
+}
+
+/** A leftover Cloud API key must not sign in local Grok Build. */
+export function withoutGrokCloudKeys(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = { ...base };
+  for (const name of Object.keys(env)) {
+    const upper = name.toUpperCase();
+    if (upper === "GROK_BUILD_API_KEY" || upper === "CURSOR_API_KEY") delete env[name];
+  }
+  return env;
+}

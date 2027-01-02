@@ -954,7 +954,7 @@ describe("projectConfigService - settings that follow the account", () => {
     store.rows.set(`${SCOPE}|ai.disabledProviders`, ["droid"]);
     const off = (computer: ReturnType<typeof makeComputer>) => computer.service.get().effective.ai?.disabledProviders ?? [];
     const laptop = makeComputer("laptop", store, {});
-    const laptopOther = makeComputer("laptop", store, { ai: { disabledProviders: ["cursor"] } });
+    const laptopOther = makeComputer("laptop", store, { ai: { disabledProviders: [] } });
     laptopOther.origin.url = "https://github.com/acme/other.git";
     // Personal chats and projects with no remote follow it too.
     const laptopNoRemote = makeComputer("laptop", store, {});
@@ -973,21 +973,21 @@ describe("projectConfigService - settings that follow the account", () => {
     // Saved by beta.45, as one whole list for the computer: the next change keeps it whole.
     store.rows.set(`all|${accountDeviceSettingKey("beta", "ai.disabledProviders")}`, ["qwen"]);
     const beta = makeComputer("beta", store, {});
-    const betaOther = makeComputer("beta", store, { ai: { disabledProviders: ["cursor"] } });
+    const betaOther = makeComputer("beta", store, { ai: { disabledProviders: [] } });
     betaOther.origin.url = "https://github.com/acme/other.git";
     beta.service.updateAiConfig({ disabledProviders: ["qwen", "kimi"] });
     expect([off(beta), off(betaOther)]).toEqual([["qwen", "kimi"], ["qwen", "kimi"]]);
 
     laptop.service.updateAiConfig({ disabledProviders: [...off(laptop), "qwen"] });
-    expect([off(laptop), off(laptopOther), off(desktop)]).toEqual([["droid", "qwen"], ["cursor", "qwen"], ["droid"]]);
+    expect([off(laptop), off(laptopOther), off(desktop)]).toEqual([["droid", "qwen"], [ "qwen"], ["droid"]]);
     expect(off(laptopNoRemote)).toEqual(["qwen"]);
     laptopNoRemote.service.updateAiConfig({ disabledProviders: [] });
-    expect([off(laptop), off(laptopOther), off(desktop)]).toEqual([["droid"], ["cursor"], ["droid"]]);
+    expect([off(laptop), off(laptopOther), off(desktop)]).toEqual([["droid"], [], ["droid"]]);
     // Everything on again: the older row for the repository must not turn one off.
     laptop.service.updateAiConfig({ disabledProviders: [] });
     laptop.service.moveSettingsToAccount();
     laptopOther.service.moveSettingsToAccount();
-    expect([off(laptop), off(laptopOther), off(desktop)]).toEqual([[], ["cursor"], ["droid"]]);
+    expect([off(laptop), off(laptopOther), off(desktop)]).toEqual([[], [], ["droid"]]);
   });
 
   it("a computer setting follows the account-wide default row until this computer overrides it", () => {

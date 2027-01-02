@@ -119,7 +119,7 @@ const EVERYDAY: ReadonlyArray<readonly [phrase: string, ...cards: string[]]> = [
   ["free up space", "storage.usage"],
   ["disk full", "storage.usage"],
   ["sign out", "account.sign-out"],
-  ["delete my account", "account.sign-out"],
+  ["delete my account", "account.profile"],
   ["rename computer", "machines.list"],
   ["forget computer", "machines.list"],
   ["do not disturb", "notifications.quiet-hours"],
@@ -138,6 +138,9 @@ const EVERYDAY: ReadonlyArray<readonly [phrase: string, ...cards: string[]]> = [
   ["uninstall", "general.reset"],
   ["invite a friend", "ade-cloud.invite"],
   ["share a lane", "sharing.by-me"],
+  ["turn off sounds", "activity.sounds"],
+  ["which claude account", "agents.provider.claude"],
+  ["where do I stop agents using my mac", "machines.checks-allowed"],
 ];
 
 describe("settings search", () => {

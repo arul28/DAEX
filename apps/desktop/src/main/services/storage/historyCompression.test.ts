@@ -4,7 +4,7 @@ import path from "node:path";
 import { PassThrough, Transform } from "node:stream";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DiskPressureMonitor, DiskPressureState } from "./diskPressure";
+import { createDiskPressureMonitor, type DiskPressureMonitor, type DiskPressureState } from "./diskPressure";
 import {
   createHistoryCompressor,
   readHistoryFileRange,
@@ -88,14 +88,36 @@ describe("historyCompression", () => {
     expect(fs.existsSync(`${item.path}.gz`)).toBe(false);
   });
 
-  it("refuses active paths, pressure, and low headroom", async () => {
+  it("blocks compression until space is freed on the drive that triggered the warning", async () => {
+    const project = path.resolve("project");
+    const home = path.resolve("machine-home");
+    const gib = 1024 ** 3;
+    const disks = new Map([
+      [project, { blocks: 100n, bavail: 15n }],
+      [home, { blocks: 2000n, bavail: 20n }],
+    ]);
+    const monitor = createDiskPressureMonitor({
+      roots: [project, home],
+      statfs: ((root: string) => ({ ...disks.get(root), bsize: BigInt(gib) })) as typeof fs.statfsSync,
+    });
+    expect(monitor.getSnapshot()).toMatchObject({
+      state: "critical", limitingRoot: home, freeFraction: 0.01, freeBytes: 20 * gib, totalBytes: 2000 * gib,
+    });
+    disks.get(project)!.bavail = 80n;
+    expect(monitor.getSnapshot({ maxAgeMs: 0 }).limitingRoot).toBe(home);
+    const compressor = createHistoryCompressor({ logger, diskPressure: monitor, isPathActive: () => false });
+    expect((await compressor.compressOne(candidate("pressure\n"))).reason).toBe("disk_pressure");
+    disks.get(home)!.bavail = 150n;
+    // Recovery takes two healthy readings.
+    monitor.getSnapshot({ maxAgeMs: 0 });
+    expect(monitor.getSnapshot({ maxAgeMs: 0 }).state).toBe("normal");
+    expect(monitor.canPerform("compression").allowed).toBe(true);
+  });
+
+  it("refuses active paths and low headroom", async () => {
     const active = candidate();
     expect((await createHistoryCompressor({ logger, isPathActive: () => true }).compressOne(active)).reason)
       .toBe("path_active");
-
-    const pressured = candidate("pressure\n");
-    expect((await createHistoryCompressor({ logger, diskPressure: pressure("critical"), isPathActive: () => false }).compressOne(pressured)).reason)
-      .toBe("disk_pressure");
 
     const low = candidate("headroom\n");
     vi.spyOn(fs, "statfsSync").mockReturnValue({ bavail: 0n, bsize: 4096n } as unknown as ReturnType<typeof fs.statfsSync>);

@@ -128,7 +128,7 @@ function sinceOf(row: JsonObject): string {
 function chatsWithCards(values: JsonObject): JsonObject[] {
   return waitingChats(values)
     // Its card read names the chat; a row with no id has nothing to ask for.
-    .filter((row) => asString(row.id) && !isAgentCliRow(row))
+    .filter((row) => asString(row.id))
     .filter((row) => asString(row.pendingInputItemId) || row.attentionSource === "provider_structured")
     .slice(0, MAX_DETAILED_CHATS);
 }
@@ -222,7 +222,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
     const commands = (...suggested: string[]): string[] => (isCommandId(sessionId) ? suggested : []);
     const link = chatLink(sessionId, laneId, values);
     const since = asString(row.attentionRequestedAt) ?? asString(row.lastActivityAt);
-    if (isAgentCliRow(row)) {
+    if (isAgentCliRow(row) && row.attentionSource !== "provider_structured" && !row.pendingInputItemId) {
       // A CLI is answered in its terminal: a key for a menu, a line for a question.
       const message = asString(row.attentionMessage);
       items.push({
@@ -232,7 +232,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
         requestId: null,
         text: message ? clip(message) : "The CLI session is waiting for you.",
         since,
-        respond: commands(
+        respond: row.signInNeeded || row.attentionSource === "sign_in" ? [] : commands(
           `daex terminal read ${sessionId} --text`,
           `daex terminal write --terminal ${sessionId} --data "<keys, e.g. 1 or y>"`,
           `daex chat send ${sessionId} --text "<answer>"`,
@@ -268,14 +268,14 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       const heading = request.title?.trim() || request.description?.trim()
         || questions[0]?.question || "Input requested";
       const description = approvalPlainWords(request);
-      if (isUserOnlyConsentCard(request.providerMetadata)) {
+      if (request.providerMetadata?.cliCard || isUserOnlyConsentCard(request.providerMetadata)) {
         const descNote = description && clip(description) !== clip(heading) ? `${clip(description)} ` : "";
         items.push({
           ...chat,
           kind,
           requestId,
           text: clip(heading),
-          detail: `${descNote}Answer in ${BRAND.NAME}.`,
+          detail: request.providerMetadata?.cliCard ? descNote.trim() : `${descNote}Answer in ${BRAND.NAME}.`,
           since,
           respond: [],
           link,
@@ -297,7 +297,7 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
     if (requests.length) continue;
     const itemId = asString(row.pendingInputItemId);
     const message = asString(row.attentionMessage);
-    if (itemId) {
+    if (itemId || row.attentionSource === "provider_structured") {
       // The card is there but ADE could not read it (more chats than it reads
       // inline, or a runtime that restarted under it). Avoid guessing a
       // `chat respond` command — the unread card may be user-only or approval-only.

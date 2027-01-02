@@ -13,11 +13,10 @@ import type {
   RebaseEventPayload,
   SyncStatusEventPayload,
   TerminalSessionChangedEvent,
-  CursorCloudFleetEvent,
   ChatLaunchEvent,
 } from "../../../shared/types";
 import type { SyncChatEventPayload } from "../../../shared/types/sync";
-import type { AdeSyncClient } from "../sync";
+import type { AdeSyncClient, WebDomainCache } from "../sync";
 import type { CommandCaller } from "./infra/commandCaller";
 import type { EventBus } from "./infra/eventBus";
 import type { InvalidationEvent } from "./infra/invalidation";
@@ -38,10 +37,11 @@ export type AdapterEvents = {
   lanesDelete: LaneDeleteEvent;
   sessionsInvalidated: InvalidationEvent;
   sessionsChanged: TerminalSessionChangedEvent;
+  /** A chat write of this page can have changed a row, so no session list read before is current. */
+  chatRowWritten: null;
   chatsInvalidated: InvalidationEvent;
   agentChatEvent: SyncChatEventPayload;
   chatLaunchEvent: ChatLaunchEvent;
-  cursorCloudFleetEvent: CursorCloudFleetEvent;
   ptyData: PtyDataEvent;
   ptyExit: PtyExitEvent;
   prsInvalidated: InvalidationEvent;
@@ -62,6 +62,7 @@ export type AdapterInfra = {
   events: EventBus<AdapterEvents>;
   localState: LocalState;
   terminalRegistry: TerminalRegistry;
+  domainCache?: WebDomainCache;
   addDispose(dispose: () => void): void;
 };
 

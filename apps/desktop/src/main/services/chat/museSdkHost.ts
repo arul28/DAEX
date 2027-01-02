@@ -659,6 +659,8 @@ type PinnedMuseLaunchOptions = {
   noSessionLog?: boolean;
   /** Extra `muse serve` flags after the shared ones (e.g. `--trust-workspace`). */
   extraServeArgs?: string[];
+  /** Runs when the launch waits for the pinned build to reach this machine. */
+  onDownload?: () => void;
 };
 
 type PinnedMuseLaunch = {
@@ -688,6 +690,8 @@ export async function resolvePinnedMuseLaunch(options: PinnedMuseLaunchOptions):
     if (!resolved.path) throw new Error("Muse is not installed on this machine yet.");
     musePath = resolved.path;
   } else {
+    const present = resolveMuseExecutable({ env });
+    if (!present.path && present.fetchPending) options.onDownload?.();
     musePath = await ensureMuseBinary({ env });
   }
   const providerOverride = museProviderOverride(options.baseEnv);

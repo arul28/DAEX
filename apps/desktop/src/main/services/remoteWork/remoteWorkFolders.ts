@@ -175,6 +175,9 @@ function cleanSourceName(value: unknown): string | null {
  * is now. `adeHome` is this machine's DAEX home.
  */
 export function openRemoteFolderCopy(input: {
+  /** Only target-side workspace registration supplies the verified owner.
+   * A device opened before a checkout must keep the same lane afterwards. */
+  workspaceOwner?: string;
   peerDeviceId: string;
   folderId: unknown;
   sourceName?: unknown;
@@ -194,7 +197,7 @@ export function openRemoteFolderCopy(input: {
   const meta: FolderMeta = {
     version: 1,
     key,
-    laneId: remoteFolderLaneId(key),
+    laneId: input.workspaceOwner ? remoteWorkLaneIdFor(input.workspaceOwner) : existing?.laneId ?? remoteFolderLaneId(key),
     peerDeviceId: input.peerDeviceId,
     sourceName: cleanSourceName(input.sourceName) ?? existing?.sourceName ?? null,
     machineName: input.machineName?.trim() || existing?.machineName || null,
@@ -351,6 +354,16 @@ async function serialized<T>(key: string, run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** The two-way workspace state folder beside a managed folder copy's files. */
+export function remoteFolderWorkspaceDir(copy: Pick<RemoteFolderCopy, "path">): string {
+  return path.join(path.dirname(copy.path), "workspace");
+}
+
+/** Runs `run` under a copy's serialized lock (for registering a copy for two-way workspace sync). */
+export function withRemoteFolderCopyLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  return serialized(key, run);
+}
+
 /**
  * Puts one sync in place: every path in `deletes` goes, then the pushed
  * archive (`archive`, a name in the copy's `incoming` folder, or null when
@@ -371,6 +384,18 @@ export async function applyRemoteFolderSync(copy: RemoteFolderCopy, input: {
   const run = async () => {
     const dir = path.dirname(copy.path);
     const current = readMeta(dir);
+    // Once a copy is registered for two-way workspace sync (workspaceFolder.ts),
+    // a legacy one-way apply must never delete files or run files made by the
+    // newer session. Refuse it before touching the copy or its incoming archive.
+    if (fs.existsSync(path.join(remoteFolderWorkspaceDir(copy), "token"))) {
+      if (typeof input.archive === "string" && /^[A-Za-z0-9._-]+\.tar\.gz$/.test(input.archive)) {
+        fs.rmSync(path.join(copy.incoming, input.archive), { force: true });
+      }
+      throw new RemoteFolderError(
+        "workspace_managed",
+        "This folder is synced in both directions by a newer DAEX. Update DAEX on the computer that sent it.",
+      );
+    }
     if (typeof input.base === "number" && current && current.revision !== input.base) {
       if (typeof input.archive === "string" && /^[A-Za-z0-9._-]+\.tar\.gz$/.test(input.archive)) {
         fs.rmSync(path.join(copy.incoming, input.archive), { force: true });

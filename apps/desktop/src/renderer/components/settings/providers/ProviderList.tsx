@@ -8,6 +8,7 @@
  */
 import React, { useMemo, useState } from "react";
 import { CaretDown, CaretRight } from "@phosphor-icons/react";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { BRAND } from "../../../../shared/brand";
 import { isAgentCliLoginProvider } from "../../../../shared/types";
 import { isProviderLoginProvider } from "../../../../shared/types/providerLogins";
@@ -24,14 +25,15 @@ import {
   type ProviderWhere,
 } from "./computers/computerSignInsModel";
 import { useComputerSignIns } from "./computers/useComputerSignIns";
-import { providerStatusFor } from "./descriptors";
+import { availableProviderDescriptors, providerStatusFor } from "./descriptors";
 import { providerSignedIn } from "./providerConnected";
 import { providerBrand } from "./providerBrand";
 import { providerSignIn } from "./providerSignInCommands";
-import { ProviderTileView, providerListMark, type ProviderTileFact } from "./ProviderTileView";
+import { ProviderTileView, providerListMark, withApiKeysTile, type ProviderTileFact } from "./ProviderTileView";
 import { normalizeProviderVersion } from "./providerUi";
 import { signInMachineWords } from "./signInSheetParts";
 import type { ProviderDescriptor, ProvidersViewContext } from "./types";
+import "../ProvidersSection.css";
 
 /**
  * One provider tile.
@@ -76,7 +78,11 @@ function ProviderCard({
   // the account or what is wrong, never the chip again.
   const problem = status.errorLine
     ?? (healthy || status.state === "sign-in" || status.state === "unknown" ? null : status.message);
+  const connections = descriptor.id === "opencode"
+    ? ctx.status?.opencodeProviders?.filter(provider => provider.connected && isOpenCodeApiConnectionProviderId(provider.id)).length
+    : 0;
   const metaParts = [
+    ...(connections ? [`${connections} API connection${connections === 1 ? "" : "s"}`] : []),
     // The signed-in account first: it is the half of "Signed in" the chip
     // has no room for.
     ...(healthy && status.account ? [status.account] : []),
@@ -281,7 +287,7 @@ export function ProviderGrid({
   // Until the first status lands every tile says Checking, and the list stays
   // in its given order rather than shuffling as answers arrive.
   if (ctx.status == null) {
-    return <div className="ade-pvl-grid">{descriptors.map((descriptor) => card(descriptor))}</div>;
+    return <div className="ade-pvl-grid">{withApiKeysTile(descriptors.map((descriptor) => card(descriptor)))}</div>;
   }
   // One flat, keyed list in one parent — the divider included — so a tile
   // whose status lands is moved, not remounted, and keeps keyboard focus.
@@ -294,7 +300,7 @@ export function ProviderGrid({
   const foldable = set.length > 0 && unset.length > 0;
   const open = !foldable || unsetOpen;
   // One array, so every tile stays the same element when the divider appears.
-  const children: React.ReactNode[] = set.map((row) => card(row.descriptor, row.view));
+  const children: React.ReactNode[] = withApiKeysTile((foldable ? set : ordered).map((row) => card(row.descriptor, row.view)));
   if (foldable) {
     children.push(
       <button
@@ -317,8 +323,33 @@ export function ProviderGrid({
       </button>,
     );
   }
-  for (const row of unset) children.push(card(row.descriptor, row.view, !open));
+  if (foldable) for (const row of unset) children.push(card(row.descriptor, row.view, !open));
   return <div className="ade-pvl-grid">{children}</div>;
+}
+
+/** The same tiles for a computer that can't be asked: they claim nothing, and still open each provider's page. */
+export function UnreachableProviderGrid({ offline, onOpen }: { offline: boolean; onOpen: (id: string) => void }) {
+  return (
+    <section className="ade-pvl" id="ai-providers" data-settings-anchor="ai-providers">
+      <div className="ade-pvl-grid">
+        {withApiKeysTile(availableProviderDescriptors().map((descriptor) => {
+          const brand = providerBrand(descriptor.id);
+          return (
+            <ProviderTileView
+              key={descriptor.id}
+              descriptor={descriptor}
+              state="unknown"
+              chipLabel={offline ? "Offline" : "Unavailable"}
+              chipTone={undefined}
+              facts={[]}
+              accent={brand.neutral ? "var(--color-fg)" : brand.accent}
+              onOpen={() => onOpen(descriptor.id)}
+            />
+          );
+        }))}
+      </div>
+    </section>
+  );
 }
 
 /** The way to DAEX Cloud's own sign-ins. */

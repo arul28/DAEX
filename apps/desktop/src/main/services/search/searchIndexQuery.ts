@@ -169,6 +169,8 @@ export type FtsScope = {
   /** A lane id, already resolved; null for every lane. */
   laneId: string | null;
   sessionId: string | null;
+  /** Archived owners may still have active attached terminals. */
+  sessionArchived?: boolean;
   /** Restrict chat and terminal hits to one chat session. */
   scopeChatSessionId: string | null;
   /** Drop chat and terminal content, keeping metadata kinds only. */
@@ -302,9 +304,12 @@ export const queryFtsCandidates = (
     nonKindParams.push(laneId);
   }
   if (sessionId) {
-    filters.push("(d.session_id = ? OR d.owner_session_id = ?)");
+    const sessionFilter = scope.sessionArchived
+      ? "(d.owner_session_id = ? AND d.session_id IS NOT ?)"
+      : "(d.session_id = ? OR d.owner_session_id = ?)";
+    filters.push(sessionFilter);
     filterParams.push(sessionId, sessionId);
-    nonKindFilters.push("(d.session_id = ? OR d.owner_session_id = ?)");
+    nonKindFilters.push(sessionFilter);
     nonKindParams.push(sessionId, sessionId);
   }
   if (excludeSessionContent) {

@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Plus, X } from "@phosphor-icons/react";
+import { Plus, Trash } from "@phosphor-icons/react";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
@@ -15,14 +15,11 @@ import { showToast } from "../app/toast/toastStore";
 import { startAdeCloudLaunch } from "../chat/launch/adeCloudLaunch";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
-import { confirmDialog } from "../ui/dialog";
-import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
-import { borrowedLead } from "./borrowedLead";
 import { cn } from "../ui/cn";
-import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
-import { listedProjectLanesNow, requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
+import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable } from "./cloudLaneActions";
+import { listedProjectLanesNow } from "../../state/crossMachineLanes";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
-import { keptLaneFateSentence, noteKeptLaneDeleted } from "./cloudLanesWithoutComputer";
+import { cloudLaneWithoutComputerRowNow, deleteCloudLaneWithoutComputer, keptLaneFateSentence } from "./cloudLanesWithoutComputer";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -35,7 +32,7 @@ import { BRAND } from "../../../shared/brand";
  * (`keptLaneFateSentence`) and offers one next step, "New computer on the
  * same branch": a new ADE Cloud launch for the same lane id on
  * `origin/<branch>`, the same launch a new lane uses, so its card shows the
- * same steps. "Forget lane" removes the record, the lane's saved
+ * same steps. "Delete" removes the record, the lane's saved
  * chats and its saved work. In Work, Lanes and the chat the same lane shows
  * as a normal row with "Computer deleted"
  * (`CloudLaneComputerDeletedBanner`).
@@ -134,8 +131,8 @@ export function CloudLaneWithoutComputerNotice({
   className?: string;
 }) {
   const { problem, busy: starting, start } = useStartLaneOnNewComputer(lane, account);
-  const [forgetting, setForgetting] = useState(false);
-  const busy = starting || forgetting;
+  const [deleting, setDeleting] = useState(false);
+  const busy = starting || deleting;
   const problemId = `adecl-nocomp-why-${useId().replace(/[^A-Za-z0-9_-]/g, "")}`;
   const mounted = useRef(true);
   useEffect(() => {
@@ -143,26 +140,15 @@ export function CloudLaneWithoutComputerNotice({
     return () => { mounted.current = false; };
   }, []);
 
-  const onForget = async () => {
-    setForgetting(true);
+  const onDelete = async () => {
+    setDeleting(true);
     try {
-      const runnerWarning = await readWarningForLaneWithoutComputer(lane.laneId);
-      // Settings closed during the read: no question about a row that is no longer on the screen.
-      if (!mounted.current) return;
-      const ok = await confirmDialog({
-        title: `Forget ${lane.laneName}?`,
-        message: borrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
-        confirmLabel: "Forget lane",
-      });
-      if (!ok) return;
-      await forgetCloudLaneWithoutComputer(lane.laneId);
-      noteKeptLaneDeleted(lane.laneId);
-      requestCloudSavedChatsRead();
-      readBorrowedComputersAgain();
+      await deleteCloudLaneWithoutComputer(cloudLaneWithoutComputerRowNow(lane.laneId, lane, lane.laneName));
     } catch (error) {
-      showToast({ tone: "error", title: `Couldn't forget ${lane.laneName}`, message: ipcErrorMessage(error) || "Try again in a moment." });
+      console.warn("[cloud] deleting a lane without a computer failed", error);
+      showToast({ tone: "error", title: `Couldn't delete ${lane.laneName}`, message: ipcErrorMessage(error) || "Try again in a moment." });
     } finally {
-      setForgetting(false);
+      if (mounted.current) setDeleting(false);
     }
   };
 
@@ -180,9 +166,9 @@ export function CloudLaneWithoutComputerNotice({
           {starting ? "Starting…" : cloudLaneRestartOs(lane, account) === "mac" ? "New Mac on the same branch" : "New computer on the same branch"}
         </button>
         {cloudLaneLifeAvailable() ? (
-          <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" disabled={busy} onClick={() => void onForget()} aria-label={`Forget ${lane.laneName}`}>
-            <X size={11} />
-            Forget
+          <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" disabled={busy} onClick={() => void onDelete()} aria-label={`Delete ${lane.laneName}`}>
+            <Trash size={11} />
+            Delete
           </button>
         ) : null}
       </div>

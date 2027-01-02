@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostStallFromHello, hostStorageWaitFromHealth } from "../../../shared/connectionDiagnosis";
+import { connectionRoutesEnabled } from "../../../shared/connectionRouteCapability";
 import { hostUpdatingFromHealth } from "../../../shared/machineUpdating";
 import { hostGoingAwayFromHealth } from "../../../shared/hostGoingAway";
 import type {
@@ -689,7 +690,11 @@ export async function bootstrapPairedRuntime(args: {
               ? { omittedAttemptCount: attemptRecorder.omittedAttemptCount }
               : {}),
           },
-          capabilities: initializeInfo.capabilities,
+          capabilities: {
+            ...initializeInfo.capabilities,
+            // On a paired route the authenticated hello for this socket is authoritative.
+            connectionRoutes: connectionRoutesEnabled(transport.connection.hello.features),
+          },
           compatibilityWarnings: initializeInfo.compatibilityWarnings,
           projects,
           hostStall: hostStallFromHello(transport.connection.hello, Date.now()),

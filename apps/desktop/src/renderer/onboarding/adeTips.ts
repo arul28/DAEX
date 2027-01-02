@@ -1,3 +1,4 @@
+
 import {
   AppWindow,
   ArrowCounterClockwise,
@@ -267,6 +268,14 @@ const inOpenChat = (messageSpot: SpotlightSpot, noMessageLabel: string): AdeTipA
   spots: [messageSpot, at("[data-chat-message-list-root]", noMessageLabel), spot("session-list", FIRST_CHAT)],
 });
 
+/** Places a What's new page's button goes to that have no tip of their own. */
+export const LEAD_DRAFT_ACTION = draft(spot("draft-mode-switch", "Pick Lead, then give it the whole job."));
+export const TEXT_SCOUT_ACTION = page(
+  "/bots",
+  at('[data-testid="bot-texting-note-ask"]', `Press this and your ${BRAND.BOT_NOUN} sets it up with you.`),
+  spot("new-scout", `Open a ${BRAND.BOT_NOUN}, or make one here, then ask it to set up texting.`),
+);
+
 const TIP_LIST = [
   // Free with DAEX
   {
@@ -326,11 +335,11 @@ const TIP_LIST = [
   // Agents
   {
     id: "import-chats", group: "agents", icon: DownloadSimple, title: "Import your chats",
-    size: "screen", shot: { src: importShot, alt: "The import window: past Claude Code, Codex, Cursor and other chats on this computer" },
-    sentence: `Bring in past chats from Claude Code, Codex, Cursor and more, and keep going in ${BRAND.NAME}.`,
+    size: "screen", shot: { src: importShot, alt: "The import window: past Claude Code, Codex, OpenCode and other chats on this computer" },
+    sentence: `Bring in past chats from Claude Code, Codex, OpenCode and more, and keep going in ${BRAND.NAME}.`,
     action: draft(
-      spot("import-pill", "Import past chats from Claude Code, Codex, Cursor and more."),
-      spot("import-button", "Import past chats from Claude Code, Codex, Cursor and more."),
+      spot("import-pill", "Import past chats from Claude Code, Codex, OpenCode and more."),
+      spot("import-button", "Import past chats from Claude Code, Codex, OpenCode and more."),
     ),
   },
   {
@@ -563,9 +572,9 @@ const TIP_LIST = [
     action: draft(spot("composer", "Ask the agent to set up GitHub, Linear or an MCP server; it asks with a card here.")),
   },
   {
-    id: "cloud-agents", group: "integrations", icon: Cloud, title: "Cursor and Devin cloud agents", size: "wide",
-    sentence: "Once Cursor or Devin is connected, their cloud agents show in the top bar for this project.",
-    action: setting("agents.providers", "Connect Cursor or Devin here."),
+    id: "cloud-agents", group: "integrations", icon: Cloud, title: ("Devin cloud agents"), size: "wide",
+    sentence: ("Once Devin is connected, its cloud agents show in the top bar for this project."),
+    action: setting("agents.providers", ("Connect Devin here.")),
   },
   {
     id: "ade-mcp", group: "integrations", icon: Plug, title: `${BRAND.NAME} MCP`, size: "wide",

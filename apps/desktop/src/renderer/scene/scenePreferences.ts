@@ -5,11 +5,11 @@ import { findBundledScene } from "./sceneLibrary";
  * What fills the window behind the top bar, the welcome screen and the new
  * chat page.
  *  - `gradient`: the theme's animated mesh.
- *  - `plain`: the theme's flat background, no picture and no motion (the web default).
+ *  - `plain`: the theme's flat background, no picture and no motion.
  *  - `image`: one picture, bundled (`ade:<id>`) or the user's own (`user:<id>`).
  *  - `shuffle`: a picture from the library, changed on `shuffleEvery`
  *    (by default a new one each time the computer wakes). Shuffle is opt-in.
- * Desktop starts with `ade:twilight-sky`. Web Home paints CSS twilight over `plain`.
+ * Desktop and the web client both start with `ade:twilight-sky`.
  * With `showImage` off a picture only lends its colours to the mesh.
  */
 export type SceneMode = "gradient" | "plain" | "image" | "shuffle";
@@ -21,7 +21,7 @@ export type ScenePreferences = {
   imageId: string | null;
   showImage: boolean;
   texture: SceneTexture;
-  /** 0–60: how much the theme background veils the picture. */
+  /** 0 to `maxSceneDim()`: how much the theme background veils the picture. */
   dim: number;
   /** The picture also sets the app's accent colours (and a hint of its hue in the surfaces). */
   matchTheme: boolean;
@@ -48,7 +48,8 @@ export type ScenePreferences = {
  *
  * 1 — pictures ship: shuffle, a new picture on each wake, every picture in.
  * 2 — sharp pictures sized per screen: everyone starts again on the shuffle
- *     of the pictures that fit their screen (plain on the web client).
+ *     of the pictures that fit their screen (plain on the web client, which
+ *     `isUntouchedWebDefault` later moved to the twilight sky without a bump).
  */
 export const SCENE_DEFAULTS_REVISION = 2;
 
@@ -85,18 +86,38 @@ export const DEFAULT_SCENE_PREFERENCES: ScenePreferences = {
 };
 
 /**
- * The hosted web client's default: the theme's flat background. A browser tab
- * that paints a picture on every load spends its first paint on a fetch and a
- * palette sample. Chosen at read time and never written under its own
- * revision, so the stored revision stays `SCENE_DEFAULTS_REVISION` on both
- * clients.
+ * The hosted web client's default: the same picture, loaded after the page is
+ * up (`webDefaultScene.ts`). It keeps the theme's own colours, so the picture
+ * costs no palette sample and the accent does not change when it fades in.
+ * Chosen at read time and never written under its own revision, so the stored
+ * revision stays `SCENE_DEFAULTS_REVISION` on both clients.
  */
 export const WEB_DEFAULT_SCENE_PREFERENCES: ScenePreferences = {
   ...DEFAULT_SCENE_PREFERENCES,
-  mode: "plain",
+  matchTheme: false,
 };
 
-/** This client's default: the twilight sky on desktop, plain on the hosted web client. */
+/** The strongest veil the slider gives. The web client's reaches its default's veil in a light theme. */
+export function maxSceneDim(): number {
+  return isWebClientMode() ? 80 : 60;
+}
+
+/** Whether the web client shows its own default, not a scene the person picked. */
+export function isWebDefaultScene(prefs: Pick<ScenePreferences, "choiceMade" | "mode" | "imageId">): boolean {
+  return isWebClientMode() && !prefs.choiceMade && prefs.mode === "image" && prefs.imageId === DEFAULT_SCENE_IMAGE_ID;
+}
+
+/**
+ * A stored web record that is only the shipped default. The web default was
+ * `plain` before the twilight sky, so a `plain` nobody picked moves to it. Any
+ * other mode was a pick, also in a record older than `choiceMade`.
+ */
+function isUntouchedWebDefault(raw: Record<string, unknown>): boolean {
+  if (!isWebClientMode() || raw.choiceMade === true) return false;
+  return raw.mode === "plain" || (raw.mode === "image" && raw.imageId === DEFAULT_SCENE_IMAGE_ID);
+}
+
+/** This client's default. */
 export function defaultScenePreferences(): ScenePreferences {
   const defaults = isWebClientMode() ? WEB_DEFAULT_SCENE_PREFERENCES : DEFAULT_SCENE_PREFERENCES;
   return { ...defaults, shuffleExclude: [...DEFAULT_SHUFFLE_EXCLUDE], shuffleInclude: [] };
@@ -113,7 +134,7 @@ function idList(value: unknown): string[] {
 export function normalizeScenePreferences(value: unknown): ScenePreferences {
   const raw = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
   const stale = raw.defaultsRevision !== SCENE_DEFAULTS_REVISION;
-  if (stale) return defaultScenePreferences();
+  if (stale || isUntouchedWebDefault(raw)) return defaultScenePreferences();
   const mode: SceneMode = raw.mode === "image" || raw.mode === "shuffle" || raw.mode === "gradient" || raw.mode === "plain"
     ? raw.mode
     : DEFAULT_SCENE_PREFERENCES.mode;
@@ -140,7 +161,7 @@ export function normalizeScenePreferences(value: unknown): ScenePreferences {
     imageId,
     showImage: raw.showImage !== false,
     texture,
-    dim: Math.round(Math.min(60, Math.max(0, dimRaw))),
+    dim: Math.round(Math.min(maxSceneDim(), Math.max(0, dimRaw))),
     matchTheme: raw.matchTheme !== false,
     shuffleEvery,
     shuffleExclude,

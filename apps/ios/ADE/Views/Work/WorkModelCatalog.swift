@@ -23,8 +23,7 @@ struct WorkModelOption: Identifiable, Hashable {
   /// Runtime-recommended reasoning effort for a newly selected model.
   let defaultReasoningEffort: String?
   let serviceTiers: [String]
-  let cursorAvailability: CursorModelAvailability?
-  let isAvailable: Bool
+  var isAvailable: Bool
   /// Runtime model reference and native Pi identity supplied by the host.
   /// These are optional so older hosts and non-Pi models remain compatible.
   let runtimeModelId: String?
@@ -43,6 +42,24 @@ struct WorkModelOption: Identifiable, Hashable {
   /// Copilot only: "Retiring", its picker group and price band, as desktop's
   /// picker line says them. Nil for every other provider.
   var copilotFacts: String? = nil
+  var credentialId: String? = nil
+  /// The saved API connection that serves the model. Nil for every other model.
+  private(set) var apiConnectionName: String? = nil
+  private(set) var apiKeyTested = false
+  /// "My gateway · gpt-4.1" under a nickname. Nil when the name already says it.
+  private(set) var apiConnectionCaption: String? = nil
+  /// The account or key a press on this row starts on. Set only by a picker
+  /// that names payers (`WorkPayerModel`): two payers of one model are two rows.
+  var payer: WorkPayerOption? = nil
+  /// The payer's short name, on a page that mixes them.
+  var payerLabel: String? = nil
+
+  /// A saved API connection's own model, which only its payer can start.
+  var isDirectConnectionModel: Bool { payer?.kind == .api && payer?.harness != .opencode }
+  var rowId: String { payer.map { "\($0.id)|\(id)" } ?? id }
+  /// The id for what DAEX knows about a model (its badge, its newer version).
+  /// A connection's own id can look like another provider's, so it matches none.
+  var factsId: String { isDirectConnectionModel ? "connection-model/\(payer?.selection.id ?? "")/\(id)" : id }
 
   init(
     id: String,
@@ -53,7 +70,6 @@ struct WorkModelOption: Identifiable, Hashable {
     reasoningEfforts: [AgentChatModelReasoningEffort] = [],
     defaultReasoningEffort: String? = nil,
     serviceTiers: [String] = [],
-    cursorAvailability: CursorModelAvailability? = nil,
     isAvailable: Bool = true,
     runtimeModelId: String? = nil,
     piProfileId: String? = nil,
@@ -68,7 +84,6 @@ struct WorkModelOption: Identifiable, Hashable {
     self.reasoningEfforts = reasoningEfforts
     self.defaultReasoningEffort = defaultReasoningEffort
     self.serviceTiers = serviceTiers
-    self.cursorAvailability = cursorAvailability
     self.isAvailable = isAvailable
     self.runtimeModelId = runtimeModelId
     self.piProfileId = piProfileId
@@ -135,6 +150,31 @@ func workResolvedPiModelMetadata(
 extension WorkModelOption {
   enum Tier: String { case fast, balanced, flagship, reasoning }
 
+  /// The rows of a saved API connection. They state only what the connection
+  /// does: no effort, no Fast and no size that belongs to another provider's model.
+  static func rows(of payer: WorkPayerOption, cli: Bool) -> [WorkModelOption] {
+    guard let api = payer.api else { return [] }
+    return payer.models(cli: cli).map { model in
+      let name = api.openCodeConsole == true ? openCodeRegistryParts(model.raw)?.modelId ?? model.raw : model.raw
+      let nickname = nonEmptyTrimmed(api.modelNicknames[model.raw])
+      var row = WorkModelOption(
+        id: model.id, displayName: nickname ?? name, tier: .balanced, tagline: "", provider: payer.harness.rawValue
+      )
+      row.payer = payer
+      row.apiConnectionName = payer.label
+      row.apiConnectionCaption = nickname == nil || nickname == name ? nil : name
+      return row
+    }
+  }
+
+  fileprivate mutating func setApiConnection(name: String?, keyTested: Bool?) {
+    guard let name = nonEmptyTrimmed(name) else { return }
+    apiConnectionName = name
+    apiKeyTested = keyTested == true
+    let route = "\(name) · \(openCodeRegistryParts(id)?.modelId ?? id)"
+    apiConnectionCaption = route == displayName ? nil : route
+  }
+
   func supportsServiceTier(_ tier: String) -> Bool {
     let needle = tier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !needle.isEmpty else { return false }
@@ -144,59 +184,32 @@ extension WorkModelOption {
   var supportsCodexFastMode: Bool { supportsServiceTier("fast") }
 }
 
-enum WorkCursorAvailabilityMode {
+enum WorkLaunchAvailabilityMode {
   case chat
   case cli
 }
 
-/// Convert ADE's provider-prefixed Cursor model id to the native id accepted
-/// by the Cursor SDK. The prefix is part of ADE's shared catalog contract; it
-/// is not part of Cursor's `Agent.create` model id.
-func workCursorCloudSDKModelId(for rawModelId: String) -> String? {
-  let trimmed = rawModelId.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard !trimmed.isEmpty else { return nil }
-  // "Auto" is an ADE picker fallback, not a Cursor API model id. Omitting
-  // the selection lets Cursor choose its service-side default safely.
-  if trimmed.caseInsensitiveCompare("auto") == .orderedSame { return nil }
-  let prefix = "cursor/"
-  if trimmed.lowercased().hasPrefix(prefix) {
-    let native = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-    return native.isEmpty ? nil : native
-  }
-  return trimmed
-}
-
-func workModelSupportsCursorAvailabilityMode(
+func workModelSupportsLaunchAvailabilityMode(
   _ model: WorkModelOption,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> Bool {
-  guard let availability = model.cursorAvailability else { return true }
-  switch mode {
-  case .chat:
-    return availability.sdk
-  case .cli:
-    return availability.cli
-  }
+  if mode == .cli && workIsAdeFreeModel(model.id) { return false }
+  return true
 }
 
-func workAgentChatModelSupportsCursorAvailabilityMode(
+func workAgentChatModelSupportsLaunchAvailabilityMode(
   _ model: AgentChatModelInfo,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> Bool {
-  guard let availability = model.cursorAvailability else { return true }
-  switch mode {
-  case .chat:
-    return availability.sdk
-  case .cli:
-    return availability.cli
-  }
+  if mode == .cli && (workIsAdeFreeModel(model.modelId) || workIsAdeFreeModel(model.id)) { return false }
+  return true
 }
 
-func workFilterChatModelsForCursorAvailability(
+func workFilterChatModelsForLaunchAvailability(
   _ models: [AgentChatModelInfo],
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> [AgentChatModelInfo] {
-  models.filter { workAgentChatModelSupportsCursorAvailabilityMode($0, mode: mode) }
+  models.filter { workAgentChatModelSupportsLaunchAvailabilityMode($0, mode: mode) }
 }
 
 /// Preserve the host's flat model catalog while pinning the GPT-6 family and the
@@ -243,7 +256,6 @@ func workResolveCliProvider(for modelId: String, provider: String) -> String? {
   case "claude": return "claude"
   case "codex": return "codex"
   case "muse": return "muse"
-  case "cursor": return "cursor"
   case "droid": return "droid"
   case "pi": return "pi"
   case "qwen": return "qwen"
@@ -260,9 +272,10 @@ func workResolveCliProvider(for modelId: String, provider: String) -> String? {
 func workModelAllowedForAvailabilityMode(
   modelId: String,
   provider: String,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> Bool {
-  let groups = workFilterCatalogForCursorAvailability(
+  if mode == .cli && workIsAdeFreeModel(modelId) { return false }
+  let groups = workFilterCatalogForLaunchAvailability(
     workModelCatalogGroups(currentModelId: modelId, currentProvider: provider),
     mode: mode
   )
@@ -275,10 +288,10 @@ func workModelAllowedForAvailabilityMode(
 
 func workDefaultModelIdForAvailabilityMode(
   preferredProvider: String,
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> (modelId: String, provider: String)? {
   let family = providerFamilyKey(preferredProvider)
-  let filtered = workFilterCatalogForCursorAvailability(workCuratedModelCatalogGroups(), mode: mode)
+  let filtered = workFilterCatalogForLaunchAvailability(workCuratedModelCatalogGroups(), mode: mode)
   if let match = filtered.first(where: { $0.key == family })?
     .providers
     .flatMap(\.models)
@@ -291,14 +304,14 @@ func workDefaultModelIdForAvailabilityMode(
   return nil
 }
 
-func workFilterCatalogForCursorAvailability(
+func workFilterCatalogForLaunchAvailability(
   _ groups: [WorkModelCatalogGroup],
-  mode: WorkCursorAvailabilityMode
+  mode: WorkLaunchAvailabilityMode
 ) -> [WorkModelCatalogGroup] {
   groups.compactMap { group -> WorkModelCatalogGroup? in
     let providers = group.providers.compactMap { provider -> WorkModelProvider? in
       let models = provider.models.filter { model in
-        workModelSupportsCursorAvailabilityMode(model, mode: mode)
+        workModelSupportsLaunchAvailabilityMode(model, mode: mode)
       }
       guard !models.isEmpty else { return nil }
       return WorkModelProvider(key: provider.key, displayName: provider.displayName, models: models)
@@ -308,7 +321,7 @@ func workFilterCatalogForCursorAvailability(
   }
 }
 
-/// One provider inside a group. Claude/Codex/Cursor groups almost always
+/// One provider inside a group. Claude/Codex groups almost always
 /// have a single provider; OpenCode has many (Anthropic, OpenAI, Google,
 /// LM Studio, Ollama, …) matching the desktop ModelCatalogPanel layout.
 struct WorkModelProvider: Identifiable, Hashable {
@@ -324,7 +337,7 @@ struct WorkModelProvider: Identifiable, Hashable {
 /// picker and mirrors the desktop `ModelCatalogPanel` group layout.
 struct WorkModelCatalogGroup: Identifiable, Hashable {
   var id: String { key }
-  /// Runtime key such as "claude", "codex", "cursor", or "opencode".
+  /// Runtime key such as "claude", "codex", or "opencode".
   let key: String
   let displayName: String
   let providers: [WorkModelProvider]
@@ -355,7 +368,6 @@ private let workModelGroupOrder = [
   "claude",
   "codex",
   "muse",
-  "cursor",
   "devin",
   "antigravity",
   "opencode",
@@ -374,6 +386,41 @@ private func workModelGroupComesBefore(_ lhs: String, _ rhs: String) -> Bool {
   let rhsOrder = workModelGroupOrder.firstIndex(of: rhs) ?? workModelGroupOrder.count
   if lhsOrder != rhsOrder { return lhsOrder < rhsOrder }
   return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+}
+
+/// OpenCode's provider id for a saved API connection: `daex-<uuid>`.
+private func workIsApiConnectionSource(_ source: String?) -> Bool {
+  guard let source, source.hasPrefix("daex-") else { return false }
+  return UUID(uuidString: String(source.dropFirst("daex-".count))) != nil
+}
+
+/// The picker's "API keys" page. It is a view of OpenCode's rows, never a
+/// runtime: a model picked there keeps its id and starts on OpenCode.
+let workApiKeysGroupKey = "api-keys"
+
+/// `groups` with "API keys" right below GitHub Copilot (or in its place when
+/// Copilot is not listed): each saved connection whose key passed its test,
+/// with its models this computer can run. OpenCode keeps its own page.
+func workModelCatalogGroupsWithApiKeys(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
+  guard let openCode = groups.first(where: { $0.key == "opencode" }) else { return groups }
+  var order: [String] = []
+  var modelsBySource: [String: [WorkModelOption]] = [:]
+  for provider in openCode.providers {
+    for model in provider.models where model.apiKeyTested && model.isAvailable {
+      let source = openCodeRegistryParts(model.id)?.source ?? provider.key
+      if modelsBySource[source] == nil { order.append(source) }
+      modelsBySource[source, default: []].append(model)
+    }
+  }
+  guard !order.isEmpty else { return groups }
+  let connections = order.compactMap { source -> WorkModelProvider? in
+    guard let models = modelsBySource[source], let name = models.first?.apiConnectionName else { return nil }
+    return WorkModelProvider(key: source, displayName: name, models: models)
+  }
+  var out = groups
+  let index = groups.firstIndex { $0.key != "copilot" && !workModelGroupComesBefore($0.key, "copilot") } ?? groups.endIndex
+  out.insert(WorkModelCatalogGroup(key: workApiKeysGroupKey, displayName: "API keys", providers: connections), at: index)
+  return out
 }
 
 private func workOrderedModelCatalogGroups(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
@@ -532,7 +579,7 @@ func workDefaultCatalogModelId(provider: String) -> String? {
 
 /// Desktop-shaped hierarchical catalog: group → provider → models. Mirrors
 /// `apps/desktop/src/shared/modelRegistry.ts` + `ModelCatalogPanel` so mobile
-/// users see the same CLAUDE / CODEX / CURSOR / OPENCODE tab strip and, within
+/// users see the same CLAUDE / CODEX / OPENCODE tab strip and, within
 /// OPENCODE, the same Anthropic / OpenAI / Google / local provider badges.
 /// This remains a curated fallback/metadata source; the live picker can also
 /// build the same hierarchy from host-returned `chat.models` payloads.
@@ -777,35 +824,39 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
     ]
   ))
 
+
+  // Mirrors the curated Grok Build rows in shared/modelRegistry.ts. A live
+  // host replaces these with the session's live catalog (including account
+  // previews such as Grok 5 Beta and effort tiers).
   groups.append(WorkModelCatalogGroup(
-    key: "cursor",
-    displayName: "Cursor",
+    key: "grok",
+    displayName: "Grok Build",
     providers: [
       WorkModelProvider(
-        key: "anthropic",
-        displayName: "Anthropic",
+        key: "grok",
+        displayName: "Grok Build",
         models: [
-          WorkModelOption(id: "claude-fable-5-1-thinking-high", displayName: "Claude Fable 5.1 Thinking High", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "claude-fable-5-1-thinking-xhigh", displayName: "Claude Fable 5.1 Thinking XHigh", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "claude-fable-5-thinking-high", displayName: "Claude Fable 5 Thinking High", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "claude-fable-5-thinking-xhigh", displayName: "Claude Fable 5 Thinking XHigh", tier: .flagship, tagline: "Cursor-routed Fable", provider: "claude"),
-          WorkModelOption(id: "cursor/claude-4.6-sonnet-medium", displayName: "Claude Sonnet 5", tier: .balanced, tagline: "Balanced · 1M context", provider: "cursor"),
-        ]
-      ),
-      WorkModelProvider(
-        key: "openai",
-        displayName: "OpenAI",
-        models: [
-          WorkModelOption(id: "gpt-5", displayName: "GPT-5", tier: .flagship, tagline: "Flagship reasoning", provider: "codex"),
-          WorkModelOption(id: "gpt-5-codex", displayName: "GPT-5 Codex", tier: .balanced, tagline: "Cursor-routed Codex", provider: "codex"),
-        ]
-      ),
-      WorkModelProvider(
-        key: "cursor",
-        displayName: "Cursor",
-        models: [
-          WorkModelOption(id: "auto", displayName: "Auto", tier: .balanced, tagline: "Cursor picks per turn", provider: "cursor"),
-          WorkModelOption(id: "cursor/grok-4.6", displayName: "Grok 4.6", tier: .balanced, tagline: "Grok via Cursor Cloud", provider: "cursor"),
+          WorkModelOption(
+            id: "xai/grok-4-6",
+            displayName: "Grok 4.6",
+            tier: .flagship,
+            tagline: "Grok Build default · 500k context",
+            provider: "grok"
+          ),
+          WorkModelOption(
+            id: "xai/grok-4.7",
+            displayName: "Grok 4.7",
+            tier: .flagship,
+            tagline: "Latest Grok · 256k context",
+            provider: "grok"
+          ),
+          WorkModelOption(
+            id: "xai/grok-4-5",
+            displayName: "Grok 4.5",
+            tier: .balanced,
+            tagline: "Previous Grok · 500k context",
+            provider: "grok"
+          ),
         ]
       )
     ]
@@ -962,11 +1013,19 @@ private func workCuratedModelCatalogGroups() -> [WorkModelCatalogGroup] {
 
 /// Curated catalog with the current live model injected when needed.
 func workModelCatalogGroups(currentModelId: String, currentProvider: String) -> [WorkModelCatalogGroup] {
-  injectCurrentWorkModelIfNeeded(
-    into: workCuratedModelCatalogGroups(),
-    currentModelId: currentModelId,
-    currentProvider: currentProvider
+  workActiveModelCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: workCuratedModelCatalogGroups(),
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    )
   )
+}
+
+private func workActiveModelCatalog(
+  _ groups: [WorkModelCatalogGroup]
+) -> [WorkModelCatalogGroup] {
+  return groups.filter { $0.key != "cursor" }
 }
 
 /// Live host-driven catalog used by the mobile Work picker. The host decides
@@ -1018,7 +1077,7 @@ func workModelCatalogGroups(
       guard !sortedModels.isEmpty else { return nil }
       return WorkModelProvider(
         key: providerKey,
-        displayName: workProviderDisplayName(groupKey: groupKey, providerKey: providerKey, curatedGroups: curatedGroups),
+        displayName: workProviderDisplayName(groupKey: groupKey, providerKey: providerKey, curatedGroups: curatedGroups, firstModel: sortedModels.first),
         models: workPrioritizeCodex56Models(sortedModels, groupKey: groupKey, providerKey: providerKey)
       )
     }
@@ -1028,10 +1087,12 @@ func workModelCatalogGroups(
     groups.append(WorkModelCatalogGroup(key: groupKey, displayName: displayName, providers: providers))
   }
 
-  return injectCurrentWorkModelIfNeeded(
-    into: groups,
-    currentModelId: currentModelId,
-    currentProvider: currentProvider
+  return workActiveModelCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: groups,
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    )
   )
 }
 
@@ -1050,11 +1111,18 @@ func workModelCatalogGroups(cloudCatalog: CloudModelCatalog) -> [WorkModelCatalo
         isDefault: model.id == entry.defaultModelId,
         reasoningEfforts: model.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "") },
         defaultReasoningEffort: model.defaultReasoningEffort,
-        serviceTiers: model.fast ? ["fast"] : []
+        serviceTiers: model.fast ? ["fast"] : [],
+        credentialId: model.credentialId,
+        apiConnectionName: model.apiConnectionName,
+        apiKeyTested: model.apiKeyTested
       )
     }
   }
-  return workModelCatalogGroups(availableModelsByProvider: byProvider, currentModelId: "", currentProvider: "")
+  return workModelCatalogGroups(
+    availableModelsByProvider: byProvider,
+    currentModelId: "",
+    currentProvider: ""
+  )
 }
 
 /// The models to offer for a chat whose DAEX Cloud computer can't be asked: it
@@ -1082,7 +1150,7 @@ func workRestingCloudCatalog(
   let curatedModels = workCuratedModelLookup(from: workCuratedModelCatalogGroups())
 
   /// A model with the saved name and efforts, else what DAEX Cloud or this phone knows about it.
-  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil) -> CloudCatalogModel {
+  func row(id: String, displayName: String? = nil, reasoningTiers: [String]? = nil, credentialId: String? = nil) -> CloudCatalogModel {
     let listed = cloudModels[id]
     let curated = workModelLookupKeys(id).compactMap { curatedModels[$0] }.first
     let tiers = reasoningTiers ?? listed?.reasoningTiers ?? curated?.reasoningEfforts.map(\.effort) ?? []
@@ -1094,7 +1162,10 @@ func workRestingCloudCatalog(
       reasoningTiers: tiers,
       defaultReasoningEffort: defaultEffort.flatMap { tiers.contains($0) ? $0 : nil },
       fast: listed?.fast ?? curated?.serviceTiers.contains("fast") ?? false,
-      free: listed?.free
+      free: listed?.free,
+      credentialId: credentialId ?? listed?.credentialId ?? curated?.credentialId,
+      apiConnectionName: listed?.apiConnectionName,
+      apiKeyTested: listed?.apiKeyTested ?? false
     )
   }
 
@@ -1105,30 +1176,32 @@ func workRestingCloudCatalog(
     }
   }
 
+  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
   let savedByProvider = Dictionary(grouping: saved?.models ?? [], by: \.provider)
   let listedKeys = cloudProviders.map(\.provider)
   let providerKeys = listedKeys + savedByProvider.keys.filter { !listedKeys.contains($0) }.sorted()
   var providers = providerKeys.map { key -> CloudCatalogProvider in
     let listed = cloudProviders.first { $0.provider == key }
-    let own = savedByProvider[key] ?? []
+    // A sleeping computer cannot tell about a renamed or revoked API connection: the account's rows are used.
+    let own = (savedByProvider[key] ?? []).filter { cloud == nil || !workIsApiConnectionSource($0.source) }
     let ownSources = Set(own.map(\.source))
     let takesBoth = savedMayLackSome(key)
     let added = (listed?.models ?? []).filter { model in
       let source = key == "opencode" ? openCodeRegistryParts(model.id)?.source : nil
       return takesBoth || !ownSources.contains(source)
     }
-    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers) } + added
+    let rows = own.map { row(id: $0.id, displayName: $0.displayName, reasoningTiers: $0.reasoningTiers, credentialId: $0.credentialId) } + added
     var seen = Set<String>()
     return CloudCatalogProvider(
       provider: key,
       label: listed?.label ?? providerLabel(key),
       remoteSignIn: listed?.remoteSignIn ?? "device",
       defaultModelId: listed?.defaultModelId,
-      models: rows.filter { seen.insert($0.id).inserted }
+      // A resting chat can change model IDs only. Keep its key-backed row for display.
+      models: rows.filter { seen.insert($0.id).inserted && ($0.credentialId == nil || $0.id == current) }
     )
   }
 
-  let current = currentModelId.trimmingCharacters(in: .whitespacesAndNewlines)
   if !current.isEmpty, !providers.contains(where: { $0.models.contains { $0.id == current } }) {
     let key = workModelCatalogGroupKey(for: current, currentProvider: currentProvider)
     let index = providers.firstIndex { $0.provider == key }
@@ -1222,10 +1295,12 @@ func workModelCatalogGroups(
   }
   .filter { !$0.providers.isEmpty }
 
-  return injectCurrentWorkModelIfNeeded(
-    into: groups,
-    currentModelId: currentModelId,
-    currentProvider: currentProvider
+  return workActiveModelCatalog(
+    injectCurrentWorkModelIfNeeded(
+      into: groups,
+      currentModelId: currentModelId,
+      currentProvider: currentProvider
+    )
   )
 }
 
@@ -1329,7 +1404,6 @@ private func workCatalogModelOption(
       fallback: nil
     ),
     serviceTiers: model.serviceTiers ?? [],
-    cursorAvailability: model.cursorAvailability,
     isAvailable: model.isAvailable,
     runtimeModelId: model.runtimeModelId,
     piProfileId: piMetadata?.profileId,
@@ -1341,6 +1415,8 @@ private func workCatalogModelOption(
   option.longContextWindow = model.longContextWindow
   option.copilotAutoTiers = model.copilotAutoTiers ?? []
   option.copilotFacts = workCopilotModelFacts(model)
+  option.credentialId = model.credentialId
+  option.setApiConnection(name: model.apiConnectionName, keyTested: model.apiKeyTested)
   return option
 }
 
@@ -1617,11 +1693,20 @@ struct WorkModelIdMatcher {
 }
 
 func workKnownModelDisplayName(_ raw: String?) -> String? {
+  if let free = workAdeFreeModel(modelId: raw) { return free.displayName }
   switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" {
   case "muse/muse-spark-1.3", "muse-spark-1.3", "muse-spark":
     return "Muse Spark 1.3"
   case "muse/muse-spark-1.2", "muse-spark-1.2":
     return "Muse Spark 1.2"
+  case "xai/grok-4-6", "xai/grok-4.6", "grok-4.6", "grok":
+    return "Grok 4.6"
+  case "xai/grok-4.7", "xai/grok-4-7", "grok-4.7":
+    return "Grok 4.7"
+  case "xai/grok-4-5", "xai/grok-4.5", "grok-4.5":
+    return "Grok 4.5"
+  case "xai/grok-5-beta", "grok-5-beta":
+    return "Grok 5 Beta"
   case "opus", "opus-5.6", "opus-5-6",
        "anthropic/claude-opus-5-6", "anthropic/claude-opus-5-6-api", "claude-opus-5-6",
        "opencode/anthropic/opus", "opencode/anthropic/claude-opus-5-6":
@@ -1661,7 +1746,7 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
        "anthropic/claude-sonnet-5-5", "claude-sonnet-5-5",
        "opencode/anthropic/claude-sonnet-5-5":
     return "Claude Sonnet 5.5"
-  case "anthropic/claude-sonnet-5", "claude-sonnet-5", "sonnet-5", "cursor/claude-4.6-sonnet-medium",
+  case "anthropic/claude-sonnet-5", "claude-sonnet-5", "sonnet-5",
        "anthropic/claude-sonnet-4-6", "claude-sonnet-4-6",
        "opencode/anthropic/claude-sonnet-5":
     return "Claude Sonnet 5"
@@ -1715,8 +1800,19 @@ func workKnownModelDisplayName(_ raw: String?) -> String? {
 private func workProviderDisplayName(
   groupKey: String,
   providerKey: String,
-  curatedGroups: [WorkModelCatalogGroup]
+  curatedGroups: [WorkModelCatalogGroup],
+  firstModel: WorkModelOption? = nil
 ) -> String {
+  if groupKey == "opencode", workIsApiConnectionSource(providerKey) {
+    if let name = firstModel?.apiConnectionName { return name }
+    if let firstModel, let modelId = firstModel.id.split(separator: "/", maxSplits: 2).last {
+      let suffix = " · " + (String(modelId).removingPercentEncoding ?? String(modelId))
+      if firstModel.displayName.hasSuffix(suffix) {
+        return String(firstModel.displayName.dropLast(suffix.count))
+      }
+    }
+    return "API connection"
+  }
   if groupKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "pi" {
     if let parts = workPiProviderSectionParts(providerKey) {
       let providerLabel = workPiProviderLabel(parts.providerId)
@@ -1726,6 +1822,7 @@ private func workProviderDisplayName(
     }
     return workPiProviderLabel(providerKey)
   }
+  if providerKey.lowercased() == "openrouter" { return "API gateway" }
   if let curated = curatedGroups
     .first(where: { $0.key == groupKey })?
     .providers
@@ -1751,15 +1848,13 @@ private func workProviderDisplayName(
   case "xai": return "xAI"
   case "deepseek": return "DeepSeek"
   case "lmstudio": return "LM Studio"
-  case "openrouter": return "OpenRouter"
   case "groq": return "Groq"
   case "ollama": return "Ollama"
   case "together": return "Together"
-  case "cursor": return "Cursor"
   case "factory": return "Droid Core"
   case "qwen": return "Qwen"
   case "moonshot", "moonshotai", "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot", "github-copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"
@@ -1869,6 +1964,7 @@ func workPiProviderLabel(_ provider: String) -> String {
   case "anthropic": return "Anthropic"
   case "openai": return "OpenAI"
   case "openai-codex": return "OpenAI Codex"
+  case "openrouter": return "API gateway"
   case "google": return "Google"
   case "google-gemini-cli": return "Google Gemini CLI"
   case "google-antigravity": return "Google Antigravity"
@@ -1969,29 +2065,9 @@ private func workModelProviderKey(for model: AgentChatModelInfo, topLevelProvide
       }
     }
     return normalizedFamily.isEmpty ? "opencode" : normalizedFamily
-  case "cursor":
-    if normalizedId == "auto" || normalizedId.hasPrefix("cursor/") || normalizedId.contains("composer") {
-      return "cursor"
-    }
-    if normalizedFamily == "cursor" {
-      return "cursor"
-    }
-    if normalizedFamily == "anthropic" || normalizedId.contains("claude") || normalizedId.contains("fable") || normalizedId.contains("sonnet") || normalizedId.contains("opus") || normalizedId.contains("haiku") {
-      return "anthropic"
-    }
-    if normalizedFamily == "openai" || normalizedFamily == "codex" || normalizedId.contains("gpt") || normalizedId.contains("codex") {
-      return "openai"
-    }
-    if normalizedFamily == "google" || normalizedId.contains("gemini") {
-      return "google"
-    }
-    if normalizedFamily == "xai" || normalizedId.contains("grok") {
-      return "xai"
-    }
-    return normalizedFamily.isEmpty ? "cursor" : normalizedFamily
   case "copilot":
     // Copilot resells other vendors' models, so split it by upstream brand the
-    // way Cursor and Droid are split rather than showing one flat list.
+    // way Droid are split rather than showing one flat list.
     if normalizedId.contains("claude") || normalizedId.contains("sonnet") || normalizedId.contains("opus") || normalizedId.contains("haiku") {
       return "anthropic"
     }
@@ -2069,7 +2145,7 @@ func workModelBrandKey(
   }
 
   // Only a gateway group fronts models from many makers. A direct harness
-  // (Cursor, Droid, Qwen…) keeps its own mark no matter which family the model
+  // (Droid, Qwen…) keeps its own mark no matter which family the model
   // underneath belongs to.
   guard topLevelProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "opencode" else {
     return providerKey
@@ -2156,7 +2232,6 @@ private func workDynamicModelOption(
       fallback: curated?.defaultReasoningEffort
     ),
     serviceTiers: model.serviceTiers ?? curated?.serviceTiers ?? [],
-    cursorAvailability: model.cursorAvailability,
     runtimeModelId: topLevelProvider.lowercased() == "pi"
       ? piMetadata.map { "\($0.providerId)/\($0.modelId)" } ?? model.modelId
       : model.modelId,
@@ -2169,6 +2244,8 @@ private func workDynamicModelOption(
   option.longContextWindow = model.longContextWindow
   option.copilotAutoTiers = model.copilotAutoTiers ?? []
   option.copilotFacts = workCopilotModelFacts(model)
+  option.credentialId = model.credentialId
+  option.setApiConnection(name: model.apiConnectionName, keyTested: model.apiKeyTested)
   return option
 }
 
@@ -2374,9 +2451,6 @@ func workModelCatalogGroupKey(for currentModelId: String, currentProvider: Strin
   }
   if provider == "muse" || modelId.hasPrefix("muse/") || modelId.hasPrefix("muse-") {
     return "muse"
-  }
-  if provider == "cursor" || modelId.contains("cursor/") || modelId.contains("cursor-") || modelId.contains("composer") {
-    return "cursor"
   }
   if modelId.hasPrefix("opencode/") || provider == "opencode" {
     return "opencode"

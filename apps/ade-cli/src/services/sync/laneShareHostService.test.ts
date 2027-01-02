@@ -1,13 +1,17 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
 import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { laneSharePresetRights, type LaneShareRights } from "../../../../desktop/src/shared/laneShareRights";
+import { chosenDecision, claudeProviderOptions, pickedOptionCandidates } from "../../../../desktop/src/shared/providerOptionChooser";
 import { createLaneShareAgentRate, createLaneShareHostService, type LaneShareAgentRate } from "./laneShareHostService";
 import { createLaneShareMoveService } from "./laneShareMoveService";
 import { filterLaneShareHistory } from "./laneShareGuestScrub";
 import {
   LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION,
   evaluateLaneShareGuestCommand,
+  laneShareEffectiveModes,
+  laneShareSessionWithinLocks,
   type LaneShareGuestRole,
 } from "./laneShareGuestPolicy";
 import { createLaneShareGuestCommandPrep } from "./laneShareGuestCommandPrep";
@@ -515,6 +519,25 @@ describe("lane share move consent", () => {
     moves.dispose();
   });
 
+  it("reports only a local landing defect when a shared move fails after acceptance", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { moves, landed, ended } = makeMoves();
+      try {
+        for (const [n, error] of [["a", new Error("Repository unavailable")], ["b", new TypeError("private branch")]] as const) {
+          landed.mockRejectedValueOnce(error);
+          await offer(moves, n);
+          moves.respond({ moveId: moveId(n), accept: true });
+          await moves.guestCommand(guest(), { op: "begin", moveId: moveId(n), payload: payload(moveId(n)) });
+          await moves.guestCommand(guest(), { op: "finish", moveId: moveId(n) });
+          expect(await ended(moveId(n))).toBe("failed");
+          expect(issues).toEqual(n === "a" ? [] : [["brain", "lane_share_move", "land_defect"]]);
+        }
+      } finally {
+        moves.dispose();
+      }
+    });
+  });
+
   it("never lands a bundle whose checksum does not match", async () => {
     const { moves, landed, ended } = makeMoves();
     const data = Buffer.from("not really a bundle");
@@ -639,6 +662,91 @@ describe("lane share move consent", () => {
     expect(filtered.hasOlderHistory).toBe(true);
   });
 
+  it("refuses the entire guest edit when a model change includes a reconnect", () => {
+    const role: LaneShareGuestRole = {
+      ...guest(), guest: true, clientDeviceId: "device", dpopPublicKey: "key",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: 1, receiverName: "Guest" }],
+      historyFallbackMs: 1, sessionLanes: new Map(), rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: Date.now() });
+    const update = { action: "chat.updateSession", role, resolveSession };
+    const args = { sessionId: "s", modelId: "opencode/opencode/model" };
+    expect(evaluateLaneShareGuestCommand({ ...update, args }).ok).toBe(true);
+    expect(evaluateLaneShareGuestCommand({ ...update, args: { ...args, openCodeReconnect: null } }).ok).toBe(false);
+  });
+
+  it("keeps remembered grants owner-only across provider cards without treating questions as approvals", async () => {
+    const rights = collaborate();
+    rights.decide.approvals = true;
+    rights.decide.questions = true;
+    const role: LaneShareGuestRole = {
+      ...guest(rights), guest: true, clientDeviceId: "device", dpopPublicKey: "key",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: 1, receiverName: "Guest" }],
+      historyFallbackMs: 1, sessionLanes: new Map(), rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const options = claudeProviderOptions(["allow", "allow_session", "deny"]);
+    const values = (...ids: string[]) => ids.map((value) => ({ label: value, value }));
+    const nested = (...ids: string[]) => [{ id: "decision", question: "Choose", options: values(...ids) }];
+    const providerMetadata = { optionKinds: [
+      { optionId: "vendor-scope", kind: "allow_always" }, { optionId: "deny", kind: "reject_once" },
+    ] };
+    const cards = [
+      { itemId: "claude", source: "claude", kind: "approval", questions: nested("allow", "allow_session", "deny") },
+      { itemId: "grok", source: "acp", kind: "approval", questions: [], options: values("allow-once", "allow-edits-session"),
+        providerMetadata: { optionKinds: [
+          { optionId: "allow-once", kind: "allow_once", kindFromWire: true },
+          { optionId: "allow-edits-session", kind: "allow_always", kindFromWire: true },
+        ] } },
+      { itemId: "muse", source: "muse", kind: "permissions", questions: [], options: values("vendor-scope", "deny"), providerMetadata },
+      { itemId: "acp", source: "acp", kind: "approval", questions: nested("vendor-scope", "deny"), providerMetadata },
+      { itemId: "droid", source: "droid", kind: "permissions", questions: [], options: values("proceed_once", "proceed_auto_run") },
+      { itemId: "legacy", source: "copilot", kind: "approval", questions: nested("yes_always") },
+      { itemId: "opencode", source: "opencode", kind: "approval", questions: [], providerMetadata: { persistenceSupported: true } },
+      { itemId: "pi", source: "pi", kind: "approval", questions: [{ id: "answer", question: "Allow?" }] },
+      { itemId: "opencode-question", source: "opencode", kind: "question", questions: [{ id: "answer", question: "When?" }] },
+      { itemId: "pi-question", source: "pi", kind: "question", questions: [{ id: "answer", question: "When?" }] },
+      { itemId: "question", source: "acp", kind: "question", questions: nested("vendor-scope"), providerMetadata },
+    ];
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: Date.now() });
+    const { prepareLaneShareGuestCommand } = createLaneShareGuestCommandPrep({
+      chat: () => ({ listPendingInputs: () => ({ requests: cards }) }) as never,
+      cliTyping: { available: true, reason: null }, laneShareRights: null, logger: { warn: vi.fn() },
+      runningTurns: new Map(), turnOwners: new Map(), resolveSession, laneState: () => "active",
+      projectRoot: () => null, laneWorktreePath: () => null, historyCutoff: () => null,
+    });
+    const answer = async (itemId: string, reply: Record<string, unknown>) => {
+      const action = "chat.respondToInput";
+      const gate = evaluateLaneShareGuestCommand({ action, args: { sessionId: "s", itemId, decision: "accept", ...reply }, role, resolveSession });
+      if (!gate.ok) throw new Error(gate.refusal.message);
+      return prepareLaneShareGuestCommand(action, gate.args, role, {}, vi.fn());
+    };
+    const ownerOnly = { ok: false, refusal: { code: "lane_share_owner_only" } };
+    await expect(answer("claude", { decision: "accept_for_session" })).resolves.toMatchObject(ownerOnly);
+    for (const [itemId, value] of [
+      ["claude", "allow_session"], ["grok", "allow-edits-session"], ["muse", "vendor-scope"],
+      ["acp", "vendor-scope"], ["droid", "proceed_auto_run"], ["legacy", "yes_always"],
+    ] as const) {
+      await expect(answer(itemId, { answers: { decision: [value] } })).resolves.toMatchObject(ownerOnly);
+    }
+    for (const [itemId, key, once, saved] of [
+      ["opencode", "decision", "once", "always"], ["pi", "answer", "allow", "allow_session"],
+    ] as const) {
+      await expect(answer(itemId, { answers: { [key]: saved } })).resolves.toMatchObject(ownerOnly);
+      await expect(answer(itemId, { answers: { [key]: once } })).resolves.toMatchObject({ ok: true });
+      await expect(answer(itemId, { decision: "decline" })).resolves.toMatchObject({ ok: true });
+      await expect(answer(`${itemId}-question`, { answers: { answer: saved } })).resolves.toMatchObject({ ok: true });
+    }
+    await expect(answer("muse", {})).resolves.toMatchObject(ownerOnly);
+    await expect(answer("acp", { responseText: "deny" })).resolves.toMatchObject({ ok: true });
+    await expect(answer("grok", { answers: { decision: "allow-once" } })).resolves.toMatchObject({ ok: true });
+    await expect(answer("question", { answers: { decision: "vendor-scope" } })).resolves.toMatchObject({ ok: true });
+    const once = await answer("claude", { responseText: "allow_session" });
+    if (!once.ok) throw new Error(once.refusal.message);
+    const { decision, responseText } = once.args;
+    if (decision !== "accept" || responseText !== "allow_session") throw new Error("The guest's answer changed in transit");
+    expect(chosenDecision(options, decision, pickedOptionCandidates({ responseText }, options))).toBe("accept");
+  });
+
   it("preserves guest clientId on chat.createThreadComment and allows idempotent retries at the comment cap", async () => {
     const store = makeStore();
     const rights = laneSharePresetRights("comment");
@@ -672,6 +780,18 @@ describe("lane share move consent", () => {
     });
     expect(evaluated.ok).toBe(true);
     if (evaluated.ok) expect(evaluated.args.clientId).toBe("guest-cid-1");
+
+    // Transcript pagination cursor survives guest command filtering.
+    const transcriptPage = evaluateLaneShareGuestCommand({
+      action: "chat.getTranscript",
+      args: { sessionId: "s1", limit: 25, maxChars: 4000, cursor: "seq:42", cursorKind: "sequence" },
+      role,
+      resolveSession,
+    });
+    expect(transcriptPage.ok).toBe(true);
+    if (transcriptPage.ok) {
+      expect(transcriptPage.args).toMatchObject({ sessionId: "s1", limit: 25, maxChars: 4000, cursor: "seq:42", cursorKind: "sequence" });
+    }
 
     // Fill the guest comment cap for session s1, with comment-0 owning clientId "guest-cid-0".
     for (let i = 0; i < LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION; i += 1) {
@@ -716,5 +836,110 @@ describe("lane share move consent", () => {
     );
     expect(brandNew.ok).toBe(false);
     if (!brandNew.ok) expect(brandNew.refusal.code).toBe("lane_share_limit");
+  });
+
+  it("enforces canonical ACP permission modes and fail-closed unknown modes in shared-lane locks", async () => {
+    const editOnly = laneSharePresetRights("collaborate");
+    editOnly.run.permissionModes = ["plan", "edit"];
+
+    // Canonical ACP mapping across non-Devin ACP providers: acpPermissionMode wins
+    // over a lagging legacy permissionMode or opencodePermissionMode.
+    for (const provider of ["grok", "qwen", "kimi", "antigravity"] as const) {
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "plan", permissionMode: "full-auto" })).toEqual(["plan"]);
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "default", permissionMode: "edit" })).toEqual(["default"]);
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "auto", permissionMode: "edit" })).toEqual(["auto"]);
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "yolo", permissionMode: "edit", opencodePermissionMode: "edit" })).toEqual(["full-auto"]);
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "yolo", interactionMode: "plan", permissionMode: "plan" })).toEqual(["plan", "full-auto"]);
+      expect(laneShareSessionWithinLocks(editOnly, { provider, acpPermissionMode: "yolo", permissionMode: "edit", opencodePermissionMode: "edit" }))
+        .toMatchObject({ code: "lane_share_permission_locked" });
+      expect(laneShareSessionWithinLocks(editOnly, { provider, acpPermissionMode: "yolo", interactionMode: "plan", permissionMode: "plan" }))
+        .toMatchObject({ code: "lane_share_permission_locked" });
+      // Unknown native ACP modes fail closed (including prototype keys).
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "super-yolo", permissionMode: "edit" })).toBeNull();
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "constructor", permissionMode: "edit" })).toBeNull();
+      expect(laneShareSessionWithinLocks(editOnly, { provider, acpPermissionMode: "super-yolo", permissionMode: "edit" }))
+        .toMatchObject({ code: "lane_share_permission_locked" });
+    }
+
+    // auto-edit maps to edit for grok/qwen/antigravity, and fails closed for kimi
+    // whose dialect rejects auto-edit.
+    for (const provider of ["grok", "qwen", "antigravity"] as const) {
+      expect(laneShareEffectiveModes({ provider, acpPermissionMode: "auto-edit", permissionMode: "full-auto" })).toEqual(["edit"]);
+      expect(laneShareSessionWithinLocks(editOnly, { provider, acpPermissionMode: "auto-edit", permissionMode: "full-auto" })).toBeNull();
+    }
+    expect(laneShareEffectiveModes({ provider: "kimi", acpPermissionMode: "auto-edit", permissionMode: "edit" })).toBeNull();
+    expect(laneShareSessionWithinLocks(editOnly, { provider: "kimi", acpPermissionMode: "auto-edit", permissionMode: "edit" }))
+      .toMatchObject({ code: "lane_share_permission_locked" });
+
+    // Without acpPermissionMode, divergent legacy/opencode fields include the
+    // broadest effective mode, and unmapped modes (e.g. config-toml / unknown) fail closed.
+    expect(laneShareEffectiveModes({ provider: "grok", permissionMode: "edit", opencodePermissionMode: "full-auto" })).toEqual(["edit", "full-auto"]);
+    expect(laneShareEffectiveModes({ provider: "grok", permissionMode: "full-auto", opencodePermissionMode: "edit" })).toEqual(["full-auto", "edit"]);
+    expect(laneShareSessionWithinLocks(editOnly, { provider: "grok", permissionMode: "edit", opencodePermissionMode: "full-auto" }))
+      .toMatchObject({ code: "lane_share_permission_locked" });
+    expect(laneShareSessionWithinLocks(editOnly, { provider: "grok", permissionMode: "full-auto", opencodePermissionMode: "edit" }))
+      .toMatchObject({ code: "lane_share_permission_locked" });
+    expect(laneShareEffectiveModes({ provider: "grok", permissionMode: "config-toml" })).toBeNull();
+    expect(laneShareEffectiveModes({ provider: "grok", opencodePermissionMode: "bogus" })).toBeNull();
+
+    // Devin fails closed on unknown native/ACP/legacy values while preserving plan-return checks.
+    expect(laneShareEffectiveModes({ provider: "devin", acpPermissionMode: "yolo", permissionMode: "edit" })).toEqual(["full-auto"]);
+    expect(laneShareEffectiveModes({ provider: "devin", devinPermissionMode: "bypass", interactionMode: "plan" })).toEqual(["plan", "full-auto"]);
+    expect(laneShareEffectiveModes({ provider: "devin", devinPermissionMode: "unknown-mode", permissionMode: "edit" })).toBeNull();
+    expect(laneShareEffectiveModes({ provider: "devin", acpPermissionMode: "unknown-mode", permissionMode: "edit" })).toBeNull();
+    expect(laneShareEffectiveModes({ provider: "devin", permissionMode: "unknown-mode" })).toBeNull();
+    expect(laneShareSessionWithinLocks(editOnly, { provider: "devin", acpPermissionMode: "unknown-mode", permissionMode: "edit" }))
+      .toMatchObject({ code: "lane_share_permission_locked" });
+
+    // End-to-end guest command prep refuses chat.send into a Grok yolo chat even when
+    // permissionMode and opencodePermissionMode lag at edit.
+    const role: LaneShareGuestRole = {
+      guest: true,
+      grantId,
+      userId: "user_guest",
+      clientDeviceId: "dev-guest-1",
+      dpopPublicKey: "pk-guest-1",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: 1, receiverName: "Guest" }],
+      name: "Guest",
+      rights: editOnly,
+      historyFallbackMs: 1,
+      sessionLanes: new Map(),
+      rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: 1 });
+    const { prepareLaneShareGuestCommand } = createLaneShareGuestCommandPrep({
+      cliTyping: { available: true, reason: null },
+      chat: () => ({
+        getSessionSummary: async () => ({
+          sessionId: "grok-yolo",
+          provider: "grok",
+          modelId: "xai/grok-4-7",
+          permissionMode: "edit",
+          opencodePermissionMode: "edit",
+          acpPermissionMode: "yolo",
+          status: "idle",
+        }),
+      }) as never,
+      laneShareRights: null,
+      logger: { warn: vi.fn() },
+      runningTurns: new Map(),
+      turnOwners: new Map(),
+      resolveSession,
+      laneState: () => "active",
+      projectRoot: () => null,
+      laneWorktreePath: () => null,
+      historyCutoff: () => null,
+    });
+    const gate = evaluateLaneShareGuestCommand({
+      action: "chat.send",
+      args: { sessionId: "grok-yolo", text: "run tests" },
+      role,
+      resolveSession,
+    });
+    expect(gate.ok).toBe(true);
+    if (gate.ok) {
+      await expect(prepareLaneShareGuestCommand("chat.send", gate.args, role, {}, vi.fn()))
+        .resolves.toMatchObject({ ok: false, refusal: { code: "lane_share_permission_locked" } });
+    }
   });
 });

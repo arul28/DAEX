@@ -20,7 +20,7 @@ private let laneMoveLog = Logger(subsystem: "com.ade.ios", category: "lane-move"
 // follow-up and still deletes the computer.
 
 /// The machine and project one lane-move call goes to. `machineKey` is the
-/// fleet key; nil is the phone's primary machine (a phone with no account
+/// fleet key; nil is the phone's workspace owner (a phone with no account
 /// machine keys).
 struct LaneMoveRoute: Codable, Equatable, Hashable {
   var machineKey: String?
@@ -580,8 +580,10 @@ final class LaneMoveRuns: ObservableObject {
           instanceId: computer.instanceId,
           accountMachineKey: computer.accountMachineKey,
           laneId: computer.laneId,
+          name: run.laneName,
           // Unknown (an older run): no saved chat is deleted.
           onlyChats: Set(run.movedChatIds ?? []),
+          onlyBefore: holdsUntil,
           sync: sync
         )
         failure = outcome.failure
@@ -673,6 +675,7 @@ final class LaneMoveRuns: ObservableObject {
       instanceId: computer.instanceId,
       accountMachineKey: computer.accountMachineKey,
       laneId: computer.laneId,
+      name: run.laneName,
       onlyChats: Set(run.movedChatIds ?? []),
       sync: sync
     )

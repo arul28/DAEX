@@ -8,28 +8,28 @@ import Foundation
 /// `sendCommand` routes an `apple.*` command by the lane's namespaced id. The
 /// capability checks and the video socket do not go through it, so they ask
 /// `appleCommandDescriptor` and `appleStreamEndpoint` which machine they are
-/// about: a lane on another Mac answers there, never on the focused one.
+/// about: a lane on another Mac answers there, never on the workspace owner.
 extension SyncService {
   /// What the machine owning `laneId` advertises for `action`.
   ///
   /// A lane on another machine whose connection is gone answers nil: the
-  /// focused machine knows nothing about that lane's device, so falling back
+  /// workspace owner knows nothing about that lane's device, so falling back
   /// to it would offer a stream or a Control switch it cannot serve.
   private func appleCommandDescriptor(_ action: String, laneId: String?) -> SyncRemoteCommandDescriptor? {
     guard
       let laneId,
       let remote = workParseRemoteLaneId(laneId),
-      remote.machineKey != focusedMachineKey
+      remote.machineKey != workspaceMachineKey
     else { return commandDescriptor(for: action) }
     return machineFleet?.connection(for: remote.machineKey)?.commandDescriptor(for: action)
   }
 
   /// The fleet connection of a lane on another machine, or nil for a lane of
-  /// the focused machine (or one whose machine is not connected).
+  /// the workspace owner (or one whose machine is not connected).
   private func appleLaneConnection(laneId: String) -> MachineConnection? {
     guard
       let remote = workParseRemoteLaneId(laneId),
-      remote.machineKey != focusedMachineKey
+      remote.machineKey != workspaceMachineKey
     else { return nil }
     return machineFleet?.connection(for: remote.machineKey)
   }
@@ -168,11 +168,11 @@ extension SyncService {
   /// the machine that minted the ticket, and its port for a bare host.
   ///
   /// A ticket is single-use and lives on one brain. Resolving a ticket from
-  /// another machine against the focused machine's address dials a brain that
+  /// another machine against the workspace owner's address dials a brain that
   /// never issued it, which reads to the viewer as an expired pass. A lane on
   /// another machine that is not connected gets no address at all.
   func appleStreamEndpoint(laneId: String) -> (address: String?, fallbackPort: Int) {
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != workspaceMachineKey {
       let connection = appleLaneConnection(laneId: laneId)
       return (connection?.liveAddress, connection?.profile.port ?? 4599)
     }

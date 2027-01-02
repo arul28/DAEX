@@ -98,33 +98,33 @@
       "targets": {
         "darwin-arm64": {
           "package": "@opencode/cli-darwin-arm64",
-          "version": "2.6.7",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.6.7.tgz",
-          "integrity": "sha512-mgAUxpX7mVpQRyMUaEFw2/bZI6GiVSr56aCCEShJGHRB+AYIG9bZhj/+v4VCITClBbUVKxu8PV1Q6F2tWAYtHw=="
+          "version": "2.7.0",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-arm64/-/cli-darwin-arm64-2.7.0.tgz",
+          "integrity": "sha512-KWjOvFcJLWEhCtnfD4IqbV2R7KuQiIw+4PY+MTz3itHddj9PuSQfuQpOLKbhCPf7N7IJnqr76wDFbjKC62B5kQ=="
         },
         "darwin-x64": {
           "package": "@opencode/cli-darwin-x64",
-          "version": "2.6.7",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.6.7.tgz",
-          "integrity": "sha512-co0JHA+WZ+C+/0DY4kt15R5+IVCOPWLJZO/nlOef4NxoKC6w7q7Ljq9YykTpQfN2jcsNTLUaxjF1vs+i3+ZACg=="
+          "version": "2.7.0",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-darwin-x64/-/cli-darwin-x64-2.7.0.tgz",
+          "integrity": "sha512-Ueypqt2MwhgSEs3rgK8WEsTOqIHbGL/d38UpWhXnvDfTKZPkS2hGvHWLSfChYca8HGRDGt4Gz+6NZkz3aMCK0g=="
         },
         "linux-arm64": {
           "package": "@opencode/cli-linux-arm64",
-          "version": "2.6.7",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.6.7.tgz",
-          "integrity": "sha512-AorHS/AjYMOe28JI/EWBVpNLf7eQSMpU8sGf8rK8SENixtiKGtYxPRGdwPvNUVtyf+5tuVgiwmmOiZdiS4K1Ug=="
+          "version": "2.7.0",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.7.0.tgz",
+          "integrity": "sha512-eBvKcAnEAWRGr+ZSanx7tPklWrtmvP5qjhWLMGrUeLm3uh11WUHJyjyXf7m2CU2VS4WwH9zIRpyzyU46khqnJw=="
         },
         "linux-x64": {
           "package": "@opencode/cli-linux-x64",
-          "version": "2.6.7",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.6.7.tgz",
-          "integrity": "sha512-4pfpm0qmYurFPWJe30ev/hw6BTub0mgdLkBgqukTsQxwOh/DIF0erJsB0mSbT6VSMJS8i/ZyHlMOQVAvSfbvRA=="
+          "version": "2.7.0",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.7.0.tgz",
+          "integrity": "sha512-BHQKQLSCXRDZwDoc1A1UpOoV/G1bvv8K0RZC9pOqJHyQ6P+O2qnbSdr7UyVRCDfpTS8MO8+KgfdbZYcgvjscZA=="
         },
         "win32-x64": {
           "package": "@opencode/cli-windows-x64-baseline",
-          "version": "2.6.7",
-          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.6.7.tgz",
-          "integrity": "sha512-wbskb9LVWtXWLuyiL3G3SFfGY+U5UNkJQUcnAKLUFTZlRD+5yGei1woTp52zquZ+f1OUZQbzhAEclFU71gx45A=="
+          "version": "2.7.0",
+          "tarball": "https://registry.npmjs.org/@opencode/cli-windows-x64-baseline/-/cli-windows-x64-baseline-2.7.0.tgz",
+          "integrity": "sha512-JUa/aNjMYC2eRvcbxaHAeybCgEeKNvTc4YAnQr1DHbwQrxPayqYllp2PQPaDPWXWn4POi1yFZby7idrYqX2bdw=="
         }
       }
     },
@@ -269,7 +269,7 @@
     },
     {
       "name": "grok",
-      "description": "xAI Grok CLI native binary, spawned as `grok stdio` (shipped brotli-compressed, inflated on install).",
+      "description": "Grok Build CLI native binary, spawned as `grok agent stdio`.",
       "entry": {
         "kind": "binary",
         "path": "bin/grok",
@@ -277,74 +277,44 @@
       },
       "targets": {
         "darwin-arm64": {
-          "format": "npm-tarball",
-          "package": "@xai-official/grok-darwin-arm64",
-          "version": "1.0.116",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.116.tgz",
-          "integrity": "sha512-isDYq1P4d5a2CV6TDopOmMgZgdidFuiaXBDl3FReqamtb+hvuYUK+y6JM0bjT0oscCOdtajUhh9fFXYSTXcUcA==",
-          "decompress": [
-            {
-              "algorithm": "brotli",
-              "from": "bin/grok.br",
-              "to": "bin/grok"
-            }
-          ]
+          "format": "file",
+          "package": "agent-host-2.0.31-macos-aarch64",
+          "version": "2.0.31",
+          "url": "https://x.ai/cli/unified/agent-host-2.0.31-macos-aarch64",
+          "sha256": "f2bcda2e0fa5c9a0606d3e52f75ffe0956ee2c999265bbe5273b42c9e0cbf5c0",
+          "size": 359693392
         },
         "darwin-x64": {
-          "format": "npm-tarball",
-          "package": "@xai-official/grok-darwin-x64",
-          "version": "1.0.116",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.116.tgz",
-          "integrity": "sha512-dhLwzg3HOFYAHhjFL/9SuDGNCUifUOhQ0I9kCH7JC80b/53DAc/mbQg8HVr79724bgeFlG/eP01l6jkmi8oAPA==",
-          "decompress": [
-            {
-              "algorithm": "brotli",
-              "from": "bin/grok.br",
-              "to": "bin/grok"
-            }
-          ]
+          "format": "file",
+          "package": "agent-host-2.0.31-macos-x86_64",
+          "version": "2.0.31",
+          "url": "https://x.ai/cli/unified/agent-host-2.0.31-macos-x86_64",
+          "sha256": "456d45b25db31e9e6ff8213c37c5d1bf81b79467b6ac039e38d57063c8ffa830",
+          "size": 373172176
         },
         "linux-arm64": {
-          "format": "npm-tarball",
-          "package": "@xai-official/grok-linux-arm64",
-          "version": "1.0.116",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.116.tgz",
-          "integrity": "sha512-8cCntNoZHX5oiHnFOH8KkylyhGpKen5xsvfCsL0p4LJ88nvGjZrs0QmtSCrTJCvqlXFOt+w2jUiFfv6Qlb1Z4g==",
-          "decompress": [
-            {
-              "algorithm": "brotli",
-              "from": "bin/grok.br",
-              "to": "bin/grok"
-            }
-          ]
+          "format": "file",
+          "package": "agent-host-2.0.31-linux-aarch64",
+          "version": "2.0.31",
+          "url": "https://x.ai/cli/unified/agent-host-2.0.31-linux-aarch64",
+          "sha256": "a862c2ddf80a818b03730a5077725f46fbe5cc1d1869e0194ceececde086ffc1",
+          "size": 330345392
         },
         "linux-x64": {
-          "format": "npm-tarball",
-          "package": "@xai-official/grok-linux-x64",
-          "version": "1.0.116",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.116.tgz",
-          "integrity": "sha512-8paGAxVrCWlR55W7hWKl+uMabl7Bm2xYzYaXfhyF1+mP8voIyXHtFFA78tYCivpu78TBcPdb9H1Lr1BSCzFD2Q==",
-          "decompress": [
-            {
-              "algorithm": "brotli",
-              "from": "bin/grok.br",
-              "to": "bin/grok"
-            }
-          ]
+          "format": "file",
+          "package": "agent-host-2.0.31-linux-x86_64",
+          "version": "2.0.31",
+          "url": "https://x.ai/cli/unified/agent-host-2.0.31-linux-x86_64",
+          "sha256": "096dcc26c625c745dc045761b5ca3025c2c95b954f049af1de4b4af6ec6287fc",
+          "size": 367875576
         },
         "win32-x64": {
-          "format": "npm-tarball",
-          "package": "@xai-official/grok-win32-x64",
-          "version": "1.0.116",
-          "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.116.tgz",
-          "integrity": "sha512-qZn3wngNubyUaeZa1+y1Bn/c3xCMEG/d38bCvhcp7l8jJwOAWLyUTj99Jv7LPBZ5k594ptCpjluh+1y7+ZkaDw==",
-          "decompress": [
-            {
-              "algorithm": "brotli",
-              "from": "bin/grok.exe.br",
-              "to": "bin/grok.exe"
-            }
-          ]
+          "format": "file",
+          "package": "agent-host-2.0.31-windows-x86_64.exe",
+          "version": "2.0.31",
+          "url": "https://x.ai/cli/unified/agent-host-2.0.31-windows-x86_64.exe",
+          "sha256": "05e6f2b609831c107df3080af30abc94e72127b340158f7c35efe2a61218d872",
+          "size": 332534928
         }
       }
     },
@@ -4328,72 +4298,6 @@
           "version": "1.0.129",
           "tarball": "https://registry.npmjs.org/@github/copilot-win32-x64/-/copilot-win32-x64-1.0.129.tgz",
           "integrity": "sha512-j+84j4psMS030DJeciojt59YB3XfERP17F9yfBHocqYgEZoamKf8acMeLFVUe3+G3Dzixd+YJ7iFpS+LzcL96w=="
-        }
-      }
-    },
-    {
-      "name": "cursor-cli",
-      "description": "Cursor agent CLI: its bundled Node runs `index.js`, which is all the vendor launchers do.",
-      "entry": {
-        "kind": "binary",
-        "path": "node",
-        "windowsPath": "node.exe",
-        "files": {
-          "script": {
-            "path": "index.js"
-          }
-        }
-      },
-      "targets": {
-        "darwin-arm64": {
-          "format": "archive",
-          "package": "cursor-agent-darwin-arm64",
-          "version": "2026.12.23-045d656",
-          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/darwin/arm64/agent-cli-package.tar.gz",
-          "archive": "tar.gz",
-          "stripComponents": 1,
-          "sha256": "9bc6d9a99fe771015175a198dc2fd727d5d782ebc12cb1b4642ad3a2ec74189a",
-          "size": 173358672
-        },
-        "darwin-x64": {
-          "format": "archive",
-          "package": "cursor-agent-darwin-x64",
-          "version": "2026.12.23-045d656",
-          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/darwin/x64/agent-cli-package.tar.gz",
-          "archive": "tar.gz",
-          "stripComponents": 1,
-          "sha256": "0299749f699ec2ad2f72f269c205e071cbad51696e09e8e2012fdb716ca5a59a",
-          "size": 180683712
-        },
-        "linux-arm64": {
-          "format": "archive",
-          "package": "cursor-agent-linux-arm64",
-          "version": "2026.12.23-045d656",
-          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/linux/arm64/agent-cli-package.tar.gz",
-          "archive": "tar.gz",
-          "stripComponents": 1,
-          "sha256": "9e4036633c7f34754a335156876a5bd257c97387e8f2de39277205ecbaaa004d",
-          "size": 172343762
-        },
-        "linux-x64": {
-          "format": "archive",
-          "package": "cursor-agent-linux-x64",
-          "version": "2026.12.23-045d656",
-          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/linux/x64/agent-cli-package.tar.gz",
-          "archive": "tar.gz",
-          "stripComponents": 1,
-          "sha256": "a3e30342107d18925ec8f0caaddfdaea187ea05b7d8498259c34e3bbb5635094",
-          "size": 174252700
-        },
-        "win32-x64": {
-          "format": "archive",
-          "package": "cursor-agent-win32-x64",
-          "version": "2026.12.23-045d656",
-          "url": "https://downloads.cursor.com/lab/2026.12.23-045d656/windows/x64/agent-cli-package.zip",
-          "archive": "zip",
-          "stripComponents": 1,
-          "sha256": "1e30ad3277ace7bd53a0ea49ef1d6ed73e205612172381a14acfc8d784fc28a2",
-          "size": 73232624
         }
       }
     },

@@ -24,11 +24,8 @@ export function pendingInputRequestOutlivesItsTurn(request: PendingInputRequest 
 }
 
 /**
- * True when a pending-input request intentionally outlives a later parent turn
- * start: non-blocking cards (Codex steering / async questions), subagent cards
- * (both scout-mirrored child cards, which use `turnId: null`, and background
- * subagent cards), Apple plan cards (`applePlanChoice`), and purchase cards
- * (`purchaseCard`).
+ * A new parent turn leaves non-blocking requests and subagent cards open.
+ * Apple plan and purchase cards also survive even when they block sends.
  */
 export function pendingInputRequestOutlivesTurnStart(
   request: PendingInputRequest | Record<string, unknown> | null | undefined,

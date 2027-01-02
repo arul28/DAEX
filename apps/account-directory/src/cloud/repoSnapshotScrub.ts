@@ -18,6 +18,7 @@
  * any gate/scrub error).
  */
 
+import { harvestDependencies, SNAPSHOT_DEPS, verifySnapshotStore } from "./snapshotDependencies";
 import { SNAPSHOT_LOCKFILE_NAMES } from "./contract";
 
 /** Marker file in `$ADE_HOME` that holds the entrypoint supervisor during scrub. */
@@ -42,6 +43,13 @@ export type ScrubCommandOptions = {
   skipSystemLayer?: boolean;
   /** Explicit repo directories under `homeDir` to scrub; omitted discovers `$HOME/Projects/*` with `.git`. */
   repoDirs?: readonly string[];
+  /**
+   * Whether to harvest verified npm dependency inventories into `.git/daex-snapshot-deps`
+   * and publish the inventory SHA-256 as the snapshot fingerprint. Production jobs set this
+   * only when the source computer advertises `snapshot_deps`, keeping older images on
+   * root lockfile hashes without refresh loops. Defaults to `true`.
+   */
+  verifiedDeps?: boolean;
 };
 
 export type SnapshotScrubGateCategory =
@@ -139,6 +147,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
   const entrypointPath = options.entrypointPath ?? "/usr/local/bin/ade-entrypoint.sh";
   const gateWaitSeconds = options.gateWaitSeconds ?? SNAPSHOT_GATE_WAIT_SECONDS;
   const skipSystem = options.skipSystemLayer === true;
+  const verifiedDeps = options.verifiedDeps !== false;
   const lockfilesList = SNAPSHOT_LOCKFILE_NAMES.join(" ");
   const explicitRepos = (options.repoDirs ?? []).filter((dir) => dir.startsWith(`${homeDir}/`) && !dir.includes(".."));
 
@@ -218,31 +227,57 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     'for R in "$@"; do',
     '  [ -d "$R/.git" ] || { say "no repo $R"; continue; }',
     "  g() { GIT_NO_LAZY_FETCH=1 git -C \"$R\" -c safe.directory='*' \"$@\"; }",
-    "  # Harvest node_modules from a lane worktree into the primary repo before removing .ade/,",
-    "  # recording the source tree's lockfile hash so packages are only kept if they match origin/<default>.",
-    '  NM_SOURCE_LOCK=""',
-    '  if [ -d "$R/node_modules" ]; then',
-    '    NM_SOURCE_LOCK=$(lockhash "$R")',
-    "  else",
-    '    for wt_nm in "$R"/.ade/worktrees/*/node_modules "$R"/.daex/worktrees/*/node_modules; do',
-    '      if [ -d "$wt_nm" ]; then',
-    '        wt_dir=$(dirname "$wt_nm")',
-    '        NM_SOURCE_LOCK=$(lockhash "$wt_dir")',
-    '        mv "$wt_nm" "$R/node_modules" 2>/dev/null || true',
-    "        break",
-    "      fi",
-    "    done",
-    "  fi",
-    '  rm -rf "$R/.ade"',
-    '  rm -rf "$R/.daex/worktrees" "$R/.daex/attachments" "$R/.daex/local.yaml" "$R/.daex/sync-site-id" "$R/.daex"/*.db "$R/.daex"/*.db-* 2>/dev/null || true',
-    "  g worktree prune 2>/dev/null || true",
-    '  find "$R" -type d -name node_modules -prune -exec sh -c \'for d; do rm -rf "$d/.cache"; find "$d" -type f \\( -name ".env" -o -name ".env.*" \\) ! -name "*.example" ! -name "*.sample" ! -name "*.template" -delete 2>/dev/null || true; done\' _ {} + 2>/dev/null || true',
     "  DEF=$(g symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')",
     '  [ -n "$DEF" ] || DEF=$(g rev-parse --abbrev-ref HEAD 2>/dev/null || true)',
     '  [ -n "$DEF" ] && [ "$DEF" != "HEAD" ] || DEF=main',
+    '  [ ! -L "$R" ] && [ ! -L "$R/.git" ] && [ ! -L "$R/.daex" ] || exit 6',
+    '  if [ -L "$R/.ade" ]; then',
+    '    [ -d "$R/.daex" ] && [ "$(readlink "$R/.ade")" = .daex ] && rm "$R/.ade" || exit 6',
+    '  fi',
     '  LEAN=$(g config --local --get daex.leanPrimary 2>/dev/null || true)',
+    `  STORE="$R/.git/${SNAPSHOT_DEPS}"`,
+    '  rm -rf "$STORE" || exit 6',
+    '  BASE=$(g rev-parse --verify --quiet "refs/remotes/origin/HEAD^{commit}" || true)',
+    ...(verifiedDeps
+      ? [
+          '  if [ -z "$META_SHA" ] && [ -n "$BASE" ] && g ls-files -- ":(glob)**/package-lock.json" ":(glob)**/npm-shrinkwrap.json" | grep -q .; then',
+          '    mkdir "$STORE" || exit 6',
+          '    GIT_NO_LAZY_FETCH=1 /usr/bin/python3 -I - "$R" "$H" "$STORE" "$BASE" "$LEAN" <<\'DAEX_DEPS\' || { rm -rf "$STORE" || exit 6; }',
+          harvestDependencies,
+          "DAEX_DEPS",
+          "  fi",
+        ]
+      : []),
+    '  rm -rf "$R/.ade"',
+    '  rm -rf "$R/.daex/worktrees" "$R/.daex/attachments" "$R/.daex/local.yaml" "$R/.daex/sync-site-id" "$R/.daex"/*.db "$R/.daex"/*.db-* 2>/dev/null || true',
+    "  g worktree prune 2>/dev/null || true",
     '  if [ "$LEAN" = "true" ]; then',
-    "    g clean -ffdxq -e /node_modules 2>/dev/null || true",
+    "    g clean -ffdxq || exit 6",
+    // A previously materialized tracked file can still be dirty. Remove
+    // nested files before replacing the index and setting skip-worktree.
+    '    /usr/bin/python3 -I - "$R" <<\'DAEX_LEAN\' || exit 6',
+    String.raw`
+import os, stat, subprocess, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+tracked = subprocess.check_output(['git','-C',base,'-c','safe.directory=*','ls-files','-z','--','*/*',':(exclude).daex/**',':(exclude).ade/**'])
+for raw in tracked.split(b'\0'):
+    if not raw: continue
+    rel = Path(os.fsdecode(raw))
+    if rel.is_absolute() or '..' in rel.parts or '.git' in rel.parts: sys.exit(1)
+    p = base
+    for part in rel.parts[:-1]:
+        p = p/part
+        if not os.path.lexists(p): break
+        if not stat.S_ISDIR(p.lstat().st_mode) or os.path.lexists(p/'.git'): sys.exit(1)
+    else:
+        p = base/rel
+        if not os.path.lexists(p): continue
+        if stat.S_ISDIR(p.lstat().st_mode):
+            if any(p.iterdir()): sys.exit(1)
+        else: p.unlink()
+`,
+    "DAEX_LEAN",
     '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
     '      TARGET=$(g rev-parse "refs/remotes/origin/$DEF")',
     "      # Only advance to origin/$DEF if every kept top-level/.daex blob is already present locally (never lazy-fetch).",
@@ -254,13 +289,13 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "    fi",
     '    g read-tree --reset HEAD || { say "ABORT: read-tree failed in $R"; exit 6; }',
     "    # Keep top-level files and .daex/ on disk; mark everything deeper skip-worktree.",
-    "    g ls-files -z | tr '\\0' '\\n' | awk 'index($0, \"/\") > 0 && $0 !~ /^\\.(daex|ade)\\//' | tr '\\n' '\\0' | g update-index -z --skip-worktree --stdin || { say \"ABORT: skip-worktree failed in $R\"; exit 6; }",
+    "    g ls-files -z -- ':(glob)*/**' ':(exclude).ade/**' ':(exclude).daex/**' | g update-index -z --skip-worktree --stdin || exit 6",
     '    g checkout-index --all --force || { say "ABORT: checkout-index failed in $R"; exit 6; }',
-    "    g clean -ffdxq -e /node_modules 2>/dev/null || true",
+    "    g clean -ffdxq || exit 6",
     "    g config --local daex.leanPrimary true",
     "  else",
     '    g reset -q --hard || { say "ABORT: git reset failed in $R"; exit 6; }',
-    "    g clean -ffdxq -e /node_modules",
+    "    g clean -ffdxq || exit 6",
     '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
     '      TARGET=$(g rev-parse "refs/remotes/origin/$DEF")',
     '      MISSING=$(g ls-tree -r "$TARGET" | awk \'$2 == "blob" { print $3 }\' | g cat-file --batch-check="%(objectname) %(objecttype)" 2>/dev/null | grep -c " missing$" || true)',
@@ -273,7 +308,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "    else",
     '      g checkout -q "$DEF" 2>/dev/null || true',
     "    fi",
-    "    g clean -ffdxq -e /node_modules",
+    "    g clean -ffdxq || exit 6",
     "  fi",
     '  for b in $(g for-each-ref --format=\'%(refname:short)\' refs/heads 2>/dev/null || true); do',
     '    [ "$b" = "$DEF" ] || g branch -q -D "$b" 2>/dev/null || true',
@@ -294,11 +329,11 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "  g reflog expire --expire=now --all 2>/dev/null || true",
     "  g gc -q --prune=now 2>/dev/null || true",
     '  CUR_LOCK=$(lockhash "$R")',
-    "  # Never keep node_modules harvested from a branch whose lockfile differs from origin/<default>.",
-    '  if [ -d "$R/node_modules" ] && { [ -z "$CUR_LOCK" ] || [ "$NM_SOURCE_LOCK" != "$CUR_LOCK" ]; }; then',
-    '    say "discarding node_modules in $R (lockfile mismatch with $DEF)"',
-    '    rm -rf "$R/node_modules"',
-    "  fi",
+    '  if [ -f "$STORE/inventory" ] && [ "$(g rev-parse HEAD)" = "$BASE" ]; then',
+    '    CUR_LOCK=$(/usr/bin/python3 -I -c \'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())\' "$STORE/inventory") || exit 6',
+    '  else',
+    '    rm -rf "$STORE" || exit 6',
+    '  fi',
     '  if [ -z "$META_SHA" ]; then',
     '    META_SHA=$(g rev-parse HEAD 2>/dev/null || true)',
     '    META_BRANCH="$DEF"',
@@ -344,7 +379,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     'left=$(ls -A "$A" 2>/dev/null | tr \'\\n\' \' \' | sed \'s/ *$//\' || true)',
     ...(skipSystem ? ['procs=""'] : ['procs=$(pgrep -fa -- \'[-]-role cto serve\' 2>/dev/null | tr \'\\n\' \' \' | sed \'s/ *$//\' || true)']),
     "leak=''",
-    'for f in .gitconfig .git-credentials .npmrc .ssh .config .claude .codex .opencode .aws .netrc .env; do',
+    'for f in .gitconfig .git-credentials .npmrc .ssh .config .claude .codex .gemini .opencode .aws .netrc .env; do',
     '  [ -e "$H/$f" ] && leak="${leak}home/$f "',
     "done",
     ...(skipSystem
@@ -355,10 +390,19 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
         ]),
     'for R in "$@"; do',
     '  [ -d "$R/.git" ] || continue',
+    `  STORE="$R/.git/${SNAPSHOT_DEPS}"`,
+    '  if [ -e "$STORE" ] || [ -L "$STORE" ]; then',
+    '    /usr/bin/python3 -I - "$STORE" "$META_LOCK" 2>/dev/null <<\'DAEX_VERIFY\' || leak="${leak}repo/node_modules/.env "',
+    verifySnapshotStore,
+    "DAEX_VERIFY",
+    "  fi",
     '  # Allow git-tracked repo files under .ade/.daex (e.g. shared templates/skills), but reject any untracked/gitignored runtime state.',
     '  if [ -e "$R/.ade" ] && [ -z "$(GIT_NO_LAZY_FETCH=1 git -C "$R" -c safe.directory=\'*\' ls-files -- .ade 2>/dev/null | head -n 1 || true)" ]; then',
     '    leak="${leak}repo/.ade "',
     '  fi',
+    // A populated submodule can hide state from the parent git clean.
+    '  submodules=$(cd "$R" && find . -name .git -prune ! -path ./.git -print) || exit 6',
+    '  [ -n "$submodules" ] && leak="${leak}repo/.git "',
     '  ade_leaks=$(GIT_NO_LAZY_FETCH=1 git -C "$R" -c safe.directory=\'*\' ls-files --others -- .ade .daex 2>/dev/null | head -n 1 || true)',
     '  [ -n "$ade_leaks" ] && leak="${leak}repo/$ade_leaks "',
     '  for rt in .ade/worktrees .ade/attachments .daex/worktrees .daex/attachments; do',
@@ -366,8 +410,10 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     '  done',
     '  envleaks=$(GIT_NO_LAZY_FETCH=1 git -C "$R" -c safe.directory=\'*\' ls-files --others -- \':!node_modules\' \':!*/node_modules\' 2>/dev/null | grep -E \'(^|/)\\.env($|\\.)\' | head -n 1 || true)',
     '  [ -n "$envleaks" ] && leak="${leak}repo/$envleaks "',
-    '  nm_envleaks=$(find "$R" -type d -name node_modules -prune -exec find {} -type f \\( -name \'.env\' -o -name \'.env.*\' \\) ! -name \'*.example\' ! -name \'*.sample\' ! -name \'*.template\' \\; 2>/dev/null | head -n 1 || true)',
-    '  [ -n "$nm_envleaks" ] && leak="${leak}repo/node_modules/.env "',
+    // git clean left no installation in the checkout. Fail on any
+    // reappearing dependency root (even a dangling link) outside the store.
+    `  unexpected=$(cd "$R" && find . -path "./.git/${SNAPSHOT_DEPS}" -prune -o -name node_modules -print -prune) || exit 6`,
+    '  [ -n "$unexpected" ] && leak="${leak}repo/node_modules/.env "',
     "done",
     'if [ "$left" != "$HOLD" ] || [ -n "$procs" ] || [ -n "$leak" ]; then',
     '  say "GATE FAILED: ade=[$left] brain=[$procs] leak=[$leak]"',

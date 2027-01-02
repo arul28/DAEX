@@ -65,7 +65,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // streamEvents is a poll with its own 120 s answer; the 150 s IPC timer wins
   // only while that inner timer sits in its late-timer grace (2026-11-23).
   /^IPC handler for 'ade\.remoteRuntime\.(?:callAction|streamEvents)' timed out after/,
-  /push relay \w+ failed: (account owner changed|HTTP 5\d\d)/,
+  new RegExp(String.raw`push relay \w+ failed: (account owner changed|HTTP 5\d\d|This computer was removed from your (?:${PRODUCT_NAME_PATTERN} )?account and signed out\.)`),
   // Git states the user is told about and resolves themselves.
   /\bDIRTY_WORKTREE:/,
   /nothing to commit, working tree clean/,
@@ -172,7 +172,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // Answers to a caller (often an agent) that fixes its input and retries.
   new RegExp(`^${escapeRegExp(SECRET_NAME_RULE)}$`),
   /^(?:Path|Attachment source) is not a file\.$/,
-  /^This Codex chat does not have a thread to rewind yet\.$/,
+  /^This Codex chat does not have (?:any history|a thread) to rewind yet\.$/,
   new RegExp(`^${escapeRegExp(STEER_NO_LONGER_QUEUED_MESSAGE)}$`),
   // A Linear call on a machine where Linear is not connected; the UI sends the
   // user to Linear settings.
@@ -407,11 +407,21 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   "free_models_not_watched",
   "free_models_no_cards",
   "free_models_no_ads",
+  "free_models_plan_required",
   "free_models_connect_github",
   "free_models_limit",
   "free_models_off",
   "free_models_too_large",
   "free_models_unknown_model",
+  // Account-level blocks, rate limits, and verification/upload refusals.
+  "account_blocked",
+  "rate_limited",
+  "github_required",
+  "free_github_hold",
+  "free_plan_refused",
+  "unverified_ip_rate_limited",
+  "verification_required",
+  "app_upload_limit",
 ]);
 
 /**

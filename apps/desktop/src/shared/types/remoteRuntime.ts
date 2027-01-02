@@ -609,6 +609,10 @@ export type RemoteRuntimeProjectIconUpload = {
 };
 
 export type RemoteRuntimeCapabilities = {
+  /** The host verifies the exact checkout of a repaired list read. */
+  expectedCheckoutCheck?: boolean;
+  /** This connection's host validates direct routes, versioned payers and bound model mentions. */
+  connectionRoutes?: boolean;
   projects: boolean;
   machineProjects: Partial<Record<RemoteRuntimeMachineProjectCapability, boolean>>;
   /** `chat.sendMessage` recognizes a repeat of a `clientSendId`. Absent on an older brain. */

@@ -1,5 +1,5 @@
 import { isWebClientMode } from "../../lib/webClientMode";
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useState, type ReactNode } from "react";
 import { CaretRight } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { AndroidSystemImageEntry, AndroidSystemImageInventory } from "../../../shared/types/androidEmulator";
@@ -36,6 +36,8 @@ export function AndroidSystemImagesSection({
 }) {
   const [open, setOpen] = useState(false);
   const [consentFor, setConsentFor] = useState<AndroidSystemImageEntry | null>(null);
+  // A licence review belongs to the machine whose inventory supplied the image.
+  useLayoutEffect(() => setConsentFor(null), [pin?.key]);
   const images = useAndroidSystemImages(pin, open);
   const inventory = images.inventory;
   const installed = (inventory?.images ?? []).filter((image) => image.installed);
@@ -230,7 +232,9 @@ export function AndroidSystemImagesSection({
           onCancel={() => setConsentFor(null)}
           onAccept={(acceptedLicenseIds) => {
             const entry = consentFor;
-            void images.startInstall(entry, acceptedLicenseIds).then(() => setConsentFor(null));
+            void images.startInstall(entry, acceptedLicenseIds).then(() => {
+              setConsentFor((current) => current === entry ? null : current);
+            });
           }}
         />
       ) : null}

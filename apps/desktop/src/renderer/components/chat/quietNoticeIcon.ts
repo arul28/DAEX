@@ -70,7 +70,7 @@ const ICON_BY_MESSAGE: ReadonlyArray<readonly [RegExp, Icon]> = [
   [/plan mode/i, Compass],
   [/\bqueued\b|steer|delivering your/i, Tray],
   [/question dismissed|duplicate check-in/i, Question],
-  [/reconnected|original thread|ai thread/i, Plugs],
+  [/reconnected|original (?:chat|thread)|ai (?:session|thread)/i, Plugs],
   [/compact/i, ArrowsIn],
   [/memor/i, Brain],
   [/goal/i, Target],

@@ -218,7 +218,7 @@ export async function readAntigravitySubagentTranscript(
   return rows;
 }
 
-export const antigravityStoredSubagentTranscript: AcpStoredSubagentTranscript = async ({ subagentId, parentSessionId, signal }) => {
+export const antigravityStoredSubagentTranscript: AcpStoredSubagentTranscript = async ({ subagentId, parentSessionId, signal, cliDir }) => {
   if (signal?.aborted) return [];
-  return readAntigravitySubagentTranscript(subagentId, undefined, signal, parentSessionId);
+  return readAntigravitySubagentTranscript(subagentId, cliDir, signal, parentSessionId);
 };

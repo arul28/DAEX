@@ -1,11 +1,11 @@
 import SwiftUI
 
-// The hub composer's destinations on machines other than the primary one: which
+// The hub composer's destinations on machines other than the workspace owner one: which
 // machines offer projects, and the one flat project list the picker shows. A
 // computer is only ever a choice of where to start, never a group of projects.
 
 extension MachineFleet {
-  /// Live machines other than the primary that have projects to offer.
+  /// Live machines other than the workspace owner that have projects to offer.
   var composerDestinationMachines: [Machine] {
     machines.filter { $0.state == .live && !$0.projects.isEmpty }
   }
@@ -46,10 +46,10 @@ func hubProjectName(fromPrompt prompt: String) -> String {
 
 // MARK: - Project first, then the computer
 
-/// One copy of a project the composer can send to: the primary's catalog
+/// One copy of a project the composer can send to: the workspace owner's catalog
 /// row, or the roster row of another live computer.
 struct HubComposerCopy: Equatable, Identifiable {
-  /// Nil for the primary machine.
+  /// Nil for the workspace owner.
   let machineKey: String?
   let machineName: String
   /// The account machine key, when the account lists the computer.
@@ -77,7 +77,7 @@ struct HubComposerProjectEntry: Identifiable, Equatable {
 /// Pure: one entry per account project (named by the account) and one per
 /// folder that is not on the account, all by name. Copies of a loose folder
 /// on other computers match as on the Hub: by repository, else by folder
-/// name. Copies keep their order (the primary first).
+/// name. Copies keep their order (the workspace owner first).
 func hubComposerProjectEntries(_ copies: [(copy: HubComposerCopy, accountProject: AccountProject?)]) -> [HubComposerProjectEntry] {
   var entries: [HubComposerProjectEntry] = []
   var indexByAccountId: [String: Int] = [:]
@@ -123,7 +123,7 @@ func hubComposerProjectEntries(_ copies: [(copy: HubComposerCopy, accountProject
 
 /// Pure: the copy a pick of `entry` starts on, in the Start-on order
 /// (`resolveStartOn`): the computer this phone used last for the project,
-/// else a main copy, the primary's first. On one computer its main copy
+/// else a main copy ordered by computer name. On one computer its main copy
 /// (`mainCopies`, one per computer) wins over its other folders.
 func hubComposerDefaultCopy(
   _ entry: HubComposerProjectEntry,
@@ -137,25 +137,31 @@ func hubComposerDefaultCopy(
     let onLast = entry.copies.filter { $0.accountMachineKey == lastAccountMachineKey }
     if let copy = onLast.first(where: isMain) ?? onLast.first { return copy }
   }
-  let mains = entry.copies.filter(isMain)
-  return mains.first { $0.machineKey == nil } ?? mains.first
-    ?? entry.copies.first { $0.machineKey == nil } ?? entry.copies.first
+  let personal = entry.copies.filter { !$0.isCloud }
+  let available = personal.isEmpty ? entry.copies : personal
+  return available.filter(isMain).min(by: hubCopyPrecedes) ?? available.min(by: hubCopyPrecedes)
+}
+
+private func hubCopyPrecedes(_ lhs: HubComposerCopy, _ rhs: HubComposerCopy) -> Bool {
+  let order = lhs.machineName.localizedCaseInsensitiveCompare(rhs.machineName)
+  if order != .orderedSame { return order == .orderedAscending }
+  let left = lhs.accountMachineKey ?? lhs.machineKey ?? ""
+  let right = rhs.accountMachineKey ?? rhs.machineKey ?? ""
+  return left == right ? lhs.project.id < rhs.project.id : left < right
 }
 
 /// Pure: the destinations a project offers, one per computer, with every
 /// ADE Cloud lane computer folded into one ADE Cloud (the picked one when one
-/// is, else the first). ADE Cloud comes right after this phone's own
-/// computer, as in the Machines menu. Its lanes then list together
-/// (`cloudLaneChoices`).
+/// is, else the first). List personal computers by name.
 func hubComposerDestinationCopies(
   _ copies: [HubComposerCopy],
   isPicked: (HubComposerCopy) -> Bool
 ) -> [HubComposerCopy] {
   let cloud = copies.filter(\.isCloud)
-  guard let representative = cloud.first(where: isPicked) ?? cloud.first else { return copies }
-  var others = copies.filter { !$0.isCloud }
-  let afterPrimary = others.lastIndex(where: { $0.machineKey == nil }).map { $0 + 1 } ?? 0
-  others.insert(representative, at: afterPrimary)
+  var others = copies.filter { !$0.isCloud }.sorted(by: hubCopyPrecedes)
+  if let representative = cloud.first(where: isPicked) ?? cloud.first {
+    others.append(representative)
+  }
   return others
 }
 
@@ -188,7 +194,7 @@ func hubComposerCloudProjects(_ store: AccountProjectStore) -> [AccountProject] 
 }
 
 /// Every project a new chat can start in: each account project once with its
-/// live copies (the primary's and every live computer's), and each folder
+/// live copies (the workspace owner's and every live computer's), and each folder
 /// that is not on the account. With no account list (signed out, an older
 /// server), every folder is its own project.
 @MainActor
@@ -213,15 +219,14 @@ func hubComposerEntries(
     if resolver != nil, id == nil, hubIsSystemTempPath(copy.project.rootPath), !isPicked(copy) { return }
     copies.append((copy, id.flatMap { liveById[$0] }))
   }
-  let primaryName = syncService.focusedMachineDisplayName
-  let primaryAccountKey = account.machine(forFleetKey: syncService.focusedMachineKey)?.machineKey
-  let primaryIsCloud = syncService.isCloudFleetKey(syncService.focusedMachineKey)
-  // An unreachable primary can't take a chat: only the other machines and
-  // DAEX Cloud are offered until it is back.
+  let workspaceOwnerName = syncService.workspaceMachineDisplayName
+  let workspaceAccountKey = account.machine(forFleetKey: syncService.workspaceMachineKey)?.machineKey
+  let workspaceIsCloud = syncService.isCloudFleetKey(syncService.workspaceMachineKey)
+  // Include only live destinations.
   for project in syncService.presentedLink.showsLive ? syncService.projects : [] {
     add(HubComposerCopy(
-      machineKey: nil, machineName: primaryName, accountMachineKey: primaryAccountKey,
-      project: project, isCloud: primaryIsCloud
+      machineKey: nil, machineName: workspaceOwnerName, accountMachineKey: workspaceAccountKey,
+      project: project, isCloud: workspaceIsCloud
     ))
   }
   for machine in fleet.composerDestinationMachines {
@@ -279,4 +284,48 @@ func hubAccountCloudSummary(_ project: AccountProject) -> MobileProjectSummary {
   )
   summary.accountProjectId = project.id
   return summary
+}
+
+/// Plain lane id for a peer-machine command scoped by a fleet-marked project id.
+/// `routeOrStripFleetTarget` tags `lanes.create` replies with `fleet|<machine>|`,
+/// which would otherwise route follow-up calls through `remoteReposForActiveProject()`.
+func hubComposerPlainLaneId(_ laneId: String) -> String {
+  workParseRemoteLaneId(laneId)?.laneId ?? laneId
+}
+
+/// Resolves a picked project on a peer machine by id first, then normalized root path
+/// (a reconnect or catalog refresh can re-key the same checkout).
+func hubComposerMatchingRemoteProject(
+  in projects: [RemoteRosterProject],
+  projectId: String,
+  normalizedRootPath: String?
+) -> RemoteRosterProject? {
+  if let exact = projects.first(where: { $0.projectId == projectId }) {
+    return exact
+  }
+  guard let normalizedRootPath else { return nil }
+  return projects.first { syncNormalizedProjectRootScope($0.rootPath) == normalizedRootPath }
+}
+
+/// Plain project id stripped of any fleet machine marker (`fleet\u{1}<machine>\u{1}<projectId>`).
+func hubComposerPlainProjectId(_ projectId: String) -> String {
+  syncFleetParseMarkedProjectId(projectId)?.projectId ?? projectId
+}
+
+/// Tags lanes of a peer checkout with both machine key and checkout project id
+/// for the import browser so lane buckets and selections stay unambiguous.
+func hubComposerTaggedPeerLanes(_ lanes: [LaneSummary], in repo: WorkRemoteMachineRepo) -> [LaneSummary] {
+  let checkoutProjectId = hubComposerPlainProjectId(repo.projectId)
+  return lanes.map { lane in
+    var tagged = lane
+    let plainId = hubComposerPlainLaneId(lane.id)
+    if !plainId.isEmpty {
+      tagged.id = workRemoteLaneId(
+        machineKey: repo.machineKey,
+        laneId: plainId,
+        checkoutProjectId: checkoutProjectId
+      )
+    }
+    return tagged
+  }
 }

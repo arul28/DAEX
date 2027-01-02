@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   handleAccountSettingsRoute,
   handleDirectoryScoutReleaseFacts,
   MAX_SETTINGS_PER_READ,
+  SETTINGS_REVISION_ABSENT,
 } from "../src/accountSettings";
 import type { AttentionRelayEnv } from "../src/attentionShared";
 import { sqliteD1 } from "./sqliteD1";
@@ -76,6 +77,67 @@ describe("account settings store", () => {
     expect(settings.find((s) => s.key === "appearance.theme")?.value).toBe("light");
     // Untouched by a write that never mentioned it.
     expect(settings.find((s) => s.key === "chat.font-size")?.value).toBe(14);
+  });
+
+  it("commits the MCP account and its project choice together only against the reviewed rows", async () => {
+    const path = "/attention/account/settings";
+    const registry = { scope: "all", key: "mcp.servers" };
+    const rule = { scope: "repo:github.com/acme/store", key: "mcp.access" };
+    const alias = { ...rule, scope: "repo:github.com/acme/shop" };
+    const original = { ...registry, value: [{ name: "work" }] };
+    const personal = { ...registry, value: [...original.value, { name: "personal" }] };
+    const pin = { ...rule, value: { version: 1, mode: "all", selections: { "vendor.sentry": ["personal"] } } };
+    await put([{ ...alias, value: pin.value }], OTHER_USER);
+    await put([original, { scope: "all", key: "appearance.theme", value: "dark" }]);
+    const read = async () => {
+      const page = await call("GET", path + "?mcp=1");
+      expect(page.body.conditionalMcpWrites).toBe(true);
+      return page.body.settings as Array<{ scope: string; key: string; updatedAt: string; value: unknown }>;
+    };
+    const before = await read();
+    expect(before).toMatchObject([original]);
+    const expected = [
+      { ...registry, revision: before[0]!.updatedAt }, { ...rule, revision: null }, { ...alias, revision: null },
+    ];
+    const save = (guards = expected) => call("PUT", path + "/mcp", {
+      deviceId: "phone", settings: [personal, pin], expected: guards,
+    });
+    expect((await save(expected.slice(0, 1))).status).toBe(400);
+    await put([{ ...alias, value: { mode: "only" } }]);
+    expect((await save()).status).toBe(409);
+    const refreshed = await read();
+    expect(refreshed).toHaveLength(2);
+    expect(refreshed.find(row => row.key === registry.key)).toMatchObject(original);
+    expected[2]!.revision = refreshed.find(row => row.scope === alias.scope)!.updatedAt;
+    expect((await save()).body).toMatchObject({ ok: true, written: 2 });
+    const after = await read();
+    expect(after).toEqual(expect.arrayContaining([expect.objectContaining(personal), expect.objectContaining(pin)]));
+    expect((await save()).status).toBe(409);
+    // A second edit must change the revision even if the relay clock repeats a millisecond.
+    const future = "2090-01-01T00:00:00.040Z";
+    raw.prepare("update account_settings set updated_at = ? where user_id = ? and setting_key = ?")
+      .run(future, USER, registry.key);
+    const edit = () => call("PUT", path + "/mcp", {
+      deviceId: "phone", settings: [original], expected: [{ ...registry, revision: future }],
+    });
+    const firstEdit = await edit();
+    expect(firstEdit.status).toBe(200);
+    const advanced = (await read()).find(row => row.key === registry.key)!.updatedAt;
+    expect(advanced > future).toBe(true);
+    expect(firstEdit.body.updatedAt).toBe(advanced);
+    expect((await edit()).status).toBe(409);
+    const local = { scope: "all", key: "mcp.access.mac_a.project_123" };
+    const localSave = (revision: string) => call("PUT", path + "/mcp", {
+      settings: [{ ...local, value: pin.value }],
+      expected: [{ ...registry, revision }, { ...local, revision: null }],
+    });
+    const desktopEdit = await put([personal]);
+    expect((await localSave(advanced)).status).toBe(409);
+    const latest = desktopEdit.body.updatedAt as string;
+    expect((await localSave(latest)).status).toBe(200);
+    expect((await localSave(latest)).status).toBe(409);
+    expect((await call("DELETE", path + "/all/" + local.key)).body.deleted).toBe(true);
+    expect((await localSave(latest)).status).toBe(200);
   });
 
   it("separates the two scope axes", async () => {
@@ -351,6 +413,168 @@ describe("account settings store", () => {
       `/attention/account/settings?since=${encodeURIComponent(legacy)}`,
     );
     expect(read.body.settings).toHaveLength(0);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("enforces atomic ifRevision CAS on same-millisecond concurrent writes without same-device bypass", async () => {
+    vi.useFakeTimers();
+    const frozen = "2026-12-03T12:00:00.000Z";
+    vi.setSystemTime(new Date(frozen));
+    const path = "/attention/account/settings";
+    const target = { scope: "all", key: "providerLogins.cloud" };
+
+    // 1. Insert when absent succeeds; a second concurrent insert with `absent` fails with `stale` + current row.
+    const created = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      sentAt: frozen,
+      settings: [{ ...target, value: { v: 1, enabled: true, inUse: { claude: "k1" }, off: [] }, ifRevision: SETTINGS_REVISION_ABSENT }],
+    });
+    expect(created.status).toBe(200);
+    expect(created.body).toMatchObject({ ok: true, written: 1, results: [{ status: "written", updatedAt: frozen }] });
+
+    const duplicateCreate = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      sentAt: frozen,
+      settings: [{ ...target, value: { v: 1, enabled: false, inUse: {}, off: [] }, ifRevision: SETTINGS_REVISION_ABSENT }],
+    });
+    expect(duplicateCreate.status).toBe(200);
+    expect(duplicateCreate.body).toMatchObject({
+      ok: true,
+      written: 0,
+      results: [{ status: "stale", current: { ...target, updatedAt: frozen, value: { v: 1, enabled: true, inUse: { claude: "k1" }, off: [] } } }],
+    });
+
+    // 2. Two concurrent writes at the EXACT same frozen millisecond (both using `ade-web` deviceId):
+    // first wins and monotonically advances `updated_at` by +1 ms; second fails with `stale` and receives authoritative current row.
+    const first = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      sentAt: frozen,
+      settings: [{ ...target, value: { v: 1, enabled: true, inUse: { claude: "k1" }, off: ["claude/work"] }, ifRevision: frozen }],
+    });
+    const rev1 = "2026-12-03T12:00:00.001Z";
+    expect(first.body).toMatchObject({ ok: true, written: 1, updatedAt: rev1, results: [{ status: "written", updatedAt: rev1 }] });
+
+    const second = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      sentAt: frozen,
+      settings: [{ ...target, value: { v: 1, enabled: false, inUse: { claude: "k1" }, off: [] }, ifRevision: frozen }],
+    });
+    expect(second.status).toBe(200);
+    expect(second.body).toMatchObject({
+      ok: true,
+      written: 0,
+      updatedAt: null,
+      results: [{ status: "stale", current: { ...target, updatedAt: rev1, value: { v: 1, enabled: true, inUse: { claude: "k1" }, off: ["claude/work"] } } }],
+    });
+
+    // 3. Second writer merges onto `current` and retries with rev1 -> succeeds and preserves both changes.
+    const mergedRetry = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      sentAt: frozen,
+      settings: [{ ...target, value: { v: 1, enabled: false, inUse: { claude: "k1" }, off: ["claude/work"] }, ifRevision: rev1 }],
+    });
+    const rev2 = "2026-12-03T12:00:00.002Z";
+    expect(mergedRetry.body).toMatchObject({ ok: true, written: 1, updatedAt: rev2, results: [{ status: "written", updatedAt: rev2 }] });
+
+    // 4. Single-item non-itemResults conditional conflict returns 409 stale; malformed revision is 400; multi-item non-itemResults CAS is 400.
+    const singleConflict = await call("PUT", path, {
+      deviceId: "device-2",
+      settings: [{ ...target, value: { v: 1, enabled: true }, ifRevision: rev1 }],
+    });
+    expect(singleConflict.status).toBe(409);
+    expect(singleConflict.body).toMatchObject({ ok: false, code: "stale", current: { updatedAt: rev2, value: { v: 1, enabled: false, off: ["claude/work"] } } });
+    expect((await call("PUT", path, { settings: [{ ...target, value: {}, ifRevision: "not-a-timestamp" }] })).status).toBe(400);
+    expect((await call("PUT", path, {
+      settings: [
+        { ...target, value: {}, ifRevision: rev2 },
+        { scope: "all", key: "appearance.theme", value: "dark" },
+      ],
+    })).status).toBe(400);
+
+    // 5. After DELETE (tombstone), old revision fails with `stale`, while `absent` resurrects cleanly.
+    expect((await call("DELETE", `${path}/all/${target.key}`)).body).toMatchObject({ ok: true, deleted: true });
+    const afterDeleteOldRev = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      settings: [{ ...target, value: { v: 1, enabled: true }, ifRevision: rev2 }],
+    });
+    expect(afterDeleteOldRev.body).toMatchObject({ ok: true, written: 0, results: [{ status: "stale", current: { deleted: true } }] });
+    const resurrected = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      settings: [{ ...target, value: { v: 1, enabled: true, off: [] }, ifRevision: SETTINGS_REVISION_ABSENT }],
+    });
+    expect(resurrected.body).toMatchObject({ ok: true, written: 1, results: [{ status: "written" }] });
+
+    // 6. Timestamp CAS mismatch on a missing scout key reports `stale`, never `scouts_limit`.
+    const missingScoutCas = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      settings: [{ scope: "all", key: "bots.bot.bot_aaaaaaaaaaaaaaaaaaaaaaaaaa", value: { v: 1, name: "Ghost" }, ifRevision: frozen }],
+    });
+    expect(missingScoutCas.status).toBe(200);
+    expect(missingScoutCas.body).toMatchObject({ ok: true, written: 0, results: [{ status: "stale", current: null }] });
+
+    // 7. Account-wide commit-time monotonicity: rewriting key A at frozen T advances the account clock,
+    // so a later insert of key B at the same clock T commits AFTER A's cursor and is never hidden from incremental pulls.
+    const pullBeforeB = await call("GET", path);
+    const cursorBeforeB = pullBeforeB.body.cursor as string;
+    const insertB = await call("PUT", path, {
+      deviceId: "device-2",
+      settings: [{ scope: "all", key: "appearance.theme", value: "dark" }],
+    });
+    expect(insertB.status).toBe(200);
+    const pullAfterB = await call("GET", `${path}?since=${encodeURIComponent(cursorBeforeB)}`);
+    expect(pullAfterB.body.settings).toEqual([
+      expect.objectContaining({ scope: "all", key: "appearance.theme", value: "dark" }),
+    ]);
+
+    // 8. Key-targeted GET (`?scope=all&key=...`) returns only that key and rejects malformed keys with 400.
+    const singleKey = await call("GET", `${path}?scope=all&key=${encodeURIComponent(target.key)}`);
+    expect(singleKey.status).toBe(200);
+    expect(singleKey.body.settings).toEqual([expect.objectContaining({ scope: "all", key: target.key })]);
+    expect((await call("GET", `${path}?scope=all&key=../bad`)).status).toBe(400);
+  });
+
+  it("stays backwards-compatible with older clients omitting ifRevision while protecting concurrent CAS writers", async () => {
+    vi.useFakeTimers();
+    const frozen = "2026-12-03T12:00:00.000Z";
+    vi.setSystemTime(new Date(frozen));
+    const path = "/attention/account/settings";
+    const target = { scope: "all", key: "providerLogins.cloud" };
+
+    // Seed initial row at frozen timestamp.
+    const seed = await put([{ ...target, value: { v: 1, enabled: true, off: [] } }]);
+    expect(seed.status).toBe(200);
+    const rev0 = seed.body.updatedAt as string;
+    expect(rev0).toBe(frozen);
+
+    // Older desktop client omits `ifRevision` and `itemResults`, writing an exclusion in the exact same millisecond.
+    const legacyWrite = await put([{ ...target, value: { v: 1, enabled: true, off: ["legacy/excluded"] } }]);
+    expect(legacyWrite.status).toBe(200);
+    const rev1 = legacyWrite.body.updatedAt as string;
+    expect(rev1).toBe("2026-12-03T12:00:00.001Z");
+
+    // Concurrent new client holding rev0 gets `stale` with the legacy client's row instead of overwriting it.
+    const newClientWrite = await call("PUT", path, {
+      deviceId: "ade-web",
+      itemResults: true,
+      sentAt: frozen,
+      settings: [{ ...target, value: { v: 1, enabled: false, off: [] }, ifRevision: rev0 }],
+    });
+    expect(newClientWrite.body).toMatchObject({
+      ok: true,
+      written: 0,
+      results: [{ status: "stale", current: { updatedAt: rev1, value: { v: 1, enabled: true, off: ["legacy/excluded"] } } }],
+    });
   });
 
   it("does not answer routes that are not its own", async () => {

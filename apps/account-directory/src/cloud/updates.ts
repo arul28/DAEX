@@ -1,7 +1,8 @@
 import { LEGACY_DB_COMPAT_LEVEL } from "../../../desktop/src/shared/releaseCompat";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
-import { daexLegacyHeartbeatTrack } from "../daexUpdatesHost";
-import { resolveEffectiveAccountTrack } from "../updates/rolloutRings";
+import { daexLegacyHeartbeatTrack, daexLegacyHeartbeatTracks } from "../daexUpdatesHost";
+import { resolveEffectiveAccountTrack, resolveEffectiveAccountTracks } from "../updates/rolloutRings";
+import type { EffectiveAccountTrack } from "../updates/types";
 import { captureUpdateControl, type CloudWaitUntil } from "./analytics";
 import type { CloudInstance, CloudRollbackOutcome, CloudUpdateChannel, CloudUpdateCheck, CloudUpdateReason, CloudUpdateState } from "./contract";
 export type { CloudRollbackOutcome };
@@ -27,6 +28,7 @@ import {
   settleStatements,
   statusChangeStatements,
   statusGuard,
+  wakeGuardBaselineStatement,
   type CloudEnv,
   type ComputerRow,
 } from "./store";
@@ -140,7 +142,10 @@ export type CloudUpdateTargets = {
   /** Optional DB_COMPAT_LEVEL supported by the Stable/Beta Cloud template (`cloud_settings`). */
   stableDbCompat?: number | null;
   betaDbCompat?: number | null;
-  /** DAEX release version a Stable Cloud Mac starts on (`mac_min_version_stable`). */
+  /**
+   * The DAEX release Stable Cloud Macs get: `mac_release_version_stable`, written by each promotion, or the floor the
+   * owner set (`mac_min_version_stable`) when that is newer.
+   */
   macStableVersion?: string | null;
   /** Optional DB_COMPAT_LEVEL supported by Stable Cloud Macs (`mac_db_compat_stable`, separate from Linux templates). */
   macStableDbCompat?: number | null;
@@ -156,6 +161,7 @@ const TARGET_KEYS = [
   "template_ade_version_beta",
   "template_db_compat_stable",
   "template_db_compat_beta",
+  "mac_release_version_stable",
   "mac_min_version_stable",
   "mac_db_compat_stable",
 ];
@@ -167,6 +173,9 @@ function parsePositiveIntSetting(raw: string | null | undefined): number | null 
   const parsed = Number(trimmed);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
+
+const newerVersion = (a: string | null | undefined, b: string | null | undefined): string | null =>
+  a && b ? (compareUpdateVersions(a, b) < 0 ? b : a) : a || b || null;
 
 export async function readUpdateTargets(env: Pick<CloudEnv, "DB">): Promise<CloudUpdateTargets> {
   const rows = await env.DB.prepare("select key, value from cloud_settings where key in (select value from json_each(?))")
@@ -182,7 +191,7 @@ export async function readUpdateTargets(env: Pick<CloudEnv, "DB">): Promise<Clou
     betaAdeVersion: value.get("template_ade_version_beta") ?? null,
     stableDbCompat: parsePositiveIntSetting(value.get("template_db_compat_stable")),
     betaDbCompat: parsePositiveIntSetting(value.get("template_db_compat_beta")),
-    macStableVersion: value.get("mac_min_version_stable") ?? null,
+    macStableVersion: newerVersion(value.get("mac_release_version_stable"), value.get("mac_min_version_stable")),
     macStableDbCompat: parsePositiveIntSetting(value.get("mac_db_compat_stable")),
   };
 }
@@ -260,7 +269,7 @@ export type SafeReturnToStableEvaluation = {
  *   2. Stable's `DB_COMPAT_LEVEL` (`template_db_compat_stable`, default 1) must
  *      be >= the computer's persistent-disk `db_compat_level`.
  *   3. Stable's matching artifact version must have caught up to or passed the
- *      Beta build on disk (`mac_min_version_stable` for Cloud Macs;
+ *      Beta build on disk (`mac_release_version_stable` for Cloud Macs;
  *      `template_ade_version_stable` for Linux templates, with template build
  *      comparison only when neither semver is recorded).
  */
@@ -287,7 +296,7 @@ export async function evaluateSafeReturnToStable(
   }
 
   if (isMac) {
-    // Cloud Macs boot strictly from `mac_min_version_stable` — never trust
+    // Cloud Macs have release settings of their own (`macStableVersion`) — never trust
     // Linux template settings or desktop rollout rings as proof for a Mac drive.
     const stableVersion = targets.macStableVersion ?? null;
     if (!stableVersion || !computer.ade_version) {
@@ -327,6 +336,10 @@ export async function evaluateSafeReturnToStable(
   return { safe: false, reason: "stable_catchup_unproven", diskDbCompat, stableDbCompat };
 }
 
+export function resolveCloudAccountTracks(env: Pick<CloudEnv, "DB">, userIds: readonly string[], now: number) {
+  return resolveEffectiveAccountTracks(env.DB, userIds, (missing) => daexLegacyHeartbeatTracks(env.DB, missing, now));
+}
+
 /**
  * Keeps a Cloud computer's channel aligned with its account's canonical update
  * track (`account_update_tracks`, falling back to legacy machine heartbeats):
@@ -339,9 +352,9 @@ export async function followAccountTrack(
   env: CloudEnv,
   computer: ComputerRow,
   now: number,
-  options?: { targets?: CloudUpdateTargets; waitUntil?: CloudWaitUntil },
+  options?: { targets?: CloudUpdateTargets; waitUntil?: CloudWaitUntil; tracks?: ReadonlyMap<string, EffectiveAccountTrack> },
 ): Promise<void> {
-  const effective = await resolveEffectiveAccountTrack(env.DB, computer.user_id, {
+  const effective = options?.tracks?.get(computer.user_id) ?? await resolveEffectiveAccountTrack(env.DB, computer.user_id, {
     fallbackTrack: () => daexLegacyHeartbeatTrack(env.DB, computer.user_id, now),
   });
   const current = channelOfComputer(computer);
@@ -562,15 +575,19 @@ function freeWindowStatements(
   status: string,
   now: number,
   freeUntil = now + UPDATE_FREE_WINDOW_MS,
-  options?: { countAsUse?: boolean; requireUpdatingAt?: number },
+  options?: { countAsUse?: boolean; requireUpdatingAt?: number; wasResting?: boolean },
 ): D1PreparedStatement[] {
   const guard = statusGuard(computer);
+  const leavingRest = (options?.wasResting === true || isRestingStatus(computer.status)) && !isRestingStatus(status);
   const meteredNow = computer.awake_since != null && computer.awake_since <= now;
   const windowOpen = computer.free_wake_started_at != null && computer.free_wake_until != null && computer.free_wake_until > now;
   const closing = [
     ...(meteredNow ? settleStatements(env, computer, now, guard) : []),
     // A window that already ended (the meter ran after it) is recorded before this one replaces it.
     ...(!windowOpen ? freeWakeStatements(env, computer, now, guard) : []),
+    // Initialize the zero-work wake baseline when a wake-triggered update lifts a computer out of rest
+    // (placed in `closing` before `update cloud_computers` so `applyUpdateBootStatements`'s index stays unchanged).
+    ...(leavingRest ? [wakeGuardBaselineStatement(env, computer.instance_id, now, guard, false, false)] : []),
   ];
   const freeStart = windowOpen ? computer.free_wake_started_at! : now;
   const countAsUse = options?.countAsUse === true;
@@ -754,9 +771,18 @@ export async function startCloudUpdate(
     `).bind(computer.instance_id, LEGACY_DB_COMPAT_LEVEL, LEGACY_DB_COMPAT_LEVEL, now, now, previousDbCompat, LEGACY_DB_COMPAT_LEVEL).run();
     metaWritten = true;
     if (early) {
+      const updateLog = reason === "wake"
+        ? env.DB.prepare(`
+            insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail)
+            values (?, ?, 'update', ?, ?, (select pending_wake_detail from cloud_wake_guards where instance_id = ?))
+          `).bind(computer.instance_id, computer.user_id, `update_${reason}`, now, computer.instance_id)
+        : powerLogStatement(env, computer, "update", `update_${reason}`, now);
       await env.DB.batch([
-        ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: reason === "wake" }),
-        powerLogStatement(env, computer, "update", `update_${reason}`, now),
+        ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: reason === "wake", wasResting: claimsRest }),
+        updateLog,
+        ...(reason === "wake"
+          ? [env.DB.prepare("update cloud_wake_guards set pending_wake_detail = null, updated_at = ? where instance_id = ? and pending_wake_detail is not null").bind(now, computer.instance_id)]
+          : []),
       ]);
       earlyWritten = true;
     }
@@ -1501,8 +1527,12 @@ export async function rollbackFailedRestingUpdate(
     ).run();
     metaWritten = true;
     await env.DB.batch([
-      ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: true }),
-      powerLogStatement(env, computer, "update", "update_wake_rollback", now),
+      ...freeWindowStatements(env, computer, "updating", now, undefined, { countAsUse: true, wasResting: true }),
+      env.DB.prepare(`
+        insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail)
+        values (?, ?, 'update', 'update_wake_rollback', ?, (select pending_wake_detail from cloud_wake_guards where instance_id = ?))
+      `).bind(computer.instance_id, computer.user_id, now, computer.instance_id),
+      env.DB.prepare("update cloud_wake_guards set pending_wake_detail = null, updated_at = ? where instance_id = ? and pending_wake_detail is not null").bind(now, computer.instance_id),
     ]);
     earlyWritten = true;
     status = await provider.updateInstance(computer.instance_id, previous);

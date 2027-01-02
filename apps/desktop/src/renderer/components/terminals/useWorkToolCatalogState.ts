@@ -3,8 +3,9 @@ import { activeRemoteWorkOnRow } from "../../../shared/chatRemoteWork";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
 import { deviceKindRunsOnPlatform, type DeviceKind } from "../../../shared/types/deviceSources";
 import { useRemoteWorkPinResolver } from "../../lib/remoteWorkPins";
-import { useAdeCloudLaneComputers, useCloudRunnersForChat } from "../../state/adeCloudLaneIndex";
+import { useAdeCloudLaneComputers, useCloudRunnersForSession } from "../../state/adeCloudLaneIndex";
 import { setChatDeviceSource, useChatDeviceSources } from "./chatDeviceSources";
+import { useChatPaneScope } from "../chat/agentChatApi";
 import { cleanUpRemoteWork } from "./remoteWorkCleanup";
 import type { ToolMachine } from "./useToolMachines";
 import { currentRemoteDeviceMachines, leftoverMachines, newestDeviceUseAt } from "./workToolCatalog";
@@ -40,7 +41,11 @@ export function useWorkToolCatalogState(args: {
 }) {
   const { sessionId, chatPin, active, machines, session } = args;
   const deviceSources = useChatDeviceSources(sessionId, chatPin, active);
-  const chatRunners = useCloudRunnersForChat(sessionId);
+  const paneScope = useChatPaneScope();
+  // The row's real lane: a lane-owned runner routes devices for every session in it; a chat's legacy runner stays chat-bound.
+  // A personal chat never exposes its internal workspace lane to a lane-owned runner.
+  const runnerLaneId = paneScope?.kind === "personal" ? null : session?.laneId ?? null;
+  const chatRunners = useCloudRunnersForSession(sessionId, runnerLaneId);
   const cloudIndex = useAdeCloudLaneComputers();
   const chatPinKey = chatPin?.key ?? null;
   const chatPinRef = useRef(chatPin);

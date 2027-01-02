@@ -61,10 +61,12 @@ export type IssueReportState = ReturnType<typeof useIssueReport>;
 export function ReportIssueButton({
   context,
   className,
+  label = REPORT_ERROR_LABEL,
   hint,
 }: {
   context: DiagnosticReportRequestPayload;
   className?: string;
+  label?: string;
   /** One short line after the button that says what pressing it does, shown until there is a result. */
   hint?: string;
 }) {
@@ -84,7 +86,7 @@ export function ReportIssueButton({
             className={REPORT_BUTTON}
             title={reportControlTitle()}
           >
-            {REPORT_ERROR_LABEL}
+            {label}
           </button>
         )}
         {state.sent ? (

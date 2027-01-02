@@ -442,7 +442,7 @@ describe("DAEX Cloud automation trust boundaries over RPC", () => {
         expect(res?.isError, `${label} object ${action}: ${JSON.stringify(res)}`).toBeUndefined();
         const seenCreate = readSeenCreate(action);
         expect(seenCreate.lead?.avatar, `${label} ${action} plain lead`).toEqual({ ...lead.avatar, prompt: undefined, generating: undefined, autoUpgradedAt: expect.any(String) });
-        if (expectActor) expect(seenCreate.runtimeActor, `${label} ${action} actor stamped`).toEqual({ kind: "cto" });
+        if (expectActor) expect(seenCreate.runtimeActor, `${label} ${action} actor stamped`).toEqual({ kind: "cto", remoteMcp: true });
       }
       const createAndSendObj = await runAction(handler, { domain: "chat", action: "createSessionAndSend", args: payloads.createSessionAndSend });
       const createAndSendPos = await runAction(handler, { domain: "chat", action: "createSessionAndSend", argsList: [payloads.createSessionAndSend] });
@@ -462,5 +462,26 @@ describe("DAEX Cloud automation trust boundaries over RPC", () => {
         expect(seenCreate.runtimeActor).toBeUndefined();
       }
     }
+  });
+
+  it("keeps an agent's Grok CLI launch off the saved API key unless it names one", async () => {
+    const { runtime } = createFixture();
+    const startLaunch = vi.fn(async (args: Record<string, unknown>) => ({ launchId: args.launchId, phase: "running" }));
+    runtime.agentChatService = {};
+    runtime.chatLaunchService = { start: startLaunch };
+    const agent = await initSession(runtime, { callerId: "ade-cli:501", role: "cto", remoteMcpConnectionId: "conn-full" }, { clientInfo: { name: "ade-cli" } });
+    const desktop = await initSession(runtime, { callerId: "ade-desktop-local:1", role: "cto" }, { clientInfo: { name: "ade-desktop-local" } });
+    const launchedCli = async (handler: typeof agent, cli?: Record<string, unknown>) => {
+      startLaunch.mockClear();
+      const args = { launchId: "11111111-2222-4333-8444-555555555555", kind: "cli", provider: "grok", prompt: "Hello", ...(cli ? { cli } : {}) };
+      const res = await runAction(handler, { domain: "chat", action: "startLaunch", args });
+      expect(res?.isError, JSON.stringify(res)).toBeUndefined();
+      return (startLaunch.mock.calls[0]![0] as { cli?: Record<string, unknown> }).cli;
+    };
+
+    expect(await launchedCli(agent)).toMatchObject({ disableAutomaticApiKey: true });
+    expect(await launchedCli(agent, { model: "grok-4.6" })).toMatchObject({ model: "grok-4.6", disableAutomaticApiKey: true });
+    expect((await launchedCli(agent, { credentialId: "key-1" }))?.disableAutomaticApiKey).toBeUndefined();
+    expect((await launchedCli(desktop))?.disableAutomaticApiKey).toBeUndefined();
   });
 });

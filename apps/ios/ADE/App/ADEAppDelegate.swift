@@ -75,9 +75,16 @@ final class ADEAppDelegate: NSObject, UIApplicationDelegate {
     /// system says it wants memory back, give it these first.
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
         workPurgeMarkdownRenderCaches()
+        clearWorkTimelineMemos()
+        clearWorkErrorAndMessageMemos()
+        clearWorkRemoteRepoMemos()
+        hubResetFleetMergeCaches()
+        hubResetPresentationMemoCache()
+        rosterResetProjectIndexCache()
         ADECodeRenderingCache.shared.purgeOnMemoryWarning()
         MainActor.assumeIsolated {
             WorkPendingUploadPreviewStore.shared.purge()
+            WorkChatProofMetadataCache.shared.trimOnMemoryWarning()
         }
     }
 
@@ -472,6 +479,13 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
             }
             await ADEIntentCommandRegistry.dispatch(approve ? .approveCloudApproval : .declineCloudApproval, payload: payload)
         default:
+            // A recognized action reaches this fallback only if its target
+            // was missing. Regular taps and dismissals are expected here.
+            if [Self.approveActionIdentifier, Self.denyActionIdentifier,
+                Self.laneShareApproveActionIdentifier, Self.laneShareDenyActionIdentifier,
+                Self.cloudApproveActionIdentifier, Self.cloudDeclineActionIdentifier].contains(response.actionIdentifier) {
+                CrashReporting.reportSyncFailure(.intentPayload, operation: "notification_action", outcome: "navigation_fallback")
+            }
             // Default tap (and any action we don't handle) routes through the
             // existing deep-link navigation, which knows the payload keys.
             await launchShows(userInfo)
@@ -488,7 +502,7 @@ extension ADEAppDelegate: UNUserNotificationCenterDelegate {
     }
 
     /// The Approve/Deny command payload. Carries the push's `accountMachineKey`
-    /// so the command goes to the machine that asked, not the focused one.
+    /// so the command goes to the machine that asked, not the workspace owner.
     static func approvalPayload(
         sessionId: String,
         itemId: String,

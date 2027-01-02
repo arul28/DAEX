@@ -285,13 +285,11 @@ export function logModelRegistryRefresh(args: {
   bytes: number;
   models: number;
   agents: number;
-  media: number;
   artificialAnalysisError?: string;
   modelsDevError?: string;
-  mediaError?: string;
   durationMs: number;
 }): void {
-  const failed = !args.stored || args.artificialAnalysisError || args.modelsDevError || args.mediaError;
+  const failed = !args.stored || args.artificialAnalysisError || args.modelsDevError;
   (failed ? console.error : console.log)(JSON.stringify({
     ts: new Date().toISOString(),
     svc: SERVICE,
@@ -301,10 +299,8 @@ export function logModelRegistryRefresh(args: {
     bytes: args.bytes,
     models: args.models,
     agents: args.agents,
-    media: args.media,
     ...(args.artificialAnalysisError ? { artificialAnalysisError: args.artificialAnalysisError } : {}),
     ...(args.modelsDevError ? { modelsDevError: args.modelsDevError } : {}),
-    ...(args.mediaError ? { mediaError: args.mediaError } : {}),
     durationMs: Math.max(0, Math.round(args.durationMs)),
   }));
 }
@@ -454,7 +450,9 @@ export function logGithubApp(args: {
     | "github_app.disconnected"
     | "github_app.keepalive"
     | "github_app.abandoned_confirms_dropped"
+    | "github_app.account_lookup_failed"
     | "github_app.account_age_save_failed"
+    | "github_app.free_claim_check_failed"
     | "github_app.install_requested"
     | "github_app.installed_elsewhere"
     | "github_app.sign_in_update_reauth"
@@ -475,7 +473,9 @@ export function logGithubApp(args: {
   const failed = event === "github_app.refresh_failed"
     || event === "github_app.refresh_unpersisted"
     || event === "github_app.refresh_unpersisted_dropped"
+    || event === "github_app.account_lookup_failed"
     || event === "github_app.account_age_save_failed"
+    || event === "github_app.free_claim_check_failed"
     || event === "github_app.account_auth_failed";
   (failed ? console.error : console.log)(JSON.stringify(line));
   // Worker logs keep one request in ten, so a failed sign-in can leave no
@@ -491,6 +491,9 @@ export function logGithubApp(args: {
         area: "github_app",
         "github_app.app": fields.app === "upstream" ? "upstream" : "app",
         "github_app.kind": kind,
+        ...(typeof fields.clerkCreateStatus === "number" && Number.isInteger(fields.clerkCreateStatus)
+          && fields.clerkCreateStatus >= 400 && fields.clerkCreateStatus <= 599
+          ? { "github_app.clerk_create_status": String(fields.clerkCreateStatus) } : {}),
         ...(oauthError ? { "github_app.oauth_error": oauthError } : {}),
         ...(typeof fields.client === "string" ? { "github_app.client": fields.client.slice(0, 16) } : {}),
         ...(typeof fields.connectMode === "string" ? { "github_app.connect_mode": fields.connectMode.slice(0, 24) } : {}),

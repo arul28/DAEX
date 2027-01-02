@@ -213,13 +213,22 @@ type ReleaseAssetDownloadOptions = {
   timeoutMs?: number;
 };
 
+// Node reports a stalled CONNECT as a request error before the normal timeout
+// handler runs. Proxy refusals share the code but carry an HTTP status.
+function isProxyTunnelTimeout(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { code, proxyTunnelTimeout, status, statusCode } = error as Record<string, unknown>;
+  return code === "ERR_PROXY_TUNNEL" && status == null && statusCode == null
+    && typeof proxyTunnelTimeout === "number" && Number.isFinite(proxyTunnelTimeout) && proxyTunnelTimeout > 0;
+}
+
 /** How long to wait before downloading again after `error`, or null when another try can't help. */
 function releaseDownloadRetryDelayMs(error: unknown, failedAttempts: number): number | null {
   const backoff = RELEASE_DOWNLOAD_RETRY_DELAYS_MS[failedAttempts - 1];
   if (backoff === undefined) return null;
   const status = error instanceof ReleaseAssetDownloadError ? error.statusCode : null;
   const retryable = status === null
-    ? classifyRemoteUpdateTransportFailure(error) === "transient_network"
+    ? classifyRemoteUpdateTransportFailure(error) === "transient_network" || isProxyTunnelTimeout(error)
     : RETRYABLE_RELEASE_DOWNLOAD_STATUSES.has(status);
   const retryAfterMs = error instanceof ReleaseAssetDownloadError ? error.retryAfterMs ?? 0 : 0;
   if (!retryable || retryAfterMs > MAX_RELEASE_DOWNLOAD_RETRY_AFTER_MS) return null;

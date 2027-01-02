@@ -121,7 +121,7 @@ export function createUpdateHealthReporter(deps: UpdateHealthReporterDeps): Upda
       deps.logger?.info("autoUpdate.health_report_skipped", { outcome: report.outcome, reason: "no_machine_key" });
       return "skipped";
     }
-    const { ok, status } = await (deps.send ?? reportTrafficCopUpdateHealth)({
+    const { ok, status, code } = await (deps.send ?? reportTrafficCopUpdateHealth)({
       baseUrl,
       accessToken,
       machineKey,
@@ -136,8 +136,12 @@ export function createUpdateHealthReporter(deps: UpdateHealthReporterDeps): Upda
       if (!ok) captureRefusal(report, status);
       return ok ? "sent" : "failed";
     }
-    deps.logger?.warn("autoUpdate.health_report_refused", { outcome: report.outcome, status });
-    captureRefusal(report, status);
+    deps.logger?.warn("autoUpdate.health_report_refused", { outcome: report.outcome, status, ...(code ? { code } : {}) });
+    // Account blocks and ordinary rate limits are expected policy refusals, not update-pipeline defects.
+    // Keep reporting unknown_machine and other 403/5xx refusals.
+    if (code !== "account_blocked" && code !== "rate_limited") {
+      captureRefusal(report, status);
+    }
     return "failed";
   };
 

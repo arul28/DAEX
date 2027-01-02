@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentPermissionMode } from "./agentExecutor";
 import type { DetectedAuth } from "./authDetector";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { resolveClaudeCodeExecutable } from "./claudeCodeExecutable";
 import { claudeFallForwardNotice, handleClaudeVersionRejection } from "./claudeFallForward";
 import { resolveClaudeCliModel } from "./claudeModelUtils";
@@ -24,10 +25,6 @@ import { parseStructuredOutput } from "./utils";
 import { runOpenCodeTextPrompt } from "../opencode/openCodeSession";
 import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
-import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
-import { assertCursorSdkSupportedOnThisPlatform } from "./cursorSdkLoader";
-import { runCursorSdkLocalPrompt } from "../chat/cursorSdkPool";
-import { resolveCursorSdkModelSelectionParams } from "../chat/cursorModelSelection";
 import { claudeBackgroundUtilityEnv, claudeBackgroundUtilityFlags, codexStandardSpeedFlags } from "../../../shared/backgroundUtilityModel";
 import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
 import { openProviderTaskMcpOff } from "../mcp/providerTaskMcpOff";
@@ -286,14 +283,21 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
   }
   cliArgs.push("-p");
 
-  const resolved = await requirePinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
-  // The whole env, so a Claude pass account gets its token at the spawn.
-  const baseEnv = withClaudePassEnv({
+  const baseEnv: NodeJS.ProcessEnv = {
     ...userProcessEnv(),
     ...providerSelfUpdateEnv("claude"),
     ...args.accountEnv,
     ...(backgroundUtility ? claudeBackgroundUtilityEnv() : {}),
-  });
+  };
+  // A new Cloud computer can have the CLI before the person has signed in.
+  // Let naming try its next provider without starting a print-mode login.
+  if (backgroundUtility && isAdeCloudComputer() && !args.accountEnv?.CLAUDE_CONFIG_DIR
+    && !baseEnv.ANTHROPIC_API_KEY && !baseEnv.ANTHROPIC_AUTH_TOKEN && !baseEnv.ANTHROPIC_BASE_URL
+    && !baseEnv.CLAUDE_CODE_OAUTH_TOKEN && !baseEnv.CLAUDE_CODE_USE_BEDROCK && !baseEnv.CLAUDE_CODE_USE_VERTEX
+    && args.auth?.some((entry) => entry.type === "cli-subscription" && entry.cli === "claude" && entry.verified && !entry.authenticated)) {
+    throw new Error("Claude Code is not logged in on this computer.");
+  }
+  const resolved = await requirePinnedProviderExecutable("claude", () => resolveClaudeCodeExecutable());
   const run = (command: string) => runCommand({
     command,
     argv: cliArgs,
@@ -447,66 +451,6 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-}
-
-/**
- * Run a one-off Cursor task on the same forked SDK worker pool every other
- * Cursor feature uses.
- *
- * Every Cursor one-off runs on the pooled worker: it gets worker isolation, the
- * sandbox-unsupported fallback, agent retries, trimmed setting sources, a
- * throwaway state root, and an agent that is closed instead of leaked. Never
- * call `Agent.create` in the host process.
- *
- * A one-shot is a tool-less text task, so it always runs under the pool's fixed
- * `CURSOR_SDK_ONESHOT_POLICY` and `args.permissionMode` decides nothing here.
- *
- * `args.sessionId` is deliberately ignored here. It exists for the Claude
- * branch's `--session-id`, no caller feeds a previous Cursor agent id back in,
- * and a one-shot must not resume a conversation.
- */
-async function runCursorTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskRunnerResult> {
-  const prompt = appendStructuredOutputInstruction(args.prompt, args.jsonSchema);
-  const combinedPrompt = args.system?.trim()
-    ? `${args.system.trim()}\n\n${prompt}`
-    : prompt;
-  const apiKey = args.auth?.find(
-    (entry): entry is Extract<DetectedAuth, { type: "api-key" }> =>
-      entry.type === "api-key" && entry.provider === "cursor",
-  )?.key?.trim() || getApiKey("cursor")?.trim();
-  if (!apiKey) {
-    throw new Error("Cursor tasks require a Cursor API key. Add one in Settings > Providers.");
-  }
-  // The pool forks a worker before it can report an unsupported platform, so
-  // keep the win32-arm64 blocker on the near side of the fork.
-  assertCursorSdkSupportedOnThisPlatform();
-  // Standard speed and lowest reasoning effort for background tasks. The
-  // in-memory catalog maps them to the model's own parameters; a model without
-  // them (or no catalog loaded yet) sends nothing, and a chat name never waits
-  // on a catalog fetch.
-  const effort = resolveTaskReasoningEffort(args);
-  const modelParams = args.backgroundUtility || effort
-    ? resolveCursorSdkModelSelectionParams({
-      modelSdkId: args.descriptor.providerModelId,
-      ...(effort ? { reasoningEffort: effort } : {}),
-      ...(args.backgroundUtility ? { serviceTier: "standard" } : {}),
-    })
-    : undefined;
-  const result = await runCursorSdkLocalPrompt({
-    projectRoot: args.cwd,
-    workspacePath: args.cwd,
-    apiKey,
-    modelSdkId: args.descriptor.providerModelId,
-    ...(modelParams?.length ? { modelParams } : {}),
-    promptText: combinedPrompt,
-    feature: args.feature,
-    timeoutMs: args.timeoutMs ?? 120_000,
-  });
-  return {
-    text: result.text,
-    structuredOutput: args.jsonSchema ? parseStructuredOutput(result.text) : null,
-    sessionId: result.agentId,
-  };
 }
 
 /**
@@ -690,9 +634,6 @@ export async function runProviderTask(args: ProviderTaskRunnerArgs): Promise<Pro
   if (args.descriptor.family === "openai" && args.descriptor.isCliWrapped) {
     return await runCodexTask(args);
   }
-  if (args.descriptor.family === "cursor") {
-    return await runCursorTask(args);
-  }
   if (args.descriptor.family === "muse") {
     return await runMuseTask(args);
   }
@@ -719,7 +660,7 @@ export async function runProviderTask(args: ProviderTaskRunnerArgs): Promise<Pro
     case "antigravity":
       return await runAntigravityTask(args);
     default:
-      // Claude, Codex, Cursor and Muse were routed above by family.
+      // Claude, Codex and Muse were routed above by family.
       throw new Error(`${BRAND.NAME} has no one-shot runner for ${cliProvider} model '${args.descriptor.id}'.`);
   }
 }

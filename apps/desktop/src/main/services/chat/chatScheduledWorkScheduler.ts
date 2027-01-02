@@ -5,6 +5,7 @@ import {
   UPDATE_RESUME_SCHEDULED_WORK_SOURCE,
 } from "../../../shared/chatAutoResume";
 import { BRAND } from "../../../shared/brand";
+import { normalizeWakePurpose } from "../../../shared/leadOperationalState";
 import { MADE_ELSEWHERE_OUTCOME_SUMMARY, type TimersStartedHere } from "./timersStartedHere";
 import { readRecord } from "../../../shared/guards";
 
@@ -88,6 +89,12 @@ export const UNATTENDED_STREAK_RESET_GAP_MS = 6 * 60 * 60_000;
  * awake for it. An hour of a 5-minute cron, twelve days of a daily one.
  */
 export const MAX_REFUSED_CRON_RUNS = 12;
+// Zen's free pool can recover on its own. After three empty, rate-limited
+// turns, leave a gap between attempts without stopping a recurring job.
+const ZEN_LIMIT_THRESHOLD = 3;
+const ZEN_RETRY_GAP_MS = 30 * 60_000;
+const ZEN_LIMIT_SUMMARY =
+  "OpenCode Zen rate-limited this routine several times. It will skip some runs and retry automatically. To try sooner, switch models and choose Run now.";
 export const UNATTENDED_CAP_OUTCOME_SUMMARY =
   "Paused after consecutive unattended runs; resume or reply to continue";
 export const WAKE_CHAIN_HOLD_OUTCOME_SUMMARY =
@@ -202,6 +209,8 @@ export type ChatScheduledWorkRecord = {
   status: ChatScheduledWorkStatus;
   pausedFlag: boolean;
   lastFiredAt?: number;
+  /** The last cron fire was an extra Run now, even if its turn settles after a restart. */
+  lastFireManual?: true;
   lateFlag: boolean;
   activeTurnId?: string;
   outcomeSummary?: string;
@@ -243,6 +252,10 @@ export type ChatScheduledWorkRecord = {
   quietChecks?: number;
   /** Runs of a cron in a row that its chat refused before a turn (`MAX_REFUSED_CRON_RUNS`). */
   refusedRuns?: number;
+  /** Consecutive scheduled turns that exhausted Zen's free models without output. */
+  zenLimitedRuns?: number;
+  /** Another brain can already have armed the next tick before this turn finishes. */
+  zenLimitChangedAt?: number;
   /** Made on another computer: it waits here for Resume (`startedHere`). Only on the copies handed out, never stored. */
   madeElsewhere?: true;
 };
@@ -410,6 +423,7 @@ export type ChatScheduledWorkSchedulerOptions = {
   ) => MaybePromise<void>;
   /** A delivery that never returned stopped holding its chat's other wakes. */
   onDeliveryHung?(sessionId: string, heldMs: number): void;
+  onRoutineDelayed?(sessionId: string, message: string): void;
   /**
    * Called when a provider-owned native cron (e.g. Claude in-process cron) hits
    * the unattended cap or weekly-quota brake so the host can ask the provider
@@ -426,7 +440,7 @@ export type ChatScheduledWorkScheduler = {
   start(): Promise<void>;
   dispose(): void;
   /** `fromSnapshot`: the provider only lists the row again, so one that waits for Resume goes on waiting. */
-  upsert(schedule: ChatScheduledWorkUpsert, options?: { fromSnapshot?: boolean }): Promise<ChatScheduledWorkRecord>;
+  upsert(schedule: ChatScheduledWorkUpsert, options?: { fromSnapshot?: boolean; fromCliMove?: boolean }): Promise<ChatScheduledWorkRecord>;
   /** `check` throws to refuse; it sees the row in the same step as the cancel. */
   cancel(scheduleId: string, check?: ChatScheduledWorkCheck): Promise<ChatScheduledWorkRecord | null>;
   /**
@@ -477,6 +491,12 @@ export type ChatScheduledWorkScheduler = {
     globallyPaused?: boolean,
     skip?: (schedule: ChatScheduledWorkRecord) => boolean,
   ): number | null;
+  /** Earliest fire time and its human-readable reason/purpose, when known. */
+  nextWakeInfo?(
+    sessionId: string,
+    globallyPaused?: boolean,
+    skip?: (schedule: ChatScheduledWorkRecord) => boolean,
+  ): { wakeAt: number; purpose: string | null } | null;
   /** `nextWakeAt` of every session that has one, in one pass over the schedules. */
   nextWakeTimes(globallyPaused?: boolean, skip?: (schedule: ChatScheduledWorkRecord) => boolean): Map<string, number>;
   claimNativeFire(sessionId: string, turnId: string, scheduleId?: string): ChatScheduledWorkRecord | null;
@@ -493,7 +513,11 @@ export type ChatScheduledWorkScheduler = {
   /** Stores the coordinator's counts. Ignored before the durable state loaded. */
   setUnattendedAutoResumes(sessionId: string, count: number, consecutiveFailures?: number): void;
   recordTurnStarted(scheduleId: string, turnId: string): Promise<void>;
-  recordTurnFinished(turnId: string, outcomeSummary?: string): Promise<void>;
+  recordTurnFinished(
+    turnId: string,
+    outcomeSummary?: string,
+    result?: { completed: boolean; zenLimit?: { resetAt: number | null } },
+  ): Promise<void>;
 };
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -563,6 +587,7 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
     ...(readTimestamp(record.lastFiredAt) != null
       ? { lastFiredAt: readTimestamp(record.lastFiredAt) }
       : {}),
+    ...(record.lastFireManual === true ? { lastFireManual: true } : {}),
     lateFlag: record.lateFlag === true,
     ...(typeof record.activeTurnId === "string" && record.activeTurnId
       ? { activeTurnId: record.activeTurnId }
@@ -600,6 +625,10 @@ function normalizeSchedule(value: unknown): ChatScheduledWorkRecord | null {
     ...(typeof record.refusedRuns === "number" && Number.isInteger(record.refusedRuns) && record.refusedRuns > 0
       ? { refusedRuns: record.refusedRuns }
       : {}),
+    ...(typeof record.zenLimitedRuns === "number" && Number.isInteger(record.zenLimitedRuns) && record.zenLimitedRuns > 0
+      ? { zenLimitedRuns: record.zenLimitedRuns }
+      : {}),
+    ...(readTimestamp(record.zenLimitChangedAt) != null ? { zenLimitChangedAt: readTimestamp(record.zenLimitChangedAt) } : {}),
   };
 }
 
@@ -694,12 +723,23 @@ export function createChatScheduledWorkScheduler(
       : { ...schedule }
   );
 
+  // Reading the global pause rebuilds project config. Never reuse it across the async shared-state load.
+  const globalPauseForPass = () => {
+    let paused: boolean | undefined;
+    return () => (paused ??= options.isGlobalPaused());
+  };
+
   /** As stored: without the wait for Resume, which is this computer's own. */
-  const storedSchedule = (schedule: ChatScheduledWorkRecord): ChatScheduledWorkRecord => (
-    schedule.status === "paused" && waitingIds.has(schedule.id) && !isPausedForEveryone(schedule)
-      ? { ...schedule, status: "scheduled" }
-      : { ...schedule }
-  );
+  const storedSchedules = (): ChatScheduledWorkRecord[] => {
+    const globalPause = globalPauseForPass();
+    return [...schedules.values()]
+      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
+      .map((schedule) => (
+        schedule.status === "paused" && waitingIds.has(schedule.id) && !isPausedForEveryone(schedule, globalPause)
+          ? { ...schedule, status: "scheduled" }
+          : { ...schedule }
+      ));
+  };
 
   const storedSessionPauses = (): Pick<ChatScheduledWorkState, "pausedSessionIds" | "sessionPauseChanges"> => ({
     pausedSessionIds: [...pausedSessionIds].sort(),
@@ -708,9 +748,7 @@ export function createChatScheduledWorkScheduler(
 
   const stateSnapshot = (): ChatScheduledWorkState => ({
     version: 1,
-    schedules: [...schedules.values()]
-      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
-      .map(storedSchedule),
+    schedules: storedSchedules(),
     ...storedSessionPauses(),
     ...(unattendedLedgers.size > 0
       ? {
@@ -754,6 +792,20 @@ export function createChatScheduledWorkScheduler(
     return true;
   };
 
+  // A limit can move the next run later, and recovery can move it earlier.
+  // Neither is a pause decision, so keep the person's pause independent.
+  const takeNewerZenLimit = (row: ChatScheduledWorkRecord, shared: ChatScheduledWorkRecord): boolean => {
+    if ((shared.zenLimitChangedAt ?? 0) <= (row.zenLimitChangedAt ?? 0)
+      || (shared.armedAt ?? 0) < (row.armedAt ?? 0)) return false;
+    const delayed = Math.max(row.zenLimitedRuns ?? 0, shared.zenLimitedRuns ?? 0) >= ZEN_LIMIT_THRESHOLD;
+    row.zenLimitChangedAt = shared.zenLimitChangedAt;
+    row.zenLimitedRuns = shared.zenLimitedRuns;
+    if (!delayed || row.status === "fired" || shared.fireAt == null) return false;
+    row.fireAt = shared.fireAt;
+    row.outcomeSummary = shared.outcomeSummary;
+    return true;
+  };
+
   /**
    * Another brain finished or cancelled the row after it was last set here. A run under way here settles its
    * own finish: a brain that starts meanwhile reads that run as over (`reconcileSchedule`).
@@ -789,7 +841,8 @@ export function createChatScheduledWorkScheduler(
       }
       const taken = row != null && takeNewerPause(schedule, row);
       if (taken) savedPauses.set(schedule.id, pauseOf(schedule));
-      if (!taken && !changedSessions.has(schedule.sessionId)) continue;
+      const moved = row != null && takeNewerZenLimit(schedule, row);
+      if (!taken && !moved && !changedSessions.has(schedule.sessionId)) continue;
       if (schedule.status !== "scheduled" && schedule.status !== "paused") continue;
       const status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       const changed = status !== schedule.status;
@@ -820,11 +873,13 @@ export function createChatScheduledWorkScheduler(
         rows.set(row.id, sharedRow);
       } else {
         takeNewerPause(row, sharedRow);
+        takeNewerZenLimit(row, sharedRow);
       }
     }
+    const globalPause = globalPauseForPass();
     for (const row of rows.values()) {
       if (row.status === "scheduled" || row.status === "paused") {
-        row.status = isPausedForEveryone(row) ? "paused" : "scheduled";
+        row.status = isPausedForEveryone(row, globalPause) ? "paused" : "scheduled";
       }
     }
     for (const old of oldTerminalRows(rows.values())) rows.delete(old.id);
@@ -873,8 +928,9 @@ export function createChatScheduledWorkScheduler(
     timers.clearTimeout(handle);
   };
 
-  const isPausedForEveryone = (schedule: ChatScheduledWorkRecord): boolean => (
-    schedule.pausedFlag || pausedSessionIds.has(schedule.sessionId) || options.isGlobalPaused()
+  const readGlobalPause = () => options.isGlobalPaused();
+  const isPausedForEveryone = (schedule: ChatScheduledWorkRecord, globalPause = readGlobalPause): boolean => (
+    schedule.pausedFlag || pausedSessionIds.has(schedule.sessionId) || globalPause()
   );
 
   const isEffectivelyPaused = (schedule: ChatScheduledWorkRecord): boolean => (
@@ -1211,6 +1267,7 @@ export function createChatScheduledWorkScheduler(
       armBusyDeferRetry(schedule);
       return;
     }
+    const claimedFireAt = schedule.fireAt;
     if (options.claimFire && !options.claimFire(cloneSchedule(schedule))) {
       await followClaimOwner(schedule);
       return;
@@ -1277,10 +1334,11 @@ export function createChatScheduledWorkScheduler(
         } catch {
           // Best-effort refresh; fall back to local ledger if shared state cannot be read.
         }
-        if (disposed || schedules.get(scheduleId) !== schedule || schedule.status !== "scheduled") {
+        if (disposed || schedules.get(scheduleId) !== schedule || schedule.status !== "scheduled" || schedule.fireAt !== claimedFireAt) {
           setCheckState(schedule, previousCheck);
-          options.releaseFire?.(cloneSchedule(schedule));
+          options.releaseFire?.({ ...cloneSchedule(schedule), fireAt: claimedFireAt });
           inFlight.delete(scheduleId);
+          if (schedules.get(scheduleId) === schedule && schedule.fireAt !== claimedFireAt) arm(schedule);
           return;
         }
         // Another routine for this chat may have taken the delivery slot or
@@ -1312,8 +1370,10 @@ export function createChatScheduledWorkScheduler(
       const lateThresholdMs = nativeFireGraceMs(schedule) + TIMER_LATE_TOLERANCE_MS;
       const late = overdueWhenArmed || currentTime - schedule.fireAt > lateThresholdMs;
       const previousLastFiredAt = schedule.lastFiredAt;
+      const previousManual = schedule.lastFireManual;
       const previousLateFlag = schedule.lateFlag;
       schedule.status = "fired";
+      delete schedule.lastFireManual;
       schedule.lastFiredAt = currentTime;
       schedule.lateFlag = late;
       const unattendedRecord = recordUnattendedFire(schedule, currentTime);
@@ -1326,6 +1386,7 @@ export function createChatScheduledWorkScheduler(
         if (replacement.lastFiredAt === currentTime) {
           if (previousLastFiredAt == null) delete replacement.lastFiredAt;
           else replacement.lastFiredAt = previousLastFiredAt;
+          replacement.lastFireManual = previousManual;
         }
       };
       try {
@@ -1336,6 +1397,7 @@ export function createChatScheduledWorkScheduler(
         schedule.status = "scheduled";
         if (previousLastFiredAt == null) delete schedule.lastFiredAt;
         else schedule.lastFiredAt = previousLastFiredAt;
+        schedule.lastFireManual = previousManual;
         schedule.lateFlag = previousLateFlag;
         setCheckState(schedule, previousCheck);
         undoUnattendedFire(schedule, unattendedRecord);
@@ -1410,6 +1472,7 @@ export function createChatScheduledWorkScheduler(
         current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete current.lastFiredAt;
         else current.lastFiredAt = previousLastFiredAt;
+        current.lastFireManual = previousManual;
         current.lateFlag = previousLateFlag;
         setCheckState(current, previousCheck);
         delete current.activeTurnId;
@@ -1441,8 +1504,10 @@ export function createChatScheduledWorkScheduler(
         return;
       }
 
-      current.fireAt = nextCronOccurrence(current, now());
+      // A fast turn can settle and move the next run before fire() returns.
+      if (current.fireAt == null || current.fireAt <= now()) current.fireAt = nextCronOccurrence(current, now());
       const refusedRuns = refused ? (current.refusedRuns ?? 0) + 1 : 0;
+      // A refusal before the turn starts says nothing about Zen availability.
       if (refusedRuns >= MAX_REFUSED_CRON_RUNS) {
         // Counted anew once a person resumes it or writes in the chat.
         delete current.refusedRuns;
@@ -1483,7 +1548,7 @@ export function createChatScheduledWorkScheduler(
     // older fireAt is a stale write, not the owner's outcome.
     const ownerMoved = persisted != null && (
       isTerminal(persisted)
-      || (persisted.fireAt != null && schedule.fireAt != null && persisted.fireAt > schedule.fireAt)
+      || (persisted.status !== "fired" && persisted.fireAt != null && schedule.fireAt != null && persisted.fireAt > schedule.fireAt)
       || (persisted.status === "fired" && schedule.kind !== "cron")
     );
     if (!ownerMoved || !persisted || schedules.get(schedule.id) !== schedule) {
@@ -1493,6 +1558,7 @@ export function createChatScheduledWorkScheduler(
     schedule.status = persisted.status;
     schedule.fireAt = persisted.fireAt;
     schedule.lastFiredAt = persisted.lastFiredAt;
+    schedule.lastFireManual = persisted.lastFireManual;
     schedule.lateFlag = persisted.lateFlag;
     schedule.terminalAt = persisted.terminalAt;
     // The owner ran the check too; keep its verdict so this brain doesn't report the same news again.
@@ -1500,6 +1566,7 @@ export function createChatScheduledWorkScheduler(
     // Its refused runs count here too.
     if (persisted.refusedRuns) schedule.refusedRuns = persisted.refusedRuns;
     else delete schedule.refusedRuns;
+    takeNewerZenLimit(schedule, persisted);
     // An owner that knows no pause times (an older version) had its status taken over above.
     if (persisted.pauseChangedAt != null && persisted.pauseChangedAt !== schedule.pauseChangedAt) {
       if (takeNewerPause(schedule, persisted)) savedPauses.set(schedule.id, pauseOf(schedule));
@@ -1602,7 +1669,10 @@ export function createChatScheduledWorkScheduler(
 
     if (schedule.status === "fired") {
       if (schedule.kind === "cron") {
-        schedule.fireAt = nextCronOccurrence(schedule, Math.max(now(), schedule.lastFiredAt ?? 0));
+        // An interrupted Run now did not consume the next automatic tick.
+        if (!schedule.lastFireManual || schedule.fireAt == null || schedule.fireAt <= now()) {
+          schedule.fireAt = nextCronOccurrence(schedule, Math.max(now(), schedule.lastFiredAt ?? 0));
+        }
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       } else {
         // A persisted fired one-shot was already claimed before the previous
@@ -1633,7 +1703,7 @@ export function createChatScheduledWorkScheduler(
       const nextStatus = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
       if (nextStatus !== schedule.status) {
         schedule.status = nextStatus;
-        // The wait for Resume is not stored, so it needs no write (`storedSchedule`).
+        // The wait for Resume is not stored, so it needs no write (`storedSchedules`).
         if (nextStatus === "scheduled" || isPausedForEveryone(schedule)) await persist();
         await emitTransition(schedule, nextStatus);
       }
@@ -1724,6 +1794,53 @@ export function createChatScheduledWorkScheduler(
     }
   };
 
+  const clearZenLimits = (schedule: ChatScheduledWorkRecord): void => {
+    if (!schedule.zenLimitedRuns) return;
+    const delayed = schedule.zenLimitedRuns >= ZEN_LIMIT_THRESHOLD;
+    schedule.zenLimitChangedAt = Math.max(now(), (schedule.zenLimitChangedAt ?? 0) + 1);
+    delete schedule.zenLimitedRuns;
+    if (!delayed) return;
+    if (schedule.outcomeSummary === ZEN_LIMIT_SUMMARY) delete schedule.outcomeSummary;
+    // A reply or a successful Run now can end the wait early.
+    const next = nextCronOccurrence(schedule, now());
+    if (next != null && schedule.fireAt != null && next < schedule.fireAt) schedule.fireAt = next;
+  };
+
+  /** True if a repeated limit moved the timer. Keep the original cron and
+   * time zone, including the last chance before a long gap or expiry. */
+  const recordZenLimit = (schedule: ChatScheduledWorkRecord, resetAt: number | null): boolean => {
+    if (schedule.lastFireManual || isTerminal(schedule) || isEffectivelyPaused(schedule)) return false;
+    schedule.zenLimitChangedAt = Math.max(now(), (schedule.zenLimitChangedAt ?? 0) + 1);
+    const runs = (schedule.zenLimitedRuns ?? 0) + 1;
+    if (runs < ZEN_LIMIT_THRESHOLD) {
+      schedule.zenLimitedRuns = runs;
+      return false;
+    }
+    const at = now();
+    const hasReset = resetAt != null && resetAt > at;
+    const retryAt = hasReset ? resetAt : Math.floor(at / 60_000) * 60_000 + ZEN_RETRY_GAP_MS;
+    const next = nextCronOccurrence(schedule, at);
+    if (next == null || next >= retryAt || isExpired(schedule, next)) return false;
+    let retry = nextCronOccurrence(schedule, retryAt - 1);
+    if (retry == null || isExpired(schedule, retry) || (!hasReset && retry - next > ZEN_RETRY_GAP_MS)) {
+      // Preserve one last real tick before expiry or a long gap. Search by
+      // time so a distant reset doesn't require enumerating every minute.
+      let end = Math.min(retryAt, schedule.expiresAt ?? retryAt);
+      retry = next;
+      while (end - retry > 60_000) {
+        const middle = retry + Math.floor((end - retry) / 2);
+        const tick = nextCronOccurrence(schedule, middle - 1);
+        if (tick != null && tick >= middle && tick < end) retry = tick;
+        else end = middle;
+      }
+      if (retry === next) return false;
+    }
+    schedule.zenLimitedRuns = runs;
+    schedule.fireAt = retry;
+    schedule.outcomeSummary = ZEN_LIMIT_SUMMARY;
+    return true;
+  };
+
   return {
     start,
 
@@ -1734,7 +1851,13 @@ export function createChatScheduledWorkScheduler(
 
     async upsert(input, upsertOptions): Promise<ChatScheduledWorkRecord> {
       await start();
-      const existing = schedules.get(input.id);
+      const previous = schedules.get(input.id);
+      // A CLI destination id is stable across retries, but changes on each
+      // move. Keep a retry's local decisions, including a cancel or a fire.
+      if (upsertOptions?.fromCliMove && previous?.sessionId === input.sessionId) return cloneSchedule(previous);
+      // Returning to this computer replaces the old move's cancelled copy.
+      // Only its terminal timestamp matters for ordering across brains.
+      const existing = upsertOptions?.fromCliMove && previous?.status === "cancelled" ? undefined : previous;
       const schedule: ChatScheduledWorkRecord = {
         ...existing,
         ...input,
@@ -1743,7 +1866,7 @@ export function createChatScheduledWorkScheduler(
         pausedFlag: input.pausedFlag ?? existing?.pausedFlag ?? false,
         lateFlag: input.lateFlag ?? existing?.lateFlag ?? false,
         // A provider's list only names the row again: that sets nothing, and undoes no cancel.
-        armedAt: upsertOptions?.fromSnapshot && existing && !isTerminal(existing) ? existing.armedAt : Math.max(now(), (existing?.terminalAt ?? 0) + 1),
+        armedAt: upsertOptions?.fromSnapshot && existing && !isTerminal(existing) ? existing.armedAt : Math.max(now(), (previous?.terminalAt ?? 0) + 1),
       };
       delete schedule.madeElsewhere;
       if (!isTerminal(schedule) && !(upsertOptions?.fromSnapshot && waitingIds.has(schedule.id))) startHere(schedule);
@@ -1771,7 +1894,10 @@ export function createChatScheduledWorkScheduler(
       } catch (error) {
         // A retry looks up the same durable id. Never let a failed insert
         // look like an already armed routine, or undo a newer upsert.
-        if (!existing && schedules.get(schedule.id) === schedule) schedules.delete(schedule.id);
+        if (!existing && schedules.get(schedule.id) === schedule) {
+          if (previous) schedules.set(schedule.id, previous);
+          else schedules.delete(schedule.id);
+        }
         throw error;
       }
       await emitTransition(schedule, schedule.status);
@@ -1831,6 +1957,7 @@ export function createChatScheduledWorkScheduler(
       // Also when nothing changes here: another brain can hold the opposite.
       stampPause(schedule);
       if (!paused) clearUnattendedFires(schedule.sessionId);
+      if (!paused) clearZenLimits(schedule);
       if (!paused && pauseOptions?.resumeHere) startHere(schedule);
       if (schedule.status === "scheduled" || schedule.status === "paused") {
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
@@ -1884,13 +2011,19 @@ export function createChatScheduledWorkScheduler(
         if (deliveringSessions.get(schedule.sessionId) === delivery) deliveringSessions.delete(schedule.sessionId);
       };
       const previousLastFiredAt = schedule.lastFiredAt;
+      const previousManual = schedule.lastFireManual;
       const previousFireAt = schedule.fireAt;
       // A cron's occurrence stays where it was unless it came due meanwhile;
       // its claim goes back then, or the real fire would find it taken.
       const releaseUnusedClaim = (current: ChatScheduledWorkRecord | undefined): void => {
-        if (!current || current.fireAt === previousFireAt) options.releaseFire?.(claimed);
+        // An immediate success can end a Zen delay before Run now returns.
+        // Its earlier next tick did not consume the original, later one.
+        if (!current || current.fireAt === previousFireAt || (previousFireAt != null && previousFireAt > now())) {
+          options.releaseFire?.(claimed);
+        }
       };
       schedule.status = "fired";
+      if (schedule.kind === "cron") schedule.lastFireManual = true;
       schedule.lastFiredAt = now();
       // A person pressed Run now: the chat's unattended streak starts over.
       // An agent's Run now is unattended work like any other.
@@ -1903,6 +2036,7 @@ export function createChatScheduledWorkScheduler(
         schedule.status = isEffectivelyPaused(schedule) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete schedule.lastFiredAt;
         else schedule.lastFiredAt = previousLastFiredAt;
+        schedule.lastFireManual = previousManual;
         inFlight.delete(scheduleId);
         releaseDelivery();
         options.releaseFire?.(claimed);
@@ -1948,6 +2082,7 @@ export function createChatScheduledWorkScheduler(
         current.status = isEffectivelyPaused(current) ? "paused" : "scheduled";
         if (previousLastFiredAt == null) delete current.lastFiredAt;
         else current.lastFiredAt = previousLastFiredAt;
+        current.lastFireManual = previousManual;
         delete current.activeTurnId;
         await persist();
         await emitTransition(current, current.status);
@@ -2035,6 +2170,23 @@ export function createChatScheduledWorkScheduler(
       return next;
     },
 
+    nextWakeInfo(sessionId, globallyPaused = options.isGlobalPaused(), skip): { wakeAt: number; purpose: string | null } | null {
+      if (globallyPaused || pausedSessionIds.has(sessionId)) return null;
+      let best: { wakeAt: number; purpose: string | null } | null = null;
+      for (const schedule of schedules.values()) {
+        if (schedule.sessionId !== sessionId) continue;
+        const wakeAt = wakeTimeOf(schedule, skip);
+        if (wakeAt == null) continue;
+        if (!best || wakeAt < best.wakeAt) {
+          const rawPrompt = schedule.prompt?.trim();
+          const promptFallback = rawPrompt && !rawPrompt.startsWith("/") ? normalizeWakePurpose(rawPrompt) : null;
+          const purpose = normalizeWakePurpose(schedule.reason) ?? promptFallback;
+          best = { wakeAt, purpose };
+        }
+      }
+      return best;
+    },
+
     nextWakeTimes(globallyPaused = options.isGlobalPaused(), skip): Map<string, number> {
       const times = new Map<string, number>();
       if (globallyPaused) return times;
@@ -2083,6 +2235,7 @@ export function createChatScheduledWorkScheduler(
       clearTimer(schedule.id);
       inFlight.add(schedule.id);
       schedule.status = "fired";
+      delete schedule.lastFireManual;
       schedule.lastFiredAt = currentTime;
       schedule.lateFlag = currentTime - (schedule.fireAt ?? currentTime) > TIMER_LATE_TOLERANCE_MS;
       schedule.activeTurnId = turnId;
@@ -2145,7 +2298,12 @@ export function createChatScheduledWorkScheduler(
       const hadLedger = unattendedLedgers.delete(sessionId);
       const lifted: ChatScheduledWorkRecord[] = [];
       for (const schedule of schedules.values()) {
-        if (schedule.sessionId !== sessionId || !schedule.autoPauseReason || isTerminal(schedule)) continue;
+        if (schedule.sessionId !== sessionId || isTerminal(schedule)) continue;
+        if (schedule.zenLimitedRuns) {
+          clearZenLimits(schedule);
+          if (!schedule.autoPauseReason) lifted.push(schedule);
+        }
+        if (!schedule.autoPauseReason) continue;
         if (!countsTowardUnattendedCap(schedule) && schedule.autoPauseReason !== "wake_chain") continue;
         delete schedule.autoPauseReason;
         schedule.pausedFlag = false;
@@ -2204,14 +2362,26 @@ export function createChatScheduledWorkScheduler(
       await persist();
     },
 
-    async recordTurnFinished(turnId, outcomeSummary): Promise<void> {
+    async recordTurnFinished(turnId, outcomeSummary, result): Promise<void> {
+      const zenLimit = result?.zenLimit;
       await start();
       const finished: ChatScheduledWorkRecord[] = [];
+      const rescheduled: ChatScheduledWorkRecord[] = [];
       let changed = false;
       for (const schedule of schedules.values()) {
         if (schedule.activeTurnId !== turnId) continue;
         delete schedule.activeTurnId;
+        // Automatic runs break the streak on a different outcome. An extra
+        // manual run only proves recovery when the turn actually completed.
+        const resetStreak = !schedule.lastFireManual || result?.completed;
+        if (schedule.kind === "cron" && !zenLimit && schedule.zenLimitedRuns && resetStreak) {
+          clearZenLimits(schedule);
+          rescheduled.push(schedule);
+        }
         if (outcomeSummary != null) schedule.outcomeSummary = outcomeSummary;
+        if (schedule.kind === "cron" && zenLimit && recordZenLimit(schedule, zenLimit.resetAt)) {
+          rescheduled.push(schedule);
+        }
         if (schedule.kind !== "cron" && schedule.status === "fired") {
           markTerminal(schedule, "done");
           finished.push(schedule);
@@ -2219,8 +2389,16 @@ export function createChatScheduledWorkScheduler(
         changed = true;
       }
       if (!changed) return;
+      for (const schedule of rescheduled) arm(schedule);
       pruneTerminalHistory();
       await persist();
+      for (const schedule of rescheduled) {
+        if (schedules.get(schedule.id) !== schedule || isTerminal(schedule)) continue;
+        await emitTransition(schedule, schedule.status);
+        if (schedule.zenLimitedRuns === ZEN_LIMIT_THRESHOLD && !isEffectivelyPaused(schedule)) {
+          options.onRoutineDelayed?.(schedule.sessionId, ZEN_LIMIT_SUMMARY);
+        }
+      }
       for (const schedule of finished) await emitTransition(schedule, "done");
     },
   };

@@ -1,27 +1,25 @@
+import { SDK_OWNER_PID_ARG, sdkOwnerPidArg } from "./sdkWorkerGuards";
 import { fork, spawn, type ChildProcess, type ForkOptions } from "node:child_process";
 import net from "node:net";
 import { resolveVerifiedWorkerForkTarget } from "../shared/layers/workerFork";
 import { isEmbeddedAdeRuntime } from "../shared/processExecution";
-import { CURSOR_SDK_OWNER_PID_ARG, cursorSdkOwnerPidArg } from "./cursorSdkWorkerGuards";
 
 /**
  * The hidden `ade` commands that run an SDK worker inside the CLI itself
  * (`apps/ade-cli/src/cli.ts`). The standalone runtime is one Node SEA
  * executable: no `<name>SdkWorker.cjs` ships beside it, and `fork()` from it
- * re-enters the CLI instead of running a script, so a Copilot, Cursor, Droid or
+ * re-enters the CLI instead of running a script, so a Copilot, Droid or
  * Pi chat on that runtime starts its worker through these, like the PTY host and
  * the usage ledger worker already do.
  */
 export const SDK_WORKER_COMMANDS = {
   copilot: "__ade-copilot-sdk-worker",
-  cursor: "__ade-cursor-sdk-worker",
   droid: "__ade-droid-sdk-worker",
   pi: "__ade-pi-sdk-worker",
 } as const;
 
 const SDK_WORKER_ENTRY_NAMES = {
   copilot: "copilotSdkWorker.cjs",
-  cursor: "cursorSdkWorker.cjs",
   droid: "droidSdkWorker.cjs",
   pi: "piSdkWorker.cjs",
 } as const;
@@ -104,8 +102,8 @@ export function startSdkWorker(args: {
     // together with any vendor daemons, shells, or MCP servers it spawned.
     detached: process.platform !== "win32",
   };
-  const hasOwnerPid = args.argv.some((token) => token.startsWith(CURSOR_SDK_OWNER_PID_ARG));
-  const workerArgv = hasOwnerPid ? args.argv : [...args.argv, cursorSdkOwnerPidArg(process.pid)];
+  const hasOwnerPid = args.argv.some((token) => token.startsWith(SDK_OWNER_PID_ARG));
+  const workerArgv = hasOwnerPid ? args.argv : [...args.argv, sdkOwnerPidArg(process.pid)];
   if (isEmbeddedAdeRuntime()) {
     return spawn(process.execPath, [SDK_WORKER_COMMANDS[args.worker], ...workerArgv], { ...options, stdio: [...options.stdio] });
   }

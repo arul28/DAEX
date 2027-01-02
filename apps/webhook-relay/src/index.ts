@@ -1,10 +1,11 @@
+import { deliveryFailed } from "./deliveryIssues";
 import * as Sentry from "@sentry/cloudflare";
 import { runBetaTimer, type BetaTimerEnv } from "./betaTimer";
 import { RepoEventsDurableObject as RepoEventsDurableObjectClass } from "./repoEventsDurableObject";
 import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
 import { handleRequest, type RelayEnv } from "./relay";
 import { handleCustomHookEmail, InboundMailboxFullError, retryHookForwards } from "./customHooks";
-import { purgeDeletedAccounts } from "./accountPurge";
+import { purgeDeletedAccounts, PurgeListFailure } from "./accountPurge";
 import { pruneAllExpiredEvents } from "./eventRetention";
 import { scrubString } from "../../worker-common/src/sentryScrub";
 import { reportJobFailure, reportRequest, routeTemplate, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
@@ -77,13 +78,22 @@ export default Sentry.withSentry(sentryOptions, {
   // (customHooks.ts; one indexed read when none waits), purge the
   // accounts deleted in the last day (accountPurge.ts; one directory read
   // each when none was), and delete expired events (eventRetention.ts).
-  // Awaited, so a throw reaches the Sentry wrapper.
+  // Each handled failure is reported here. Beta timer throws still reach the wrapper.
   async scheduled(_event: ScheduledEvent, env: BetaTimerEnv & RelayEnv & SentryEnv & PostHogLogsEnv, ctx: ExecutionContext): Promise<void> {
     const forwards = retryHookForwards({ ...env, DB: retryD1Reads(env.DB) }).catch((error: unknown) => {
       reportJobFailure(env, ctx, WORKER_NAME, "hook_forwards", error);
+      const transient = Boolean(cloudflareTransientKind(error));
+      deliveryFailed("hook_forward", "cron", transient ? "unavailable" : "exception", "next_tick", transient);
     });
     const purges = purgeDeletedAccounts(env).catch((error: unknown) => {
       reportJobFailure(env, ctx, WORKER_NAME, "account_purge", error);
+      if (error instanceof PurgeListFailure) {
+        // Unhandled directory errors already go to that Worker's SDK.
+        if (error.reason !== "upstream") deliveryFailed("account_purge", "list", error.reason, "next_tick", error.reason === "transport" || error.reason === "unavailable");
+      } else {
+        const transient = Boolean(cloudflareTransientKind(error));
+        deliveryFailed("account_purge", "cleanup", transient ? "unavailable" : "database", "next_tick", transient);
+      }
     });
     const retention = pruneAllExpiredEvents(env).catch((error: unknown) => {
       // Sentry too, a D1 timeout included: while this fails, the database fills up.

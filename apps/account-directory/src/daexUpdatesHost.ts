@@ -10,8 +10,9 @@
 import * as Sentry from "@sentry/cloudflare";
 
 import { captureUpdateControl, type CloudWaitUntil, type UpdateControlEvent } from "./cloud/analytics";
+import { isCloudBlockedForRequest } from "./cloud/blocks";
 import { clerkUserIdsFor } from "./cloud/phoneBeta";
-import { admitThrottledReport, logCloud, reportCloudFailure } from "./cloud/store";
+import { admitThrottledReport, logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./cloud/store";
 import { readPublicLatestReleases } from "./latestReleases";
 import type { UpdateFailureReport, UpdatesEnv, UpdatesRequestOptions } from "./updates/manifestEndpoint";
 import { DEFAULT_APP_ID, type UpdateTrack } from "./updates/types";
@@ -47,11 +48,30 @@ export async function daexLegacyHeartbeatTrack(
   return legacyBeta != null ? "beta" : null;
 }
 
-/** Health check-ins count only the account's own registered machines (`machines`). */
+/** The batch resolver supplies at most one chunk of accounts without a canonical track. */
+export async function daexLegacyHeartbeatTracks(
+  db: D1Database,
+  userIds: readonly string[],
+  now: number,
+): Promise<Map<string, UpdateTrack>> {
+  if (!userIds.length) return new Map();
+  const rows = await db.prepare(`
+    select distinct user_id from machines
+    where user_id in (select value from json_each(?)) and update_track = 'beta' and last_seen_at >= ?
+  `).bind(JSON.stringify(userIds), now - DAEX_LEGACY_TRACK_SEEN_MS).all<{ user_id: string }>();
+  return new Map<string, UpdateTrack>((rows.results ?? []).map(({ user_id }) => [user_id, "beta"]));
+}
+
+/** Health check-ins count only the account's own live (non-signed-out) registered machines (`machines`). */
 export async function daexMachineRegistered(db: D1Database, userId: string, machineKey: string): Promise<boolean> {
-  const row = await db.prepare(
-    "select 1 as found from machines where user_id = ? and machine_key = ? limit 1",
-  ).bind(userId, machineKey).first<{ found: number }>();
+  const row = await db.prepare(`
+    select 1 as found from machines
+    where user_id = ?1 and machine_key = ?2
+      and not exists (
+        select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1
+      )
+    limit 1
+  `).bind(userId, machineKey).first<{ found: number }>();
   return row != null;
 }
 
@@ -103,6 +123,8 @@ export function daexUpdatesOptions(
     resolveEmailUserIds: (email) => clerkUserIdsFor(env, email),
     resolveFallbackTrack: (userId, now) => daexLegacyHeartbeatTrack(env.DB, userId, now),
     verifyMachine: (userId, machineKey) => daexMachineRegistered(env.DB, userId, machineKey),
+    isAccountBlocked: (userId, request) => isCloudBlockedForRequest(env as CloudEnv, userId, request),
+    admitAccountWrite: (userId, kind, now) => takeRequest(env, userId, kind === "health" ? "updates_health" : "settings", now),
     resolveUpstreamVersion: async (appId, track) => {
       if (appId !== DEFAULT_APP_ID) return null;
       try {

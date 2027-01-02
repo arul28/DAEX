@@ -10,12 +10,12 @@ final class PersonalChatsModel: ObservableObject {
   /// What the list is made from, besides the other computers' chats.
   struct Source: Equatable {
     var accountGeneration: Int
-    var focusedKey: String?
-    var focusedListsWork: Bool
-    var focusedChats: [AgentChatSessionSummary]
+    var workspaceLinkKey: String?
+    var workspaceListsWork: Bool
+    var workspaceChats: [AgentChatSessionSummary]
     /// The other computers whose work lists, in fleet order.
     var listedKeys: [String]
-    /// The account's key of each computer above (the focused one first): a pin
+    /// The account's key of each computer above (the workspace owner first): a pin
     /// is named by it, and it can arrive after the chats.
     var accountKeys: [String?]
     var pins: [String]
@@ -43,7 +43,7 @@ final class PersonalChatsModel: ObservableObject {
   /// False until a read or a saved copy has said what there is: an empty list
   /// before that is "not read yet", not "no chats".
   @Published private(set) var hasAnswered = false
-  /// Why the focused computer's list could not be read, while nothing shows.
+  /// Why the workspace owner's list could not be read, while nothing shows.
   @Published private(set) var readError: String?
 
   private var accountGeneration: Int?
@@ -83,7 +83,7 @@ final class PersonalChatsModel: ObservableObject {
   func savedEntry(sessionId: String, machineKey: String?, sync: SyncService) -> PersonalChatRowEntry? {
     forgetOtherAccount(sync.accountDataGeneration)
     let chats: [AgentChatSessionSummary]
-    if let machineKey, machineKey != sync.focusedMachineKey {
+    if let machineKey, machineKey != sync.workspaceMachineKey {
       readSavedCopy(machineKey)
       chats = sessions[machineKey] ?? []
     } else {
@@ -141,7 +141,7 @@ final class PersonalChatsModel: ObservableObject {
     }
 
     // An offline, parked or disconnected computer's chats are not listed.
-    if source.focusedListsWork { add(source.focusedChats, machineKey: source.focusedKey) }
+    if source.workspaceListsWork { add(source.workspaceChats, machineKey: source.workspaceLinkKey) }
     for key in source.listedKeys {
       readSavedCopy(key)
       add(sessions[key] ?? [], machineKey: key)
@@ -400,7 +400,7 @@ extension SyncService {
   func presentedBotHomeView(_ bot: BotSummary) -> BotHomeView {
     var home = botHomeView(bot)
     guard home.offline, let key = home.fleetKey else { return home }
-    if key == focusedMachineKey {
+    if key == workspaceMachineKey {
       home.offline = !presentedLink.showsLive
     } else if let machine = machineFleet?.machine(for: key), machine.listsWork {
       switch machine.state {

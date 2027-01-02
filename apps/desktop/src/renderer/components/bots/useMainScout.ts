@@ -32,3 +32,8 @@ export function useMainScout(): ReturnType<typeof useProjectMainScout> {
 export function scoutRoute(botId: BotId): string {
   return `/bots/${encodeURIComponent(botId)}`;
 }
+
+/** Older hosts report the hidden project identity without its Scout ID. */
+export function scoutParentRoute(botId?: BotId | null, identityKey?: string | null): string | null {
+  return botId ? scoutRoute(botId) : identityKey === "cto" ? "/cto" : null;
+}

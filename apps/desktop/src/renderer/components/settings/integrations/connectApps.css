@@ -6,22 +6,6 @@
 /* ── Catalogue ── */
 .ade-ca-home { gap: 14px; }
 
-.ade-ca-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-}
-
-.ade-ca-title {
-  margin: 0;
-  white-space: nowrap;
-  font-size: 18px;
-  font-weight: 600;
-  letter-spacing: -0.015em;
-  color: var(--color-fg);
-}
-
 .ade-ca-connected {
   display: inline-flex;
   align-items: center;
@@ -313,37 +297,6 @@
 
 /* ── An app's own page ── */
 .ade-app-page { display: flex; flex-direction: column; gap: 22px; }
-/* The same header card as the built-in integrations (integrationPage.css
-   `.ade-ig-hero`): identity at the left, the page's actions at the right on
-   the card's own surface, a soft glow behind the icon only. */
-.ade-app-hero {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 18px;
-  padding: 20px 22px;
-  border-radius: var(--radius-lg, 14px);
-  border: 1px solid var(--kit-card-edge, var(--color-border));
-  background:
-    radial-gradient(420px 160px at 0% 0%, color-mix(in srgb, var(--color-accent) 11%, transparent), transparent 70%),
-    var(--kit-card-bg, var(--color-surface));
-  box-shadow: 0 18px 40px -32px rgba(0, 0, 0, 0.6);
-}
-.ade-app-hero-text { flex: 1 1 220px; min-width: 0; }
-.ade-app-hero-text > h2 {
-  margin: 0;
-  font-size: 22px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  color: var(--color-fg);
-}
-.ade-app-hero-text > p {
-  margin: 3px 0 0;
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--kit-text-2, var(--color-muted-fg));
-}
-.ade-app-hero-actions { display: flex; align-items: center; gap: 6px; }
 
 .ade-app-account { display: flex; flex-direction: column; gap: 8px; }
 .ade-app-account-head {
@@ -416,6 +369,7 @@
   gap: 12px;
   flex-wrap: wrap;
 }
+.ade-app-footer-row > .ade-app-trust-line { margin: 0; }
 .ade-app-inline-link {
   display: inline-flex;
   align-items: center;

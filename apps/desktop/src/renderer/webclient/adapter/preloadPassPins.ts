@@ -1,4 +1,4 @@
-import { guardPinnedMembers, type RuntimePinScope } from "./runtimePinGuard";
+import { guardPinnedMembers, resolveWebPinScope, type RuntimePinScope } from "./runtimePinGuard";
 
 /**
  * The members that took a trailing runtime pin in the desktop preload pass,
@@ -29,23 +29,6 @@ export const PRELOAD_PASS_PINNED_MEMBERS: Record<string, Record<string, number>>
     setClaudeOutputStyle: 1,
   },
   ai: {
-    cursorCloudArchiveAgent: 1,
-    cursorCloudCancelRun: 1,
-    cursorCloudDeleteAgent: 1,
-    cursorCloudDownloadArtifact: 1,
-    cursorCloudFleet: 1,
-    cursorCloudFollowUp: 1,
-    cursorCloudGetAgent: 1,
-    cursorCloudGetUsage: 1,
-    cursorCloudListAgents: 1,
-    cursorCloudListArtifacts: 1,
-    cursorCloudListRuns: 1,
-    cursorCloudPullIntoLane: 1,
-    cursorCloudResolveLane: 1,
-    cursorCloudStopRun: 1,
-    cursorCloudStreamRun: 1,
-    cursorCloudUnarchiveAgent: 1,
-    cursorCloudWatchMirror: 1,
     getOpenCodeRuntimeDiagnostics: 0,
   },
   app: {
@@ -321,6 +304,6 @@ export function guardPreloadPassPinnedMembers(
   for (const [namespace, pinArgIndex] of Object.entries(PRELOAD_PASS_PINNED_MEMBERS)) {
     const members = surface[namespace];
     if (!members || typeof members !== "object") continue;
-    guardPinnedMembers(members, namespace, pinArgIndex, scope);
+    guardPinnedMembers(members, namespace, pinArgIndex, scope, namespace === "providerLogins" ? resolveWebPinScope : undefined);
   }
 }

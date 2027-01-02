@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAdeRpcRequestHandler,
   createCtoActionCaller,
@@ -16,45 +16,7 @@ import { createWorkToolsStateService } from "./services/workTools/workToolsState
 import { getSessionInputOrigin } from "../../desktop/src/main/services/chat/sessionInputOrigins";
 import { noteExternalChatTurn, setExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
 import { createRemoteWorkCopyService, remoteWorkLaneIdFor } from "../../desktop/src/main/services/remoteWork/remoteWorkCopyService";
-
-const originalPlatform = process.platform;
-const ADE_ENV_KEYS = [
-  "ADE_DEFAULT_ROLE",
-  "ADE_CHAT_SESSION_ID",
-  "ADE_RUN_ID",
-  "ADE_STEP_ID",
-  "ADE_ATTEMPT_ID",
-  "ADE_OWNER_ID",
-  "ADE_TOOLS_ROOT",
-] as const;
-const originalAdeEnv = new Map<string, string | undefined>(
-  ADE_ENV_KEYS.map((key) => [key, process.env[key]]),
-);
-
-function setPlatform(value: NodeJS.Platform): void {
-  Object.defineProperty(process, "platform", {
-    value,
-    configurable: true,
-  });
-}
-
-beforeEach(() => {
-  for (const key of ADE_ENV_KEYS) {
-    delete process.env[key];
-  }
-  process.env.ADE_TOOLS_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rpc-tools-"));
-});
-
-afterEach(() => {
-  const toolsRoot = process.env.ADE_TOOLS_ROOT;
-  setPlatform(originalPlatform);
-  for (const key of ADE_ENV_KEYS) {
-    const value = originalAdeEnv.get(key);
-    if (value == null) delete process.env[key];
-    else process.env[key] = value;
-  }
-  if (toolsRoot) fs.rmSync(toolsRoot, { recursive: true, force: true });
-});
+import { setPlatform } from "./adeRpcServer.testEnvironment";
 
 function createRuntime() {
   const operationStart = vi.fn((args: any) => ({ operationId: `op-${args.kind}-${Date.now()}` }));
@@ -250,13 +212,11 @@ function createRuntime() {
             auth: { ready: true, mode: "oauth", detail: null },
           },
           codex: true,
-          cursor: false,
           droid: false,
         },
         models: {
           claude: [],
           codex: [],
-          cursor: [],
           droid: [],
         },
         detectedAuth: [
@@ -332,6 +292,7 @@ function createRuntime() {
         reusedExistingRuntime: false,
       })),
       dispose: vi.fn(() => ({ disposed: true, reason: "disposed" })),
+      disposeWithExitReceipt: vi.fn(async () => ({ disposed: true, reason: "disposed", processTreeExited: true })),
       writeBySessionId: vi.fn((sessionId: string, data: string): boolean => {
         void sessionId;
         void data;
@@ -1029,7 +990,9 @@ describe("adeRpcServer", () => {
       ownerPid: 54_322,
       chatSessionId: "remote:mac-mini:chat-9",
     };
+    const auth = { ...owned, id: "private-login", ptyId: "private-pty", authOnly: true };
     runtime.sessionService.get.mockImplementation((sessionId: string) => {
+      if (sessionId === auth.id) return auth;
       if (sessionId === owned.id) return owned;
       if (sessionId === peer.id) return peer;
       if (sessionId === foreign.id) return foreign;
@@ -1038,7 +1001,7 @@ describe("adeRpcServer", () => {
     // Started before the newest 200 sessions, so a page that names no limit leaves it out, as the service's does.
     const long = { ...owned, id: "long-session", ptyId: "pty-long", chatSessionId: owned.id };
     runtime.ptyService.list.mockImplementation((args: { laneId?: string; limit?: number | null } = {}) =>
-      [owned, peer, foreign, ...(args.limit === null ? [long] : [])].filter((session) => !args.laneId || session.laneId === args.laneId));
+      [owned, peer, foreign, auth, ...(args.limit === null ? [long] : [])].filter((session) => !args.laneId || session.laneId === args.laneId));
     await initialize(handler, { role: "agent", chatSessionId: owned.id });
 
     await expect(handler({ jsonrpc: "2.0", id: 2, method: "pty.list", params: { args: {} } })).resolves.toEqual({ sessions: [owned] });
@@ -1072,15 +1035,21 @@ describe("adeRpcServer", () => {
     })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
 
     for (const [method, args, message] of [
+      ["pty.write", { ptyId: auth.ptyId, data: "x" }, "limited to the caller's own"],
+      ["pty.sendToSession", { sessionId: auth.id, text: "x" }, "limited to the caller's own"],
       ["pty.write", { ptyId: peer.ptyId, data: "x" }, "limited to the caller's own"],
       ["pty.resize", { ptyId: peer.ptyId, cols: 100, rows: 30 }, "limited to the caller's own"],
       ["pty.dispose", { ptyId: peer.ptyId, sessionId: owned.id }, "limited to the caller's own"],
       ["pty.write", { ptyId: foreign.ptyId, data: "x" }, "limited to the caller's own"],
-      ["pty.dispose", { ptyId: "pty-ended" }, "may have ended already"],
+      ["pty.write", { ptyId: "pty-ended", data: "x" }, "may have ended already"],
     ] as const) {
       await expect(handler({ jsonrpc: "2.0", id: 7, method, params: { args } }))
         .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied, message: expect.stringContaining(message) });
     }
+
+    await expect(handler({ jsonrpc: "2.0", id: 7, method: "pty.dispose", params: { args: { ptyId: "pty-ended" } } })).resolves.toEqual({ disposed: true, alreadyExited: true });
+    await expect(handler({ jsonrpc: "2.0", id: 71, method: "pty.dispose", params: { args: { ptyId: "pty-ended", confirmProcessExit: true } } })).resolves.toEqual({ disposed: true, reason: "disposed", processTreeExited: true });
+    expect(runtime.ptyService.disposeWithExitReceipt).toHaveBeenCalledWith(expect.objectContaining({ ptyId: "pty-ended", confirmProcessExit: true }));
 
     expect(runtime.ptyService.create).not.toHaveBeenCalled();
     expect(runtime.ptyService.sendToSession).not.toHaveBeenCalled();
@@ -1845,6 +1814,33 @@ describe("adeRpcServer", () => {
     expect(updateSession.mock.calls[1]![0]).not.toHaveProperty("runtimeActor");
   });
 
+  it("withholds automatic Cloud billing from a chatless CLI while preserving explicit selections and desktop defaults", async () => {
+    const { runtime } = createRuntime();
+    const create = runtime.agentChatService.createSession;
+    const shell = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    const desktop = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    const args = { laneId: "lane-1", provider: "codex", model: "openai/gpt-5.5" };
+    const start = (handler: typeof shell, extra: Record<string, unknown> = {}) =>
+      callTool(handler, "run_ade_action", { domain: "chat", action: "createSession", args: { ...args, ...extra } });
+    vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "cloudbox01");
+    try {
+      await initialize(shell, { callerId: "ade-cli:4242", role: "agent" });
+      await initialize(desktop, { callerId: "ade-desktop:test", role: "cto" }, { clientName: "ade-desktop-remote" });
+      await start(shell, { disableAutomaticApiKey: false });
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ disableAutomaticApiKey: true }));
+      await start(shell, { credentialId: "default" });
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ credentialId: "default" }));
+      await start(desktop);
+      expect(create).toHaveBeenLastCalledWith(expect.not.objectContaining({ disableAutomaticApiKey: true }));
+      vi.stubEnv("DAEX_CLOUD_INSTANCE_ID", "");
+      vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "");
+      vi.stubEnv("ADE_HOST_INSTANCE_ID", "");
+      await start(shell);
+      expect(create).toHaveBeenCalledTimes(4);
+      expect(create).toHaveBeenLastCalledWith(expect.not.objectContaining({ disableAutomaticApiKey: true }));
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("still refuses a lane an unbound caller names from outside its worktree", async () => {
     const fixture = createRuntime();
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
@@ -1974,25 +1970,19 @@ describe("adeRpcServer", () => {
     const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
     await initialize(handler, { role: "agent", chatSessionId: "chat-agent", callerId: "agent-1" });
 
-    const allowed = await callTool(handler, "start_cli_session", {
-      laneId: "lane-1",
-      provider: "codex",
-      model: "openai/gpt-5.5",
-      orchestrationParentSessionId: "chat-agent",
-      spawnKind: "subagent",
-    });
+    const launch = { provider: "codex", model: "openai/gpt-5.5" };
+    const child = { ...launch, orchestrationParentSessionId: "chat-agent", spawnKind: "subagent" };
+    const opening = { connectionAdmission: expect.objectContaining({ beforeSpawn: expect.any(Function) }) };
+    const allowed = await callTool(handler, "start_cli_session", { laneId: "lane-1", ...child });
     expect(allowed.isError).toBeUndefined();
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-1" }), opening);
 
-    // An agent CLI may go to another lane, like chat.launchCli and spawn_agent.
-    const otherLane = await callTool(handler, "start_cli_session", {
-      laneId: "lane-2",
-      provider: "codex",
-      model: "openai/gpt-5.5",
-      orchestrationParentSessionId: "chat-agent",
-      spawnKind: "subagent",
-    });
+    const otherLane = await callTool(handler, "start_cli_session", { laneId: "lane-2", ...child });
     expect(otherLane.isError).toBeUndefined();
-    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-2" }));
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-2" }), opening);
+    const detached = await callTool(handler, "start_cli_session", { laneId: "lane-1", ...launch, noParent: true });
+    expect(detached.isError).toBeUndefined();
+    expect(fixture.runtime.ptyService.create).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-1" }), opening);
 
     // The parent it reports to must be the caller, and the denial names the caller.
     const foreignParent = await callTool(handler, "start_cli_session", {
@@ -2106,11 +2096,10 @@ describe("adeRpcServer", () => {
           ADE_ATTEMPT_ID: "attempt-win-fallback",
           ADE_DEFAULT_ROLE: "agent",
         }),
+        command: codexPath,
         startupCommand: response.structuredContent.startupCommand,
-      })
-    );
-    expect(fixture.runtime.ptyService.create).toHaveBeenCalledWith(
-      expect.objectContaining({ command: codexPath }),
+      }),
+      { connectionAdmission: expect.objectContaining({ beforeSpawn: expect.any(Function) }) },
     );
   });
 
@@ -3845,6 +3834,28 @@ describe("adeRpcServer", () => {
     });
     expect(deleted?.isError).toBeUndefined();
     expect(deviceDeleteInstalled).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes the usage timeout phase only to the desktop reporting the failure", async () => {
+    const { runtime } = createRuntime();
+    const message = "Usage statistics read timed out.";
+    let phase = "read";
+    runtime.usageTrackingService.getAdeUsageStats = async () => {
+      throw Object.defineProperty(new Error(message), "usageStatsPhase", { value: phase });
+    };
+    const desktop = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    const agent = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await initialize(desktop, { callerId: "desktop-1", role: "cto" }, { clientInfo: { name: "ade-desktop-local" } });
+    await initialize(agent, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+    const read = (handler: typeof desktop, callerReportsFailure: boolean) => handler({
+      jsonrpc: "2.0", id: 2, method: "ade/actions/call",
+      params: { name: "run_ade_action", callerReportsFailure, arguments: { domain: "usage", action: "getAdeUsageStats", args: {} } },
+    });
+    expect(await read(desktop, true)).toMatchObject({ ok: false, error: { message, code: -32011, usageStatsPhase: "read" } });
+    expect(await read(desktop, false)).not.toHaveProperty("error.usageStatsPhase");
+    expect(await read(agent, true)).not.toHaveProperty("error.usageStatsPhase");
+    phase = "unknown";
+    expect(await read(desktop, true)).not.toHaveProperty("error.usageStatsPhase");
   });
 
   it("keeps private trigger reports out of MCP while allowing ordinary usage reads", async () => {

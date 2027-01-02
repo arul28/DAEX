@@ -18,11 +18,13 @@ import { useActiveScene } from "./useScene";
  * `--scene-frost-blur` and `--scene-frost-saturate`.
  *
  * Without a picture (the gradient mesh, the plain scene) it renders nothing,
- * and the box keeps its own flat background.
+ * and the box keeps its own flat background. The same goes for the web
+ * client's default picture: a slice measures itself each time a box around it
+ * grows, so each new line in the prompt box would pay for it.
  */
 export function SceneFrost() {
   const scene = useActiveScene();
-  if (scene.kind !== "image" || !scene.showImage) return null;
+  if (scene.kind !== "image" || !scene.showImage || scene.webDefault) return null;
   return (
     <div aria-hidden className="ade-scene-frost">
       <div className="ade-scene-frost-blur">

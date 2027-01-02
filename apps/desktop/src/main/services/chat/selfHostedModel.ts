@@ -9,6 +9,7 @@ import {
 import { isTailnetHostname } from "../../../shared/tailnet";
 import type { AiCustomProviderConfig } from "../../../shared/types/config";
 import { isLocalHostname, isPrivateIpAddress } from "../net/publicHostGuard";
+import { getOpenCodeApiConnectionBaseUrl } from "../opencode/openCodeApiConnections";
 import { findPersistedOpenCodeModelDescriptor } from "../opencode/openCodeInventory";
 
 /**
@@ -50,6 +51,8 @@ export function isSelfHostedModel(
   // DAEX wrote this provider into OpenCode's config, so its address decides.
   const custom = customProviders?.find((provider) => provider.id?.trim() === providerId);
   if (custom) return isSelfHostedBaseUrl(custom.baseURL);
+  const apiConnectionBaseUrl = getOpenCodeApiConnectionBaseUrl(providerId);
+  if (apiConnectionBaseUrl) return isSelfHostedBaseUrl(apiConnectionBaseUrl);
   return descriptor.openCodeSelfDefined === true;
 }
 
@@ -71,6 +74,7 @@ export function isSelfHostedModelRef(modelRef: string | null | undefined, custom
   const modelId = descriptor.openCodeModelId?.trim();
   if (descriptor.providerRoute !== "opencode" || !providerId || !modelId) return false;
   if (customProviders?.some((provider) => provider.id?.trim() === providerId)) return false;
+  if (getOpenCodeApiConnectionBaseUrl(providerId)) return false;
   if (getDynamicOpenCodeModelDescriptors().some((listed) => listed.id === descriptor.id)) return false;
   return findPersistedOpenCodeModelDescriptor(providerId, modelId)?.openCodeSelfDefined === true;
 }

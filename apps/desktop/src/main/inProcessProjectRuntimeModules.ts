@@ -84,12 +84,8 @@ export {
   createLinearIngressService,
 } from "./services/automations/linearIngressService";
 export { buildLinearAutomationDispatches } from "./services/automations/linearAutomationDispatch";
-export { createCursorCloudIngressService } from "./services/automations/cursorCloudIngressService";
-export { createCursorCloudFleetService } from "./services/chat/cursorCloudFleetService";
 export { createCloudAgentsServiceFromHost } from "./services/chat/cloudAgentsService";
 export { resolveDevinCloudBinary } from "./services/chat/devinCloudBinary";
-export { buildCursorCloudAutomationDispatches } from "./services/automations/cursorCloudAutomationDispatch";
-export { openCursorCloudCredentialStore } from "./services/chat/cursorCloudCreateOptions";
 export { createGithubPollingService } from "./services/automations/githubPollingService";
 export { createWebhookRemoteSource } from "./services/automations/webhookAutomationFactory";
 export { createCtoStateService } from "./services/cto/ctoStateService";

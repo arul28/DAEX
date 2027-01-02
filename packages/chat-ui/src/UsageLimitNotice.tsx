@@ -13,7 +13,7 @@ export function UsageLimitNotice({ status, onResumeNow, onContinueOnAlternate }:
   const [error, setError] = useState<string | null>(null);
   if (!status) return null;
 
-  const alternate = status.alternateAccount ?? (status.alternateAccounts?.[0]
+  const alternate = status.provider === "codex" ? null : status.alternateAccount ?? (status.alternateAccounts?.[0]
     ? {
         instanceId: status.alternateAccounts[0]!.id,
         label: status.alternateAccounts[0]!.label,

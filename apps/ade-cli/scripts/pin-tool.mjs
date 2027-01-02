@@ -4,7 +4,7 @@
  * then regenerate the tools manifest.
  *
  * These tools are not in any ADE lockfile, so their per-target URL and
- * integrity come from the vendor: npm registry metadata (droid, grok), the
+ * integrity come from the vendor: npm registry metadata (droid), the
  * vendor's own checksum list (qwen `SHA256SUMS`, asc `checksums.txt`, ffmpeg
  * `checksums.sha256`, kimi `.sha256` sidecars, each cross-checked against
  * GitHub's asset digests; devin `manifest.json`), a
@@ -165,16 +165,42 @@ async function pinDroid(resolvedVersion) {
   return { version: resolvedVersion, source: `npm droid@${resolvedVersion} platform packages`, targets };
 }
 
-/** xAI's npm platform packages ship the binary brotli-compressed; ADE inflates it after the integrity check. */
+const GROK_UNIFIED_FEED = "https://x.ai/cli/unified";
+const GROK_UNIFIED_ASSETS = {
+  "darwin-arm64": "macos-aarch64",
+  "darwin-x64": "macos-x86_64",
+  "linux-arm64": "linux-aarch64",
+  "linux-x64": "linux-x86_64",
+  "win32-x64": "windows-x86_64.exe",
+};
+
+async function latestGrokUnified() {
+  const version = (await fetchText(`${GROK_UNIFIED_FEED}/latest`)).trim();
+  if (!/^\d+\.\d+\.\d+$/.test(version)) fail(`unified Grok Build latest is not a stable version: ${version}`);
+  return version;
+}
+
+/** Unified Grok Build CLI: one file per target, checked against the vendor's `.sha256` sidecar. */
 async function pinGrok(resolvedVersion) {
   const targets = {};
   for (const target of TARGETS) {
-    const binary = target.startsWith("win32") ? "bin/grok.exe" : "bin/grok";
-    targets[target] = await npmPlatformPin(`@xai-official/grok-${target}`, resolvedVersion, [
-      { algorithm: "brotli", from: `${binary}.br`, to: binary },
-    ]);
+    const asset = `agent-host-${resolvedVersion}-${GROK_UNIFIED_ASSETS[target]}`;
+    const url = `${GROK_UNIFIED_FEED}/${asset}`;
+    requireHost(url, VENDOR_DOWNLOAD_HOSTS.grok, asset);
+    const sidecar = (await fetchText(`${url}.sha256`)).trim().split(/\s+/)[0];
+    const sha256 = requireSha256(sidecar, `${asset}.sha256`);
+    const hashed = await hashDownload(url);
+    if (hashed.digest !== sha256) fail(`${asset}: sidecar says ${sha256}, download says ${hashed.digest}.`);
+    targets[target] = {
+      format: "file",
+      package: asset,
+      version: resolvedVersion,
+      url,
+      sha256,
+      size: hashed.size,
+    };
   }
-  return { version: resolvedVersion, source: `npm @xai-official/grok@${resolvedVersion} platform packages`, targets };
+  return { version: resolvedVersion, source: `x.ai/cli/unified ${resolvedVersion} sha256 sidecars`, targets };
 }
 
 async function githubRelease(repo, tag) {
@@ -515,56 +541,6 @@ async function pinCopilotCli(resolvedVersion) {
   return { version: resolvedVersion, source: `npm @github/copilot@${resolvedVersion} platform packages`, targets };
 }
 
-/**
- * Cursor's own install script names the build it installs
- * (`downloads.cursor.com/lab/<YYYY.MM.DD-commit>/`); the CLI's updater asks an
- * authenticated API for the same thing.
- */
-async function latestCursorCli() {
-  const script = await fetchText("https://cursor.com/install");
-  const match = /https:\/\/downloads\.cursor\.com\/lab\/(\d{4}\.\d{1,2}\.\d{1,2}-[0-9a-f]+)\//.exec(script);
-  if (!match) fail("https://cursor.com/install names no downloads.cursor.com/lab/<version>/ build.");
-  return match[1];
-}
-
-/**
- * Cursor's agent CLI package: its own Node plus the bundled CLI under one
- * `dist-package/` root. Cursor publishes no checksum, so like Antigravity the
- * pin is the sha256 of what this script downloads, and re-pinning a pinned
- * version must reproduce it.
- */
-async function pinCursorCli(version, existing) {
-  if (!/^\d{4}\.\d{1,2}\.\d{1,2}-[0-9a-f]+$/.test(version)) fail(`cursor-cli versions look like 2026.10.16-e3cb207, got ${version}.`);
-  const paths = {
-    "darwin-arm64": "darwin/arm64/agent-cli-package.tar.gz",
-    "darwin-x64": "darwin/x64/agent-cli-package.tar.gz",
-    "linux-arm64": "linux/arm64/agent-cli-package.tar.gz",
-    "linux-x64": "linux/x64/agent-cli-package.tar.gz",
-    "win32-x64": "windows/x64/agent-cli-package.zip",
-  };
-  const targets = {};
-  for (const target of TARGETS) {
-    const url = `https://downloads.cursor.com/lab/${version}/${paths[target]}`;
-    note(`hashing ${url}`);
-    const { digest: sha256, size } = await hashDownload(url);
-    const previous = existing?.version === version ? existing.targets?.[target] : null;
-    if (previous && (previous.sha256 !== sha256 || previous.size !== size)) {
-      fail(`${url} changed since it was pinned: was ${previous.sha256} (${previous.size} B), now ${sha256} (${size} B).`);
-    }
-    targets[target] = {
-      format: "archive",
-      package: `cursor-agent-${target}`,
-      version,
-      url,
-      archive: url.endsWith(".zip") ? "zip" : "tar.gz",
-      stripComponents: 1,
-      sha256,
-      size,
-    };
-  }
-  return { version, source: "downloads.cursor.com/lab (sha256 computed by tools:pin)", targets };
-}
-
 /** The Node release line ADE ships for JS-only CLIs. Pi needs >= 22.19. */
 const NODE_MAJOR = 24;
 
@@ -739,14 +715,13 @@ async function pinFfmpeg(version, existing) {
  */
 const TOOLS = {
   droid: { latest: () => npmLatest("droid"), pin: pinDroid },
-  grok: { latest: () => npmLatest("@xai-official/grok"), pin: pinGrok },
+  grok: { latest: latestGrokUnified, pin: pinGrok },
   qwen: { latest: () => latestGithubVersion("QwenLM/qwen-code", /^v(\d+\.\d+\.\d+)$/), pin: pinQwen },
   kimi: { latest: () => latestGithubVersion("MoonshotAI/kimi-code", /^@moonshot-ai\/kimi-code@(\d+\.\d+\.\d+)$/), pin: pinKimi },
   devin: { latest: async () => (await fetchJson("https://static.devin.ai/cli/current/manifest.json")).version, pin: pinDevin },
   antigravity: { latest: () => latestGithubVersion(ANTIGRAVITY_REPO, /^v?(\d+\.\d+\.\d+)$/), pin: pinAntigravity },
   pi: { latest: () => npmLatest(PI_PACKAGE), pin: pinPi },
   "copilot-cli": { latest: () => npmLatest("@github/copilot"), pin: pinCopilotCli },
-  "cursor-cli": { latest: latestCursorCli, pin: pinCursorCli },
   ffmpeg: { latest: latestFfmpeg, pin: pinFfmpeg },
   node: { latest: latestNode, pin: pinNode },
   asc: { latest: () => latestGithubVersion(ASC_REPO, /^v?(\d+\.\d+\.\d+)$/), pin: pinAsc },

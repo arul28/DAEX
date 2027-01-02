@@ -10,7 +10,7 @@ import { announceWorkChatSessionCreated } from "../../lib/chatSessionEvents";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { personErrorText } from "../../lib/format";
 import { resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
-import { SessionLaunchModelControls, type SessionLaunchModelConfig } from "./SessionLaunchModelControls";
+import { SessionLaunchModelControls, useSessionLaunchConnections, type SessionLaunchModelConfig } from "./SessionLaunchModelControls";
 import { useModelRecents } from "./ModelPicker/useModelRecents";
 import { showToast } from "../app/toast/toastStore";
 import "../ui/dialog/dialog.css";
@@ -65,21 +65,26 @@ export function AgentLaunchSetup({
     () => recents[0] ?? getAppDefaultModelDescriptor()?.id ?? getDefaultModelDescriptor("claude")?.id ?? "",
     [recents],
   );
-  const [config, setConfig] = useState<SessionLaunchModelConfig>(() => ({
+  const [draft, setConfig] = useState<SessionLaunchModelConfig>(() => ({
     modelId: "",
     reasoningEffort: null,
     fastMode: false,
     sessionType: "chat",
     nativeControls: askFirstNativeControls(),
   }));
-  const modelId = config.modelId || defaultModelId;
+  const selection = useSessionLaunchConnections({ pin });
+  const { config, connections, problem, refresh } = selection({ ...draft, modelId: draft.modelId || defaultModelId });
 
   const start = async () => {
     if (starting) return;
     setStarting(true);
     try {
-      if (!modelId && !config.presetId) throw new Error("Pick a model for the agent.");
+      if (!config.modelId && !config.presetId) throw new Error("Pick a model for the agent.");
       const launchPin = requirePin(pin);
+      if (problem) {
+        refresh();
+        throw new Error(problem);
+      }
       const laneId = resolveLaneId
         ? await resolveLaneId()
         : await primaryLaneId(launchPin);
@@ -89,12 +94,9 @@ export function AgentLaunchSetup({
       const { permissionMode, ...launchArgs } = issueChatLaunchArgs({
         laneId,
         config: {
-          modelId,
-          reasoningEffort: config.reasoningEffort,
-          fastMode: config.fastMode,
+          ...config,
           kickoffPrompt: prompt,
           branchOverride: "",
-          nativeControls: config.nativeControls,
           presetLaunch: target ? { presetId: target.presetId, harness: target.harness, model: target.launchModelId } : null,
         },
         kickoffText: prompt.trim() || defaultPrompt,
@@ -116,7 +118,9 @@ export function AgentLaunchSetup({
   return (
     <div className="ade-agent-launch">
       <SessionLaunchModelControls
-        config={{ ...config, modelId }}
+        config={config}
+        connections={connections}
+        pickerProps={{ runtimePin: pin }}
         showSessionType={false}
         disabled={starting}
         onChange={(patch) => setConfig((current) => ({ ...current, ...patch }))}

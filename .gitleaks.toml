@@ -4,6 +4,9 @@ useDefault = true
 
 [allowlist]
 regexes = [
+  # WorkPureStringMemo copies an optional integer cache limit from the
+  # identically named argument. Match only that literal Swift identifier.
+  '''^maxKeyUTF8Bytes$''',
   # The bundled ADE Linear OAuth app CLIENT ID (public by design — it appears
   # in every user's authorize URL; sign-in uses PKCE and no client secret
   # ships in the repo). Gitleaks' linear-client-secret rule cannot tell a

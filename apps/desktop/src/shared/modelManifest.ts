@@ -176,7 +176,7 @@ function isNonNegativeNumber(value: unknown): value is number {
  * the registry imports this module; a test pins it to MODEL_PROVIDER_GROUPS.
  */
 export const MODEL_MANIFEST_PROVIDER_GROUPS = [
-  "claude", "codex", "muse", "cursor", "opencode", "pi", "copilot", "grok", "droid", "kimi", "qwen", "devin", "antigravity",
+  "claude", "codex", "muse", "opencode", "pi", "copilot", "grok", "droid", "kimi", "qwen", "devin", "antigravity",
 ] as const satisfies readonly ModelProviderGroup[];
 
 /** Every route a manifest may use, with the only CLI that route may launch. */
@@ -184,7 +184,6 @@ export const MODEL_MANIFEST_ROUTE_CLI: Readonly<Record<string, string>> = {
   "claude-cli": "claude",
   "codex-cli": "codex",
   "muse-cli": "muse",
-  "cursor-sdk": "cursor",
   "droid-cli": "droid",
   "copilot-sdk": "copilot",
   "grok-acp": "grok",
@@ -194,9 +193,9 @@ export const MODEL_MANIFEST_ROUTE_CLI: Readonly<Record<string, string>> = {
   "antigravity-acp": "antigravity",
 };
 /** Routes whose runtime is an SDK rather than a wrapped CLI; every other route is CLI-wrapped. */
-export const MODEL_MANIFEST_SDK_ROUTES: ReadonlySet<string> = new Set(["cursor-sdk"]);
+export const MODEL_MANIFEST_SDK_ROUTES: ReadonlySet<string> = new Set([]);
 const ALLOWED_FAMILIES = new Set([
-  "anthropic", "openai", "google", "mistral", "deepseek", "xai", "cursor", "factory", "qwen", "moonshot", "github-copilot", "devin", "antigravity", "muse",
+  "anthropic", "openai", "google", "mistral", "deepseek", "xai", "factory", "qwen", "moonshot", "github-copilot", "devin", "antigravity", "muse",
 ]);
 const ALLOWED_AUTH_TYPES = new Set(["cli-subscription", "api-key", "oauth"]);
 const ALLOWED_EFFORTS = new Set<string>(THINKING_LEVELS);

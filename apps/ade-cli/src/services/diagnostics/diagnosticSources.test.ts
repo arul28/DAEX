@@ -648,7 +648,7 @@ describe("the new sources go through redaction", () => {
       expect(sources.storageEnvironment.roots.map((entry) => entry.label))
         .toEqual(["DAEX home", "Project"]);
       for (const entry of sources.storageEnvironment.roots) {
-        expect(entry.location).toBe("local");
+        expect(entry.location).toBe(home.startsWith("/Volumes/") ? "external-volume" : "local");
         expect(entry.datalessFiles).toBe(0);
         expect(entry.error).toBeUndefined();
       }
@@ -712,7 +712,8 @@ describe("the new sources go through redaction", () => {
       });
 
       expect(report).toContain("## Storage environment");
-      expect(report).toContain("- Project: local — 0 of");
+      const location = root.startsWith("/Volumes/") ? "external-volume" : "local";
+      expect(report).toContain("- Project: " + location + " — 0 of");
       expect(report).toContain("sampled files not downloaded");
       expect(report).toContain("NOT allowed to download evicted files");
       expect(report).not.toContain(root);

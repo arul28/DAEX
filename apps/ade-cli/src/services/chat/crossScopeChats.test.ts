@@ -12,6 +12,7 @@ import { MachineNotFoundError } from "../account/machineBridge";
 import {
   childWakeToken,
   configureExternalChatStore,
+  externalChatContext,
   isChildCardNotWaitingError,
   movedChatOfDeletedCopy,
   rememberChildWakeToken,
@@ -33,6 +34,7 @@ function fakeRuntime(ids: string[], deliver: () => Promise<string> = async () =>
     respondToInput: vi.fn(async () => undefined),
   };
   const runtime = {
+    sessionService: { get: () => null },
     agentChatService: {
       permissionLevelOf: (id: string) => (ids.includes(id) ? "full-auto" : null),
       ...chats,
@@ -128,12 +130,8 @@ describe("cross-scope chat wakes", () => {
     expect(service.router.route(wake("deleted-parent"))).toBe(false);
     expect(scopeGet).not.toHaveBeenCalled();
 
-    rememberExternalChat("personal-parent", {
-      scope: { kind: "personal" },
-      machineKey: null,
-      machineName: null,
-      permissionLevel: "full-auto",
-    });
+    await service.rememberLocalCaller("personal-parent", { kind: "project", projectId: "project-b" });
+    expect(externalChatContext("personal-parent")).toMatchObject({ permissionLevel: "full-auto" });
     expect(service.router.route(wake("personal-parent"))).toBe(true);
     await service.pump();
 
@@ -753,7 +751,7 @@ describe("cross-scope chat wakes", () => {
         },
       }) as never,
       locateChat: async () => null,
-      chatProvider: async () => null,
+      chatRoute: async () => null,
       waitForChatIdle: async () => true,
       sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
       acceptRemoteWake,
@@ -839,7 +837,7 @@ describe("cross-scope chat wakes", () => {
         },
       }) as never,
       locateChat: async () => null,
-      chatProvider: async () => null,
+      chatRoute: async () => null,
       waitForChatIdle: async () => true,
       sendChatMessage: async () => { throw new Error("must not send remote wake as plain chat text"); },
       acceptRemoteWake,
@@ -925,9 +923,9 @@ describe("cross-scope chat wakes", () => {
       locateChat: async () => (hostedChatId
         ? { projectId: "daex-bots-scope", rootPath: queueHome, chatId: hostedChatId }
         : { wait: true }),
-      chatProvider: async (projectId, sessionId) => {
+      chatRoute: async (projectId, sessionId) => {
         providerCalls.push({ projectId, sessionId });
-        return "codex";
+        return { provider: "codex" };
       },
       waitForChatIdle: async () => true,
       sendChatMessage: async (projectId, sessionId, message) => {
@@ -944,7 +942,9 @@ describe("cross-scope chat wakes", () => {
     // Once hosted, the queue uses the scout's new chatId for provider/send while acknowledging the message.
     hostedChatId = "new-scout-chat";
     await expect(queue.drain("woke")).resolves.toEqual({ listed: 1, done: true });
-    expect(providerCalls).toEqual([{ projectId: "daex-bots-scope", sessionId: "new-scout-chat" }]);
+    // Both the initial check and the final payer check must read the replacement chat.
+    const destination = { projectId: "daex-bots-scope", sessionId: "new-scout-chat" };
+    expect(providerCalls).toEqual([destination, destination]);
     expect(sent).toEqual([{ projectId: "daex-bots-scope", sessionId: "new-scout-chat", text: "Hello scout" }]);
     expect(reported).toEqual([{ messageId: "msg-stale-1", state: "delivered", sessionId: "old-chat-id" }]);
   });
@@ -1472,6 +1472,12 @@ describe("cross-scope chat wakes", () => {
       scopeGetIfBooted: (id) => (id === "proj-live" && liveBooted ? Promise.resolve({ runtime: liveRt.runtime }) : null),
       scopeGet: async (id) => { bootedIds.push(id); return { runtime: id === "proj-live" ? liveRt.runtime : emptyRt.runtime }; },
     });
+    const logs = resolveAdeLayout(liveDir).transcriptsDir;
+    fs.mkdirSync(logs, { recursive: true });
+    fs.writeFileSync(path.join(logs, "cli-child.log"), "ready");
+    expect(await healSvc.findChat("cli-child")).toEqual({ kind: "project", projectId: "proj-live" });
+    expect(await healSvc.findChat("missing-cli")).toBeNull();
+    expect(bootedIds).toEqual([]);
     expect((await healSvc.locateChatBootingIfFound("lead-restored", { kind: "project", projectId: "proj-live" }))?.scope).toEqual({ kind: "project", projectId: "proj-live" });
     expect(bootedIds).toEqual(["proj-stale", "proj-live"]);
     healSvc.router.pruneMirroredCardsForDeletedParents?.(["lead-restored"]);

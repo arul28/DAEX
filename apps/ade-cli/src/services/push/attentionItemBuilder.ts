@@ -168,8 +168,6 @@ export function providerDisplayName(provider: string | null | undefined): string
       return "Claude";
     case "codex":
       return "Codex";
-    case "cursor":
-      return "Cursor";
     case "droid":
       return "Droid";
     case "muse":
@@ -183,7 +181,7 @@ export function providerDisplayName(provider: string | null | undefined): string
     case "kimi":
       return "Kimi";
     case "grok":
-      return "Grok";
+      return "Grok Build";
     case "copilot":
       // The default arm would title-case this to "Copilot"; the product name
       // carries the vendor.

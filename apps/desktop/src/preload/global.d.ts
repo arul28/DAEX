@@ -15,7 +15,7 @@ import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../shared
 import type { DevicePickKind, DevicePickPanel, DevicePickSetArgs } from "../shared/devicePicks";
 import type { AccountProjectChangeResult, AccountProjectListResult, AccountProjectMetadata, AccountProjectView } from "../shared/accountProject";
 import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
-import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
+import type { AccountCloudLaunchesBridge, CloudLaunchFreeModelResult, CloudLaunchSwitchModelArgs, CloudLaunchSwitchModelResult, CloudRemoteSignInStatus } from "../shared/accountCloudLaunches";
 import type { OpenSearchResultArgs, OpenSearchResultRequest, ProjectWindowTabs, SavedWindowRepositoryTabs } from "../shared/windowRepositoryTabs";
 import type { DeeplinkOwnership } from "../shared/deeplinks";
 import type { MachineAddress, MachineConnectOptions, MachineConnectResult } from "../shared/machineAddress";
@@ -27,7 +27,7 @@ import type {
 } from "../shared/projectRemoval";
 import type { CloudAccountState, CloudAlwaysAllow, CloudComputerStatus, CloudInviteRedeemOutcome, CloudMachineActionArgs, CloudMachineActionResult, CloudMachinesResult, CloudOpenCheckoutResult, CloudPaidPlanId, CloudPlanCleanupPick, CloudPlanId, CloudAdProofAnswer, CloudAdSentRequest, CloudAdStartedRequest, CloudSponsoredAdAnswer, CloudSponsoredAdRequest, CloudSponsoredChoice, CloudSponsoredConsent, CloudSponsoredHideRequest, CloudSponsoredFeedbackRequest, CloudSponsoredSeenRequest, CloudSponsoredState, CloudSponsoredRefusal, CloudStatus, CloudFreeModelsSeenRequest, CloudFreeModelsState } from "../shared/adeCloud";
 import type { CloudExternalApprovalInput, CloudExternalApprovalRequest } from "../shared/cloudExternalApproval";
-import type { CloudSignInEnd, CloudSignInClaudeStartArgs, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
+import type { CloudProviderKeySummary, CloudSignInEnd, CloudSignInId, CloudSignInStatus } from "../shared/cloudSignIns";
 import type { CloudAccessIpcAnswer, CloudChatSendAnswer, CloudChatSendRequest } from "../shared/adeCloudMachine";
 import type { AdeCloudBridge } from "../shared/adeCloud/chatQueue";
 import type { AccountProjectSettingChange, AccountProjectSettingValues } from "../shared/adeCloud/projectSettings";
@@ -361,7 +361,9 @@ import type {
   ResolveLaneBranchDriftResult,
   ArchiveAndReclaimLaneArgs,
   ArchiveAndReclaimLaneResult,
-  DeleteLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteGithubBranchResult,
+  DeleteLaneRequest,
   DevToolsCheckResult,
   DiffChanges,
   DockLayout,
@@ -571,6 +573,7 @@ import type {
   DraftCreateArgs,
   DraftDeleteArgs,
   DraftEntry,
+  DraftSendNowArgs,
   DraftUpdateArgs,
   AgentChatGetTurnFileDiffArgs,
   AgentChatSession,
@@ -627,6 +630,7 @@ import type {
   BudgetCapConfig,
   AcpProviderDiagnostics,
   PinnedProviderToolStatus,
+  PinnedToolStatusArgs,
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
   AntigravitySignInStartArgs,
@@ -651,29 +655,6 @@ import type {
   PiAuthStatusEvent,
   PiLoginMethod,
   PiLoginProvider,
-  CursorSdkAuthEvent,
-  CursorSdkAuthStatus,
-  CursorSdkLoginResult,
-  CursorCloudAgentSummary,
-  CursorCloudArtifactDownload,
-  CursorCloudArtifactSummary,
-  CursorCloudCreateRunRequest,
-  CursorCloudCreateRunResult,
-  CursorCloudFollowUpRequest,
-  CursorCloudFollowUpResult,
-  CursorCloudListAgentsResult,
-  CursorCloudListRunsResult,
-  CursorCloudRepository,
-  CursorCloudOpenChatRequest,
-  CursorCloudOpenChatResult,
-  CursorCloudWatchMirrorRequest,
-  CursorCloudFleetResult,
-  CursorCloudFleetEvent,
-  CursorCloudPullIntoLaneResult,
-  CursorAgentUsage,
-  CursorAgentUsageRequest,
-  CursorCloudStreamRunRequest,
-  CursorCloudStreamRunResult,
   CloudAgentArchiveArgs,
   CloudAgentLaunchArgs,
   CloudAgentList,
@@ -971,6 +952,7 @@ import type {
   WebCreateGithubRepoResult,
   ProjectFindForRepoResult,
   RecentProjectSummary,
+  AuthTerminalCreateArgs, AuthTerminalRequest, AuthTerminalFrame,
   PtyCreateArgs,
   PtyCreateResult,
   PtyDisposeArgs,
@@ -1032,6 +1014,7 @@ import type {
   ChatLaunchCompleteClientArgs,
   ChatLaunchEvent,
   ChatLaunchIdArgs,
+  ResumeCloudCliSignInArgs,
   ChatLaunchCancelArgs,
   ChatLaunchQueueMessageArgs,
   ChatLaunchSnapshot,
@@ -1311,13 +1294,19 @@ import type {
   BotMachineTarget,
   BotRegistryParse,
   BotLook,
-  BotRegistryChange,
+  BotRegistryRequest,
   BotsCallRequest,
 } from "../shared/types";
 import type {
   ApiCredentialGetArgs,
+  AccountProviderKeySummary,
+  AccountProviderKeySaveArgs,
+  AccountProviderKeyWhereArgs,
+  ProviderKeyTestArgs,
+  ProviderKeyTestResult,
   ApiCredentialListArgs,
   ApiCredentialRemoveArgs,
+  ApiCredentialRemoveResult,
   ApiCredentialStoreArgs,
   ApiCredentialSummary,
 } from "../shared/types/apiCredentials";
@@ -1380,6 +1369,17 @@ import type {
   SurfaceStreamTicket,
   SurfaceStreamTarget,
 } from "../shared/types/surfaceStream";
+import type {
+  CopilotAccountsRemoveArgs,
+  CopilotAccountsSetDefaultArgs,
+  CopilotAccountsSetWhereArgs,
+  CopilotAccountsSignInReadArgs,
+  CopilotAccountsSignInStartArgs,
+  CopilotGithubAccountsResponse,
+  CopilotGithubSignInReadResponse,
+  CopilotGithubSignInStartResponse,
+  CopilotMachineAccountsSnapshot,
+} from "../shared/types/copilotAccounts";
 import type { WorkToolShowAck, WorkToolShowRequest } from "../shared/types/workToolShow";
 import type {
   ToolHold,
@@ -1401,7 +1401,7 @@ import type { AppPackageChannel } from "../shared/packageChannel";
 import type {
   ProductAnalyticsCapture,
   ProductAnalyticsCaptureResult,
-  ProductAnalyticsReplayConfig,
+  ProductAnalyticsReplayConfigResult,
   ProductAnalyticsStatus,
 } from "../shared/types/productAnalytics";
 
@@ -1419,10 +1419,11 @@ declare global {
         /** This desktop app's in-app survey. Absent on the web client, which shows none. */
         surveys?: ProductSurveyBridge;
         /**
-         * Session replay settings for this desktop window, null while analytics
-         * is off. Absent on the web client, which records no replay.
+         * Session replay settings for this desktop window, `{ busy: true }` when
+         * consent is on but the state lock is briefly busy, or null while
+         * analytics is off. Absent on the web client, which records no replay.
          */
-        getReplayConfig?: () => Promise<ProductAnalyticsReplayConfig | null>;
+        getReplayConfig?: () => Promise<ProductAnalyticsReplayConfigResult>;
         /** Shares this desktop window's active PostHog replay `$session_id` with main-process events. */
         setReplaySessionId?: (sessionId: string | null) => Promise<void>;
       };
@@ -1752,7 +1753,7 @@ declare global {
         accountMetadata?: (id: string, patch: AccountProjectMetadata) => Promise<AccountProjectView>;
         accountAdd?: (origin: string) => Promise<AccountProjectChangeResult>;
         /** Removes a project from the account's project list (S13). Folders on machines stay. Desktop only. */
-        accountRemove?: (projectId: string) => Promise<AccountProjectChangeResult>;
+        accountRemove?: (projectId: string, confirmHostedDeletion?: boolean) => Promise<AccountProjectChangeResult>;
         /** Publishes a DAEX-hosted project to GitHub through the account server, with no computer. Desktop only: on the web `github.publishCurrentProject` does it. */
         accountPublish?: (projectId: string, input: PublishProjectInput) => Promise<AccountProjectPublishAnswer>;
         findForRepo: (args: {
@@ -2063,7 +2064,8 @@ declare global {
        */
       bots: {
         list: () => Promise<AccountSettingsResult<BotRegistryParse>>;
-        registryWrite: (write: BotRegistryChange) => Promise<AccountSettingsResult<true>>;
+        /** An edit can fail after the web adapter reads or saves a permanent tombstone. */
+        registryWrite: (write: BotRegistryRequest) => Promise<AccountSettingsResult<true> & { confirmedDeleted?: boolean }>;
         call: <T = unknown>(request: BotsCallRequest, target: BotMachineTarget) => Promise<T>;
         /**
          * Makes a plain chat a scout on the machine it lives on (`target`): the
@@ -2145,10 +2147,11 @@ declare global {
         /**
          * ADE's pinned copy of a provider's tool on the machine `pin` names.
          * `open`: a model surface opened the provider's page, so that machine
-         * starts a missing copy it shows signs of using (an older host ignores it).
+         * starts a missing copy it shows signs of using. `picked`: the person chose
+         * one of its models, so it starts with no other sign. An older host ignores both.
          * Optional: an older preload predates it, so callers guard.
          */
-        pinnedToolStatus?: (args: { provider: string; open?: boolean }, pin?: OpenProjectBinding | null) => Promise<PinnedProviderToolStatus>;
+        pinnedToolStatus?: (args: PinnedToolStatusArgs, pin?: OpenProjectBinding | null) => Promise<PinnedProviderToolStatus>;
         /**
          * What a provider's agent receives when a lane chat starts on the
          * machine `pin` names. Optional: an older preload predates it.
@@ -2174,6 +2177,15 @@ declare global {
         /** Forward a pasted 127.0.0.1 return URL to that machine's agent. */
         antigravitySignInComplete?: (args: AntigravitySignInCompleteArgs, pin?: OpenProjectBinding | null) => Promise<AntigravitySignInState>;
         antigravitySignInCancel?: (args: AntigravitySignInCancelArgs, pin?: OpenProjectBinding | null) => Promise<AntigravitySignInState>;
+        /** GitHub Copilot multi-account OAuth across computers and DAEX Cloud. */
+        copilotAccountsList?: (args?: { force?: boolean }, pin?: OpenProjectBinding | null) => Promise<CopilotMachineAccountsSnapshot>;
+        copilotAccountsReuseGithub?: (pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse>;
+        copilotAccountsSignInStart?: (args?: CopilotAccountsSignInStartArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubSignInStartResponse>;
+        copilotAccountsSignInRead?: (args: CopilotAccountsSignInReadArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubSignInReadResponse>;
+        copilotAccountsSetWhere?: (args: CopilotAccountsSetWhereArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse>;
+        copilotAccountsRemove?: (args: CopilotAccountsRemoveArgs, pin?: OpenProjectBinding | null) => Promise<CopilotGithubAccountsResponse & { revokedAtGitHub?: boolean }>;
+        /** Sets the pinned computer's default, or the DAEX Cloud default with isCloud: true. */
+        copilotAccountsSetDefault?: (args: CopilotAccountsSetDefaultArgs, pin?: OpenProjectBinding | null) => Promise<CopilotMachineAccountsSnapshot>;
         /**
          * An agent CLI's own sign-in (Grok, Devin, Muse, Copilot, Droid, Kimi)
          * on the machine `pin` names: ADE's copy of the CLI runs there in a
@@ -2194,6 +2206,10 @@ declare global {
         getToolsCache: () => Promise<AgentToolsCacheSnapshot>;
         ensureToolsCache: () => Promise<AgentToolsCacheSnapshot>;
         onToolsCacheEvent: (cb: (snapshot: AgentToolsCacheSnapshot) => void) => () => void;
+        /** Paired web controllers can add a key, never read it back. */
+        listClaudeApiKeys?: (pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary[]>;
+        listProviderApiKeys?: (provider: "anthropic" | "openai", pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary[]>;
+        addProviderApiKey?: (args: ApiCredentialStoreArgs, pin?: OpenProjectBinding | null) => Promise<void>;
         storeApiKey: (provider: string, key: string, pin?: OpenProjectBinding | null) => Promise<void>;
         deleteApiKey: (provider: string, pin?: OpenProjectBinding | null) => Promise<void>;
         listApiKeys: (pin?: OpenProjectBinding | null) => Promise<string[]>;
@@ -2229,17 +2245,17 @@ declare global {
         setOpencodeProviderKey: (args: {
           providerId: string;
           key: string;
-        }, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
+        }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         clearOpencodeProviderKey: (args: {
           providerId: string;
-        }, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
+        }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         /** OpenCode logins on the pinned machine, one provider's or all; never a secret. */
         opencodeAccounts: (args: { providerId?: string | null }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountsResult>;
         /** Make one login the one every chat on that machine uses for its provider. */
         opencodeAccountActivate: (args: { id: string }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         opencodeAccountRename: (args: { id: string; label: string }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
         opencodeAccountRemove: (args: { id: string }, pin?: OpenProjectBinding | null) => Promise<OpenCodeAccountActionResult>;
-        /** Add a cloud login (gcloud, an AWS profile) and save it to the ADE account. */
+        /** Use a cloud login (gcloud, an AWS profile) on this machine. */
         opencodeCloudConnect: (args: {
           providerId: string;
           methodIndex: number;
@@ -2271,86 +2287,6 @@ declare global {
         }, pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
         piLoginCancel: (args: { providerId: string }, pin?: OpenProjectBinding | null) => Promise<void>;
         onPiAuthStatus: (cb: (event: PiAuthStatusEvent) => void, pin?: OpenProjectBinding | null) => () => void;
-        cursorAuthStatus: (pin?: OpenProjectBinding | null) => Promise<CursorSdkAuthStatus>;
-        cursorAuthLogin: (pin?: OpenProjectBinding | null) => Promise<CursorSdkLoginResult>;
-        cursorAuthLogout: (pin?: OpenProjectBinding | null) => Promise<{ ok: boolean; error?: string }>;
-        cursorAuthCancel: (pin?: OpenProjectBinding | null) => Promise<void>;
-        onCursorAuthStatus: (cb: (event: CursorSdkAuthEvent) => void, pin?: OpenProjectBinding | null) => () => void;
-        /** `refresh` skips the host's few-minute cache (Retry). */
-        cursorCloudListRepositories: (args: { refresh?: boolean } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudRepository[]>;
-        cursorCloudListAgents: (args: {
-          includeArchived?: boolean;
-          limit?: number;
-          cursor?: string | null;
-        } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudListAgentsResult>;
-        cursorCloudListRuns: (args: {
-          agentId: string;
-          limit?: number;
-          cursor?: string | null;
-        }, pin: OpenProjectBinding) => Promise<CursorCloudListRunsResult>;
-        cursorCloudCreateRun: (
-          args: CursorCloudCreateRunRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudCreateRunResult>;
-        cursorCloudGetLaneSecretNames: (laneId: string, pin: OpenProjectBinding) => Promise<string[]>;
-        cursorCloudArchiveAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudUnarchiveAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudDeleteAgent: (agentId: string, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudGetAgent: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudAgentSummary | null>;
-        cursorCloudGetUsage: (
-          args: CursorAgentUsageRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorAgentUsage>;
-        cursorCloudStreamRun: (
-          args: CursorCloudStreamRunRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudStreamRunResult>;
-        cursorCloudCancelRun: (args: {
-          agentId: string;
-          runId: string;
-        }, pin: OpenProjectBinding) => Promise<void>;
-        cursorCloudFollowUp: (
-          args: CursorCloudFollowUpRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudFollowUpResult>;
-        cursorCloudListArtifacts: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudArtifactSummary[]>;
-        cursorCloudDownloadArtifact: (args: {
-          agentId: string;
-          path: string;
-        }, pin?: OpenProjectBinding | null) => Promise<CursorCloudArtifactDownload>;
-        cursorCloudOpenChat: (
-          args: CursorCloudOpenChatRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudOpenChatResult>;
-        cursorCloudWatchMirror: (
-          args: CursorCloudWatchMirrorRequest,
-          pin: OpenProjectBinding,
-        ) => Promise<void>;
-        cursorCloudFleet: (args: {
-          includeArchived?: boolean;
-          limit?: number;
-        } | undefined, pin: OpenProjectBinding) => Promise<CursorCloudFleetResult>;
-        cursorCloudPullIntoLane: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<CursorCloudPullIntoLaneResult>;
-        cursorCloudResolveLane: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<{ laneId: string; laneName: string; created: boolean }>;
-        cursorCloudStopRun: (
-          agentId: string,
-          pin: OpenProjectBinding,
-        ) => Promise<{ stopped: boolean }>;
-        onCursorCloudFleetEvent: (
-          cb: (event: CursorCloudFleetEvent) => void,
-        ) => () => void;
       };
       transcription: {
         transcribe: (
@@ -2440,7 +2376,7 @@ declare global {
         getCloudRelayStatus: (pin?: OpenProjectBinding | null) => Promise<SyncCloudRelayStatus>;
         onEvent: (cb: (event: SyncStatusEventPayload) => void, pin?: OpenProjectBinding | null) => () => void;
       };
-      /** Devin Cloud sessions and Cursor Cloud agents, one contract for both panels. */
+      /** Devin Cloud sessions agents, one contract for both panels. */
       cloudAgents: {
         list: (args: CloudAgentListArgs, pin: OpenProjectBinding) => Promise<CloudAgentList>;
         open: (args: CloudAgentRef, pin: OpenProjectBinding) => Promise<CloudAgentOpenResult>;
@@ -2848,6 +2784,7 @@ declare global {
         list: (
           args: ListLanesArgs | undefined,
           pin: OpenProjectBinding,
+          options?: import("../shared/types").SavedListOptions,
         ) => Promise<LaneSummary[]>;
         listSnapshots: (args: ListLanesArgs | undefined, pin: OpenProjectBinding) => Promise<LaneListSnapshot[]>;
         create: (args: CreateLaneArgs, pin: OpenProjectBinding) => Promise<LaneSummary>;
@@ -2883,7 +2820,7 @@ declare global {
           pin: OpenProjectBinding,
         ) => Promise<ArchiveAndReclaimLaneResult>;
         unarchive: (args: ArchiveLaneArgs, pin: OpenProjectBinding) => Promise<RestoreLaneResult>;
-        delete: (args: DeleteLaneArgs, pin: OpenProjectBinding) => Promise<void>;
+        delete: (args: DeleteLaneRequest, pin: OpenProjectBinding, beforeRetry?: () => Promise<void>) => Promise<DeleteLaneResult>;
         revealWorktree: (args: { laneId: string }, pin: OpenProjectBinding) => Promise<void>;
         /** `rootPath` names a project on this machine; `pin` a project on another one. */
         revealLeftoverWorktree: (
@@ -2908,6 +2845,8 @@ declare global {
         listDeleted: (pin: OpenProjectBinding) => Promise<DeletedLaneSnapshot[]>;
         /** Brings a deleted lane back as a new lane, with its uncommitted files. */
         restoreDeleted: (args: RestoreDeletedLaneArgs, pin: OpenProjectBinding) => Promise<RestoreDeletedLaneResult>;
+        /** A deleted cloud lane's branch on GitHub, by any copy of the project. An older DAEX refuses it. */
+        deleteGithubBranch: (args: DeleteGithubBranchArgs, pin: OpenProjectBinding) => Promise<DeleteGithubBranchResult>;
         /** Drops a deleted lane's saved work for good. */
         removeDeleted: (args: RemoveDeletedLaneArgs, pin: OpenProjectBinding) => Promise<{ removed: boolean }>;
         /** "Push this branch?" before an ADE Cloud launch: is the start branch on GitHub? Runs on the pin's machine. */
@@ -3192,6 +3131,7 @@ declare global {
         get: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         list: (pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot[]>;
         cancel: (args: ChatLaunchCancelArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
+        resumeCloudCliSignIn?: (args: ResumeCloudCliSignInArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot>;
         retry: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         startNow: (args: ChatLaunchIdArgs, pin: OpenProjectBinding) => Promise<ChatLaunchSnapshot | null>;
         queueMessage: (
@@ -3412,6 +3352,11 @@ declare global {
           args: AgentChatControlSubagentArgs,
           pin: OpenProjectBinding,
         ) => Promise<AgentChatControlSubagentResult>;
+        /** Release stale integrations only while idle, without starting a turn. */
+        refreshIntegrations: (
+          args: { sessionId: string },
+          pin: OpenProjectBinding,
+        ) => Promise<{ refreshed: boolean }>;
         /** Stop the provider process, keep the conversation; the next message starts fresh. */
         restartSession: (
           args: AgentChatRestartSessionArgs,
@@ -3658,7 +3603,7 @@ declare global {
           ) => Promise<boolean>;
           /** Deliver now, whatever the fire time; keeps the schedule armed. */
           sendNow: (
-            args: DraftDeleteArgs,
+            args: DraftSendNowArgs,
             pin: OpenProjectBinding,
           ) => Promise<{ ok: boolean; error?: string }>;
         };
@@ -5057,15 +5002,18 @@ declare global {
         onDetailUpdated: (cb: (ev: ExternalSessionDetailUpdatedEvent) => void) => () => void;
       };
       /**
-       * Provider API keys, several per provider. Local IPC only, and never a
-       * read path for the secret — `get` answers with the same non-secret
-       * summary `list` does.
+       * Provider keys on the selected computer. Reads return summaries only.
+       * Connection tests run on that computer and never return the key.
        */
       apiCredentials: {
+        testConnection: (args: ProviderKeyTestArgs, pin?: OpenProjectBinding | null) => Promise<ProviderKeyTestResult>;
+        setWhere: (args: AccountProviderKeyWhereArgs, pin?: OpenProjectBinding | null) => Promise<AccountProviderKeySummary>;
+        saveAccount: (args: AccountProviderKeySaveArgs, pin?: OpenProjectBinding | null) => Promise<AccountProviderKeySummary>;
+        listAccount: (pin?: OpenProjectBinding | null) => Promise<AccountProviderKeySummary[]>;
         list: (args?: ApiCredentialListArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary[]>;
         get: (args: ApiCredentialGetArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary | null>;
         store: (args: ApiCredentialStoreArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialSummary | null>;
-        remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null) => Promise<void>;
+        remove: (args: ApiCredentialRemoveArgs, pin?: OpenProjectBinding | null) => Promise<ApiCredentialRemoveResult>;
       };
       proxy?: {
         status: (pin?: OpenProjectBinding | null) => Promise<SubscriptionProxyStatus>;
@@ -5084,6 +5032,7 @@ declare global {
         keepAlive: (pin?: OpenProjectBinding | null) => Promise<{ ok: boolean }>;
         screenshot: (args: { chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null) => Promise<{ artifactId: string | null }>;
         record: (args: { action: "start" | "stop"; chatSessionId?: string | null; laneId?: string | null }, pin?: OpenProjectBinding | null) => Promise<{ failed: boolean; text: string; artifactId: string | null }>;
+        onStatusChanged?: (cb: (event: { slot?: string }) => void) => () => void;
       };
       /**
        * The account's provider sign-ins for ADE Cloud (P5). `status` reads (any
@@ -5095,17 +5044,10 @@ declare global {
       providerLogins: {
         status: (args?: { provider?: ProviderLoginProvider | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         captureNow: (args?: { provider?: ProviderLoginProvider | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
-        /**
-         * Copy Antigravity's agy CLI sign-in from this computer's OS keyring, once (macOS, or a
-         * locked Linux keyring, asks first). Refused on a cloud computer and for another
-         * computer's pin or binding ("Run this on that computer").
-         */
-        allowKeychain: (args: { provider: "antigravity"; slot?: "personal" | "business" | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         use: (args: { provider: ProviderLoginProvider; key: string | null; slot?: string | null }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         setCloud: (args: { key: string; on: boolean }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         setCloudAll: (args: { on: boolean }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
-        /** Claude's smart balance on ADE Cloud: one switch for ADE Cloud, apart from each computer's own. */
-        setCloudBalance: (args: { provider: "claude"; on: boolean }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
+        /** Remove one carried sign-in from the account; every computer hears it. */
         remove: (args: { key: string }, pin?: OpenProjectBinding | null) => Promise<ProviderLoginSyncStatus>;
         /**
          * Have an account on the pinned computer, or not (`change` in the answer). For a computer
@@ -5225,6 +5167,8 @@ declare global {
         ) => Promise<ProviderInstance[]>;
       };
       pty: {
+        createAuthTerminal: (args: AuthTerminalCreateArgs, pin: OpenProjectBinding | null) => Promise<PtyCreateResult>;
+        authTerminal: (args: AuthTerminalRequest, pin: OpenProjectBinding | null) => Promise<AuthTerminalFrame>;
         create: (args: PtyCreateArgs, pin: OpenProjectBinding) => Promise<PtyCreateResult>;
         resumeSession: (
           args: PtyResumeSessionArgs,
@@ -5327,6 +5271,9 @@ declare global {
           args: FilesRefreshGitDecorationsArgs,
           pin: OpenProjectBinding,
         ) => Promise<FilesGitStatusEvent>;
+        /** Check previously opened folder IDs against the current desktop context only. */
+        listOpenExternalWorkspaces?: (ids: string[]) => Promise<FilesWorkspace[]>;
+        onExternalWorkspacesReset?: (cb: () => void) => () => void;
         /** Local-only: the path comes from this machine's Finder/drag-drop, so it takes no pin. */
         openExternalPath: (
           args: FilesOpenExternalPathArgs,
@@ -5781,7 +5728,7 @@ declare global {
          * project list), then signs out. Rejects with a sentence to show when
          * the account was not deleted.
          */
-        deleteAccount: () => Promise<AdeAccountStatus>;
+        deleteAccount: (expectedUserId?: string | null) => Promise<AdeAccountStatus>;
         listMachines: () => Promise<AdeAccountMachinesResult>;
         getMachineInventory?: (
           machineKey?: string,
@@ -5838,7 +5785,7 @@ declare global {
        * reads as no. Account-wide, so no pin.
        */
       cloudAccess?: {
-        /** `signInEnd`: the sign-in the end warning names (a Claude pass or a key), only while ADE Cloud is on (desktop only). */
+        /** `signInEnd`: the key the end warning names, only while ADE Cloud is on (desktop only). */
         read: () => Promise<CloudAccessIpcAnswer>;
         onChanged: (cb: () => void) => () => void;
       };
@@ -5898,8 +5845,8 @@ declare global {
          * window's machine. `state: "failed"` with `reason` when refused.
          */
         sendLaunchSignInCode?: (args: { instanceId: string; jobId: string; code: string }) => Promise<CloudRemoteSignInStatus>;
-        launchFreeModel?: (args: { launchId: string }) => Promise<CloudLaunchFreeModelResult>;
-        launchSwitchModel?: (args: { launchId: string; provider: string; modelId: string }) => Promise<CloudLaunchSwitchModelResult>;
+        launchFreeModel?: (args: { launchId: string; modelId?: string }) => Promise<CloudLaunchFreeModelResult>;
+        launchSwitchModel?: (args: CloudLaunchSwitchModelArgs) => Promise<CloudLaunchSwitchModelResult>;
         /**
          * A message for an existing ADE Cloud chat whose computer is asleep
          * or gone, through the account's queue. Account-level, by the chat's
@@ -5911,6 +5858,7 @@ declare global {
         serverLaunchStatus?: (launchId: string) => Promise<AccountCloudLaunchRecord | null>;
         /** Provider sign-ins the account carries to ADE Cloud (key names only). Account-level, no pin. Null when the server didn't say. */
         carriedSignIns?: () => Promise<CloudCarriedSignIns | null>;
+        providerKeys?: () => Promise<CloudProviderKeySummary[] | null>;
         /** The models a chat on ADE Cloud can run (`GET /cloud/models`). Account-level, no pin. Null from an untrusted window. */
         modelCatalog?: () => Promise<CloudModelCatalog | null>;
         /**
@@ -5919,10 +5867,6 @@ declare global {
          * computer's brain, so no pin: every computer answers the same.
          */
         cloudSignInStatus?: () => Promise<CloudSignInStatus | null>;
-        cloudSignInClaudeStart?: (args?: CloudSignInClaudeStartArgs) => Promise<CloudSignInStatus | null>;
-        cloudSignInClaudeKeep?: () => Promise<CloudSignInStatus | null>;
-        cloudSignInClaudeCode?: (code: string) => Promise<CloudSignInStatus | null>;
-        cloudSignInClaudeCancel?: () => Promise<CloudSignInStatus | null>;
         cloudSignInSaveKey?: (id: CloudSignInId, key: string) => Promise<CloudSignInStatus | null>;
         cloudSignInRemove?: (id: CloudSignInId) => Promise<CloudSignInStatus | null>;
         onCloudSignInChanged?: (cb: () => void) => () => void;
@@ -6100,8 +6044,9 @@ declare global {
        * result and keep the machine-local copy.
        */
       accountSettings?: {
-        list: (args?: { scope?: string | null }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
-        get: (args: { scope: string; key: string }) => Promise<AccountSettingsResult<unknown>>;
+        /** Hosted web bypasses cached and already dispatched reads and rejects invalidated snapshots. */
+        list: (args?: { scope?: string | null; key?: string | null; fresh?: boolean }) => Promise<AccountSettingsResult<AccountSettingRow[]>>;
+        get: (args: { scope: string; key: string; fresh?: boolean }) => Promise<AccountSettingsResult<unknown>>;
         set: (
           args: { scope: string; key: string; value: unknown } & AccountSettingsWriteOptions,
         ) => Promise<AccountSettingsResult<null>>;
@@ -6135,18 +6080,18 @@ declare global {
         setSecret: (args: McpRegistrySecretRef & { value: string; where?: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         removeSecret: (args: McpRegistrySecretRef) => Promise<McpRegistryResult<null>>;
         /** Propagates `where` onto every vaulted credential for `server`. */
-        syncWhere?: (args: { server: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
+        syncWhere?: (args: { server: string; connectionId?: string; where: WhereScope | null }) => Promise<McpRegistryResult<null>>;
         /** Drops the vault items `server` no longer names; all of them when `keep` is null. */
-        pruneSecrets: (args: { server: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
+        pruneSecrets: (args: { server: string; connectionId?: string; keep: McpRegistryServer | null }) => Promise<McpRegistryResult<null>>;
         scan: (args: { projectRoot: string | null }) => Promise<McpRegistryScan>;
-        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null }) => Promise<McpRegistryImportResult>;
+        import: (args: { name: string; projectRoot: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string }) => Promise<McpRegistryImportResult>;
         /**
          * Browser sign-in, run on this computer; the token goes to the account
          * vault. Resolves when the browser comes back, or on cancel / timeout.
          */
         signIn: (args: { server: McpRegistryServer }) => Promise<McpRegistrySignInResult>;
         cancelSignIn: (args: { server: string }) => Promise<boolean>;
-        signOut: (args: { server: string }) => Promise<McpRegistryResult<null>>;
+        signOut: (args: { server: string; connectionId?: string }) => Promise<McpRegistryResult<null>>;
         /**
          * Registry servers a chat's running agent did not start with, read on
          * the chat's machine: `pin`, else the tab's runtime.
@@ -6257,7 +6202,7 @@ declare global {
         reconcileNow: (pin: OpenProjectBinding) => Promise<void>;
         /** Throttled catch-up reconcile on the machine `pin` names (bound machine when omitted). */
         reconcileOnFocus: (pin: OpenProjectBinding) => Promise<void>;
-        listAll: (pin: OpenProjectBinding) => Promise<PrSummary[]>;
+        listAll: (pin: OpenProjectBinding, options?: import("../shared/types").SavedListOptions) => Promise<PrSummary[]>;
         /** See preload `listAllConditional`; optional so bridges that predate it type-check. */
         listAllConditional?: (ifNoneMatch: string | null, pin: OpenProjectBinding) => Promise<PrSummary[] | PrListConditionalReply>;
         listOpenForRepo: (pin: OpenProjectBinding) => Promise<BranchPullRequest[]>;

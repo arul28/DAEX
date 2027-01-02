@@ -226,11 +226,11 @@ export function homeCloudGate(input: {
       kind: "notice",
       notice: trayNotice(
         "blocked",
-        `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
-        "Publish to GitHub to use Cloud.",
+        `Sync this project with ${BRAND.NAME} or GitHub to run it on ${BRAND.CLOUD_NAME}.`,
+        "Sync this project to use Cloud.",
         ["publish"],
       ),
-      blocked: `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
+      blocked: `Sync this project with ${BRAND.NAME} or GitHub to run it on ${BRAND.CLOUD_NAME}.`,
     };
   }
   if (input.githubHold || (input.githubNeedsConnect && !input.projectOnDaex)) {
@@ -258,14 +258,14 @@ export function HomeCloudSlot({
   gate,
   accountNotice,
   sendHint,
-  sendHintRetries = false,
+  onRetryHint,
   onAction,
 }: {
   gate: HomeCloudGate | null;
   accountNotice: AdeCloudTrayNotice | null;
   sendHint: string | null;
   /** The hint names a failed read: its Retry runs it again. */
-  sendHintRetries?: boolean;
+  onRetryHint?: () => void;
   onAction: (action: AdeCloudTrayAction) => void;
 }) {
   if (gate?.kind === "connect") {
@@ -274,13 +274,19 @@ export function HomeCloudSlot({
         compact
         state="not_connected"
         entry="home_composer"
-        title={CLOUD_CONNECT_GITHUB_TITLE}
+        title={gate.blocked ?? "Connect GitHub to access this repository"}
         description=""
         className="adec-tray px-3 py-2"
         testId="home-cloud-github"
       />
     );
   }
-  const notice = gate?.notice ?? accountNotice ?? (sendHint ? trayNotice("notice", sendHint, sendHint, sendHintRetries ? ["retry"] : []) : null);
-  return notice ? <AdeCloudTray notice={notice} entry="home_composer" onAction={onAction} /> : null;
+  const notice = gate?.notice ?? accountNotice;
+  if (notice) return <AdeCloudTray notice={notice} entry="home_composer" onAction={onAction} />;
+  if (!sendHint) return null;
+  return <AdeCloudTray
+    notice={trayNotice("notice", sendHint, sendHint, onRetryHint ? ["retry"] : [])}
+    entry="home_composer"
+    onAction={action => action === "retry" && onRetryHint ? onRetryHint() : onAction(action)}
+  />;
 }

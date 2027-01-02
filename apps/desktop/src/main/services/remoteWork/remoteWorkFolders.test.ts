@@ -6,6 +6,12 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyRemoteFolderSync, findRemoteFolderCopy, findRemoteFolderCopyForLane, markRemoteFolderInstalled, openRemoteFolderCopy } from "./remoteWorkFolders";
 
+import {
+  closeFolderWorkspaces,
+  handleFolderWorkspace,
+  type FolderWorkspaceOpen,
+} from "./workspaceFolder";
+
 const dirs: string[] = [];
 const tempDir = (prefix: string): string => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -13,6 +19,7 @@ const tempDir = (prefix: string): string => {
   return dir;
 };
 afterEach(() => {
+  closeFolderWorkspaces();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -108,5 +115,109 @@ describe.skipIf(process.platform === "win32")("a person's own folder copied from
     expect(findRemoteFolderCopy("device-a", folderId, adeHome)?.installedDeps).toBeNull();
     await expect(markRemoteFolderInstalled(copy, sha("deps-b"), second.epoch)).resolves.toMatchObject({ recorded: true });
     expect(findRemoteFolderCopy("device-a", folderId, adeHome)?.installedDeps).toBe(sha("deps-b"));
+  });
+});
+
+async function open(adeHome: string, folderId: string, extra: Record<string, unknown> = {}): Promise<FolderWorkspaceOpen> {
+  return await handleFolderWorkspace({
+    peerDeviceId: "device-a",
+    folderId,
+    sourceName: "My App",
+    machineName: "Mac",
+    request: { type: "open", ...extra },
+    adeHome,
+  }) as FolderWorkspaceOpen;
+}
+
+describe("two-way folder workspaces reuse managed folder copies", () => {
+  it("creates one stable copy identity per host folder and never marks an existing copy fresh", async () => {
+    const adeHome = tempDir("ade-folder-workspace-home-");
+    const folderId = sha("folder-one");
+    const first = await open(adeHome, folderId);
+    expect(first.fresh).toBe(true);
+    expect(first.kind).toBe("folder");
+    expect(first.hasFiles).toBe(false);
+    expect(first.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(first.copyToken).toBe(first.token);
+    expect(first.path.startsWith(path.join(adeHome, "remote-work", "folders"))).toBe(true);
+    expect(fs.existsSync(path.join(path.dirname(first.path), "workspace", "token"))).toBe(true);
+
+    const again = await open(adeHome, folderId);
+    expect(again.fresh).toBe(false);
+    expect(again.token).toBe(first.token);
+    expect(again.path).toBe(first.path);
+
+    // A copy made by the legacy one-way route already exists: not fresh, gets its own token.
+    const legacyFolder = sha("folder-two");
+    const legacy = openRemoteFolderCopy({ peerDeviceId: "device-a", folderId: legacyFolder, adeHome });
+    fs.writeFileSync(path.join(legacy.path, "app.txt"), "existing");
+    const adopted = await open(adeHome, legacyFolder);
+    expect(adopted.fresh).toBe(false);
+    expect(adopted.hasFiles).toBe(true);
+    expect(adopted.path).toBe(legacy.path);
+    expect(adopted.token).not.toBe(first.token);
+    expect((await open(adeHome, legacyFolder)).token).toBe(adopted.token);
+  });
+
+  it("keeps exclusions and refuses private grants, symlinks and mixed legacy folder_apply", async () => {
+    const adeHome = tempDir("ade-folder-workspace-home-");
+    const folderId = sha("folder-three");
+    const opened = await open(adeHome, folderId, { privateFiles: [".env"], policy: { privateFiles: [".env"] } });
+    const copy = findRemoteFolderCopy("device-a", folderId, adeHome)!;
+
+    const text = "app";
+    const bytes = Buffer.from(text).toString("base64");
+    const good = {
+      path: "app.txt",
+      kind: "file",
+      size: Buffer.byteLength(text),
+      sha256: sha(text),
+    };
+    await handleFolderWorkspace({
+      peerDeviceId: "device-a",
+      folderId,
+      request: {
+        type: "apply",
+        changes: [{ path: "app.txt", expected: null, next: good }],
+        bytes: [{ path: "app.txt", data: bytes }],
+      },
+      adeHome,
+    });
+    expect(fs.readFileSync(path.join(opened.path, "app.txt"), "utf8")).toBe("app");
+
+    await expect(handleFolderWorkspace({
+      peerDeviceId: "device-a",
+      folderId,
+      request: {
+        type: "apply",
+        changes: [{
+          path: ".env",
+          expected: null,
+          next: { path: ".env", kind: "file", size: 1, sha256: sha("x") },
+        }],
+        bytes: [{ path: ".env", data: Buffer.from("x").toString("base64") }],
+      },
+      adeHome,
+    })).rejects.toBeTruthy();
+
+    await expect(handleFolderWorkspace({
+      peerDeviceId: "device-a",
+      folderId,
+      request: {
+        type: "apply",
+        changes: [{
+          path: "link",
+          expected: null,
+          next: { path: "link", kind: "symlink", size: 3, sha256: sha("app"), target: "app.txt" },
+        }],
+        bytes: [],
+      },
+      adeHome,
+    })).rejects.toThrow(/link/i);
+
+    // A legacy one-way apply planned elsewhere must not delete files made by the two-way session.
+    await expect(applyRemoteFolderSync(copy, { archive: null, deletes: ["app.txt"], manifest: {} }))
+      .rejects.toMatchObject({ code: "workspace_managed" });
+    expect(fs.readFileSync(path.join(opened.path, "app.txt"), "utf8")).toBe("app");
   });
 });

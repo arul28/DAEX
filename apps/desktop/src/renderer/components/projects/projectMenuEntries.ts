@@ -11,6 +11,7 @@ import type { ContextMenuEntry } from "../ui/ContextMenu";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import { isMacPlatform } from "../../lib/platform";
+import { runActionChunkImport } from "../../lib/actionChunkImport";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
@@ -157,8 +158,9 @@ export function projectMenuSections(
       disabled: Boolean(unnamedRemote),
       ...(unnamedRemote ? { title: `This project has no repository, so its name is kept on ${remote.runtimeName || "the computer that has it"}.` } : {}),
       onSelect: () => {
-        void import("./ProjectNameDialog").then((m) =>
-          m.openProjectNameDialog({
+        void runActionChunkImport(
+          () => import("./ProjectNameDialog"),
+          (m) => m.openProjectNameDialog({
             accountProjectId: account?.id,
             currentName: account?.displayName ?? shownName,
             folderName: folderNameOf(project.rootPath),

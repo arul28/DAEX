@@ -14,6 +14,7 @@ import {
   needsFailedUpdateRollbackOnWake,
   readUpdateTargets,
   recordBootReport,
+  resolveCloudAccountTracks,
   rollbackFailedRestingUpdate,
   runCloudAutoUpdates,
   startCloudUpdate,
@@ -265,6 +266,83 @@ describe("a wake update whose computer went to rest", () => {
     });
     expect([asked, updates]).toEqual([says ? 1 : 0, expected]);
     expect(await computer()).toMatchObject({ template_version: expected[0] ?? "ade@60" });
+  });
+
+  it("reads tracks in batches only for eligible computers and picks up account changes next tick", async () => {
+    await setStatus("running", NOW - 30 * HOUR, "seen_by_tick");
+    await run("insert into cloud_settings (key, value, updated_at) values ('template_version_stable', 'ade@60', ?)", NOW);
+    const users = ["shared", "shared", "legacy", "expired", "default", "active"];
+    const ids = [ID, ...users.map((_, i) => `computer-${i}`)];
+    for (const [i, user] of users.entries()) {
+      await run(`insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli,
+        status, status_changed_at, created_at, template_version, channel)
+        values (?, ?, 'default', 2, 4, 4, 1000, 'running', ?, ?, 'ade@60', 'stable')`,
+        ids[i + 1], user, NOW - 30 * HOUR, NOW - 30 * HOUR);
+    }
+    await run("update cloud_computers set machine_key = instance_id");
+    await run("insert into machines (user_id, machine_key, last_seen_at) select user_id, instance_id, ? from cloud_computers", NOW);
+    for (const id of ids) {
+      await recordActivity(env, { instance_id: id, provider: "agent37" }, {
+        busy: true, idleSince: null, sleepsAt: null, runningAgents: id === ids.at(-1) ? 1 : 0, reportedAt: NOW - 7 * HOUR,
+      }, NOW);
+    }
+    await run("insert into account_update_tracks values ('user_1', 'stable', ?), ('shared', 'beta', ?)", NOW, NOW);
+    const cutoff = NOW - 30 * 24 * HOUR;
+    for (const [user, seen] of [["user_1", NOW], ["legacy", cutoff], ["expired", cutoff - 1]] as const) {
+      await run("insert into machines (user_id, machine_key, update_track, last_seen_at) values (?, 'personal', 'beta', ?)", user, seen);
+    }
+
+    const prepare = vi.spyOn(env.DB, "prepare");
+    const check = async (now: number) => {
+      const asked: string[] = [];
+      prepare.mockClear();
+      await runCloudMinuteCron({ ...env, AGENT37_API_KEY: "key" } as CloudEnv, {
+        now,
+        provider: {
+          ...provider,
+          listInstances: async () => ids.map((id) => ({ id, status: "running", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } })),
+          getInstance: async (id: string) => ({ id, status: "running" }),
+          billing: async () => ({ balanceUsd: 500, autoTopUpEnabled: true }),
+          exec: async (id: string) => {
+            asked.push(id);
+            return { exitCode: 0, stdout: JSON.stringify({ v: 1, busy: true, reasons: ["terminal"] }), stderr: "" };
+          },
+        } as unknown as CloudProvider,
+      });
+      const sql = prepare.mock.calls.map(([query]) => query);
+      return {
+        accounts: sql.filter((query) => /from\s+account_update_tracks/i.test(query)).length,
+        heartbeats: sql.filter((query) => /from\s+machines\b/i.test(query) && /update_track/i.test(query)).length,
+        asked: asked.sort(),
+      };
+    };
+    // Explicit Stable beats a recent Beta heartbeat. The legacy cutoff is inclusive.
+    expect(await check(NOW)).toEqual({ accounts: 1, heartbeats: 1, asked: ids.slice(1, 4) });
+    expect((await computer()).channel).toBe("stable");
+    await run("update account_update_tracks set track = 'stable' where user_id = 'shared'");
+    await run("insert into account_update_tracks select distinct user_id, 'stable', ? from cloud_computers where user_id in ('legacy', 'expired', 'default')", NOW);
+    // The only account still missing a preference has an active agent.
+    expect(await check(NOW + 10 * MINUTE)).toEqual({ accounts: 1, heartbeats: 0, asked: [] });
+    expect((await env.DB.prepare("select count(*) as n from cloud_computers where channel = 'beta'").first<{ n: number }>())?.n).toBe(0);
+    await run("update cloud_computer_activity set running_agents = 1");
+    await run("update machines set last_seen_at = ? where machine_key != 'personal'", NOW + 20 * MINUTE);
+    expect(await check(NOW + 20 * MINUTE)).toEqual({ accounts: 0, heartbeats: 0, asked: [] });
+    expect(updates).toEqual([]);
+  });
+
+  it("keeps explicit and legacy choices isolated across a large set of accounts", async () => {
+    const users = Array.from({ length: 105 }, (_, i) => `user-${i}`);
+    await run("insert into account_update_tracks values ('user-0', 'stable', ?), ('user-104', 'beta', ?)", NOW, NOW);
+    await run("insert into machines (user_id, machine_key, update_track, last_seen_at) select value, 'personal', 'beta', ? from json_each(?)",
+      NOW, JSON.stringify(["user-0", "user-99", "user-100"]));
+    const tracks = await resolveCloudAccountTracks(env, [...users, ...users], NOW);
+    expect(tracks.size).toBe(users.length);
+    expect(tracks.get("user-0")).toEqual({ track: "stable", source: "account", updatedAt: NOW });
+    expect(tracks.get("user-104")).toEqual({ track: "beta", source: "account", updatedAt: NOW });
+    for (const id of users.slice(1, -1)) {
+      const legacy = id === "user-99" || id === "user-100";
+      expect(tracks.get(id)).toEqual({ track: legacy ? "beta" : "stable", source: legacy ? "heartbeat_fallback" : "default", updatedAt: null });
+    }
   });
 
   it("an update's minutes stay free on a computer that is still awake when their day is settled", async () => {

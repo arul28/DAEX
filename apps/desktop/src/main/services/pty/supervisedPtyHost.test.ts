@@ -1,3 +1,4 @@
+import * as capture from "../../../shared/sentry/capture";
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import type { IWindowsPtyForkOptions } from "node-pty";
@@ -23,6 +24,7 @@ type FakeChild = EventEmitter & {
   stdout: EventEmitter;
   stderr: EventEmitter;
   send: ReturnType<typeof vi.fn>;
+  disconnect: ReturnType<typeof vi.fn>;
   kill: ReturnType<typeof vi.fn>;
   sent: unknown[];
   emitMessage: (message: unknown) => void;
@@ -35,6 +37,7 @@ function createFakeChild({ emitExitOnKill = true }: { emitExitOnKill?: boolean }
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.sent = [];
+  child.disconnect = vi.fn(() => { child.connected = false; });
   child.send = vi.fn((message: unknown, callback?: (error: Error | null) => void) => {
     child.sent.push(message);
     callback?.(null);
@@ -137,6 +140,64 @@ describe("createSupervisedPtyLoader", () => {
       type: "spawn",
       command: "/bin/zsh",
     }));
+  });
+
+  it("reports lost live terminals once per host crash, excluding spawn, stop and fatal paths", async () => {
+    const active = vi.spyOn(capture, "isSentryActive").mockReturnValue(true);
+    const report = vi.spyOn(capture, "captureProblem").mockImplementation(() => { throw new Error("offline"); });
+    const logger = createLogger();
+    const loader = createSupervisedPtyLoader({ logger: logger as any });
+    const open = (child: FakeChild) => {
+      const pty = loader().spawn("/bin/sh", [], spawnOptions()) as HostedPty;
+      const request = child.sent.at(-1) as { requestId: string; ptyId: string };
+      child.emitMessage({ ...request, type: "spawned", pid: null, process: "private", cols: 80, rows: 24 });
+      return pty;
+    };
+    try {
+      const pending = createFakeChild();
+      mocks.fork.mockReturnValueOnce(pending);
+      const starting = loader().spawn("/bin/sh", [], spawnOptions()) as HostedPty;
+      pending.emit("exit", 1, null);
+      await expect(starting.__adePtyHostReady).rejects.toThrow();
+      for (const mode of ["fatal", "kill", "dispose"]) {
+        const child = createFakeChild({ emitExitOnKill: false });
+        mocks.fork.mockReturnValueOnce(child);
+        const pty = open(child);
+        if (mode === "fatal") child.emitMessage({ type: "fatal", error: { message: "private" } });
+        if (mode === "kill") pty.kill();
+        if (mode === "dispose") {
+          loader.dispose();
+          if (process.platform === "win32") {
+            expect(child.disconnect).toHaveBeenCalledOnce();
+            expect(child.kill).not.toHaveBeenCalled();
+          }
+        }
+        child.emit("exit", 1, null);
+      }
+      expect(logger.error).toHaveBeenCalledWith("pty.host_fatal", expect.anything());
+      expect(report).not.toHaveBeenCalled();
+
+      for (const code of [0, 1, null, null]) {
+        const child = createFakeChild();
+        mocks.fork.mockReturnValueOnce(child);
+        const stopped = open(child);
+        const exits = vi.fn();
+        open(child).onExit(exits);
+        open(child).onExit(exits);
+        stopped.kill();
+        child.emit("exit", code, code === null ? "SIGSEGV" : null);
+        expect(exits).toHaveBeenCalledTimes(2);
+      }
+      expect(report.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([
+        ["brain", "child_exit", "pty_clean_exit"],
+        ["brain", "child_exit", "pty_nonzero"],
+        ["brain", "child_exit", "pty_signal"],
+      ]);
+    } finally {
+      report.mockRestore();
+      active.mockRestore();
+      loader.dispose();
+    }
   });
 
   it("converts host process exit into PTY exits and restarts on the next spawn", async () => {
@@ -490,7 +551,13 @@ describe("createSupervisedPtyLoader", () => {
     await expect(ready).resolves.toEqual(expect.objectContaining({
       message: expect.stringContaining("disposed before terminal spawn completed"),
     }));
-    expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    if (process.platform === "win32") {
+      expect(child.disconnect).toHaveBeenCalledOnce();
+      expect(child.kill).not.toHaveBeenCalled();
+      child.emit("exit", 0, null);
+    } else {
+      expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+    }
   });
 
   it("times out an in-flight spawn when the worker never answers", async () => {

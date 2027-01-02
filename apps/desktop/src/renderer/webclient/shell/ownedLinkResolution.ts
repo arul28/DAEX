@@ -21,6 +21,7 @@ import {
 } from "../../../shared/deeplinks";
 export { ownershipOfTarget } from "../../../shared/deeplinks";
 import type { SyncMobileProjectSummary } from "../../../shared/types/sync";
+import type { BrowserAccountClient } from "../account/client";
 import type { WebMachineEntry } from "../workspace/webWorkspaceModel";
 import { BRAND } from "../../../shared/brand";
 import {
@@ -186,6 +187,23 @@ export type OwnedLinkFailure = {
 export type OwnedLinkResult =
   | { ok: true; path: string; targetId: string; projectId: string }
   | { ok: false; failure: OwnedLinkFailure };
+
+export const projectDirectoryUnavailable: OwnedLinkFailure = {
+  kind: "directory-unavailable",
+  title: `${BRAND.NAME} couldn't load your projects to open this link.`,
+  retryable: true,
+  offerComputers: false,
+};
+
+/** Resolve the account project before routing the link to its owning machine. */
+export async function resolveWebAccountProjectLink(target: DeeplinkTarget, account: BrowserAccountClient) {
+  // A stale list can mistake a new account-only link for an unknown project.
+  const list = await account.readAccountProjects({ requireFresh: !ownershipOfTarget(target) })
+    .catch(() => ({ state: "not_loaded" as const, projects: [] as [] }));
+  const { accountProjectLinkStep } = await import("./accountProjectLink");
+  const online = account.getSnapshot().machines.filter((machine) => machine.online).map((machine) => machine.machineKey);
+  return accountProjectLinkStep(target, list, online);
+}
 
 export type OwnedLinkResolverDeps = {
   /** Merged machine rows for the signed-in account, read fresh. */

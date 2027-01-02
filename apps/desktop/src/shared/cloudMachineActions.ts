@@ -8,7 +8,7 @@
  */
 
 import type { CloudComputerSignInAnswer, CloudInstance } from "../../../account-directory/src/cloud/contract";
-import { cloudInstanceType, cloudMachineKindOf, cloudMachineType, cloudShape, cloudSizeName, readCloudComputerLimitDetail, type CloudMachineActionArgs, type CloudMachineActionResult } from "./adeCloud";
+import { cloudInstanceType, cloudMachineKindOf, cloudMachineType, cloudShape, cloudSizeName, cloudSleepAccepted, readCloudComputerLimitDetail, type CloudMachineActionArgs, type CloudMachineActionResult } from "./adeCloud";
 import { cloudResourcesOfInstance } from "./cloudMachineOfInstance";
 import { cloudResizeRefusal } from "./cloudMac";
 import { cloudSizeRequestOfShape, type cloudSizeRequest } from "./cloudTiers";
@@ -17,10 +17,10 @@ import { BRAND } from "./brand";
 /** What a resize sends: the size by its own id beside its CPU and memory, which an older server reads. */
 export type CloudResizeResources = Partial<ReturnType<typeof cloudSizeRequest>> & { cpu?: number; memory?: number; disk?: number };
 
-/** The calls each side makes for an action. `wake` and `resize` return the computer's status after the call. */
+/** Sleep, wake and resize return the computer's status after the call. */
 export type CloudMachineLifecycleOps = {
   computer(instanceId: string): Promise<CloudInstance>;
-  sleep(instanceId: string): Promise<unknown>;
+  sleep(instanceId: string): Promise<string>;
   /** `origin: "mcp"`: an outside agent asked (the start body's mark). */
   wake(instanceId: string, origin?: "mcp"): Promise<string>;
   /** No `cpu`/`memory`: the size stays as the server has it (a disk-only grow). `origin: "mcp"` as for `wake`. */
@@ -123,9 +123,13 @@ export async function runCloudMachineLifecycleAction(
   args: CloudMachineActionArgs,
 ): Promise<CloudMachineActionResult | null> {
   switch (args.action) {
-    case "sleep":
-      await ops.sleep(instanceId);
-      return { ok: true, blocker: null, message: "Asleep. It uses no credits until it wakes." };
+    case "sleep": {
+      const status = await ops.sleep(instanceId);
+      if (!cloudSleepAccepted(status)) {
+        return { ok: false, blocker: null, message: "The computer may still be awake and using credits. Check its status and try Sleep again." };
+      }
+      return { ok: true, blocker: null, message: status === "stopping" ? "Stopping." : "Asleep. It uses no credits until it wakes." };
+    }
     case "wake": {
       const status = await ops.wake(instanceId, args.origin === "mcp" ? "mcp" : undefined);
       return {

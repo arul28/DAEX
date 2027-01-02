@@ -392,8 +392,19 @@ enum KeptCloudLane {
     return !launch.failed
   }
 
-  /// One label in every case, as on the desktop: the confirm says what goes.
-  static let deleteLabel = "Delete lane"
+  /// Manage lane request for a cloud lane whose computer is already gone.
+  static func manageRequest(_ lane: CloudLaneWithoutComputer, sync: SyncService) -> LaneManageRequest {
+    var summary = RemoteRosterLane(
+      id: lane.laneId, name: lane.laneName, color: nil, icon: nil, laneType: "worktree", branchRef: lane.branchName
+    ).asLaneSummary()
+    summary.archivedAt = sync.accountArchivedLanes[lane.laneId].map(laneArchiveStamp)
+    return LaneManageRequest(savedLane: summary, sync: sync)
+  }
+
+  /// Opens Manage lane for a cloud lane whose computer is already gone.
+  static func manage(_ lane: CloudLaneWithoutComputer, sync: SyncService, fromMenu: Bool = false) {
+    CloudLaneActions.shared.manageLane(manageRequest(lane, sync: sync), fromMenu: fromMenu)
+  }
 
   static func deleteMessage(chatCount: Int, borrowed: [CloudServerInstance] = []) -> String {
     let what = chatCount == 0 ? "any saved chats it has" : chatCount == 1 ? "its chat" : "its \(chatCount) chats"
@@ -421,13 +432,15 @@ enum KeptCloudLane {
     )
   }
 
-  /// Delete: the lane's record, its saved work and its saved chats. Its branch stays on GitHub.
-  static func delete(_ lane: CloudLaneWithoutComputer, sync: SyncService) async {
+  /// Delete: the lane's record, its saved work and its saved chats. Its branch
+  /// stays on GitHub. True when the lane is gone.
+  @discardableResult
+  static func delete(_ lane: CloudLaneWithoutComputer, sync: SyncService) async -> Bool {
     let hadChats = !savedChats(lane, sync: sync).isEmpty
     if let failure = await AccountCloudStore.shared.forgetLaneWithoutComputer(lane, using: sync) {
       ADEHaptics.error()
       CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't delete \(lane.laneName)", kind: .failure, detail: failure)
-      return
+      return false
     }
     ADEHaptics.success()
     CloudLaneActions.shared.toast = ADEToastMessage(
@@ -436,6 +449,7 @@ enum KeptCloudLane {
     )
     // The saved chats it had leave Work too.
     sync.refreshCloudServerIfStale(force: true)
+    return true
   }
 
   /// Opens a saved chat in Work, through the lane's former computer's rows:
@@ -455,7 +469,7 @@ extension View {
   /// Reads the kept lanes and the lane launches when a page that shows them
   /// opens (at most every 15 s and 20 s), again on a pull (`refreshToken`),
   /// and once a New computer's computer is up. No timer of its own.
-  func followsKeptCloudLanes(refreshToken: Int, onComputerUp: (() async -> Void)? = nil) -> some View {
+  func followsKeptCloudLanes(refreshToken: Int = 0, onComputerUp: (() async -> Void)? = nil) -> some View {
     modifier(KeptCloudLanesFollowModifier(refreshToken: refreshToken, onComputerUp: onComputerUp))
   }
 }
@@ -463,10 +477,19 @@ extension View {
 private struct KeptCloudLanesFollowModifier: ViewModifier {
   let refreshToken: Int
   let onComputerUp: (() async -> Void)?
+  @Environment(\.tabIsActive) private var tabIsActive
+  @Environment(\.scenePhase) private var scenePhase
+  @ObservedObject private var account = AccountService.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
+
+  private var readKey: String? {
+    guard tabIsActive, scenePhase == .active, !syncService.networkPathUnavailable,
+          account.isSignedIn, let user = account.identity?.userId else { return nil }
+    return "\(user)|\(launches.accountGeneration)"
+  }
 
   /// Each lane launch's id and state: one turning running or done means its lane is back among the live ones.
   private var laneLaunchStates: [String] {
@@ -475,10 +498,11 @@ private struct KeptCloudLanesFollowModifier: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .task {
-        await cloudStore.refreshLanesWithoutComputer(using: syncService)
-        // A New computer started on another device shows its card here too.
+      .task(id: readKey) {
+        guard readKey != nil else { return }
+        async let kept: Void = cloudStore.refreshLanesWithoutComputer(using: syncService)
         await launches.refreshActive(using: syncService)
+        await kept
       }
       .onChange(of: refreshToken) { _, _ in
         Task {
@@ -501,30 +525,20 @@ private struct KeptCloudLanesFollowModifier: ViewModifier {
 
 /// The cards of a project's lane launches (New computer) while they come up
 /// or after one failed, above the Lanes list. Each kept lane is a row of the
-/// list itself; this only follows the launches.
+/// list itself. The list follows launches even when there are no cards.
 struct CloudKeptLaneLaunchCards: View {
   /// `github.com/owner/repo`: that project's launches.
   let origin: String
-  var refreshToken = 0
-  var onComputerUp: (() async -> Void)? = nil
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
 
   var body: some View {
     let entries = launches.openLaneLaunches(origin: origin)
-    Group {
-      if entries.isEmpty {
-        // Nothing to show, but the reads still run.
-        Color.clear.frame(height: 0)
-      } else {
-        VStack(alignment: .leading, spacing: 10) {
-          ForEach(entries) { entry in
-            WorkCloudLaunchSetupCard(entry: entry)
-          }
-        }
-        .padding(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+    VStack(alignment: .leading, spacing: 10) {
+      ForEach(entries) { entry in
+        WorkCloudLaunchSetupCard(entry: entry)
       }
     }
-    .followsKeptCloudLanes(refreshToken: refreshToken, onComputerUp: onComputerUp)
+    .padding(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
   }
 }
 
@@ -552,8 +566,9 @@ struct CloudKeptLanesBlock: View {
 
   private var lanes: [CloudLaneWithoutComputer] {
     let key = origin?.lowercased()
+    // An archived one is under Lanes › Archived.
     return cloudStore.lanesWithoutComputer
-      .filter { key == nil || $0.projectOrigin == key }
+      .filter { $0.archivedAt == nil && (key == nil || $0.projectOrigin == key) }
       .sorted { ($0.since ?? 0) > ($1.since ?? 0) }
   }
 
@@ -624,8 +639,6 @@ struct CloudKeptLaneRow: View {
   var opensChats = true
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @State private var starting = false
-  @State private var deleting = false
-  @State private var deleteAsk = false
   @State private var chatsOpen = false
   private var syncService: SyncService { syncPublishes.service }
 
@@ -635,7 +648,6 @@ struct CloudKeptLaneRow: View {
   var body: some View {
     let problem = cloudKeptLaneRestartProblem(lane)
     let savedChats = chats
-    let deleteLabel = KeptCloudLane.deleteLabel
     VStack(alignment: .leading, spacing: 8) {
       HStack(alignment: .top, spacing: 10) {
         VStack(alignment: .leading, spacing: 3) {
@@ -658,19 +670,17 @@ struct CloudKeptLaneRow: View {
         }
         Spacer(minLength: 6)
         ADEMenu {
-          Button(role: .destructive) { deleteAsk = true } label: {
-            Label(deleteLabel, systemImage: "trash")
+          Button { KeptCloudLane.manage(lane, sync: syncService, fromMenu: true) } label: {
+            Label("Manage lane", systemImage: "slider.horizontal.3")
           }
         } label: {
-          Group {
-            if deleting { ProgressView().controlSize(.small) } else { Image(systemName: "ellipsis") }
-          }
-          .font(.system(size: 15, weight: .semibold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 36, height: 30)
-          .contentShape(Rectangle())
+          Image(systemName: "ellipsis")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(ADEColor.textSecondary)
+            .frame(width: 36, height: 30)
+            .contentShape(Rectangle())
         }
-        .disabled(deleting || starting || launchHoldsIt)
+        .disabled(starting || launchHoldsIt)
         .accessibilityLabel("More for \(lane.laneName)")
       }
       if let specs = cloudKeptLaneSpecs(lane, account: AccountCloudStore.shared.account) {
@@ -702,7 +712,7 @@ struct CloudKeptLaneRow: View {
           }
         }
         .buttonStyle(ADEKitButtonStyle(prominent: true))
-        .disabled(problem != nil || starting || deleting || launchHoldsIt)
+        .disabled(problem != nil || starting || launchHoldsIt)
         .accessibilityHint("A new computer on the same branch")
         if !opensChats {
           if !savedChats.isEmpty {
@@ -713,7 +723,6 @@ struct CloudKeptLaneRow: View {
         } else if savedChats.count == 1, let chat = savedChats.first {
           Button { KeptCloudLane.openChat(chat, laneId: lane.laneId, sync: syncService) } label: { Label("Open chat", systemImage: "bubble.left") }
             .buttonStyle(ADEKitButtonStyle())
-            .disabled(deleting)
         } else if savedChats.count > 1 {
           Button {
             withAnimation(.snappy(duration: 0.2)) { chatsOpen.toggle() }
@@ -721,7 +730,6 @@ struct CloudKeptLaneRow: View {
             Label("\(savedChats.count) chats", systemImage: chatsOpen ? "chevron.down" : "chevron.right")
           }
           .buttonStyle(ADEKitButtonStyle())
-          .disabled(deleting)
         }
       }
       if opensChats, savedChats.count > 1, chatsOpen {
@@ -733,22 +741,6 @@ struct CloudKeptLaneRow: View {
       if let launch {
         WorkCloudLaunchSetupCard(entry: launch)
       }
-    }
-    .alert(
-      "Delete \(lane.laneName)?",
-      isPresented: $deleteAsk
-    ) {
-      Button(deleteLabel, role: .destructive) {
-        Task {
-          deleting = true
-          await KeptCloudLane.delete(lane, sync: syncService)
-          deleting = false
-        }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      let borrowed = syncService.cloudBorrowedInstances(ofKeptLane: lane.laneId, chats: chats)
-      Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
     }
   }
 }
@@ -798,8 +790,6 @@ struct CloudKeptLaneActionsCard: View {
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   @State private var starting = false
-  @State private var deleting = false
-  @State private var deleteAsk = false
   private var syncService: SyncService { syncPublishes.service }
 
   @ViewBuilder
@@ -817,7 +807,7 @@ struct CloudKeptLaneActionsCard: View {
       }
     }
     .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-    .disabled(problem != nil || starting || deleting || holds)
+    .disabled(problem != nil || starting || holds)
     .adeInspectable("CloudLane.Kept.NewComputer")
     if let problem, problem != lineReason {
       Text(problem)
@@ -832,7 +822,6 @@ struct CloudKeptLaneActionsCard: View {
     let holds = KeptCloudLane.launchHolds(launch)
     let problem = cloudKeptLaneRestartProblem(lane)
     let chats = KeptCloudLane.savedChats(lane, sync: syncService)
-    let deleteLabel = KeptCloudLane.deleteLabel
     VStack(alignment: .leading, spacing: 12) {
       if let specs = cloudKeptLaneSpecs(lane, account: AccountCloudStore.shared.account) {
         Text("Its computer was \(specs)")
@@ -856,31 +845,12 @@ struct CloudKeptLaneActionsCard: View {
           }
         }
       }
-      Button(role: .destructive) { deleteAsk = true } label: {
-        HStack(spacing: 6) {
-          if deleting { ProgressView().controlSize(.small) } else { Image(systemName: "trash") }
-          Text(deleteLabel)
-        }
+      Button { KeptCloudLane.manage(lane, sync: syncService) } label: {
+        Label("Manage lane", systemImage: "slider.horizontal.3")
       }
-      .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true))
-      .disabled(deleting || starting || holds)
-      .adeInspectable("CloudLane.Kept.Delete")
-    }
-    .alert(
-      "Delete \(lane.laneName)?",
-      isPresented: $deleteAsk
-    ) {
-      Button(deleteLabel, role: .destructive) {
-        Task {
-          deleting = true
-          await KeptCloudLane.delete(lane, sync: syncService)
-          deleting = false
-        }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: {
-      let borrowed = syncService.cloudBorrowedInstances(ofKeptLane: lane.laneId, chats: chats)
-      Text(KeptCloudLane.deleteMessage(chatCount: chats.count, borrowed: borrowed))
+      .buttonStyle(ADEKitButtonStyle(wide: true))
+      .disabled(starting || holds)
+      .adeInspectable("CloudLane.Kept.Manage")
     }
   }
 }

@@ -57,6 +57,16 @@ export function chatApiPin(pin: OpenProjectBinding | null | undefined, bound: bo
   return bound ? PERSONAL_CHAT_ADAPTER_PIN : pin ?? null;
 }
 
+/** `chatApiPin` for a call that saves or sends files: a personal pane's own machine, by name (`ChatPaneScope.attachmentBinding`). */
+export function chatAttachmentPin(
+  pin: OpenProjectBinding | null | undefined,
+  scope: { attachmentBinding?: OpenProjectBinding | null } | null,
+): OpenProjectBinding | null {
+  // A personal scope explicitly reports null while its machine is unknown.
+  // Only a bound adapter without per-machine attachment pins uses the sentinel.
+  return scope?.attachmentBinding === undefined ? chatApiPin(pin, scope != null) : scope.attachmentBinding;
+}
+
 /**
  * A chat-scoped read that failed, as its section shows it. `unreachable`: only
  * the way to another computer was missing (its machine not known yet, the link

@@ -474,6 +474,20 @@ describe("asks kept for a resting cloud home", () => {
     expect(second).toMatchObject({ started: true, launchId: "launch-2" });
   });
 
+  it("never forwards a project reconnect to a Scout's session updater", async () => {
+    const updateSession = vi.fn();
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], {
+      listBotSessions: async () => [{ sessionId: "scout-chat-1" }], updateSession,
+    });
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+    const request = { botId: SCOUT, method: "chat.updateSession" };
+    await expect(router.call({ ...request, args: { openCodeReconnect: {} } }, person))
+      .rejects.toMatchObject({ code: "policy_refused" });
+    await router.call({ ...request, args: { title: "Renamed" } }, person);
+    expect(updateSession).toHaveBeenCalledOnce();
+    expect(updateSession).toHaveBeenCalledWith({ sessionId: "scout-chat-1", title: "Renamed" });
+  });
+
   it("lets the user's own client answer user-only consent cards on a scout chat, while refusing non-user callers", async () => {
     const person = { role: "cto" as const, userClient: true, remoteBrain: false };
     const agent = { role: "cto" as const, userClient: false, remoteBrain: false };

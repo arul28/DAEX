@@ -21,6 +21,12 @@ import { chunkTerminalTranscript, sanitizeIndexedText } from "./terminalChunking
 
 const NOW = new Date("2026-07-06T12:00:00.000Z");
 
+const searchPaths = (root: string) => ({
+  cacheDir: path.join(root, "cache"),
+  transcriptsDir: path.join(root, "transcripts"),
+  chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+});
+
 function makeSession(overrides: Partial<TerminalSessionSummary> & { id: string }): TerminalSessionSummary {
   return {
     laneId: "lane-1",
@@ -67,15 +73,13 @@ describe("searchService", () => {
     fs.appendFileSync(path.join(dir, `${sessionId}.log`), text);
   };
 
-  const createService = () =>
+  const createService = (
+    list = async () => sessions,
+    get = async (id: string) => sessions.find((s) => s.id === id) ?? null,
+  ) =>
     createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
-      sessions: {
-        list: async () => sessions,
-        get: async (id) => sessions.find((s) => s.id === id) ?? null
-      },
+      ...searchPaths(root),
+      sessions: { list, get },
       lanes: {
         list: async () => [
           {
@@ -191,9 +195,9 @@ describe("searchService", () => {
   // it has no hit until it is sent; the sent row then owns the hit.
   it.each([
     ["Codex", ["queued", "accepted", "processed", "unprocessed"], 2],
-    ["Cursor inline", ["accepted", "inline"], 1],
-    ["Cursor refused then sent", ["accepted", "queued", "delivered"], 3],
-    ["Cursor refused and still staged", ["accepted", "queued"], null],
+    ["OpenCode inline", ["accepted", "inline"], 1],
+    ["OpenCode refused then sent", ["accepted", "queued", "delivered"], 3],
+    ["OpenCode refused and still staged", ["accepted", "queued"], null],
   ] as const)("indexes at most one searchable hit across a %s steer's lifecycle rows", async (_label, states, anchorEvent) => {
     const session = makeSession({ id: "chat-steer-lifecycle", title: "Steer lifecycle" });
     sessions.push(session);
@@ -233,18 +237,10 @@ describe("searchService", () => {
     const chat = makeSession({ id: "chat-gz", title: "Compressed chat" });
     const terminalPath = path.join(root, "transcripts", "terminal-gz.log");
     const terminal = makeSession({
-      id: "terminal-gz",
-      title: "Compressed terminal",
-      toolType: "shell",
-      status: "completed",
-      transcriptPath: terminalPath,
+      id: "terminal-gz", title: "Compressed terminal", toolType: "shell", status: "completed", transcriptPath: terminalPath,
     });
     sessions.push(chat, terminal);
-    writeChatLine(
-      chat.id,
-      { type: "user_message", text: "compressed quasar chat" },
-      "2026-07-05T10:00:00.000Z",
-    );
+    writeChatLine(chat.id, { type: "user_message", text: "compressed quasar chat" }, "2026-07-05T10:00:00.000Z");
     writeTerminalOutput(terminal.id, "compressed nebula terminal\n");
     const chatPath = path.join(root, "transcripts", "chat", `${chat.id}.jsonl`);
     fs.writeFileSync(`${chatPath}.gz`, gzipSync(fs.readFileSync(chatPath)));
@@ -258,6 +254,13 @@ describe("searchService", () => {
 
     expect((await service.query({ query: "quasar" })).results.some((result) => result.kind === "chat")).toBe(true);
     expect((await service.query({ query: "nebula" })).results.some((result) => result.kind === "terminal")).toBe(true);
+    // A terminal recognized as a tracked CLI after indexing must keep
+    // searchable scrollback without having to re-read the archive.
+    terminal.toolType = "codex-orchestrated";
+    service.notifyTerminalData(terminal.id);
+    await service.processPendingNow();
+    expect((await service.query({ query: "kind:chat nebula" })).results.some((result) =>
+      result.sessionId === terminal.id && result.kind === "chat")).toBe(true);
   });
 
   it("streams a large compressed terminal transcript without sync reads and skips unchanged archives on re-index", async () => {
@@ -311,9 +314,7 @@ describe("searchService", () => {
   it("adds repo envelope params to session deep links when repoSlug is available", async () => {
     service.dispose();
     service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       repoSlug: async () => ({ owner: "owner", name: "repo" }),
       sessions: {
         list: async () => sessions,
@@ -399,6 +400,22 @@ describe("searchService", () => {
     service.notifySessionChanged("chat-3", "deleted");
     const after = await service.query({ query: "zanzibar" });
     expect(after.results.length).toBe(0);
+  });
+
+  it("does not restore deleted chat metadata or content from an in-flight lookup", async () => {
+    const chat = makeSession({ id: "gone", title: "Vanishing chat" });
+    sessions.push(chat);
+    writeChatLine(chat.id, { type: "user_message", text: "vanishing content" }, "2026-07-05T10:00:00.000Z");
+    service.dispose();
+    service = createService(undefined, async () => {
+      const snapshot = sessions.pop();
+      service.notifySessionChanged(chat.id, "deleted");
+      return snapshot ?? null;
+    });
+    service.notifyChatEvent(chat.id);
+    await service.processPendingNow();
+    expect(sessions).toHaveLength(0);
+    expect(service.indexStatus().docCount).toBe(0);
   });
 
   it("ranks exact title above prefix above substring above body", async () => {
@@ -494,6 +511,72 @@ describe("searchService", () => {
     expect(lane!.deepLink).toContain("lane");
   });
 
+  it("indexes Grok Build sessions as chat", async () => {
+    sessions.push(makeSession({ id: "grok-1", title: "Grok Build chat", toolType: "grok" }));
+    writeChatLine("grok-1", { type: "user_message", text: "grok quimby message" }, "2026-07-05T10:00:00.000Z");
+    service.notifyChatEvent("grok-1");
+    await service.processPendingNow();
+
+    const result = await service.query({ query: "quimby" });
+    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "grok-1")).toBe(true);
+  });
+
+  it("keeps a peer's new session indexed while the backfill list is in flight", async () => {
+    const peer = createService(async () => {
+      const snapshot = sessions.slice();
+      sessions.push(makeSession({ id: "new" }));
+      service.notifyChatEvent("new");
+      await service.processPendingNow();
+      return snapshot;
+    });
+    try {
+      peer.startBackfill();
+      await peer.processPendingNow();
+      expect(peer.indexStatus()).toMatchObject({ backfillComplete: true, docCount: 1 });
+    } finally {
+      peer.dispose();
+    }
+  });
+
+  it("retries backfill ingestion when a writer releases the index next turn", async () => {
+    sessions.push(makeSession({ id: "busy" }));
+    service.dispose();
+    let attempts = 0;
+    service = createSearchService({
+      ...searchPaths(root),
+      sessions: { list: async () => sessions },
+      // Take the lock after async path probes, immediately before the metadata write.
+      chatHistoryGeneration: () => {
+        if (++attempts === 1) {
+          const writer = openSearchIndexDb(path.join(root, "cache"));
+          writer.db.exec("BEGIN IMMEDIATE");
+          setImmediate(() => writer.close());
+        }
+        return 1;
+      },
+    });
+    service.startBackfill();
+    await service.processPendingNow();
+    expect(attempts).toBeGreaterThan(1);
+    expect(service.indexStatus()).toMatchObject({ backfillComplete: true, docCount: 1 });
+  });
+
+  it("retries offline session cleanup when a writer releases the index next turn", async () => {
+    sessions.push(makeSession({ id: "gone", title: "Quasar" }));
+    writeChatLine("gone", { type: "user_message", text: "offline deletion" }, "2026-07-05T10:00:00.000Z");
+    service.notifyChatEvent("gone");
+    await service.processPendingNow();
+    expect(service.indexStatus().docCount).toBeGreaterThan(0);
+    sessions = [];
+
+    const writer = openSearchIndexDb(path.join(root, "cache"));
+    writer.db.exec("BEGIN IMMEDIATE");
+    setImmediate(() => writer.close());
+    service.startBackfill();
+    await service.processPendingNow();
+    expect(service.indexStatus()).toMatchObject({ backfillComplete: true, docCount: 0 });
+  });
+
   it("rebuilds the index from scratch", async () => {
     sessions.push(makeSession({ id: "chat-7", title: "Rebuild me" }));
     writeChatLine("chat-7", { type: "user_message", text: "xylophone contents" }, "2026-07-05T10:00:00.000Z");
@@ -526,94 +609,52 @@ describe("searchService", () => {
 
 describe("searchService classification and lane-git dedup", () => {
   let root: string;
-  let sessions: TerminalSessionSummary[];
 
   beforeEach(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-test2-"));
-    sessions = [];
   });
 
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  const writeChatLine = (sessionId: string, event: Record<string, unknown>, timestamp: string) => {
-    const dir = path.join(root, "transcripts", "chat");
-    fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(
-      path.join(dir, `${sessionId}.jsonl`),
-      `${JSON.stringify({ sessionId, timestamp, event })}\n`
-    );
-  };
-
-  it("indexes cursor-chat sessions (toolType 'cursor') as chat", async () => {
-    const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
-      sessions: {
-        list: async () => sessions,
-        get: async (id) => sessions.find((s) => s.id === id) ?? null
-      },
-      now: () => NOW
-    });
-    sessions.push(makeSession({ id: "cursor-1", title: "Cursor chat", toolType: "cursor" }));
-    writeChatLine("cursor-1", { type: "user_message", text: "cursor quimby message" }, "2026-07-05T10:00:00.000Z");
-    service.notifyChatEvent("cursor-1");
-    await service.processPendingNow();
-
-    const result = await service.query({ query: "quimby" });
-    expect(result.results.some((item) => item.kind === "chat" && item.sessionId === "cursor-1")).toBe(true);
-    service.dispose();
+  const makeWorkLane = () => ({
+    id: "lane-work",
+    name: "feature",
+    laneType: "worktree",
+    baseRef: "main",
+    branchRef: "ade/feature",
+    worktreePath: "/tmp/b",
+    parentLaneId: null,
+    childCount: 0,
+    stackDepth: 0,
+    parentStatus: null,
+    isEditProtected: false,
+    status: { dirty: false, ahead: 0, behind: 0 },
+    color: null,
+    icon: null,
+    tags: [],
+    createdAt: "2026-07-01T00:00:00.000Z"
   });
 
   it("indexes branches only from the primary lane", async () => {
     const lanes = [
       {
+        ...makeWorkLane(),
         id: "lane-primary",
         name: "main",
         laneType: "primary",
-        baseRef: "main",
         branchRef: "main",
-        worktreePath: "/tmp/a",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
+        worktreePath: "/tmp/a"
       },
-      {
-        id: "lane-work",
-        name: "feature",
-        laneType: "worktree",
-        baseRef: "main",
-        branchRef: "ade/feature",
-        worktreePath: "/tmp/b",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
-      }
-    ] as never[];
+      makeWorkLane()
+    ];
     const listBranches = vi.fn().mockResolvedValue([
       { name: "main", isCurrent: true, isRemote: false, upstream: null },
       { name: "ade/feature", isCurrent: false, isRemote: false, upstream: null }
     ]);
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [] },
       lanes: { list: async () => lanes as never },
       git: {
@@ -636,30 +677,9 @@ describe("searchService classification and lane-git dedup", () => {
   });
 
   it("emits canonical commit deep links", async () => {
-    const lanes = [
-      {
-        id: "lane-work",
-        name: "feature",
-        laneType: "worktree",
-        baseRef: "main",
-        branchRef: "ade/feature",
-        worktreePath: "/tmp/b",
-        parentLaneId: null,
-        childCount: 0,
-        stackDepth: 0,
-        parentStatus: null,
-        isEditProtected: false,
-        status: { dirty: false, ahead: 0, behind: 0 },
-        color: null,
-        icon: null,
-        tags: [],
-        createdAt: "2026-07-01T00:00:00.000Z"
-      }
-    ] as never[];
+    const lanes = [makeWorkLane()];
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       repoSlug: async () => ({ owner: "owner", name: "repo" }),
       sessions: { list: async () => [] },
       lanes: { list: async () => lanes as never },
@@ -688,9 +708,7 @@ describe("searchService classification and lane-git dedup", () => {
 
   it("emits canonical artifact deep links", async () => {
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [] },
       artifacts: {
         list: () => [{
@@ -724,9 +742,7 @@ describe("searchService caller scoping", () => {
 
   it("limits chat/terminal results to the caller's own session while keeping other kinds", async () => {
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => sessions,
         get: async (id) => sessions.find((s) => s.id === id) ?? null
@@ -765,9 +781,7 @@ describe("searchService title-tier candidate union", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-test4-"));
     const sessions: TerminalSessionSummary[] = [];
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => sessions,
         get: async (id) => sessions.find((s) => s.id === id) ?? null
@@ -810,9 +824,7 @@ describe("searchService excludeSessionContent scoping", () => {
       makeSession({ id: "chat-x", title: "Secret chat" })
     ];
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => sessions,
         get: async (id) => sessions.find((s) => s.id === id) ?? null
@@ -1053,9 +1065,7 @@ describe("searchService review fixes (PR #709)", () => {
 
   it("rejects queries with invalid inline filters instead of broadening to match-all", async () => {
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [makeSession({ id: "c1", title: "Something" })] },
       now: () => NOW
     });
@@ -1078,9 +1088,7 @@ describe("searchService review fixes (PR #709)", () => {
 
   it("returns nothing when a supplied kinds array is entirely invalid", async () => {
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [makeSession({ id: "c2", title: "Something" })] },
       now: () => NOW
     });
@@ -1118,9 +1126,7 @@ describe("searchService review fixes (PR #709)", () => {
     );
     const searchText = vi.fn(async () => []);
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [] },
       files: { quickOpen, searchText },
       now: () => NOW
@@ -1153,9 +1159,7 @@ describe("searchService review fixes round 2 (PR #709)", () => {
       makeSession({ id: "legacy-1", title: "Legacy chat", toolType: "other" as never })
     ];
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => sessions,
         get: async (id) => sessions.find((s) => s.id === id) ?? null
@@ -1183,9 +1187,7 @@ describe("searchService review fixes round 2 (PR #709)", () => {
   it("resolves a lane NAME or its UI name passed via the laneId arg (CLI --lane, the palette's lane filter)", async () => {
     const quickOpen = vi.fn(async () => []);
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [] },
       lanes: {
         list: async () => [
@@ -1246,9 +1248,7 @@ describe("searchService owner-scoped attached terminals", () => {
       })
     ];
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => sessions,
         get: async (id) => sessions.find((s) => s.id === id) ?? null
@@ -1288,9 +1288,7 @@ describe("searchService exact session filters", () => {
       startedAt: "2026-07-05T12:00:00.000Z",
     });
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => [session],
         get: async (id) => id === session.id ? session : null,
@@ -1311,7 +1309,7 @@ describe("searchService exact session filters", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("prefers live session metadata without double-counting an indexed row", async () => {
+  it("prefers live metadata without double-counting and hides archived chats across index cleanup", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-session-live-"));
     const session = makeSession({
       id: "indexed-chat",
@@ -1321,9 +1319,7 @@ describe("searchService exact session filters", () => {
       startedAt: "2026-07-05T12:00:00.000Z",
     });
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => [session],
         get: async (id) => id === session.id ? session : null,
@@ -1342,6 +1338,14 @@ describe("searchService exact session filters", () => {
       title: "Live reliability title",
     });
     expect(result.totalByKind.chat).toBe(1);
+
+    session.archivedAt = NOW.toISOString();
+    const exact = () => service.query({ query: `session:${session.id}` });
+    const empty = { results: [], totalByKind: {}, nextCursor: null };
+    expect(await exact()).toEqual(empty);
+    service.notifySessionChanged(session.id, "meta-updated");
+    await service.processPendingNow();
+    expect(await exact()).toEqual(empty);
     service.dispose();
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -1352,9 +1356,7 @@ describe("searchService since: filter on delegated files", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-test9-"));
     const quickOpen = vi.fn(async () => [{ path: "src/todo.ts" }]);
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [] },
       files: { quickOpen, searchText: async () => [] },
       now: () => NOW
@@ -1382,9 +1384,7 @@ describe("searchService PR-term reindex durability", () => {
     // mid-sweep would.
     let listCalls = 0;
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: {
         list: async () => {
           listCalls += 1;
@@ -1447,9 +1447,7 @@ describe("searchService PR indexing stays off GitHub", () => {
   it("indexes the local title, number, and URL without live GitHub fetches", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-search-pr-quota-"));
     const service = createSearchService({
-      cacheDir: path.join(root, "cache"),
-      transcriptsDir: path.join(root, "transcripts"),
-      chatTranscriptsDir: path.join(root, "transcripts", "chat"),
+      ...searchPaths(root),
       sessions: { list: async () => [] },
       prs: {
         listAll: async () => [
@@ -1480,6 +1478,12 @@ describe("searchService PR indexing stays off GitHub", () => {
       now: () => NOW,
     });
 
+    // Another writer releases the index on the next loop turn. A blocking
+    // busy wait prevents that turn and loses this update.
+    await service.query({ query: "quotabrake", kinds: ["pr"] });
+    const writer = openSearchIndexDb(path.join(root, "cache"));
+    writer.db.exec("BEGIN IMMEDIATE");
+    setImmediate(() => writer.close());
     service.notifyPrChanged("pr-quota");
     await service.processPendingNow();
     const byTitle = await service.query({ query: "quotabrake", kinds: ["pr"] });

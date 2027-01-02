@@ -453,7 +453,7 @@ async function jiraCall(env: RelayEnv, prepared: { authorization: string; scopes
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});
-    return { ok: false, response: fail("jira_not_connected", "Jira refused this project's sign-in. Connect Jira again in DAEX on a computer.", 409) };
+    return { ok: false, response: fail("jira_refused", "Jira refused this project's sign-in. Connect Jira again in DAEX on a computer.", 409) };
   }
   if (response.status === 404) {
     await response.body?.cancel().catch(() => {});

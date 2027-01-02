@@ -25,6 +25,7 @@ export const MARKETING_SCREENS = {
   SECURITY: "security",
   TERMS: "terms",
   /** The product pages the header's Product menu opens. */
+  PRODUCT_FREE: "product_free",
   PRODUCT_DESKTOP: "product_desktop",
   PRODUCT_WEB: "product_web",
   PRODUCT_CLOUD: "product_cloud",
@@ -240,6 +241,7 @@ const SCREEN_BY_PATH: Readonly<Record<string, MarketingScreen | null>> = Object.
   "/security": MARKETING_SCREENS.SECURITY,
   "/terms": MARKETING_SCREENS.TERMS,
   "/_og": null,
+  "/free": MARKETING_SCREENS.PRODUCT_FREE,
   "/desktop": MARKETING_SCREENS.PRODUCT_DESKTOP,
   "/web": MARKETING_SCREENS.PRODUCT_WEB,
   "/cloud": MARKETING_SCREENS.PRODUCT_CLOUD,

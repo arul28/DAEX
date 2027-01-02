@@ -1,6 +1,7 @@
 import React from "react";
 import type { Location, NavigateFunction, NavigationType } from "react-router-dom";
 import { onStoredProjectRouteWrite, readStoredProjectRoute, writeStoredProjectRoute } from "./projectRouteStorage";
+import { normalizeRememberedSettingsRoute } from "./projectSidebar/settingsReturnRoute";
 import { setBounded } from "../../../shared/boundedMap";
 
 /** The project route of a location (`/lanes/<id>`, `/prs?pr=…`, a file, a chat), or null for a page that is not a project's. */
@@ -34,6 +35,8 @@ export function serializeStoredProjectRoute(location: Pick<Location, "pathname" 
   if (!route) return null;
   const oneShot = ONE_SHOT_PARAMS_BY_PATH[location.pathname] ?? [];
   const params = new URLSearchParams(location.search ?? "");
+  // The disk warning selects this computer only for the current visit.
+  if (location.pathname === "/settings" && params.get("tab") === "storage") return normalizeRememberedSettingsRoute(route);
   if (!oneShot.some((key) => params.has(key))) return route;
   for (const key of oneShot) params.delete(key);
   const search = params.toString();

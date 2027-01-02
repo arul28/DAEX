@@ -5,7 +5,7 @@ description: "Before you open a PR or write its description. PR tab data, stacke
 
 # DAEX PR workflows
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## Start with typed PR commands
 
@@ -50,6 +50,10 @@ daex prs labels remove <pr> needs-review                 # remove only these lab
 `prs create --label <name>` (repeat it, or `a,b`) labels the new PR. Prefer
 `prs labels add` over `set`: `set` replaces every label, including ones another
 tool just added.
+
+`prs create` refuses when the lane has uncommitted or untracked files so work is
+not silently left behind. Pass `--allow-dirty` to open the PR anyway — the PR
+contains the lane's committed history only.
 
 `--lane` takes the lane's id or its name from `daex lanes list`; run inside a
 lane's worktree, it defaults to that lane. When GitHub's rate limit refuses a

@@ -54,12 +54,6 @@ export type RelayEnv = {
    */
   CLOUD_EVENT_WAKE_SECRET?: string;
   /**
-   * Optional worker-level Cursor Cloud webhook signing secret. Tried before
-   * per-account secrets registered in D1. Cursor signs with HMAC-SHA256 of the
-   * raw body as `X-Webhook-Signature: sha256=<hex>`.
-   */
-  CURSOR_WEBHOOK_SECRET?: string;
-  /**
    * Base64 32-byte AES-GCM key that encrypts Linear agent (actor=app) tokens
    * at rest. Without it the Linear agent routes answer 503 agent_not_configured.
    */
@@ -275,7 +269,7 @@ export function parseSequenceCursor(after: string): number | null {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-type SequencedTable = "github_events" | "linear_events" | "cursor_events";
+type SequencedTable = "github_events" | "linear_events";
 
 /**
  * SQL for the row number that a page of `table` starts after, for a client at
@@ -310,7 +304,7 @@ export async function readPageAfter<Row>(
   return { rows: rows.results, after: `seq:${start.results[0]!.seq}` };
 }
 
-// GitHub-style `sha256=<hex>` HMAC webhook signatures (GitHub and Cursor).
+// GitHub-style `sha256=<hex>` HMAC webhook signatures.
 export function hasValidGitHubSignatureShape(signature: string): boolean {
   return /^sha256=[0-9a-f]{64}$/i.test(signature);
 }

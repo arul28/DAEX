@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ChatLaunchChatArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot, LaneCreator } from "../../../shared/types";
+import type { ChatLaunchArgs, ChatLaunchChatArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot, LaneCreator } from "../../../shared/types";
 import { normalizeLaneCreator } from "../../../shared/laneCreator";
 import { normalizeLaneStart, type LaneStart } from "../../../shared/laneStart";
 import { isChatLaunchTerminal } from "../../../shared/chatLaunch";
@@ -16,8 +16,12 @@ import { BRAND } from "../../../shared/brand";
  */
 
 export type ChatLaunchRecord = {
-  snapshot: ChatLaunchSnapshot;
+  openingSubmit?: import("../../../shared/sessionInputOrigin").CliOpeningSubmit;
+  // Kept on each snapshot, including queued progress events. A delayed
+  // failure from before the claim must never acquire the new revision.
+  snapshot: ChatLaunchSnapshot & { cliSignInResumedAt?: number };
   chat: ChatLaunchChatArgs | null;
+  cli?: ChatLaunchArgs["cli"];
   /**
    * Where the new lane starts, fixed when the launch began (the config's own
    * start, else the project's default then). Null for an existing branch.
@@ -118,17 +122,29 @@ function roomRefused(kind: "cap" | "age", mark: ChatLaunchRoomMark): { stage: st
  */
 const RELOAD_SEQUENCE_JUMP = 1_000_000;
 
+/** The error of a launch that a restart cut short, with nothing else wrong. */
+export const CHAT_LAUNCH_INTERRUPTED = `Setup was interrupted when ${BRAND.NAME} restarted.`;
+
 /**
  * Bring a persisted record back after a restart, or return null to drop it.
  * Finished launches are dropped unless they still owe the chat a queued
- * message; one that was mid-flight is marked failed ("interrupted"), except
+ * message or a resumed CLI report. A mid-flight launch is marked failed, except
  * one waiting for room on the disk, which goes on.
  */
 function reviveChatLaunchRecord(record: ChatLaunchRecord, nowIso: string): ChatLaunchRecord | null {
   const snapshot = record?.snapshot;
   if (!snapshot || typeof snapshot.launchId !== "string") return null;
   const owesMessages = snapshot.phase === "completed" && (snapshot.queuedMessages?.length ?? 0) > 0;
-  if (isChatLaunchTerminal(snapshot.phase) && !owesMessages) return null;
+  // The PTY may have started just before the host stopped. A reattached
+  // follower can report that fact with its original fence, never start it again.
+  const resumedCli = snapshot.cliSignInResumedAt && snapshot.kind === "cli"
+    && snapshot.sessionId === snapshot.launchId && snapshot.sessionCreated && snapshot.agentStarted
+    && record.messageSent && snapshot.stages.some(stage => stage.id === "agent" && stage.status === "done");
+  if (resumedCli && snapshot.phase === "running") {
+    snapshot.phase = "completed";
+    snapshot.endedAt = nowIso;
+  }
+  if (isChatLaunchTerminal(snapshot.phase) && !owesMessages && !resumedCli) return null;
   const room = chatLaunchRoomVerdict(record, Date.parse(nowIso));
   record.roomMark = room?.kind === "resume" ? room.mark : null;
   delete record.awaitingRoom;
@@ -155,7 +171,7 @@ function reviveChatLaunchRecord(record: ChatLaunchRecord, nowIso: string): ChatL
       running.error = refused?.stage ?? `Interrupted when ${BRAND.NAME} restarted.`;
     }
     snapshot.phase = "failed";
-    snapshot.error = refused?.launch ?? `Setup was interrupted when ${BRAND.NAME} restarted.`;
+    snapshot.error = refused?.launch ?? CHAT_LAUNCH_INTERRUPTED;
     snapshot.updatedAt = nowIso;
   }
   snapshot.sequence += RELOAD_SEQUENCE_JUMP;
@@ -174,6 +190,16 @@ function reviveChatLaunchRecord(record: ChatLaunchRecord, nowIso: string): ChatL
 export function createChatLaunchRecordStore(args: { launchesDir: string; logger: Logger }) {
   const { launchesDir, logger } = args;
   const recordPath = (launchId: string) => path.join(launchesDir, `${launchId}.json`);
+
+  /** Recovery may consume only the opening actually saved on this computer. */
+  const matchesPersisted = (record: ChatLaunchRecord): boolean => {
+    try {
+      const saved = JSON.parse(fs.readFileSync(recordPath(record.snapshot.launchId), "utf8"));
+      return JSON.stringify(saved) === JSON.stringify(record);
+    } catch {
+      return false;
+    }
+  };
 
   /** Writes the record (whole, by rename); false when it couldn't (a full disk), and the old copy stays. */
   const persist = (record: ChatLaunchRecord): boolean => {
@@ -238,5 +264,5 @@ export function createChatLaunchRecordStore(args: { launchesDir: string; logger:
     return loaded;
   };
 
-  return { persist, unpersist, loadAll };
+  return { persist, unpersist, loadAll, matchesPersisted };
 }

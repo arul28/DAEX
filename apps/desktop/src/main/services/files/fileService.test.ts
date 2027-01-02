@@ -9,7 +9,7 @@ import { PNG } from "pngjs";
 import * as git from "../git/git";
 import * as exchange from "../shared/replaceKeepingOriginal";
 import { createDiffService } from "../diffs/diffService";
-import { createFileService } from "./fileService";
+import { createExternalFilesWorkspaceRegistry, createFileService } from "./fileService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { gitGrepArgs } from "./fileSearchIndexService";
@@ -38,6 +38,28 @@ function removeTestTree(rootPath: string): void {
 describe("fileService", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("never redirects a stale external tab to a lane, even on save, and allows explicit reopen", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-external-"));
+    const lane = createLaneServiceStub(root);
+    const service = createFileService({ laneService: lane, externalWorkspaces: createExternalFilesWorkspaceRegistry() });
+    try {
+      const file = path.join(root, "notes.txt");
+      fs.writeFileSync(file, "original");
+      const previous = await createExternalFilesWorkspaceRegistry().openPath({ path: file });
+      const tab = { workspaceId: previous.workspace.id, path: "notes.txt" };
+      await expect(service.readFile(tab)).rejects.toThrow();
+      await expect(service.watchWorkspace({ ...tab, includeIgnored: true }, () => {}, 1)).rejects.toThrow();
+      expect(() => service.writeWorkspaceText({ ...tab, text: "other project" })).toThrow();
+      expect(lane.resolveWorkspaceById).not.toHaveBeenCalled();
+      expect(fs.readFileSync(file, "utf8")).toBe("original");
+      await service.openExternalPath({ path: file });
+      await expect(service.readFile(tab)).resolves.toMatchObject({ content: "original" });
+    } finally {
+      service.dispose();
+      removeTestTree(root);
+    }
   });
 
   it("preserves non-escape filesystem errors while resolving workspace paths", async () => {

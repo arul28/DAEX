@@ -24,6 +24,7 @@ import { rootAppStoreApi, selectActiveProjectRoot } from "./appStore";
 import { announceChatLaunchClosed } from "../components/chat/launch/chatLaunchDraftRestore";
 import { isHeldAttachmentPath, releaseHeldAttachments } from "../components/chat/heldChatAttachments";
 import { dismissToast, showToast, updateToast } from "../components/app/toast/toastStore";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 
 /**
  * Renderer mirror of the brain's new-lane launches (`shared/types/chatLaunch.ts`).
@@ -87,8 +88,8 @@ export type ChatLaunchEntry = {
   waitingForWake?: string | null;
 };
 
-/** Who hid a launch from the slide-out: the person, or the slide-out itself. */
-export type ChatLaunchDismissal = "person" | "automatic";
+/** "notice" closes only the slide-out. "person" also dismisses the setup row in Work. */
+export type ChatLaunchDismissal = "person" | "notice" | "automatic";
 
 type ChatLaunchState = {
   entries: Record<string, ChatLaunchEntry>;
@@ -221,6 +222,8 @@ export type ChatLaunchLocalRecord = {
   originProjectRoot?: string | null;
   /** The machine that staged the draft's attachments, when different from `pin` (e.g. DAEX Cloud). */
   attachmentOwner?: OpenProjectBinding | null;
+  /** Per-message attachment owners for queued cloud messages, keyed by queued message id. */
+  queuedAttachmentOwners?: Record<string, Array<{ path: string; owner: OpenProjectBinding }>>;
   draftSnapshot: DraftLaunchSnapshot | null;
   cli: ChatLaunchCliParams | null;
   /** The new-chat box's mark at Send; a late CLI start does not take the screen after a new draft. */
@@ -286,6 +289,48 @@ export function registerChatLaunchLocalRecord(launchId: string, record: ChatLaun
     recordLaunchHeldPaths(launchId, record.args.attachments);
     recordLaunchHeldPaths(launchId, record.args.chat?.message?.attachments);
   }
+}
+
+/** Records per-message attachment owners for a queued cloud launch message. */
+export function setChatLaunchQueuedAttachmentOwners(
+  launchId: string,
+  queuedMessageId: string,
+  entries: ReadonlyArray<{ path: string; owner: OpenProjectBinding }>,
+): void {
+  if (!entries.length) return;
+  const record = localRecords.get(launchId);
+  if (!record) return;
+  localRecords.set(launchId, {
+    ...record,
+    queuedAttachmentOwners: {
+      ...(record.queuedAttachmentOwners ?? {}),
+      [queuedMessageId]: [...entries],
+    },
+  });
+}
+
+/** Moves queued attachment owners from an optimistic id to the single correlated host message id. */
+export function transferChatLaunchQueuedAttachmentOwners(
+  launchId: string,
+  fromMessageId: string,
+  toMessageId: string,
+): void {
+  const record = localRecords.get(launchId);
+  const existing = record?.queuedAttachmentOwners?.[fromMessageId];
+  if (!record || !existing || !toMessageId) return;
+  const next = { ...(record.queuedAttachmentOwners ?? {}) };
+  delete next[fromMessageId];
+  next[toMessageId] = existing;
+  localRecords.set(launchId, { ...record, queuedAttachmentOwners: next });
+}
+
+/** Drops queued attachment owners for a rejected or cancelled optimistic message. */
+export function removeChatLaunchQueuedAttachmentOwners(launchId: string, queuedMessageId: string): void {
+  const record = localRecords.get(launchId);
+  if (!record?.queuedAttachmentOwners || !(queuedMessageId in record.queuedAttachmentOwners)) return;
+  const next = { ...record.queuedAttachmentOwners };
+  delete next[queuedMessageId];
+  localRecords.set(launchId, { ...record, queuedAttachmentOwners: next });
 }
 
 export function getChatLaunchLocalRecord(launchId: string): ChatLaunchLocalRecord | null {
@@ -430,6 +475,7 @@ const leftNotices = new Map<string, "shown" | "closed">();
 const leftNoticeId = (launchId: string) => `cloud-computer-left:${launchId}`;
 
 async function deleteLeftComputerNow(binding: OpenProjectBinding | null, launchId: string): Promise<void> {
+  const stamp = accountReadStamp();
   const id = leftNoticeId(launchId);
   // The launch's own machine, as the card's Cancel sends it (`requireChatPin`).
   if (!binding) {
@@ -439,6 +485,7 @@ async function deleteLeftComputerNow(binding: OpenProjectBinding | null, launchI
   updateToast(id, { message: "Deleting…" });
   try {
     const result = await window.ade.chatLaunch.cancel({ launchId }, binding);
+    if (!isAccountReadCurrent(stamp)) return;
     if (result?.cloud?.computerLeft) updateToast(id, { message: result.error ?? "It isn't deleted yet." });
     if (result) applyChatLaunchSnapshot(binding, result);
   } catch (error) {
@@ -1082,6 +1129,7 @@ export function refreshChatLaunch(launchId: string | null | undefined): void {
   const pin = entry.binding;
   if (!pin) return;
   const id = entry.launchId;
+  const stamp = accountReadStamp();
   refreshingLaunchIds.add(id);
   let request: Promise<ChatLaunchSnapshot | null>;
   try {
@@ -1091,6 +1139,7 @@ export function refreshChatLaunch(launchId: string | null | undefined): void {
     return;
   }
   void Promise.resolve(request).then((snapshot) => {
+    if ((entry.snapshot.cloud || snapshot?.cloud) && !isAccountReadCurrent(stamp)) return;
     const current = chatLaunchStore.getState().entries[id];
     if (!current) return;
     if (snapshot) applyChatLaunchSnapshot(current.binding, snapshot);
@@ -1127,6 +1176,7 @@ export function hydrateChatLaunchFromHost(launchId: string | null | undefined, b
   const last = hydrateAttemptedAt.get(launchId);
   if (last != null && Date.now() - last < CHAT_LAUNCH_HYDRATE_RETRY_MS) return;
   hydratingLaunchIds.add(launchId);
+  const stamp = accountReadStamp();
   hydrateAttemptedAt.set(launchId, Date.now());
   let request: Promise<ChatLaunchSnapshot | null>;
   try {
@@ -1136,6 +1186,7 @@ export function hydrateChatLaunchFromHost(launchId: string | null | undefined, b
     return;
   }
   void Promise.resolve(request).then((snapshot) => {
+    if (snapshot?.cloud && !isAccountReadCurrent(stamp)) return;
     // A concurrent snapshot may have landed first; `applyChatLaunchSnapshot`
     // merges, so the host's copy still wins when it is newer.
     if (snapshot) applyChatLaunchSnapshot(binding, snapshot);
@@ -1154,7 +1205,7 @@ export function dismissChatLaunches(launchIds: readonly string[], by: ChatLaunch
     const next = { ...state.dismissed };
     let changed = false;
     for (const id of launchIds) {
-      if (next[id] === "person" || next[id] === by) continue;
+      if (next[id] === "person" || next[id] === by || (next[id] === "notice" && by === "automatic")) continue;
       next[id] = by;
       changed = true;
     }
@@ -1239,6 +1290,8 @@ export function chatLaunchAwaitsHostRow(
     && snapshot.kind === "chat"
     && Boolean(snapshot.sessionId)
     && snapshot.sessionCreated
+    // No host lists the chat of a deleted lane any more.
+    && !snapshot.cloud?.computerGone
     && isChatLaunchSucceeded(snapshot);
 }
 
@@ -1337,6 +1390,40 @@ export function isChatLaunchLane(laneId: string | null | undefined): boolean {
     if (entry.snapshot.laneId === laneId) return true;
   }
   return false;
+}
+
+/** Drop the departing account's in-memory copies. Its machine and its pending work stay untouched. */
+export function clearAccountCloudLaunches(): void {
+  const ids = new Set<string>(leftNotices.keys());
+  for (const { launchId, snapshot } of Object.values(chatLaunchStore.getState().entries)) {
+    if (snapshot.cloud) ids.add(launchId);
+  }
+  for (const [id, record] of localRecords) if (record.args.cloud) ids.add(id);
+  if (!ids.size) return;
+  for (const id of ids) {
+    if (leftNotices.delete(id)) dismissToast(leftNoticeId(id));
+    localRecords.delete(id);
+    workGroupFlushes.delete(id);
+    launchOwnedHeldPaths.delete(id);
+    launchPromptRestored.delete(id);
+    cancellingHere.delete(id);
+    unsentQueuedMessages.delete(id);
+    refreshingLaunchIds.delete(id);
+    hydratingLaunchIds.delete(id);
+    hydrateAttemptedAt.delete(id);
+  }
+  chatLaunchStore.setState((state) => {
+    const entries = { ...state.entries };
+    const watched = { ...state.watched };
+    const dismissed = { ...state.dismissed };
+    for (const id of ids) {
+      delete entries[id];
+      delete watched[id];
+      delete dismissed[id];
+    }
+    return { entries, watched, dismissed, bridgeRetired: retiredWithin(state.bridgeRetired, entries),
+      pendingWorkGroups: pendingWorkGroupsWithin(state.pendingWorkGroups, entries) };
+  });
 }
 
 export function resetChatLaunchStoreForTests(): void {
@@ -1508,6 +1595,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.sessionCreated ? "created" : "reserved",
     isChatLaunchPending(s) ? "pending" : "started",
     isChatLaunchSucceeded(s) ? "succeeded" : "unsucceeded",
+    s.cloud?.computerGone ? "gone" : "",
     source.pendingEndedAtMs ?? "",
     source.bridgeRetired ? "retired" : "",
     source.bindingKey,
@@ -1562,6 +1650,7 @@ function samePaneSnapshot(a: ChatLaunchSnapshot | null, b: ChatLaunchSnapshot | 
     && a.laneId === b.laneId
     && a.laneName === b.laneName
     && (a.cloud != null) === (b.cloud != null)
+    && a.cloud?.computerGone === b.cloud?.computerGone
     && (a.cloud?.binding?.key ?? null) === (b.cloud?.binding?.key ?? null)
     && (aAgent?.endedAt ?? aAgent?.startedAt ?? null) === (bAgent?.endedAt ?? bAgent?.startedAt ?? null)
     && a.prompt.text === b.prompt.text

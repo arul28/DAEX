@@ -434,7 +434,6 @@ final class ChatLaunchTests: XCTestCase {
       originClientId: nil,
       isAutoCreateLane: true,
       isChatSession: true,
-      cursorCloudMode: false,
       hostCanStartLaunch: hostCanStartLaunch
     )
   }
@@ -888,22 +887,20 @@ final class ChatLaunchTests: XCTestCase {
 
   // MARK: - Composer request builder
 
-  func testComposerRequestBuilderGateNeverLaunchesCursorCloud() {
+  func testComposerRequestBuilderGateRequiresEligibleChat() {
     var laneNameEvaluations = 0
     func build(
       auto: Bool = true,
       chat: Bool = true,
-      cloud: Bool = false,
       host: Bool = true
     ) -> ChatLaunchRequest? {
       var wire = WorkRuntimeWireFields()
-      wire.cursorModeId = "agent"
       wire.permissionMode = "edit"
       return ChatLaunchRequest(
         composerOpener: "Fix the login bug",
         laneName: { laneNameEvaluations += 1; return "fix-login-bug" }(),
-        provider: "cursor",
-        modelId: "cursor/gpt-5",
+        provider: "grok",
+        modelId: "xai/grok-4-6",
         reasoningEffort: "  high ",
         codexFastMode: false,
         piMetadata: nil,
@@ -913,26 +910,22 @@ final class ChatLaunchTests: XCTestCase {
         originClientId: "phone-1",
         isAutoCreateLane: auto,
         isChatSession: chat,
-        cursorCloudMode: cloud,
         hostCanStartLaunch: host
       )
     }
-    XCTAssertNil(build(cloud: true), "Cursor Cloud launches must not use chat.startLaunch")
     XCTAssertNil(build(auto: false))
     XCTAssertNil(build(chat: false))
     XCTAssertNil(build(host: false))
     XCTAssertEqual(laneNameEvaluations, 0, "the lane name is only derived for a launch")
-    XCTAssertFalse(chatLaunchComposerShouldUseLaunch(isAutoCreateLane: true, isChatSession: true, cursorCloudMode: true, hostCanStartLaunch: true))
-    XCTAssertTrue(chatLaunchComposerShouldUseLaunch(isAutoCreateLane: true, isChatSession: true, cursorCloudMode: false, hostCanStartLaunch: true))
+    XCTAssertTrue(chatLaunchComposerShouldUseLaunch(isAutoCreateLane: true, isChatSession: true, hostCanStartLaunch: true))
 
     guard let request = build() else { return XCTFail("an eligible plain chat must launch") }
     XCTAssertEqual(laneNameEvaluations, 1)
     XCTAssertEqual(request.laneName, "fix-login-bug")
     XCTAssertEqual(request.prompt, "Fix the login bug")
-    XCTAssertEqual(request.chat.provider, "cursor")
-    XCTAssertEqual(request.chat.model, "cursor/gpt-5")
+    XCTAssertEqual(request.chat.provider, "grok")
+    XCTAssertEqual(request.chat.model, "xai/grok-4-6")
     XCTAssertEqual(request.chat.reasoningEffort, "high")
-    XCTAssertEqual(request.chat.cursorModeId, "agent")
     XCTAssertEqual(request.chat.permissionMode, "edit")
     XCTAssertEqual(request.projectId, "p1")
     XCTAssertEqual(request.originClientId, "phone-1")

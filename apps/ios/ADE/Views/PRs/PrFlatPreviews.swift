@@ -90,7 +90,7 @@ enum PrFlatPreviewData {
     result.append(thread("rabbit-2", author: "coderabbitai", bot: true, path: "apps/ios/ADE/Services/SyncService.swift", line: 10302,
                          body: "Consider batching these refreshes.", resolved: true, ago: 2 * day - 60))
     result.append(thread("human-1", author: "octocat", bot: false, path: "apps/ios/ADE/Views/PRs/PrRowCard.swift", line: 128,
-                         body: "Should the machine icon also show for the primary machine? I think not, but worth a second look.", resolved: false, ago: day))
+                         body: "Should we show the computer icon beside each lane?", resolved: false, ago: day))
     return result
   }()
 

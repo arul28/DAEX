@@ -146,6 +146,7 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
   let sending: Bool
   var sendAccessibilityLabel = "Send"
   var disabledSendAccessibilityLabel: String? = "Enter a message to send"
+  var cloudSuggestions: WorkComposerSuggestionController? = nil
   let dictationTargetId: String
   let onSend: () -> Void
   /// Receives "start dictation" so the ⋯ menu's Dictate row can reach the
@@ -183,6 +184,7 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
             text: $text,
             isFocused: $isFocused,
             placeholder: placeholder,
+            cloudSuggestions: cloudSuggestions,
             acceptsPastedImages: acceptsPastedImages,
             onPasteImages: { images in
               workChatInputPasteImages(images, into: $attachments, reserved: reservedAttachmentCount)

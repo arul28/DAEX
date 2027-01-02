@@ -291,12 +291,12 @@ public enum ADESharedContainer {
         let s = snapshot ?? readWorkspaceSnapshot() ?? .empty
         let runningAgents = s.runningAgents.count
         let openPrs = s.prs.filter { $0.state == "open" }
-        let focusedPr: PrSnapshot? = openPrs.first(where: { $0.checks == "failing" })
+        let workspacePr: PrSnapshot? = openPrs.first(where: { $0.checks == "failing" })
             ?? openPrs.first(where: { $0.review == "changes_requested" || $0.review == "pending" })
             ?? openPrs.first(where: { $0.mergeReady })
             ?? openPrs.first
 
-        if runningAgents == 0 && focusedPr == nil
+        if runningAgents == 0 && workspacePr == nil
             && s.awaitingInputCount == 0 && s.idleCount == 0 {
             return "\(Brand.name) · idle"
         }
@@ -308,7 +308,7 @@ public enum ADESharedContainer {
         } else if s.idleCount > 0 {
             pieces.append("\(s.idleCount) idle")
         }
-        if let pr = focusedPr {
+        if let pr = workspacePr {
             let mark: String
             switch pr.checks {
             case "failing": mark = "✗"

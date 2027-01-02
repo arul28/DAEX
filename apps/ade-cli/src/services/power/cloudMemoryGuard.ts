@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createCloudPowerFailures } from "./cloudPowerFailures";
 import { spawn, type ChildProcess } from "node:child_process";
 import { CLOUD_MEMORY_HEADROOM_FILES, CLOUD_MEMORY_HEADROOM_SH } from "../../../../desktop/src/main/services/adeCloud/cloudMemoryHeadroom";
 import type {
@@ -109,6 +110,7 @@ export function tellChatsOfCloudMemoryKill(
   runtimes: ReadonlyArray<{ agentChatService?: MemoryKillChatService | null }>,
   kill: CloudMemoryKill & { totalMb: number },
   logger: Logger,
+  confirmOwner?: () => void,
 ): number {
   const tell = (sessionId: string | null): CloudMemoryKillAnswer => runtimes.reduce((sum, runtime) => {
     try {
@@ -120,15 +122,17 @@ export function tellChatsOfCloudMemoryKill(
         command: kill.command,
       });
       return answer ? { told: sum.told + answer.told, notAChat: sum.notAChat || answer.notAChat } : sum;
-    } catch (error) {
-      logger.warn("cloud.memory_guard_tell_failed", { error: error instanceof Error ? error.message : String(error) });
+    } catch {
+      logger.warn("cloud.memory_guard_tell_failed", { phase: "notify_chat", outcome: "failed" });
       return sum;
     }
   }, NO_ANSWER);
   const own = kill.chatSessionId ? tell(kill.chatSessionId) : NO_ANSWER;
+  // An owner match proves the killed process belonged to a chat. A broadcast
+  // to active chats, a terminal, or a pressure sample alone never counts.
+  if (own.told > 0) confirmOwner?.();
   const told = own.told > 0 || own.notAChat ? own.told : tell(null).told;
   logger.info?.("cloud.memory_guard_told_chats", {
-    pid: kill.pid,
     told,
     byChatId: own.told > 0,
     hadChatId: kill.chatSessionId != null,
@@ -152,13 +156,14 @@ type Logger = { warn(event: string, meta?: Record<string, unknown>): void; info?
 export function startCloudMemoryGuard(deps: {
   logger: Logger;
   /** Each kill, with this computer's memory (`tellChatsOfCloudMemoryKill`). */
-  onKill?: (kill: CloudMemoryKill & { totalMb: number }) => void;
+  onKill?: (kill: CloudMemoryKill & { totalMb: number }, confirmOwner: () => void) => void;
   platform?: NodeJS.Platform;
 }): { dispose(): void } | null {
   if ((deps.platform ?? process.platform) !== "linux") return null;
   const totalKb = readMemTotalKb();
   if (!totalKb) return null;
   const floorKb = cloudMemoryFloorKb(totalKb);
+  const failures = createCloudPowerFailures("cloud_memory_guard");
   let disposed = false;
   let child: ChildProcess | null = null;
   let restartTimer: NodeJS.Timeout | null = null;
@@ -178,21 +183,29 @@ export function startCloudMemoryGuard(deps: {
         const kill = parseCloudMemoryKill(line);
         if (!kill) continue;
         const totalMb = Math.round(totalKb / MB);
-        deps.logger.warn("cloud.memory_guard_killed", { ...kill, totalMb });
+        const at = Date.now();
+        deps.logger.warn("cloud.memory_guard_killed", {
+          phase: "memory_guard", operation: "kill_largest", reason: "below_floor", outcome: "killed",
+          availableMb: kill.availableMb, rssMb: kill.rssMb, totalMb, floorMb: Math.round(floorKb / MB),
+          hasChatOwnerHint: kill.chatSessionId !== null,
+        });
         try {
-          deps.onKill?.({ ...kill, totalMb });
-        } catch (error) {
-          deps.logger.warn("cloud.memory_guard_on_kill_failed", { error: error instanceof Error ? error.message : String(error) });
+          deps.onKill?.({ ...kill, totalMb }, () => {
+            if (!disposed && child === guard) failures.record("chat_process_killed", at);
+          });
+        } catch {
+          deps.logger.warn("cloud.memory_guard_on_kill_failed", { phase: "notify", outcome: "failed" });
         }
       }
     });
-    guard.on("error", (error) => {
-      deps.logger.warn("cloud.memory_guard_failed", { error: error instanceof Error ? error.message : String(error) });
+    guard.on("error", () => {
+      deps.logger.warn("cloud.memory_guard_failed", { phase: "guard_process", outcome: "failed" });
     });
     guard.on("close", (code) => {
       if (child === guard) child = null;
       if (disposed) return;
-      deps.logger.warn("cloud.memory_guard_exited", { code });
+      failures.reset();
+      deps.logger.warn("cloud.memory_guard_exited", { code, retryAfterMs: 5_000 });
       restartTimer = setTimeout(start, 5_000);
       restartTimer.unref?.();
     });

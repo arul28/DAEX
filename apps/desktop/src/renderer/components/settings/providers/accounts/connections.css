@@ -1,0 +1,54 @@
+/* A connection's switch, its "off" note and the choice of a default (`connectionParts.tsx`). */
+.ade-cx-switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; white-space: nowrap; color: var(--kit-text-2); }
+.ade-cx-switch[data-locked] > span:first-child { opacity: .55; }
+.ade-pv-signcard-acts:has(> .ade-cx-switch) { flex-wrap: wrap; max-width: 100%; }
+.ade-pv-signcard-acts > .ade-cx-switch:last-child { flex: 1 0 auto; justify-content: space-between; }
+/* In a card the switch closes the card: words left, switch right. */
+.ade-cx-foot { display: flex; align-items: center; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--kit-rule, var(--kit-card-edge)); }
+.ade-cx-foot[data-after-places] { margin-top: 0; }
+.ade-pv-acctgrid button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.ade-cx-foot .ade-cx-switch { flex: 1; justify-content: space-between; }
+.ade-cx-off { display: grid; gap: 4px; min-width: 0; font-size: 12px; line-height: 1.45; color: var(--kit-text-2); }
+.ade-cx-off ul { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 0; padding: 0; list-style: none; }
+.ade-cx-off li { min-width: 0; max-width: 100%; }
+.ade-cx-off button {
+  max-width: 260px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--color-accent-text, var(--color-accent));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ade-cx-off button:hover { text-decoration: underline; }
+.ade-cx-off button:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: 3px; }
+
+.ade-cx-defaults { display: grid; gap: 8px; min-width: 0; font-size: 12px; color: var(--kit-text-2); }
+.ade-cx-defaults > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 22px; min-height: 30px; }
+.ade-cx-defaults label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; max-width: 100%; font-weight: 500; }
+.ade-cx-defaults summary { width: fit-content; border-radius: 4px; cursor: pointer; }
+.ade-cx-defaults summary:hover { color: var(--color-fg); }
+.ade-cx-defaults details[open] { display: grid; gap: 8px; }
+.ade-cx-defaults details p { margin: 6px 0 8px; line-height: 1.45; }
+.ade-cx-defaults details label { display: grid; grid-template-columns: minmax(0, 170px) minmax(0, 1fr); margin-bottom: 6px; }
+.ade-cx-select {
+  height: 28px;
+  min-width: 0;
+  max-width: 280px;
+  padding: 0 28px 0 10px;
+  border: 1px solid var(--kit-card-edge);
+  border-radius: 8px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--color-fg);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.ade-cx-select:disabled { cursor: not-allowed; opacity: .55; }
+.ade-cx-more { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.ade-cx-more [aria-expanded="true"] svg { transform: rotate(180deg); }
+.ade-cx-addable { display: grid; gap: 8px; }
+.ade-cx-addable[hidden] { display: none; }

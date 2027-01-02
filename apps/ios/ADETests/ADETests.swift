@@ -401,10 +401,10 @@ final class ADETests: XCTestCase {
 
   @MainActor
   func testFleetProjectIdentityMergesOnlyTheSameRepositoryAcrossHubAndWork() {
-    let focused = MobileProjectSummary(
-      id: "focused-project",
+    let projectLink = MobileProjectSummary(
+      id: "open-project",
       displayName: "Repo",
-      rootPath: "/focused/Repo",
+      rootPath: "/projectLink/Repo",
       repoOwner: "Owner",
       repoName: "Repo",
       laneCount: 0,
@@ -494,8 +494,8 @@ final class ADETests: XCTestCase {
     // the same card, so its chats have no other list. The other repository is not one.
     XCTAssertEqual(workRepos.map(\.projectId), ["remote-same-repo", "remote-sandbox-clone"])
 
-    let hub = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: [machine])
-    XCTAssertEqual(hub.mergedRosters[focused.id]?.projectId, focused.id)
+    let hub = hubMergeFleetRosters(projectLink: [(project: projectLink, roster: nil)], machines: [machine])
+    XCTAssertEqual(hub.mergedRosters[projectLink.id]?.projectId, projectLink.id)
     XCTAssertEqual(hub.extraProjects.map(\.roster.projectId), ["fleet|machine-remote|remote-other-repo"])
   }
 
@@ -920,11 +920,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-active", rootPath: "/tmp/project-active")
     service.disconnect()
 
@@ -965,11 +965,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-active", rootPath: "/tmp/project-active")
     service.disconnect()
 
@@ -997,7 +997,7 @@ final class ADETests: XCTestCase {
         "codexSandbox": w.codexSandbox, "codexConfigSource": w.codexConfigSource,
         "opencodePermissionMode": w.opencodePermissionMode, "droidPermissionMode": w.droidPermissionMode,
         "musePermissionMode": w.musePermissionMode, "copilotPermissionMode": w.copilotPermissionMode,
-        "devinPermissionMode": w.devinPermissionMode, "cursorModeId": w.cursorModeId,
+        "devinPermissionMode": w.devinPermissionMode,
       ]
       return fields.compactMapValues { $0 }
     }
@@ -1015,8 +1015,6 @@ final class ADETests: XCTestCase {
     let chats: [(provider: String, mode: String, expected: [String: String])] = [
       ("claude", "auto", ["permissionMode": "auto", "claudePermissionMode": "auto", "interactionMode": "default"]),
       ("codex", "edit", ["permissionMode": "edit", "codexApprovalPolicy": "untrusted", "codexSandbox": "workspace-write", "codexConfigSource": "flags"]),
-      ("cursor", "edit", ["permissionMode": "edit", "cursorModeId": "ask"]),
-      ("cursor", "full-auto", ["permissionMode": "full-auto", "cursorModeId": "full-auto"]),
       ("opencode", "default", ["permissionMode": "edit", "opencodePermissionMode": "edit"]),
       ("droid", "auto-high", ["permissionMode": "full-auto", "droidPermissionMode": "auto-high"]),
       ("droid", "agi", ["permissionMode": "full-auto", "droidPermissionMode": "agi"]),
@@ -2127,10 +2125,6 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(service.hasCredentialForTesting(windows))
   }
 
-  /// Disconnecting the primary machine means it stays off until the user
-  /// connects it again: Settings lists it as available (with Connect), not as
-  /// a primary that cannot be reached, and a machine the user connects next
-  /// becomes primary instead of a fleet machine beside nothing.
   /// Bonjour resolves the same machine with and without its IPv6 addresses
   /// from one browse to the next. A resolution that only drops addresses the
   /// profile holds keeps the fuller list (re-saving on every flip froze the
@@ -2242,7 +2236,7 @@ final class ADETests: XCTestCase {
   }
 
   @MainActor
-  func testUserDisconnectedPrimaryListsAsAvailable() throws {
+  func testDisconnectedWorkspaceOwnerListsAsAvailable() throws {
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
     service.clearSavedProfilesForTesting()
     defer { service.clearSavedProfilesForTesting() }
@@ -2272,8 +2266,8 @@ final class ADETests: XCTestCase {
     ).first { $0.machineKey == "machine:studio-id" })
     XCTAssertEqual(row.link, .available)
     XCTAssertFalse(row.isConnectedSet)
-    XCTAssertFalse(service.primaryIsAttached)
-    XCTAssertEqual(service.focusedMachineKey, "machine:studio-id", "The pairing is kept; only the connection is off.")
+    XCTAssertFalse(service.connectionState == .connected || service.connectionState == .connecting)
+    XCTAssertEqual(service.workspaceMachineKey, "machine:studio-id", "The pairing is kept; only the connection is off.")
   }
 
   /// Privacy: the ADE Cloud computers, saved chats and wake messages of the
@@ -3362,9 +3356,9 @@ final class ADETests: XCTestCase {
       "timestamp": "2026-03-17T00:01:30.000Z",
       "event": {
         "type": "error",
-        "message": "Cursor SDK stream failed.",
-        "detail": "Cursor request ID: req-cursor-1",
-        "errorInfo": { "category": "network", "provider": "Cursor" },
+        "message": "Copilot SDK stream failed.",
+        "detail": "Copilot request ID: req-copilot-1",
+        "errorInfo": { "category": "network", "provider": "Copilot" },
         "turnId": "turn-error"
       }
     }
@@ -3374,8 +3368,8 @@ final class ADETests: XCTestCase {
     guard case .error(let errorMessage, let errorDetail, let errorTurnId, _, let errorInfo) = errorEnvelope.event else {
       return XCTFail("Expected error event.")
     }
-    XCTAssertEqual(errorMessage, "Cursor SDK stream failed.")
-    XCTAssertEqual(errorDetail, "Cursor request ID: req-cursor-1")
+    XCTAssertEqual(errorMessage, "Copilot SDK stream failed.")
+    XCTAssertEqual(errorDetail, "Copilot request ID: req-copilot-1")
     XCTAssertEqual(errorTurnId, "turn-error")
     guard case .object(let errorInfoObject) = errorInfo else {
       return XCTFail("Expected error info object.")
@@ -4696,7 +4690,7 @@ final class ADETests: XCTestCase {
   }
 
   /// Remove… sends each folder's removal on the link of the computer that
-  /// holds it, never on the focused machine's link. A removed folder's saved
+  /// holds it, never on the workspace owner's link. A removed folder's saved
   /// row stays off the phone's list (the machine never deletes it) until the
   /// machine lists the folder again.
   @MainActor
@@ -4739,17 +4733,17 @@ final class ADETests: XCTestCase {
       service.disconnect(clearCredentials: false, suspendAutoReconnect: true)
       database.close()
     }
-    let focused = try XCTUnwrap(service.focusedMachineKey)
+    let projectLink = try XCTUnwrap(service.workspaceMachineKey)
     func copy(on phoneKey: String?) -> HubRemovalCopy {
       HubRemovalCopy(computerKey: "mk-any", computerName: "A computer", phoneKey: phoneKey, projectId: "db-project", rootPath: "/tmp/project-one")
     }
 
     // Another computer with no live link, and a copy with no link at all:
-    // refused as unreachable, and nothing goes out on the focused link.
+    // refused as unreachable, and nothing goes out on the project link.
     for phoneKey in ["machine:mini-id", nil] as [String?] {
       do {
         try await hubRemoveCopy(copy(on: phoneKey), sync: service, fleet: MachineFleet())
-        XCTFail("A copy on \(phoneKey ?? "no link") must not be removed through the focused machine.")
+        XCTFail("A copy on \(phoneKey ?? "no link") must not be removed through the projectLink machine.")
       } catch {
         XCTAssertEqual((error as NSError).code, 14)
       }
@@ -4757,8 +4751,8 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(service.capturedOutboundEnvelopeCountForTesting(type: "project_forget_request"), 0)
     XCTAssertTrue(service.projects.contains { $0.id == "db-project" })
 
-    // The focused computer's copy goes out on the focused link.
-    let removal = Task { try await hubRemoveCopy(copy(on: focused), sync: service, fleet: MachineFleet()) }
+    // The workspace owner's copy goes out on the project link.
+    let removal = Task { try await hubRemoveCopy(copy(on: projectLink), sync: service, fleet: MachineFleet()) }
     var requestId: String?
     for _ in 0..<1_000 where requestId == nil {
       await Task.yield()
@@ -5007,13 +5001,9 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(service.connectionState, .connected)
   }
 
-  /// A launch's ADE Cloud computer is a fleet machine. With no primary
-  /// saved, `loadProfile` never promotes its pairing (the fleet would drop
-  /// its link and its chats would list only from an open project); a
-  /// computer of the person's own is still picked, even when the cloud
-  /// pairing is newer.
+  /// Reading pairing status must not move a connected machine into a project.
   @MainActor
-  func testLoadProfileNeverPromotesACloudPairingToPrimary() throws {
+  func testRestorationNeverSelectsAnUnrequestedPairing() throws {
     let profileKey = "ade.sync.hostProfile"
     let profilesKey = "ade.sync.hostProfiles"
     let seenKey = SyncService.seenCloudFleetKeysDefaultsKey
@@ -5052,9 +5042,6 @@ final class ADETests: XCTestCase {
     }
 
     service.configureReconnectProfileForTesting(cloud, token: "cloud-token")
-    // The fallback only picks a pairing whose token is stored. An unsigned
-    // build has no keychain: every pairing then looks token-less and the
-    // test would pass without proving anything.
     guard service.hasCredentialForTesting(cloud) else {
       throw XCTSkip("The keychain cannot store a token in this build (unsigned); run it on a signed build.")
     }
@@ -5063,7 +5050,9 @@ final class ADETests: XCTestCase {
 
     service.configureReconnectProfileForTesting(own, token: "own-token")
     UserDefaults.standard.removeObject(forKey: profileKey)
-    XCTAssertEqual(service.loadProfile()?.hostIdentity, "own-mac")
+    XCTAssertNil(service.loadProfile())
+    XCTAssertTrue(service.hasPairedHost)
+    XCTAssertNil(UserDefaults.standard.data(forKey: profileKey))
   }
 
   @MainActor
@@ -5275,11 +5264,10 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(service.supportsRemoteAction("cto.clearLinearToken"))
   }
 
-  /// Current brains mark the Linear credential writes host-local
-  /// (`viewerAllowed: false`), so the mobile Linear screen must hide the API-key
-  /// and disconnect affordances even though the actions are advertised. An
-  /// older brain that still advertises them as viewer-allowed must keep them
-  /// available, so connecting to an old host does not regress.
+  /// Three ways that a computer lists a change to a connection. With only
+  /// `viewerAllowed: false`, no phone may make it, so the Linear page must not
+  /// offer it. With `controllerAllowed`, the owner's own phone may. An old
+  /// computer lists it as allowed for a viewer, and keeps it.
   @MainActor
   func testLinearCredentialWritesAreViewerGatedButLegacyHostsStayAllowed() throws {
     let remoteCommandDescriptorsKey = "ade.sync.remoteCommandDescriptors"
@@ -5303,11 +5291,13 @@ final class ADETests: XCTestCase {
             ["action": "cto.clearLinearToken", "policy": ["viewerAllowed": false]],
             ["action": "sync.getWebPairingInfo", "policy": ["viewerAllowed": false]],
             ["action": "cto.startLinearMobileOAuth", "policy": ["viewerAllowed": true]],
+            ["action": "jira.connect", "policy": ["viewerAllowed": false, "controllerAllowed": true]],
           ],
         ],
       ],
     ])
 
+    XCTAssertTrue(deniedService.supportsViewerRemoteAction("jira.connect"))
     XCTAssertTrue(deniedService.supportsRemoteAction("cto.setLinearToken"))
     XCTAssertFalse(deniedService.supportsViewerRemoteAction("cto.setLinearToken"))
     XCTAssertFalse(deniedService.supportsViewerRemoteAction("cto.clearLinearToken"))
@@ -5782,14 +5772,14 @@ final class ADETests: XCTestCase {
           {"modelId": "openai/gpt-5.5", "provider": "codex", "reasoningEffort": "high"},
           {"modelId": "anthropic/claude-opus-5", "provider": "claude", "account": {"kind": "account", "instanceId": "claude-2"}, "accountLabel": "work@example.com"},
           {"modelId": "anthropic/claude-haiku-5", "provider": "claude", "account": {"kind": "most_room"}},
-          {"provider": "cursor"},
-          {"modelId": "cursor/composer-2", "provider": "cursor", "account": {"kind": "future_rule"}, "newField": 1}
+          {"provider": "grok"},
+          {"modelId": "xai/grok-4-6", "provider": "grok", "account": {"kind": "future_rule"}, "newField": 1}
         ],
         "end": "stop", "returnWhenReset": true, "updatedAt": "2026-12-01T10:00:00.000Z",
         "triggers": ["overloaded", "not_a_trigger", "access"]
       },
       "fallbackChainState": {"stepIndex": 1, "origin": {"provider": "claude", "model": "claude-sonnet-5", "label": "Claude Sonnet 5"}, "returnAt": "2026-12-01T11:00:00.000Z", "limited": [], "lastMove": null, "pendingMove": null},
-      "supported": true, "allowedStepProviders": ["claude", "codex", "cursor", "opencode", "copilot"],
+      "supported": true, "allowedStepProviders": ["claude", "codex", "grok", "opencode", "copilot"],
       "canFallFromCurrent": true, "limitedNow": {"resetAt": null}, "notes": ["A note."],
       "supportedTriggers": ["usage_limit", "overloaded", "model_unavailable", "budget", "access", "cli_missing"],
       "detectableTriggers": ["usage_limit", "overloaded"],
@@ -5799,7 +5789,7 @@ final class ADETests: XCTestCase {
     let view = try JSONDecoder().decode(AgentChatFallbackChainView.self, from: Data(current.utf8))
     let chain = try XCTUnwrap(view.fallbackChain)
     // The step with no model is dropped; an unknown account rule reads as none.
-    XCTAssertEqual(chain.steps.map(\.modelId), ["openai/gpt-5.5", "anthropic/claude-opus-5", "anthropic/claude-haiku-5", "cursor/composer-2"])
+    XCTAssertEqual(chain.steps.map(\.modelId), ["openai/gpt-5.5", "anthropic/claude-opus-5", "anthropic/claude-haiku-5", "xai/grok-4-6"])
     XCTAssertEqual(chain.steps[0].reasoningEffort, "high")
     XCTAssertEqual(chain.steps[1].account, .account(instanceId: "claude-2"))
     XCTAssertEqual(chain.steps[1].accountLabel, "work@example.com")
@@ -6045,7 +6035,7 @@ final class ADETests: XCTestCase {
       "providers": [
         { "provider": "claude", "totalTokens": 80, "estimation": "exact", "scopeSupported": true, "adeOriginatedTokens": 70, "externalTokens": 10 },
         { "provider": 42 },
-        { "provider": "cursor", "totalTokens": 20, "estimation": "chars", "scopeSupported": false }
+        { "provider": "grok", "totalTokens": 20, "estimation": "chars", "scopeSupported": false }
       ]
     }
     """
@@ -9509,15 +9499,15 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: false)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: "ade.sync.remoteCommandDescriptors")
     defer {
       UserDefaults.standard.removeObject(forKey: "ade.sync.remoteCommandDescriptors")
       database.close()
     }
 
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-1", rootPath: "/tmp/project-one")
-    try await service.archiveLane("lane-child")
+    try await service.archiveLane("lane-child", at: service.place(ofLane: "lane-child"))
     XCTAssertEqual(service.pendingOperationCount, 1)
 
     do {
@@ -9545,11 +9535,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.disconnect()
 
     let delivery = try await service.sendChatMessage(sessionId: "chat-1", text: "keep this draft moving")
@@ -9580,11 +9570,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setActiveProjectForTesting(projectId: "project-active", rootPath: "/tmp/project-active")
     service.setPersonalChatScope(sessionId: "personal-1")
     service.disconnect()
@@ -9618,11 +9608,11 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: false)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.disconnect()
 
     XCTAssertFalse(service.canInvokeRemoteAction("personalChats.create"))
@@ -9702,12 +9692,12 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: false)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
     defer { UserDefaults.standard.removeObject(forKey: remoteCommandDescriptorsKey) }
 
     let database = makeDatabase(baseURL: makeTemporaryDirectory())
     defer { database.close() }
     let service = SyncService(database: database)
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     service.setPersonalChatScope(sessionId: "personal-history")
 
     XCTAssertTrue(service.supportsChatRemoteAction("chat.getTranscript", sessionId: "personal-history"))
@@ -9736,9 +9726,9 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     let delivery = await service.sendRemoteCommand(.approveSession, payload: [
       "sessionId": "session-1",
       "itemId": "approval-1",
@@ -9788,9 +9778,9 @@ final class ADETests: XCTestCase {
         policy: SyncRemoteCommandPolicy(viewerAllowed: false, requiresApproval: nil, localOnly: nil, queueable: true)
       ),
     ]
-    UserDefaults.standard.set(try JSONEncoder().encode(descriptors), forKey: remoteCommandDescriptorsKey)
 
     let service = SyncService(database: makeDatabase(baseURL: makeTemporaryDirectory()))
+    service.setRemoteCommandDescriptorsForTesting(descriptors)
     let delivery = await service.sendRemoteCommand(.approveSession, payload: [
       "sessionId": "session-1",
       "itemId": "approval-1",
@@ -10122,8 +10112,6 @@ final class ADETests: XCTestCase {
     let runningTerminal = makeTerminalSessionSummary(toolType: "codex-chat", runtimeState: "running", status: "running")
     XCTAssertTrue(workChatShouldSteerActiveTurn(session: runningTerminal, summary: nil))
 
-    // Claude can promote a staged row either way, and so can Cursor since
-    // `Run.steer()` arrived in @cursor/sdk 1.0.31. Codex folds a `turn/steer`
     // request into the running turn, so it promotes inline but never
     // interrupts. `atomicDispatchModes` drops `.queue`, which is staging, not a
     // promotion target.
@@ -10138,14 +10126,6 @@ final class ADETests: XCTestCase {
       workChatManualSteerDispatchModes(session: makeTerminalSessionSummary(toolType: "codex-chat"), summary: nil, hostSupportsOpenCodeSteer: true),
       [.inline]
     )
-    XCTAssertEqual(
-      workChatManualSteerDispatchModes(
-        session: makeTerminalSessionSummary(toolType: "cursor"),
-        summary: nil,
-        hostSupportsOpenCodeSteer: true
-      ),
-      [.inline, .interrupt]
-    )
     let openCodeSummary = makeAgentChatSessionSummary(provider: "opencode", status: "active")
     XCTAssertEqual(
       workChatManualSteerDispatchModes(session: nil, summary: openCodeSummary, hostSupportsOpenCodeSteer: true),
@@ -10154,19 +10134,6 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(
       workChatManualSteerDispatchModes(session: nil, summary: openCodeSummary, hostSupportsOpenCodeSteer: false),
       []
-    )
-    var cursorCloudSummary = makeAgentChatSessionSummary(provider: "cursor", status: "active")
-    cursorCloudSummary.cursorCloudAgentId = "cloud-agent-1"
-    // SDK 1.5.2 steers a Cursor Cloud run too, so a cloud chat keeps inline.
-    XCTAssertEqual(
-      workChatManualSteerDispatchModes(session: nil, summary: cursorCloudSummary, hostSupportsOpenCodeSteer: true),
-      [.inline, .interrupt]
-    )
-    // Host pin wins: leftover agent id on a local session must keep inline.
-    cursorCloudSummary.cursorRuntime = "local"
-    XCTAssertEqual(
-      workChatManualSteerDispatchModes(session: nil, summary: cursorCloudSummary, hostSupportsOpenCodeSteer: true),
-      [.inline, .interrupt]
     )
     XCTAssertEqual(workChatManualSteerDispatchModes(session: nil, summary: nil, hostSupportsOpenCodeSteer: true), [])
   }
@@ -10189,19 +10156,6 @@ final class ADETests: XCTestCase {
     // Queue is the absence of an atomic dispatch, not a third wire value.
     XCTAssertNil(workChatAtomicSteerDispatchMode(deliveryMode: .queue, dispatchModes: claudeModes))
 
-    // Cursor honors both atomic modes now, so neither one may be dropped on the
-    // way to the host.
-    let cursorModes = WorkActiveSendCapability.forProvider("cursor").atomicDispatchModes
-    XCTAssertEqual(
-      workChatAtomicSteerDispatchMode(deliveryMode: .interrupt, dispatchModes: cursorModes),
-      "interrupt"
-    )
-    XCTAssertEqual(
-      workChatAtomicSteerDispatchMode(deliveryMode: .inline, dispatchModes: cursorModes),
-      "inline"
-    )
-
-    // Codex is the mirror of Cursor: it has inline and no interrupt.
     let codexModes = WorkActiveSendCapability.forProvider("codex").atomicDispatchModes
     XCTAssertEqual(
       workChatAtomicSteerDispatchMode(deliveryMode: .inline, dispatchModes: codexModes),
@@ -10289,29 +10243,6 @@ final class ADETests: XCTestCase {
     XCTAssertEqual(summary.activeBackgroundTaskCount, 3)
   }
 
-  func testAgentChatSessionSummaryDecodesCursorRuntimeOverLeftoverCloudAgentId() throws {
-    let data = Data(#"""
-    {
-      "sessionId":"chat-1",
-      "laneId":"lane-1",
-      "provider":"cursor",
-      "model":"composer-2",
-      "status":"idle",
-      "startedAt":"2026-09-17T00:00:00.000Z",
-      "lastActivityAt":"2026-09-17T00:00:03.000Z",
-      "cursorCloudAgentId":"cloud-agent-1",
-      "cursorRuntime":"local"
-    }
-    """#.utf8)
-    let summary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: data)
-    XCTAssertEqual(summary.cursorCloudAgentId, "cloud-agent-1")
-    XCTAssertEqual(summary.cursorRuntime, "local")
-    XCTAssertFalse(workChatCursorSessionRunsInCloud(
-      provider: summary.provider,
-      cursorRuntime: summary.cursorRuntime,
-      cursorCloudAgentId: summary.cursorCloudAgentId
-    ))
-  }
 
   func testAgentChatContextUsageCategoryDecodesKindNotName() throws {
     let data = Data(#"""
@@ -11050,15 +10981,15 @@ final class ADETests: XCTestCase {
 
   // MARK: - Work chat transcript anchor restore
 
-  func testAgentChatSessionSummaryDecodesCursorAndControlFields() throws {
+  func testAgentChatSessionSummaryDecodesControlFields() throws {
     let payload: [String: Any] = [
       "sessionId": "chat-1",
       "laneId": "lane-1",
-      "provider": "cursor",
-      "model": "cursor-agent",
-      "modelId": "cursor-agent-1",
+      "provider": "grok",
+      "model": "grok",
+      "modelId": "xai/grok-4-6",
       "sessionProfile": "profile-1",
-      "title": "Cursor chat",
+      "title": "Grok Build chat",
       "goal": "Land Work tab parity",
       "reasoningEffort": "medium",
       "executionMode": "agent",
@@ -11070,16 +11001,6 @@ final class ADETests: XCTestCase {
       "codexConfigSource": "host",
       "opencodePermissionMode": "edit",
       "droidPermissionMode": "auto-low",
-      "cursorModeSnapshot": [
-        "currentModeId": "ask",
-        "availableModeIds": ["agent", "ask", "manual"],
-      ],
-      "cursorModeId": "ask",
-      "cursorConfigValues": [
-        "voice": true,
-        "temperature": 0.5,
-        "notes": "mobile",
-      ],
       "identityKey": "identity-1",
       "surface": "work",
       "automationId": "automation-1",
@@ -11119,15 +11040,8 @@ final class ADETests: XCTestCase {
     let summary = try JSONDecoder().decode(AgentChatSessionSummary.self, from: data)
 
     XCTAssertEqual(summary.sessionId, "chat-1")
-    XCTAssertEqual(summary.provider, "cursor")
+    XCTAssertEqual(summary.provider, "grok")
     XCTAssertEqual(summary.droidPermissionMode, "auto-low")
-    XCTAssertEqual(summary.cursorModeId, "ask")
-    XCTAssertEqual(summary.cursorModeSnapshot, .object([
-      "currentModeId": .string("ask"),
-      "availableModeIds": .array([.string("agent"), .string("ask"), .string("manual")]),
-    ]))
-    XCTAssertEqual(summary.cursorConfigValues?["voice"], .bool(true))
-    XCTAssertEqual(summary.cursorConfigValues?["temperature"], .number(0.5))
     XCTAssertEqual(summary.completion?.artifacts?.first?.reference, "docs/transcript.md")
     XCTAssertTrue(summary.awaitingInput ?? false)
     XCTAssertEqual(summary.pendingInputItemId, "pending-item-1")
@@ -11222,154 +11136,6 @@ final class ADETests: XCTestCase {
     qwen.applyModeUpdate(clearACP)
     XCTAssertNil(qwen.acpConfigSnapshot)
     XCTAssertFalse(workSessionIsPlanning(summary: qwen))
-  }
-
-  func testAgentChatSessionSummaryPreservesExplicitCursorModeClear() throws {
-    let payload: [String: Any] = [
-      "sessionId": "chat-cleared",
-      "laneId": "lane-1",
-      "provider": "cursor",
-      "model": "composer-2",
-      "permissionMode": "default",
-      "cursorModeSnapshot": [
-        "currentModeId": "full-auto",
-        "availableModeIds": ["agent", "ask", "plan", "full-auto"],
-      ],
-      "cursorModeId": NSNull(),
-      "cursorModeIdWasCleared": true,
-      "status": "idle",
-      "startedAt": "2026-03-25T00:00:00.000Z",
-      "lastActivityAt": "2026-03-25T00:00:00.000Z",
-    ]
-
-    let summary = try JSONDecoder().decode(
-      AgentChatSessionSummary.self,
-      from: try JSONSerialization.data(withJSONObject: payload)
-    )
-
-    XCTAssertTrue(summary.cursorModeIdWasCleared == true)
-    XCTAssertEqual(workInitialRuntimeMode(summary), "default")
-    XCTAssertEqual(workInitialCursorModeId(summary), "agent")
-  }
-
-  func testAgentChatMetaModeUpdateAppliesCursorConfigAndExplicitClear() throws {
-    let summaryPayload: [String: Any] = [
-      "sessionId": "chat-1",
-      "laneId": "lane-1",
-      "provider": "cursor",
-      "model": "cursor-agent",
-      "modelId": "cursor-agent-1",
-      "cursorModeId": "ask",
-      "cursorConfigValues": ["voice": true],
-      "status": "running",
-      "startedAt": "2026-03-25T00:00:00.000Z",
-      "lastActivityAt": "2026-03-25T00:00:00.000Z",
-    ]
-    var summary = try JSONDecoder().decode(
-      AgentChatSessionSummary.self,
-      from: try JSONSerialization.data(withJSONObject: summaryPayload)
-    )
-    XCTAssertEqual(summary.cursorModeId, "ask")
-
-    // A config-only update carries new cursorConfigValues and, per the host
-    // emit, the current (non-null) cursorModeId. Both should be applied.
-    let configUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "cursorModeId": "ask",
-        "cursorConfigValues": ["voice": false, "temperature": 0.7],
-      ])
-    )
-    XCTAssertTrue(configUpdate.hasAnyField)
-    summary.applyModeUpdate(configUpdate)
-    XCTAssertEqual(summary.cursorModeId, "ask")
-    XCTAssertEqual(summary.cursorConfigValues?["voice"], .bool(false))
-    XCTAssertEqual(summary.cursorConfigValues?["temperature"], .number(0.7))
-
-    // An explicit `cursorModeId: null` is an intentional clear and must drop
-    // the mode rather than being ignored as if the key were absent.
-    let clearUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "cursorModeId": NSNull(),
-      ])
-    )
-    XCTAssertTrue(clearUpdate.cursorModeIdWasCleared)
-    XCTAssertTrue(clearUpdate.hasAnyField)
-    summary.applyModeUpdate(clearUpdate)
-    XCTAssertNil(summary.cursorModeId)
-    XCTAssertTrue(summary.cursorModeIdWasCleared == true)
-
-    // A partial update that omits cursorModeId entirely must NOT clear it.
-    summary.cursorModeId = "agent"
-    summary.cursorModeIdWasCleared = false
-    let unrelatedUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "permissionMode": "edit",
-      ])
-    )
-    XCTAssertFalse(unrelatedUpdate.cursorModeIdWasCleared)
-    summary.applyModeUpdate(unrelatedUpdate)
-    XCTAssertEqual(summary.cursorModeId, "agent")
-
-    // An explicit `cursorConfigValues: null` is likewise an intentional clear —
-    // decodeIfPresent alone collapses it into "absent", so the decoder records
-    // `cursorConfigValuesWasCleared` and applyModeUpdate drops the stale config.
-    summary.cursorConfigValues = ["voice": .bool(true)]
-    let configClearUpdate = try JSONDecoder().decode(
-      AgentChatSessionMetaModeUpdate.self,
-      from: try JSONSerialization.data(withJSONObject: [
-        "type": "session_meta_updated",
-        "cursorConfigValues": NSNull(),
-      ])
-    )
-    XCTAssertTrue(configClearUpdate.cursorConfigValuesWasCleared)
-    XCTAssertTrue(configClearUpdate.hasAnyField)
-    summary.applyModeUpdate(configClearUpdate)
-    XCTAssertNil(summary.cursorConfigValues)
-
-    // A partial update that omits cursorConfigValues must NOT clear it.
-    summary.cursorConfigValues = ["voice": .bool(true)]
-    XCTAssertFalse(unrelatedUpdate.cursorConfigValuesWasCleared)
-    summary.applyModeUpdate(unrelatedUpdate)
-    XCTAssertEqual(summary.cursorConfigValues?["voice"], .bool(true))
-
-    // The cache fold above is only half the story: the open chat view rebuilds
-    // its LIVE summary from the cache via `mergeModeFields(from:)`. The cache is
-    // authoritative for cursor fields, and the explicit clear marker travels
-    // with the nullable mode so Swift does not mistake null for omission.
-    var cachedAfterClear = summary
-    cachedAfterClear.cursorModeId = nil
-    cachedAfterClear.cursorModeIdWasCleared = true
-    cachedAfterClear.cursorConfigValues = nil
-    var liveSummary = summary
-    liveSummary.cursorModeId = "agent"
-    liveSummary.cursorConfigValues = ["voice": .bool(true)]
-    var mergedCleared = liveSummary
-    mergedCleared.mergeModeFields(from: cachedAfterClear)
-    XCTAssertNil(mergedCleared.cursorModeId, "explicit cache clear must null the live cursor mode")
-    XCTAssertNil(mergedCleared.cursorConfigValues, "explicit cache clear must null the live cursor config")
-
-    // Regression guard (the "stale clear marker wins" bug): after a clear, a
-    // host that RESTORES a non-null mode/config must reset the marker, so the
-    // restored value survives.
-    var cachedRestored = summary
-    cachedRestored.cursorModeId = "plan"
-    cachedRestored.cursorModeIdWasCleared = false
-    cachedRestored.cursorConfigValues = ["voice": .bool(false)]
-    var liveAfterClear = liveSummary
-    liveAfterClear.cursorModeId = nil
-    liveAfterClear.cursorConfigValues = nil
-    liveAfterClear.mergeModeFields(from: cachedRestored)
-    XCTAssertEqual(liveAfterClear.cursorModeId, "plan", "a host-restored mode must not be re-cleared")
-    XCTAssertEqual(
-      liveAfterClear.cursorConfigValues?["voice"], .bool(false),
-      "a host-restored config must not be re-cleared"
-    )
   }
 
   func testAgentChatSessionDecodesCodexFastModeFlag() throws {
@@ -13353,9 +13119,6 @@ final class ADETests: XCTestCase {
       codexConfigSource: nil,
       opencodePermissionMode: opencodePermissionMode,
       droidPermissionMode: nil,
-      cursorModeSnapshot: nil,
-      cursorModeId: nil,
-      cursorConfigValues: nil,
       identityKey: nil,
       surface: nil,
       automationId: nil,
@@ -13801,8 +13564,7 @@ final class ADETests: XCTestCase {
   /// A remembered mode is only restorable when the chat's current provider can
   /// honor it — Codex has no interrupt channel, so an interrupt carried over
   /// from a Claude chat has to fall back to that provider's default rather than
-  /// being sent and rejected by the host. Cursor stopped demonstrating this
-  /// when it gained the inline channel, so the case is stated against Codex.
+  /// being sent and rejected by the host.
   func testRememberedSendModeFallsBackWhenProviderCannotHonorIt() {
     let codex = WorkActiveSendCapability.forProvider("codex")
     XCTAssertEqual(codex.modes, [.inline, .queue])
@@ -14183,32 +13945,6 @@ final class ADETests: XCTestCase {
     XCTAssertTrue(session.isCtoChild)
   }
 
-  func testTerminalSessionSummaryDecodesCursorRuntimeOverLeftoverCloudAgentId() throws {
-    let json = """
-    {
-      "id": "term-cursor-local",
-      "laneId": "lane-1",
-      "laneName": "Feature",
-      "tracked": true,
-      "pinned": false,
-      "title": "Cursor chat",
-      "status": "running",
-      "startedAt": "2026-09-17T00:00:00.000Z",
-      "transcriptPath": "/tmp/transcript.jsonl",
-      "runtimeState": "running",
-      "cursorCloudAgentId": "cloud-agent-1",
-      "cursorRuntime": "local"
-    }
-    """.data(using: .utf8)!
-    let session = try JSONDecoder().decode(TerminalSessionSummary.self, from: json)
-    XCTAssertEqual(session.cursorCloudAgentId, "cloud-agent-1")
-    XCTAssertEqual(session.cursorRuntime, "local")
-    XCTAssertFalse(workChatCursorSessionRunsInCloud(
-      provider: "cursor",
-      cursorRuntime: session.cursorRuntime,
-      cursorCloudAgentId: session.cursorCloudAgentId
-    ))
-  }
 
   /// Absent is the no-op value, and it is by far the common case: an older host
   /// omits the field, and so does every chat with no parent or an ordinary chat
@@ -14785,7 +14521,7 @@ final class HubChatActivationOutcomeTests: XCTestCase {
 /// owner saw when the keyboard came up.
 
 /// Runs once for the whole test bundle (`NSPrincipalClass`). Before each
-/// test it clears the saved choices that decide whether the focused computer's
+/// test it clears the saved choices that decide whether the workspace owner's
 /// work is listed. Many tests end with `disconnect()`, which saves a user
 /// pause; a later test in any order would then see an unlisted computer and
 /// no rows.

@@ -31,11 +31,12 @@ struct WorkChatLaunchSetupCard: View {
         .padding(.top, 10)
         .accessibilityElement(children: .combine)
       }
-      WorkChatLaunchProgressRail(segments: chatLaunchRailSegments(launch.stages))
+      let visibleStages = chatLaunchVisibleStages(launch)
+      WorkChatLaunchProgressRail(segments: chatLaunchRailSegments(launch))
         .padding(.top, 12)
         .padding(.bottom, 4)
       VStack(alignment: .leading, spacing: 0) {
-        ForEach(Array(launch.stages.enumerated()), id: \.element.id) { index, stage in
+        ForEach(Array(visibleStages.enumerated()), id: \.element.id) { index, stage in
           if index > 0 { WorkChatLaunchHairline() }
           stageBlock(stage)
         }
@@ -117,6 +118,7 @@ struct WorkChatLaunchSetupCard: View {
   }
 
   private var headerSymbol: String {
+    if chatLaunchLaneDeleted(launch) { return "minus" }
     switch launch.phase {
     case .failed: return "exclamationmark.triangle.fill"
     case .cancelled: return "minus"
@@ -396,7 +398,8 @@ struct WorkChatLaunchCardActions {
 
 /// Which buttons the card offers. Running: Start now (while the environment
 /// runs) and Cancel. Failed: Retry, Start anyway (lane exists and the
-/// environment is what failed), Delete. A start the phone runs offers nothing
+/// environment is what failed), Delete; no Retry when its prompt may have run
+/// on a computer that is gone. A start the phone runs offers nothing
 /// while it runs (its calls cannot be taken back mid-way). When it failed:
 /// Retry (unless a step may have happened and can't be checked), then Open
 /// chat once its chat exists, Open lane when its agent may run there, or
@@ -413,6 +416,7 @@ func workChatLaunchCardActions(_ launch: ChatLaunchSnapshot) -> [WorkChatLaunchC
   case .running, .awaitingClient:
     return chatLaunchCanStartNow(launch) ? [.startNow, .cancel] : [.cancel]
   case .failed:
+    if launch.cloud?.retryRefused == true { return [.delete] }
     return chatLaunchCanStartAnyway(launch) ? [.retry, .startAnyway, .delete] : [.retry, .delete]
   case .completed, .cancelled:
     return []

@@ -307,7 +307,7 @@ extension SyncService {
     remoteDevices: [WorkRemoteWorkDevice] = [],
     chosen: WorkDeviceSourceChoice? = nil
   ) -> [WorkToolMachineOption] {
-    let chatMachineKeyRaw = remoteChatMachineKey(sessionId: sessionId) ?? focusedMachineKey
+    let chatMachineKeyRaw = remoteChatMachineKey(sessionId: sessionId) ?? workspaceMachineKey
     let chatMachineNameStr = chatMachineName(sessionId: sessionId) ?? laneMachineName(laneId: laneId)
     let directoryMachines = AccountService.shared.machines
     let cloudInstances = cloudServerInstances

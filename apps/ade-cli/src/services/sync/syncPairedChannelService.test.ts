@@ -1,3 +1,5 @@
+import * as capture from "../../../../desktop/src/shared/sentry/capture";
+import { startBrainFailureReporting } from "../../sentry/brainFailures";
 import { EventEmitter } from "node:events";
 import net from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -189,6 +191,45 @@ describe("createSyncPairedChannelService", () => {
     expect(disposed).toHaveBeenCalledTimes(1);
     expect(sent.some((envelope) => envelope.type === "rpc_close")).toBe(false);
     service.dispose();
+  });
+
+  it("keeps paired faults private and answers every call even when reporting fails", async () => {
+    const active = vi.spyOn(capture, "isSentryActive").mockReturnValue(true);
+    const report = vi.spyOn(capture, "captureProblem").mockImplementation(() => { throw new Error("offline"); });
+    const { service, sent, peer } = createHarness({
+      createRpcHandler: () => async ({ id }) => {
+        const error = Object.assign(new TypeError("private payload"), { path: "/private/file" });
+        if (id === 1) {
+          error.name = "ReferenceError";
+          capture.markReportedToSentry(error);
+        }
+        throw error;
+      },
+    });
+    try {
+      startBrainFailureReporting();
+      const channelId = "private-channel";
+      await service.handleEnvelope(peer, "rpc_open", { channelId }, true, true);
+      const requests = [1, 2, 3].map((id) => ({ jsonrpc: "2.0", id, method: "privateMethod" }));
+      const data = Buffer.from(JSON.stringify(requests) + "\n").toString("base64");
+      await service.handleEnvelope(peer, "rpc_data", { channelId, data }, true, true);
+      await waitFor(() => rpcText(sent, channelId).includes("\n"), "paired failure replies");
+      const replies = JSON.parse(rpcText(sent, channelId));
+      expect(replies).toHaveLength(3);
+      for (const reply of replies) {
+        expect(reply.error.code).toBe(-32603);
+        expect(reply.error.message).toBe(`Internal error in privateMethod (ref ${reply.error.data.errorId})`);
+      }
+      expect(report.mock.calls).toEqual([["DAEX operation failed", {
+        level: "error",
+        tags: { daex_isolated: "brain_failure", area: "brain", stage: "paired_rpc", failure_kind: "TypeError" },
+        fingerprint: ["brain", "paired_rpc", "TypeError"],
+      }]]);
+    } finally {
+      service.dispose();
+      report.mockRestore();
+      active.mockRestore();
+    }
   });
 
   it("drops an RPC response instead of queueing it when the peer is backpressured", async () => {

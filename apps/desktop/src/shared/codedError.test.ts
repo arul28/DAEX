@@ -132,6 +132,9 @@ describe("isUnsupportedAdeActionError", () => {
     expect(isUnsupportedAdeActionError(new Error(
       "Error invoking remote method 'ade.remoteRuntime.callAction': Error: Action 'git.getSyncStatuses' is not callable.",
     ))).toBe(true);
+    expect(isUnsupportedAdeActionError(new Error("Choose Claude Code."))).toBe(true);
+    expect(isUnsupportedAdeActionError(new Error("Choose Claude Code, Codex or Antigravity"))).toBe(true);
+    expect(isUnsupportedAdeActionError(new Error("Choose Claude Code to continue."))).toBe(false);
     expect(isUnsupportedAdeActionError(new Error("Sync service is not available"))).toBe(false);
   });
 });

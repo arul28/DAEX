@@ -571,7 +571,7 @@ export const ChatTurnFileChangesPanel = React.memo(function ChatTurnFileChangesP
   ) : (
     <>
       <NestedFileChangesSection label="This turn" summaries={[turnSummary]} sessionId={sessionId} />
-      <NestedFileChangesSection label="Full thread" summaries={thread} sessionId={sessionId} />
+      <NestedFileChangesSection label="Full chat" summaries={thread} sessionId={sessionId} />
     </>
   );
   if (variant === "detail") {

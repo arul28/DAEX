@@ -15,7 +15,7 @@ import "./signInMethods.css";
 export type SignInMethodRow = {
   id: string;
   icon: ReactNode;
-  name: string;
+  name: ReactNode;
   /** One line: what happens when it is chosen. */
   line: ReactNode;
   /** A short state beside the name ("In use"). */
@@ -76,12 +76,14 @@ export function SignInMethodRows({
   label,
   rows,
   more = [],
+  moreLabel = MORE_LABEL,
 }: {
   /** Names the list; not drawn (the sheet's title already asks the question). */
   label: string;
   rows: readonly SignInMethodRow[];
   /** The older ways, folded. */
   more?: readonly SignInMethodRow[];
+  moreLabel?: string;
 }) {
   const [showMore, setShowMore] = useState(false);
   const moreId = useId();
@@ -103,10 +105,10 @@ export function SignInMethodRows({
             onClick={() => setShowMore((shown) => !shown)}
           >
             <CaretRight size={11} weight="bold" aria-hidden />
-            {MORE_LABEL}
+            {moreLabel}
           </button>
           {showMore ? (
-            <ul className="ade-ways-list" id={moreId} aria-label={MORE_LABEL}>
+            <ul className="ade-ways-list" id={moreId} aria-label={moreLabel}>
               {more.map((row) => <MethodRow key={row.id} row={row} />)}
             </ul>
           ) : null}

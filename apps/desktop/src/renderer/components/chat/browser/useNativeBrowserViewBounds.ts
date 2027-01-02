@@ -286,7 +286,16 @@ function collectBrowserOverlayCandidates(
   return result;
 }
 
-function inspectBrowserSurfaceOverlays(surface: HTMLElement): {
+/** A tooltip is click-through, so the hit tests above never see one: its rect is all there is to go by. */
+function tooltipCoversSurface(surfaceRect: BrowserViewRect): boolean {
+  return [...document.body.querySelectorAll<HTMLElement>('[role="tooltip"]')].some((tooltip) => {
+    const { display, visibility, opacity } = window.getComputedStyle(tooltip);
+    return display !== "none" && visibility !== "hidden" && opacity !== "0"
+      && rectIntersection(surfaceRect, tooltip.getBoundingClientRect()) !== null;
+  });
+}
+
+function inspectBrowserSurfaceOverlays(surface: HTMLElement, tooltipsCover: boolean): {
   occluded: boolean;
   candidates: HTMLElement[];
 } {
@@ -305,6 +314,7 @@ function inspectBrowserSurfaceOverlays(surface: HTMLElement): {
       break;
     }
   }
+  if (!occluded && tooltipsCover) occluded = tooltipCoversSurface(surfaceRect);
   return { occluded, candidates: withRects.map((entry) => entry.element) };
 }
 
@@ -336,6 +346,8 @@ export type NativeBrowserViewBoundsOptions = {
    * notices move into this browser's toolbar instead of covering the page.
    */
   pageId?: string;
+  /** This surface's own controls open their tooltips over it, so the view steps aside for those too. */
+  tooltipsCover?: boolean;
 };
 
 export type NativeBrowserViewBounds = {
@@ -368,6 +380,7 @@ export function useNativeBrowserViewBounds({
   captureFrame,
   onError,
   pageId,
+  tooltipsCover = false,
 }: NativeBrowserViewBoundsOptions): NativeBrowserViewBounds {
   const latestBoundsRef = useRef<BrowserBounds | null>(null);
   /*
@@ -825,7 +838,7 @@ export function useNativeBrowserViewBounds({
         clearParkedOverlayState();
         return;
       }
-      const { occluded, candidates } = inspectBrowserSurfaceOverlays(element);
+      const { occluded, candidates } = inspectBrowserSurfaceOverlays(element, tooltipsCover);
       setOverlayOccluded(occluded);
       refreshObservedOverlays(candidates);
     };
@@ -940,7 +953,7 @@ export function useNativeBrowserViewBounds({
       cancelFrame();
       browserOverlayOccludedRef.current = false;
     };
-  }, [enabled, hideUnderlay, reportBounds, showUnderlay, surfaceRef]);
+  }, [enabled, hideUnderlay, reportBounds, showUnderlay, surfaceRef, tooltipsCover]);
 
   useLayoutEffect(() => {
     const element = surfaceRef.current;

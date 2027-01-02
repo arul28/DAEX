@@ -13,5 +13,9 @@ export function borrowedLead(warning: string | null | undefined, message: ReactN
 
 /** What the delete of a borrowed computer alone says. */
 export const BORROWED_COMPUTER_GOES = borrowedLead("Anything saved only on it is gone.", "The chat that borrowed it stays.");
+export const SHARED_COMPUTER_GOES = borrowedLead(
+  "This stops work for everyone using the computer. Anything saved only on it is gone.",
+  "The lane and its chats stay.",
+);
 /** The same for more than one. */
 export const BORROWED_COMPUTERS_GO = borrowedLead("Anything saved only on them is gone.", "The chats that borrowed them stay.");

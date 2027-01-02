@@ -11,7 +11,8 @@ import { createPortal } from "react-dom";
 
 import type { AgentChatFileRef } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
-import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { isFinalImageReadError, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { useImagePreviewRetry } from "./useImagePreviewRetry";
 import { useChatImageReader } from "./agentChatApi";
 import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
@@ -33,6 +34,8 @@ export function useAttachmentThumbnail(
   const path = attachment?.type === "image" ? attachment.path : null;
   const directUrl = attachment?.type === "image-url" ? attachment.url : null;
   const [dataUrl, setDataUrl] = useState<string | null>(initialUrl ?? null);
+  const [unreachable, setUnreachable] = useState(false);
+  const attempt = useImagePreviewRetry(unreachable);
   // The read is keyed on the pin's identity, not the object, so a re-created
   // pin for the same machine does not read the image again.
   const pinRef = useRef(pin);
@@ -45,18 +48,20 @@ export function useAttachmentThumbnail(
   useEffect(() => {
     let cancelled = false;
     setDataUrl(initialUrl ?? null);
+    setUnreachable(false);
     if (!path || initialUrl) return;
     readAttachmentImageDataUrl(path, pinRef.current, { reader: readerRef.current })
       .then((result) => {
         if (!cancelled) setDataUrl(result.dataUrl);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         // No thumbnail is a degraded chip, not an error: it keeps its glyph.
+        if (!cancelled) setUnreachable(!isFinalImageReadError(path, error));
       });
     return () => {
       cancelled = true;
     };
-  }, [initialUrl, path, pin?.key]);
+  }, [attempt, initialUrl, path, pin?.key]);
 
   return directUrl ?? dataUrl;
 }

@@ -2,12 +2,14 @@ import type {
   AgentChatEvent,
   AgentChatEventEnvelope,
   AgentChatScheduledWorkItem,
+  AgentChatSessionSummary,
   AgentChatScheduledWorkKind,
   AgentChatScheduledWorkOrigin,
   AgentChatScheduledWorkStatus,
 } from "./types";
 import { isRealSubagent, normalizeSubagentLifecycleEvent } from "./chatSubagents";
 import { BRAND } from "./brand";
+import { fnv1aHashHex } from "./workGroups";
 import { zonedWallParts, zoneFormatter } from "./timeZones";
 
 
@@ -19,6 +21,7 @@ export type ChatScheduledWorkSnapshot = {
   title: string;
   summary: string | null;
   prompt?: string;
+  savedPromptHash?: string;
   reason?: string;
   cron?: string;
   /** IANA zone the cron is read in, when it is not the brain's local time. */
@@ -36,6 +39,7 @@ export type ChatScheduledWorkSnapshot = {
   error?: string;
   createdAt: string;
   updatedAt: string;
+  sequence?: number;
 };
 
 type ScheduledWorkUpdateEvent = Extract<AgentChatEvent, { type: "scheduled_work_update" }>;
@@ -144,17 +148,18 @@ export function deriveScheduledWorkSnapshots(events: AgentChatEventEnvelope[]): 
     if (isRestartResumeScheduleId(event.id)) continue;
     const existing = snapshots.get(event.id);
     const deliveredNotCancelled = cancelRecordsDelivery(existing, event, envelope.timestamp);
+    const status = deliveredNotCancelled ? "completed" : event.status;
     snapshots.set(event.id, {
       id: event.id,
       kind: event.kind,
-      status: deliveredNotCancelled ? "completed" : event.status,
+      status,
       origin: event.origin ?? existing?.origin,
       title: event.title?.trim() || existing?.title || defaultScheduledWorkTitle(event.kind),
       summary: event.summary?.trim() || existing?.summary || null,
       prompt: event.prompt ?? existing?.prompt,
       reason: event.reason ?? existing?.reason,
       cron: event.cron ?? existing?.cron,
-      nextRunAt: event.nextRunAt ?? existing?.nextRunAt,
+      nextRunAt: SCHEDULED_WORK_PENDING_STATUSES.has(status) ? event.nextRunAt ?? existing?.nextRunAt : undefined,
       lastRunAt: event.lastRunAt ?? existing?.lastRunAt,
       firedAt: event.firedAt ?? existing?.firedAt ?? (deliveredNotCancelled ? existing?.nextRunAt : undefined),
       late: event.late ?? existing?.late,
@@ -166,6 +171,7 @@ export function deriveScheduledWorkSnapshots(events: AgentChatEventEnvelope[]): 
       error: event.error ?? existing?.error,
       createdAt: existing?.createdAt ?? envelope.timestamp,
       updatedAt: envelope.timestamp,
+      sequence: envelope.sequence,
     });
   }
   return [...snapshots.values()].sort((left, right) => compareIsoDesc(left.updatedAt, right.updatedAt));
@@ -181,22 +187,75 @@ const ACTIVE_DURABLE_STATUSES = new Set<AgentChatScheduledWorkStatus>([
 export function mergeManagedScheduledWorkSnapshots(
   events: AgentChatEventEnvelope[],
   managedWork?: AgentChatScheduledWorkItem[],
+  coverage?: AgentChatSessionSummary["scheduledWorkCoverage"],
 ): ChatScheduledWorkSnapshot[] {
-  const managedIds = new Set(managedWork?.map((item) => item.id) ?? []);
-  const hasManagedRows = Boolean(managedWork?.length);
+  // A schedule can fire and its replacement arrive before the summary refresh.
+  // Replay only newer durable transitions. In particular, a fresh inventory can
+  // remove an old timer without a cancellation in the loaded transcript.
+  const rows = deriveScheduledWorkSnapshots(events);
+  const managed = new Map(managedWork?.map((item) => [item.id, item]));
+  // Older hosts lack the position. A delivered one-shot action has a unique
+  // ID, so an inventory still waiting for that action predates its delivery.
+  // Provider timers and crons can reuse IDs and cannot prove that ordering.
+  let deliveredAt = Infinity;
+  if (!coverage && managed.size > 0) {
+    for (const row of rows) {
+      if (!row.durable || row.origin !== "action" || !isFiredOneShotWakeup(row)
+        || managed.get(row.id)?.status !== "scheduled") continue;
+      const time = Date.parse(row.firedAt ?? row.lastRunAt ?? row.updatedAt);
+      if (Number.isFinite(time)) deliveredAt = Math.min(deliveredAt, time);
+    }
+  }
+  const afterInventory = (row: ChatScheduledWorkSnapshot) => {
+    if (!row.durable) return false;
+    const position = managed.get(row.id)?.heldPosition ?? coverage;
+    if (!position) return Date.parse(row.updatedAt) >= deliveredAt;
+    if (position.throughSequence != null) return row.sequence != null && row.sequence > position.throughSequence;
+    // An unloaded chat can start emitting events before the next read.
+    // Only a strictly later host timestamp supersedes its scheduler state.
+    return Date.parse(row.updatedAt) > position.changedAt;
+  };
+  // The scheduler can cancel work while the chat is unloaded, even after
+  // the last persisted event. A later reuse of the same ID starts a new row.
+  const removed = (row: ChatScheduledWorkSnapshot) => {
+    if (!coverage) return managed.size > 0 && !afterInventory(row);
+    // Action events follow a successful scheduler write, so a complete
+    // inventory still settles them after terminal history expires. Provider
+    // events can precede a failed mirror write and need an explicit end.
+    if (row.origin === "action" && coverage.complete && !afterInventory(row)) return true;
+    const end = coverage.endedAt[row.id];
+    return typeof end === "number" && end >= Date.parse(row.updatedAt);
+  };
   const snapshots = new Map(
-    deriveScheduledWorkSnapshots(events)
+    rows
       .filter((snapshot) => !(
-        hasManagedRows
-        && snapshot.durable === true
+        snapshot.durable === true
         && ACTIVE_DURABLE_STATUSES.has(snapshot.status)
-        && !managedIds.has(snapshot.id)
+        && !isFiredOneShotWakeup(snapshot)
+        && !managed.has(snapshot.id)
+        && removed(snapshot)
       ))
       .map((snapshot) => [snapshot.id, snapshot]),
   );
 
-  for (const item of managedWork ?? []) {
+  for (const item of managed.values()) {
     if (isRestartResumeScheduleId(item.id)) continue;
+    const event = snapshots.get(item.id);
+    if (event && afterInventory(event)) {
+      if (item.timeZone) event.timeZone = item.timeZone;
+      // A status transition omits the management identity. Keep it for
+      // Cancel only on the same schedule, never on a replacement.
+      if (SCHEDULED_WORK_PENDING_STATUSES.has(event.status)
+        && event.kind === item.kind && event.cron === item.cron
+        && (event.prompt == null || (item.savedPromptHash
+          ? fnv1aHashHex(event.prompt.trim()) === item.savedPromptHash
+          : event.prompt.trim() === item.prompt.trim()))
+        && (event.kind === "cron" || event.nextRunAt === item.nextRunAt)) {
+        event.createdAt = item.createdAt;
+        event.cancellable = item.cancellable;
+      }
+      continue;
+    }
     snapshots.set(item.id, {
       id: item.id,
       kind: item.kind,
@@ -205,9 +264,11 @@ export function mergeManagedScheduledWorkSnapshots(
       title: item.title,
       summary: item.outcomeSummary ?? null,
       prompt: item.prompt,
+      ...(item.savedPromptHash ? { savedPromptHash: item.savedPromptHash } : {}),
       ...(item.reason ? { reason: item.reason } : {}),
       ...(item.cron ? { cron: item.cron } : {}),
-      ...(item.nextRunAt ? { nextRunAt: item.nextRunAt } : {}),
+      ...(item.timeZone ? { timeZone: item.timeZone } : {}),
+      ...(item.nextRunAt && SCHEDULED_WORK_PENDING_STATUSES.has(item.status) ? { nextRunAt: item.nextRunAt } : {}),
       ...(item.lastRunAt ? { lastRunAt: item.lastRunAt } : {}),
       ...(item.late ? { late: true } : {}),
       recurring: item.kind === "cron",
@@ -588,6 +649,7 @@ export function scheduledNextFireLabel(
 ): string | null {
   if (
     (snapshot.kind !== "cron" && snapshot.kind !== "wakeup" && snapshot.kind !== "loop")
+    || snapshot.status !== "scheduled"
     || !Number.isFinite(nowMs)
   ) return null;
 
@@ -603,5 +665,8 @@ export function scheduledNextFireLabel(
     hour: "numeric",
     minute: "2-digit",
   }).format(new Date(nextFireAt));
-  return `next in ${compactRelativeDuration(Math.max(0, nextFireAt - nowMs))} · ${clock}`;
+  if (nextFireAt <= nowMs) {
+    return nowMs - nextFireAt <= SCHEDULED_WAKE_FIRE_TOLERANCE_MS ? "due now" : `was due at ${clock}`;
+  }
+  return `next in ${compactRelativeDuration(nextFireAt - nowMs)} · ${clock}`;
 }

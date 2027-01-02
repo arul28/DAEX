@@ -530,6 +530,11 @@ describe("kvDb storage maintenance", () => {
 
   it("reclaims a fragmented file, activates incremental auto-vacuum, and skips a healthy file", async () => {
     const dbPath = makeDbPath();
+    // Seed a legacy pre-existing database with `auto_vacuum = NONE (0)` before
+    // opening via `openKvDb`, verifying the upgrade path (`0 -> full VACUUM -> 2 -> incremental`).
+    const legacySeed = new DatabaseSync(dbPath);
+    legacySeed.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE legacy_seed(id INTEGER PRIMARY KEY);");
+    legacySeed.close();
     const logs: LogEntry[] = [];
     const db = await openKvDb(dbPath, createLogger(logs));
     closeLater(db);
@@ -610,7 +615,8 @@ describe("kvDb storage maintenance", () => {
       itemsAffected: 0,
       skippedReason: "below_threshold",
     });
-    expect(healthy.get<{ auto_vacuum: number }>("pragma auto_vacuum")?.auto_vacuum).toBe(0);
+    // Brand-new databases start in INCREMENTAL auto-vacuum mode (2) from day 1.
+    expect(healthy.get<{ auto_vacuum: number }>("pragma auto_vacuum")?.auto_vacuum).toBe(2);
     expect(healthy.maintenance?.vacuumIfFragmented(Number.NaN)).toEqual({
       itemsAffected: 0,
       bytesReclaimed: 0,
@@ -675,5 +681,99 @@ describe("kvDb storage maintenance", () => {
          + (select count(*) from operations__crsql_clock) as count`,
     )?.count ?? 0);
     expect(shadowRowsAfter).toBeLessThan(shadowRowsBefore);
+  });
+
+  it("does not rebuild already-CRR-valid primary keys that omit a PK default", async () => {
+    const dbPath = makeDbPath();
+    const initial = await openKvDb(dbPath, createLogger());
+    initial.close();
+
+    const seed = new DatabaseSync(dbPath);
+    try {
+      seed.exec(
+        "create table crr_valid_pk_probe(a text not null, b text not null, payload text not null default '', primary key(a, b))",
+      );
+      seed.exec("insert into crr_valid_pk_probe(a, b, payload) values ('k1', 'k2', 'ok')");
+      seed.exec("pragma user_version = 0");
+    } finally {
+      seed.close();
+    }
+
+    const reopened = await openKvDb(dbPath, createLogger());
+    closeLater(reopened);
+
+    const row = reopened.get<{ sql: string }>(
+      "select sql from sqlite_master where type = 'table' and name = 'crr_valid_pk_probe'",
+    );
+    expect(row?.sql).not.toMatch(/\ba\s+text\s+not\s+null\s+default\b/i);
+    expect(row?.sql).not.toMatch(/\bb\s+text\s+not\s+null\s+default\b/i);
+    expect(reopened.get<{ payload: string }>("select payload from crr_valid_pk_probe where a = 'k1' and b = 'k2'"))
+      .toEqual({ payload: "ok" });
+  });
+
+  it("yields and retries legacy PK retrofit instead of swallowing SQLITE_BUSY", async () => {
+    const dbPath = makeDbPath();
+    const initial = await openKvDb(dbPath, createLogger());
+    initial.close();
+
+    const seed = new DatabaseSync(dbPath);
+    try {
+      seed.exec("create table legacy_pk_lock_probe(id text primary key, val text not null)");
+      seed.exec("insert into legacy_pk_lock_probe(id, val) values ('row-1', 'keep')");
+      seed.exec("pragma user_version = 0");
+    } finally {
+      seed.close();
+    }
+
+    const peer = new DatabaseSync(dbPath);
+    let peerLocked = false;
+    let lockedAtMs = 0;
+    let lockHeldMs = Number.POSITIVE_INFINITY;
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+    const release = () => {
+      if (!peerLocked) return;
+      peerLocked = false;
+      lockHeldMs = performance.now() - lockedAtMs;
+      peer.exec("rollback");
+    };
+    activeDisposers.push(() => {
+      if (releaseTimer) clearTimeout(releaseTimer);
+      release();
+      peer.close();
+    });
+
+    // Grab the peer write lock right before `rebuildTableInTransaction` runs
+    // `BEGIN IMMEDIATE` for `legacy_pk_lock_probe`, and release it on the first
+    // macrotask yield. An unyielding 5,000 ms busy_timeout would freeze for 5s
+    // before the timer could run and swallow SQLITE_BUSY.
+    let armed = true;
+    const originalAll = StatementSync.prototype.all;
+    vi.spyOn(StatementSync.prototype, "all").mockImplementation(function (this: StatementSyncType, ...args: unknown[]) {
+      const result = originalAll.apply(this, args as []);
+      if (armed && typeof this.sourceSQL === "string" && this.sourceSQL.includes("pragma table_info('legacy_pk_lock_probe')")) {
+        armed = false;
+        peer.exec("begin immediate");
+        peerLocked = true;
+        lockedAtMs = performance.now();
+        releaseTimer = setTimeout(release, 0);
+      }
+      return result;
+    });
+
+    const entries: LogEntry[] = [];
+    const reopened = await openKvDb(dbPath, createLogger(entries));
+    closeLater(reopened);
+
+    expect(armed).toBe(false);
+    expect(lockHeldMs).toBeLessThan(3_000);
+    expect(entries.filter((entry) => entry.event === "db.crr_repair_table_failed")).toEqual([]);
+    expect(entries.some((entry) => entry.event === "db.crr_retrofit_settled" && entry.fields.table === "legacy_pk_lock_probe")).toBe(true);
+    const columns = reopened.all<{ name: string; notnull: number; dflt_value: string | null }>(
+      "pragma table_info('legacy_pk_lock_probe')",
+    );
+    expect(columns.find((col) => col.name === "id")?.notnull).toBe(1);
+    expect(columns.find((col) => col.name === "val")?.dflt_value).toBe("''");
+    expect(reopened.get<{ val: string }>("select val from legacy_pk_lock_probe where id = 'row-1'"))
+      .toEqual({ val: "keep" });
   });
 });

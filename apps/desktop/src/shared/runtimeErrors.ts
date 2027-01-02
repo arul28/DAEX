@@ -111,6 +111,9 @@ export function isRemoteRuntimeConnectionError(error: unknown): boolean {
  * or ADE stopped waiting. The action may still have run there.
  */
 export function isRemoteOutcomeUnknownError(error: unknown): boolean {
+  if (error && typeof error === "object" && (error as { code?: unknown }).code === "connection_lost_outcome_unknown") {
+    return true;
+  }
   // The sync link's own wait (web client, CLI peer) ran out with no answer.
   return REMOTE_OUTCOME_UNCONFIRMED.test(errorMessage(error))
     || isRemoteRuntimeConnectionError(error)

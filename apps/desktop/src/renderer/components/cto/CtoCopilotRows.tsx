@@ -1,5 +1,5 @@
 /**
- * The CTO's Copilot rows (Settings › Brain › Model).
+ * The CTO's Copilot rows (Settings › General › Model).
  *
  * Context window: a Copilot model whose catalog lists a long tier. Fusion
  * profile: Copilot's Auto model, with the tiers this account may pick. Every

@@ -556,6 +556,11 @@ class Host {
           nullptr, operationDeadline_, kSignInSettleMs, nullptr);
       if (settled != RdpSession::State::SignedIn || !childId_) {
         if (rdp_.passwordRejected()) fail(code::kWrongPassword, "Windows rejected that password. Nothing was saved.");
+        // SSL_ERR_LOGON_FAILURE identifies a failed logon, not which credential was wrong.
+        // Keep the verification prefix for older clients and the expected-outcome classifier.
+        if (settled == RdpSession::State::Failed && rdp_.disconnectReason() == 2055)
+          fail(code::kSignInFailed, "Windows could not verify the password. Nothing was saved. "
+              "Check the account name and use your Windows account password instead of a PIN. (Remote Desktop 2055)");
         fail(code::kSignInFailed, "Windows could not verify the password. Nothing was saved.");
       }
       // Windows signed in with it: the password is verified. Save it before the

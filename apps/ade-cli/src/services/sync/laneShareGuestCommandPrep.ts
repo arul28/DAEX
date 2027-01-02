@@ -1,7 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AgentChatProvider } from "../../../../desktop/src/shared/types/chat";
+import type { AgentChatProvider, PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
+import {
+  chooseProviderOption,
+  OPENCODE_APPROVAL_OPTIONS,
+  PI_APPROVAL_OPTIONS,
+  pickedOptionCandidates,
+  requestProviderOptions,
+  type ProviderOption,
+} from "../../../../desktop/src/shared/providerOptionChooser";
 import { projectAttachmentsDir } from "../../../../desktop/src/shared/chatAttachmentStagingFs";
 import { runGit } from "../../../../desktop/src/main/services/git/git";
 import { resolvePathWithinRoot } from "../../../../desktop/src/main/services/shared/utils";
@@ -238,9 +246,9 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
     sessionId: string | null,
     itemId: string | null,
     role: LaneShareGuestRole,
-  ): { kind: string | null; optionValues: Set<string> } | { refusal: LaneShareGuestRefusal } {
+  ): { kind: string | null; optionValues: Set<string>; approvals: readonly ProviderOption[] } | { refusal: LaneShareGuestRefusal } {
     const chat = deps.chat();
-    let match: { kind?: unknown; providerMetadata?: unknown; questions?: unknown } | undefined;
+    let match: PendingInputRequest | undefined;
     try {
       const pending = chat && sessionId ? chat.listPendingInputs({ sessionId }).requests : [];
       match = itemId ? pending.find((request) => request.itemId === itemId || request.requestId === itemId) : undefined;
@@ -262,30 +270,20 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
     if (!laneShareInputKindRight(role.rights, kind)) {
       return { refusal: { code: "lane_share_right_missing", message: "Your access to this shared lane does not include this decision." } };
     }
-    // The options the card offers, trimmed and in lower case: a guest's
-    // answer saves a choice only by picking one of these.
-    const optionValues = new Set<string>();
-    for (const question of Array.isArray(match.questions) ? match.questions : []) {
-      const options = question && typeof question === "object" ? (question as { options?: unknown }).options : null;
-      for (const option of Array.isArray(options) ? options : []) {
-        const value = option && typeof option === "object" ? (option as { value?: unknown }).value : null;
-        if (typeof value === "string") optionValues.add(value.trim().toLowerCase());
-      }
-    }
-    return { kind, optionValues };
-  }
-
-  /** Every picked option of an answer, trimmed and in lower case. */
-  function laneShareAnswerOptionValues(answerArgs: Record<string, unknown>): string[] {
-    const answers = answerArgs.answers;
-    if (!answers || typeof answers !== "object" || Array.isArray(answers)) return [];
-    const values: string[] = [];
-    for (const value of Object.values(answers as Record<string, unknown>)) {
-      for (const entry of Array.isArray(value) ? value : [value]) {
-        if (typeof entry === "string") values.push(entry.trim().toLowerCase());
-      }
-    }
-    return values;
+    // Read both option locations from the host's card. Only approvals use
+    // provider kinds. Keep the legacy nested value checks on other cards.
+    const approval = kind === "approval" || kind === "permissions" || kind === "plan_approval";
+    const nested = Array.isArray(match.questions)
+      ? match.questions.flatMap((question) => Array.isArray(question?.options) ? question.options : [])
+      : [];
+    const offered = [...nested, ...(approval && Array.isArray(match.options) ? match.options : [])]
+      .filter((option) => typeof option?.value === "string");
+    const optionValues = new Set(offered.map((option) => option.value.trim().toLowerCase()));
+    // These providers resolve approvals against fixed choices even on cards without options.
+    if (kind === "approval" && match.source === "opencode") return { kind, optionValues, approvals: OPENCODE_APPROVAL_OPTIONS };
+    if (kind === "approval" && match.source === "pi") return { kind, optionValues, approvals: PI_APPROVAL_OPTIONS };
+    const approvals = approval ? requestProviderOptions({ ...match, questions: [], options: offered }).options : [];
+    return { kind, optionValues, approvals };
   }
 
   /** Every free text in a guest's answer to a card: the typed reply and each answer value. */
@@ -709,9 +707,21 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
         if ("refusal" in card) return { ok: false, refusal: card.refusal };
         // A picked option saves the choice only when the card offers it as an
         // option: a typed "Always" in a question is a plain answer.
-        if (laneShareAnswerOptionValues(gateArgs).some((value) =>
-          LANE_SHARE_SESSION_WIDE_OPTION_VALUES.has(value) && card.optionValues.has(value)
-        )) return ownerOnlySave;
+        const picks = pickedOptionCandidates({
+          answers: gateArgs.answers as Record<string, string | string[]> | undefined,
+          responseText: typeof gateArgs.responseText === "string" ? gateArgs.responseText : null,
+        }, card.approvals);
+        if (picks.some((pick) => {
+          const value = pick.toLowerCase();
+          return LANE_SHARE_SESSION_WIDE_OPTION_VALUES.has(value) && card.optionValues.has(value);
+        })) return ownerOnlySave;
+        // ACP and Muse mint their own ids. A stale Allow button on a card
+        // with only remembered grants also needs the owner's decision.
+        const remembered = card.approvals.filter((option) => option.kind === "allow_always");
+        if (remembered.some((option) => picks.includes(option.id))) return ownerOnlySave;
+        if (decision === "accept" && remembered.length && !chooseProviderOption(card.approvals, "accept", picks)) {
+          return ownerOnlySave;
+        }
         // An approved plan returns the chat to its mode before the plan: that
         // mode must be one the owner allowed.
         if (card.kind === "plan_approval" && action !== "chat.dismissPendingInput" && gateArgs.decision !== "decline" && gateArgs.decision !== "cancel") {

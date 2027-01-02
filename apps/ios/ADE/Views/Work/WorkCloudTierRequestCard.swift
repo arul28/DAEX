@@ -221,6 +221,10 @@ final class WorkCloudTierRequestRuns: ObservableObject {
     }
     computers[facts.instanceId] = box
     if box.isMac { return .refused(CloudMacWords.unsupportedSentence("resize")) }
+    // A move already running from another screen or device owns this computer: no competing restart or move.
+    if let moves = try? await client.moves(), cloudMove(of: facts.instanceId, in: moves)?.isSettled == false {
+      return .refused("\(facts.computerName) is moving to a new computer now. Try again when it's done.")
+    }
     guard let change = cloudSizeChange(to: tier.kind, computerType: box.type, fromKey: facts.fromSizeKey) else {
       return .refused("\(cloudUnknownKindSentence) Change its size on the \(Brand.cloudName) page.")
     }
@@ -511,7 +515,7 @@ struct WorkCloudTierRequestCard: View {
       return cloudMoveQuestion(
         carries: cloudMoveCarries(
           scout: box?.botId != nil || botsStore.cloudScout(instanceId: facts.instanceId, machineKey: box?.machineKey) != nil,
-          noLane: box != nil && box?.laneId == nil
+          noLane: box.map { !$0.isBorrowed && $0.laneId == nil } ?? false
         ),
         from: kindNow(facts),
         then: lines

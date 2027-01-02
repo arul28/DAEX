@@ -1,7 +1,8 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { alertSignupBurst, recordSignupIp } from "../cloud/abuseSignals";
 import { captureGithubAppConnect } from "../cloud/analytics";
-import type { CloudEnv } from "../cloud/store";
+import { BlockLookupUnavailable, isCloudBlockedForRequest, isRequestIpBlocked } from "../cloud/blocks";
+import { reportCloudFailure, type CloudEnv } from "../cloud/store";
 import { logGithubApp } from "../logging";
 import { trustedWebClientOrigins } from "../trustedOrigin";
 import {
@@ -329,6 +330,7 @@ export async function handleAccountAuthRedeem(
     resultCode: "error" | "no_verified_email" | "two_factor_required" | "account_locked",
     logKind: string,
     userId = row.user_id,
+    clerkCreateStatus?: number,
   ): Promise<Response> => {
     const dropped = deleteToken(rt.config, tokens.accessToken);
     if (waitUntil) waitUntil(dropped); else await dropped;
@@ -338,6 +340,7 @@ export async function handleAccountAuthRedeem(
       userId,
       client: row.client_kind,
       kind: logKind,
+      clerkCreateStatus,
       connectMode: row.connect_mode,
     });
     return redeemJson(row, { status: "failed", resultCode });
@@ -358,6 +361,11 @@ export async function handleAccountAuthRedeem(
   const githubUser = userRead.user;
   const verifiedEmails = emailsRead.ok ? emailsRead.emails : [];
 
+  // Refuse explicit IP-prefix blocks before resolving or creating any Clerk account.
+  if (await isRequestIpBlocked(env as GithubAppEnv & CloudEnv, request)) {
+    return dropAndFail("account_locked", "account_blocked", row.user_id);
+  }
+
   const resolved = await resolveOrCreateClerkUserForGithub(
     env,
     rt.db,
@@ -372,17 +380,34 @@ export async function handleAccountAuthRedeem(
       || resolved.kind === "account_locked"
       ? resolved.kind
       : "error";
-    return dropAndFail(resultCode, resolved.kind);
+    return dropAndFail(resultCode, resolved.kind, row.user_id, resolved.clerkCreateStatus);
+  }
+
+  // Record the new account's sign-up IP immediately so a later transient error
+  // never causes `recordSignupIp` / `alertSignupBurst` to be skipped on retry.
+  if (resolved.isNewAccount) {
+    const noted = noteSignupAddress(request, env, resolved.userId, Date.now());
+    if (waitUntil) waitUntil(noted); else await noted;
+  } else {
+    // Existing matched accounts still undergo full account + identity block checks
+    // before minting a Clerk ticket or overwriting grants.
+    let blocked = false;
+    try {
+      blocked = await isCloudBlockedForRequest(env as GithubAppEnv & CloudEnv, resolved.userId, request);
+    } catch (error) {
+      if (error instanceof BlockLookupUnavailable) {
+        reportCloudFailure("github_app.block_lookup_unavailable", { surface: "worker", component: "github-app" });
+        return dropAndFail("error", "block_lookup_unavailable", resolved.userId);
+      }
+      throw error;
+    }
+    if (blocked) {
+      return dropAndFail("account_locked", "account_blocked", resolved.userId);
+    }
   }
 
   // Mint the Clerk ticket BEFORE saving/overwriting `github_app_grants`, so a
   // ticket failure never replaces an existing healthy grant or leaks a token.
-  // Before the steps that can fail: the account is made, and a retry finds it no longer new.
-  if (resolved.isNewAccount) {
-    const noted = noteSignupAddress(request, env, resolved.userId, Date.now());
-    if (waitUntil) waitUntil(noted); else await noted;
-  }
-
   const ticket = await mintClerkSignInTicket(env, resolved.userId);
   if (!ticket) {
     return dropAndFail("error", "clerk_error", resolved.userId);

@@ -983,8 +983,12 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
       pendingNetworkCount: result.pendingNetworkCount,
       framesPainted: result.framesPainted,
     } : {};
+    const waitFields = domain === "mac_desktop" && action === "wait" ? {
+      waitedMs: result.waitedMs, matched: result.matched, reason: result.reason,
+      truncated: observation.truncated, truncatedReason: observation.truncatedReason, stalledApps: observation.stalledApps,
+    } : {};
     return { ...envelope, result: action === observe ? { ...targetScope(domain, observation), ...current.diff, timing }
-      : { ok: result.ok, ...settleFields, effect: result.effect, resolved: result.resolved, observation: { ...targetScope(domain, observation), ...current.diff }, timing } };
+      : { ok: result.ok, ...settleFields, ...waitFields, effect: result.effect, resolved: result.resolved, observation: { ...targetScope(domain, observation), ...current.diff }, timing } };
   }
 
   const plan = parseSteps(domain, input.steps);
@@ -1093,8 +1097,13 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
             approval: result.approval ?? result.navigationApproval, status: result.status });
         }
         if (result.ok === false || result.success === false || result.focus === "none" || (step.action === "settle" && result.settled === false)) {
+          if (domain === "mac_desktop" && step.action === "wait" && record(result.observation)) {
+            observation = result.observation;
+            current = screen(observation, current.baseline);
+          }
           return finish("refused", {
             stoppedAt: completed + 1,
+            ...(step.action === "wait" && domain === "mac_desktop" ? { waitedMs: result.waitedMs } : {}),
             effect: result.effect,
             reason: result.reason ?? result.message ?? (step.action === "settle" ? "Screen did not settle before timeout." : undefined),
           });

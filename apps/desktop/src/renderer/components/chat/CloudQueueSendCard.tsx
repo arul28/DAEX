@@ -3,9 +3,10 @@ import type { CloudLaunchRecord } from "../../../shared/accountCloudLaunches";
 import { captureError } from "../../../shared/sentry/capture";
 import { openExternalUrl } from "../../lib/openExternal";
 import { Banner } from "../ui/notice";
+import { CloudSignInStep } from "./launch/CloudSignInStep";
 import { CloudSignInCodeField, CopyHiddenCloudCode } from "./launch/CloudSignInCodeField";
 import { useStreamerMode } from "../../lib/streamerMode";
-import { cloudSignInStepWords } from "../../../shared/cloudSignInStep";
+import { cloudSignInStepWords, isCloudSignInVerifying } from "../../../shared/cloudSignInStep";
 import { BRAND } from "../../../shared/brand";
 
 /** A message this pane queued for an ADE Cloud chat whose computer was asleep, gone, or moving or changing size. */
@@ -131,11 +132,19 @@ export function CloudQueueSendCard({
   const signIn = record?.state === "waiting_for_sign_in" ? record.signIn ?? null : null;
   const approval = record?.state === "needs_approval" ? record.approval : null;
   // The step's words, as on a launch card (no free-model move: this chat keeps its provider). Worked out on each render.
-  const words = signIn ? cloudSignInStepWords(signIn, Date.now(), streamerMode) : null;
-  const signInLine = words ? [signIn?.kind === "api_key" || signIn?.kind === "desktop" ? null : words.instruction, words.timeLeft, words.charge].filter(Boolean).join(" ") : "";
+  if (signIn && (signIn.provider === "claude" || signIn.kind === "terminal")) {
+    return <CloudSignInStep signIn={signIn} instanceId={record?.instanceId ?? null} machineKey={record?.machineKey} launchId={null} onChanged={read} />;
+  }
+  const words = signIn ? cloudSignInStepWords(signIn, streamerMode) : null;
+  const verifying = signIn != null && isCloudSignInVerifying(signIn);
+  const signInLine = verifying
+    ? [`Waiting for ${signIn.label} to confirm your code.`, words?.charge].filter(Boolean).join(" ")
+    : words
+      ? [signIn?.kind === "api_key" || signIn?.kind === "desktop" ? null : words.instruction, words.charge].filter(Boolean).join(" ")
+      : "";
   const actions = [
     ...(failed ? [{ label: "Put back", onClick: () => { onRestore(send.text); onDone(); } }] : []),
-    ...(signIn?.url ? [{ label: "Open sign-in", onClick: () => openExternalUrl(signIn.url!) }] : []),
+    ...(signIn?.url ? [{ label: verifying ? "Open sign-in again" : "Open sign-in", onClick: () => openExternalUrl(signIn.url!) }] : []),
     ...(approval ? [{ label: "Confirm", onClick: () => openExternalUrl(approval.url) }] : []),
   ];
   return (
@@ -144,9 +153,9 @@ export function CloudQueueSendCard({
       style={style}
       model={{
         id: "chat-cloud-continue",
-        tone: failed ? "error" : signIn || approval ? "warning" : started ? "success" : "info",
-        busy: !failed && !started && !signIn && !approval,
-        title: launchTitle(record, words?.reason ?? null),
+        tone: failed ? "error" : signIn || approval ? (verifying ? "info" : "warning") : started ? "success" : "info",
+        busy: verifying || (!failed && !started && !signIn && !approval),
+        title: verifying ? "Verifying sign-in…" : launchTitle(record, words?.reason ?? null),
         detail: failed
           ? "Your message wasn't sent. Put it back in the box to send it again."
           : started
@@ -158,7 +167,7 @@ export function CloudQueueSendCard({
           ? streamerMode
             ? <CopyHiddenCloudCode code={signIn.userCode} />
             : <span className="select-all font-mono text-[18px] tabular-nums tracking-[0.12em]" aria-label="Sign-in code">{signIn.userCode}</span>
-          : signIn?.jobId && (signIn.needsPastedCode || signIn.kind === "url_paste")
+          : signIn?.jobId && (signIn.needsPastedCode ?? signIn.kind === "url_paste")
             ? <CloudSignInCodeField key={`${signIn.jobId}:${signIn.url ?? ""}`} jobId={signIn.jobId} instanceId={record?.instanceId ?? null} className="text-[12px]" onSent={read} />
             : undefined,
         dismiss: failed || started ? { onDismiss: onDone } : undefined,

@@ -459,7 +459,7 @@ final class PushNotificationService: ObservableObject, PublishesOnlyChanges {
             }
 
             if let sync = SyncService.shared, sync.hasPairedHost {
-                let machineKey = sync.focusedMachineKey
+                let machineKey = sync.workspaceMachineKey
                 if let machineKey { registeredMachineKeys.remove(machineKey) }
                 guard sync.canSendPushCommands else {
                     if accountRegistered {
@@ -503,7 +503,7 @@ final class PushNotificationService: ObservableObject, PublishesOnlyChanges {
                             sentPushToken: args["apnsToken"] != nil
                         ) {
                             registerPending = true
-                        } else if sync.focusedMachineKey == machineKey {
+                        } else if sync.workspaceMachineKey == machineKey {
                             registeredMachineKeys.insert(machineKey)
                         }
                     }
@@ -1057,7 +1057,7 @@ final class PushNotificationService: ObservableObject, PublishesOnlyChanges {
         }
     }
 
-    /// The primary computer is ready for requests. Registers with it unless it
+    /// The workspace owner is ready for requests. Registers with it unless it
     /// already took this launch's latest registration: a launch asks for one
     /// before any computer is connected, and the account's own registration
     /// succeeds without the computer ever hearing of it.
@@ -1066,7 +1066,7 @@ final class PushNotificationService: ObservableObject, PublishesOnlyChanges {
             await retryRegistrationIfWaitingForMachine()
             return
         }
-        guard let machineKey = SyncService.shared?.focusedMachineKey,
+        guard let machineKey = SyncService.shared?.workspaceMachineKey,
               !registeredMachineKeys.contains(machineKey),
               apnsTokenHex != nil || liveActivityPushToStartTokenHex != nil else { return }
         await registerDevice()

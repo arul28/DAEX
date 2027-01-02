@@ -8,6 +8,7 @@ import type { AiSettingsStatus, ProjectConfigSnapshot } from "../../../../shared
 import type { OpenCodeProviderAuthMethods } from "../../../../shared/types/config";
 import { openCodeProviderDisplayName } from "../../../../shared/opencodeProviders";
 import { getLocalProviderDefaultEndpoint, type LocalProviderFamily } from "../../../../shared/modelRegistry";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { BRAND } from "../../../../shared/brand";
 import type { ApiKeySource, OpenCodeProviderDetail } from "../OpenCodeProviderDetailModal";
 import { prettifyProviderId } from "./providerUi";
@@ -20,7 +21,7 @@ const KIMI_PROVIDER_ID = "kimi-for-coding";
 // Providers that have a tile of their own on this page. OpenCode's inventory
 // also reports them, and listing them again under OpenCode read as a second,
 // half-empty copy ("devin · Connected · 0 models").
-const OPENCODE_CATALOG_EXCLUDED_IDS = new Set(["cursor", "ollama", "lmstudio", "devin"]);
+const OPENCODE_CATALOG_EXCLUDED_IDS = new Set([ "ollama", "lmstudio", "devin"]);
 
 const LOCAL_PROVIDER_SPECS: Array<{
   provider: LocalProviderFamily;
@@ -165,7 +166,9 @@ export function openCodeCatalogOf(
   const apiById = new Map(API_KEY_PROVIDERS.map((p) => [p.provider, p] as const));
 
   const upsert = (id: string, patch: Partial<OpenCodeProviderDetail> = {}) => {
-    if (OPENCODE_CATALOG_EXCLUDED_IDS.has(id)) return;
+    // Managed by the API connections card. The legacy key sheet would create
+    // a different, machine-local credential under the same provider ID.
+    if (OPENCODE_CATALOG_EXCLUDED_IDS.has(id) || isOpenCodeApiConnectionProviderId(id)) return;
     const apiSpec = apiById.get(id);
     const inventory = inventoryById.get(id);
     const prev = byId.get(id);

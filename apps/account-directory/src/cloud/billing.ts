@@ -5,14 +5,17 @@ import { unsettledPhoneMilli, unsettledPhoneMilliByUser } from "./credits";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type CloudWaitUntil } from "./analytics";
 import { CLOUD_WEB_BILLING_RETURN_PARAM, type CloudBillingReturnOutcome, type CloudCheckoutResult, type CloudFreeUnlockResult, type CloudPlanCleanupPick } from "./contract";
-import { freeModelsHoldOf, unlockFreePlanWithCard } from "./freePlanGithub";
+import { canUnlockFreeWithCard, unlockFreePlanWithCard } from "./freePlanGithub";
 import { claimCardForFreeUnlock, isCloudBlocked, sendOwnerAlert } from "./blocks";
 import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
-import { accountEmail, sendCloudEmail } from "./email";
+import { accountEmail, OPEN_CLOUD_SETTINGS_URL, sendCloudEmail, SUPPORT_MAILTO } from "./email";
 import { json } from "./http";
+import { reportProviderFailure } from "../operationalFailures";
 import { cloudReturnPageHtml } from "./returnPage";
 import { checkPlanCleanupPick, planCleanupFor, planCleanupTargetOf, recordPlanCleanupPick, waitingPlanOf, warnPlanCleanupAhead } from "./planCleanup";
-import { CLOUD_PLANS, PAID_PLAN_RANK, type CloudPaidPlanId } from "./plans";
+import { CLOUD_PLANS, CREDIT_SCALE, PAID_PLAN_RANK, type CloudPaidPlanId } from "./plans";
+import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
+import type { GravityEnv } from "./gravity";
 import { reportGravityConversion } from "./gravityAdvertiser";
 import { ownerLogStatement } from "./settings";
 import {
@@ -376,14 +379,12 @@ async function detachRefusedCard(env: CloudEnv, userId: string, paymentMethodId:
   }
 }
 
-const CARD_USED_MESSAGE = "This card already unlocked free credits on another DAEX account. Pick a plan, or wait until your GitHub account is 30 days old.";
-const CARD_REFUSED_MESSAGE = "This card can't unlock free credits. Pick a plan, or wait until your GitHub account is 30 days old.";
+const CARD_USED_MESSAGE = "This card already verified another DAEX account. Try a different card.";
+const CARD_REFUSED_MESSAGE = "This card can't verify your DAEX account. Try a different card.";
 
 /**
- * `POST /cloud/billing/free-unlock`: a card saved with no charge starts the
- * free hours of a GitHub account younger than 30 days (`freePlanGithub.ts`),
- * and unlocks ADE Free Models for any GitHub hold but a check still running
- * (no GitHub, or one another ADE account used: the free hours stay held then).
+ * `POST /cloud/billing/free-unlock`: a card raises limits on unverified Free
+ * accounts. It also unlocks held models and lifts a GitHub age hold.
  * A card already on file unlocks at once; otherwise this answers a Stripe
  * Checkout in setup mode (nothing is charged), and its
  * `checkout.session.completed` unlocks.
@@ -392,9 +393,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
   const waitUntil: CloudWaitUntil = ctx.waitUntil ?? ((promise) => { void promise; });
   const account = await loadLiveAccount(env, userId, ctx.now);
   if (account.free_card_unlocked_at != null) return { url: null, unlocked: true };
-  // `freeModelsHoldOf`: on a Free account with no card on file; a check still running clears on its own.
-  const hold = freeModelsHoldOf(account);
-  if (!hold || hold === "github_checking") {
+  if (!await canUnlockFreeWithCard(env, account)) {
     throw new CloudBillingError("nothing_to_unlock", "Your free credits don't need a card.", 409);
   }
   if (!env.STRIPE_SECRET_KEY?.trim()) {
@@ -432,7 +431,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
       // Stripe 2026-09-30.endive replaced `payment_method_types` with `allowed_payment_method_types`.
       "allowed_payment_method_types[0]": "card",
       "payment_method_options[card][request_three_d_secure]": "any",
-      "custom_text[submit][message]": "$0.00 — you won't be charged. This is a one-time check to unlock free DAEX Cloud hours.",
+      "custom_text[submit][message]": "Save a card to verify your DAEX account. You won't be charged.",
       success_url: back("card"),
       cancel_url: back("card_cancelled"),
     });
@@ -471,7 +470,16 @@ const REFUSED_TOLD = "free_unlock_refused";
 /** Emails why the card was refused. A send that failed leaves the row as it is, so the backstop's next look tries again, under one key so it arrives once. */
 async function tellCardRefused(env: CloudEnv, userId: string, refusedKey: string, taken: boolean): Promise<void> {
   // Told why only when the card is another account's: a blocked card is never named as blocked.
-  const result = await sendCloudEmail(env, { userId, subject: "Your card didn't unlock DAEX Cloud free credits", text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, idempotencyKey: refusedKey });
+  const result = await sendCloudEmail(env, {
+    userId,
+    kind: "billing",
+    badge: { label: "VERIFICATION", tone: "amber" },
+    subject: "Your card didn't verify your DAEX account",
+    text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE,
+    action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+    secondary: { label: "Questions? Contact support", url: SUPPORT_MAILTO },
+    idempotencyKey: refusedKey,
+  });
   if (result !== "failed") await env.DB.prepare("update cloud_owner_alerts set kind = ? where alert_key = ?").bind(REFUSED_TOLD, refusedKey).run();
 }
 
@@ -491,7 +499,7 @@ export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, us
 
 /**
  * A setup-mode Checkout finished: the card is saved (its SetupIntent
- * succeeded), so the free hours unlock, if the card's fingerprint isn't
+ * succeeded), so the account can be verified if the card's fingerprint isn't
  * already another account's free unlock or on the block list. The webhook and
  * the backstop both call it, so it may run again for one session: the unlock
  * and the card's claim are once-only in SQL, an account already unlocked
@@ -505,8 +513,8 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
   const metadata = objectOf(session.metadata);
   const userId = textOf(session.client_reference_id) ?? textOf(metadata?.ade_user_id);
   if (!userId) return false;
-  const live = await env.DB.prepare(`select free_card_unlocked_at from cloud_accounts where user_id = ?1 and deleted_at is null
-    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<{ free_card_unlocked_at: number | null }>();
+  const live = await env.DB.prepare(`select * from cloud_accounts where user_id = ?1 and deleted_at is null
+    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<AccountRow>();
   if (!live) {
     logCloud("cloud.free_unlock_no_account", { status: textOf(session.status) });
     return false;
@@ -523,7 +531,6 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_setup_intent", { userId });
     return false;
   }
-  if (live.free_card_unlocked_at != null) return false;
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
   const refused = await env.DB.prepare("select kind from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ kind: string }>();
   if (refused) {
@@ -543,6 +550,9 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_fingerprint", { userId });
     return false;
   }
+  // GitHub may have verified the account while Checkout was open or Stripe
+  // answered. Leave the saved card alone and don't spend its one free unlock.
+  if (!await canUnlockFreeWithCard(env, live)) return false;
   const claim = await claimCardForFreeUnlock(env, userId, fingerprint, { now, waitUntil });
   if (claim !== "claimed") {
     logCloud("cloud.free_unlock_card_refused", { userId, claim, source: "checkout" });
@@ -956,7 +966,6 @@ export async function cancelAccountSubscription(
   if (others.length) reportCloudFailure("cloud.subscription_left_on_customer", { userId: account.user_id, reason, subscriptionIds: others.join(",") });
   // Live on the deleted person's customer and naming nobody: maybe theirs, so the owner looks.
   if (unnamed.length) await alertDeletedAccountBilled(env, account, "unnamed", unnamed.join(", "));
-  if (!ids.size && !recorded) return 0;
   for (const id of ids) {
     try {
       await stripeRequest(env, "DELETE", `/subscriptions/${encodeURIComponent(id)}`, { prorate: "false", invoice_now: "false" });
@@ -964,8 +973,16 @@ export async function cancelAccountSubscription(
       if (!(error instanceof StripeRequestError && error.status === 404)) throw error;
     }
   }
-  await env.DB.prepare("update cloud_accounts set plan = 'free', stripe_subscription_id = null, stripe_status = null, extra_enabled = 0, extra_owed_milli = 0, cancel_at_period_end = 0, comp_plan = null, comp_until = null, comp_note = null, comp_granted_at = null, updated_at = ? where user_id = ?")
-    .bind(now, account.user_id).run();
+  // Always clear plan and comp fields (including gifted/comped accounts with no Stripe subscription).
+  const cleared = await env.DB.prepare(`
+    update cloud_accounts
+    set plan = 'free', stripe_subscription_id = null, stripe_status = null, extra_enabled = 0, extra_owed_milli = 0,
+        cancel_at_period_end = 0, comp_plan = null, comp_until = null, comp_note = null, comp_granted_at = null, updated_at = ?
+    where user_id = ?
+      and (plan <> 'free' or stripe_subscription_id is not null or stripe_status is not null
+        or extra_enabled <> 0 or extra_owed_milli <> 0 or cancel_at_period_end <> 0 or comp_plan is not null)
+  `).bind(now, account.user_id).run();
+  if (!ids.size && !recorded && (cleared.meta?.changes ?? 0) === 0) return 0;
   logCloud(reason === "blocked_account" ? "cloud.subscription_cancelled_for_blocked_account" : "cloud.subscription_cancelled_for_deleted_account", { userId: account.user_id, cancelled: ids.size });
   return ids.size;
 }
@@ -1197,10 +1214,11 @@ async function userForSubscription(env: CloudEnv, subscription: SubscriptionFact
 async function announceChange(env: CloudEnv, before: AccountRow, after: AccountRow, options: { pickMade?: boolean } = {}): Promise<void> {
   const waitingBefore = waitingPlanOf(before);
   const waitingAfter = waitingPlanOf(after);
+  let warnedAhead = false;
   if (waitingAfter && waitingAfter !== waitingBefore && !options.pickMade) {
     // Its own failure must not cost the past-due or restored email below: Stripe's retry sees no change and never sends it.
     try {
-      await warnPlanCleanupAhead(env, after, await listComputers(env, after.user_id), waitingAfter);
+      warnedAhead = await warnPlanCleanupAhead(env, after, await listComputers(env, after.user_id), waitingAfter);
     } catch (error) {
       reportCloudFailure("cloud.plan_cleanup_warn_ahead_failed", { userId: after.user_id, message: error instanceof Error ? error.message : "unknown" });
     }
@@ -1211,18 +1229,128 @@ async function announceChange(env: CloudEnv, before: AccountRow, after: AccountR
     logCloud("cloud.billing_past_due", { userId: after.user_id });
     await sendCloudEmail(env, {
       userId: after.user_id,
+      kind: "billing",
+      badge: { label: "ACTION NEEDED", tone: "red" },
       subject: "Your DAEX Cloud payment didn't go through",
+      rows: [
+        { title: "Status", detail: "Payment failed" },
+        { title: "Current credits", detail: "Free plan allowance" },
+        { title: "Extra credits", detail: "Paused until payment succeeds" },
+      ],
       text: "We couldn't charge your card, so your account is on the free plan's credits and extra credits are off. Update your card in DAEX to get your plan back.",
+      action: { label: "Update payment method", url: OPEN_CLOUD_SETTINGS_URL },
+      secondary: { label: "Need help? Contact support", url: SUPPORT_MAILTO },
     });
     return;
   }
   if (wasPastDue && !isPastDue && after.plan === "paid") {
     logCloud("cloud.billing_restored", { userId: after.user_id });
+    const restoredPlan = CLOUD_PLANS[stripePlanIdOf(after)];
     await sendCloudEmail(env, {
       userId: after.user_id,
+      kind: "billing",
+      badge: { label: "PLAN RESTORED", tone: "green" },
       subject: "Your DAEX Cloud plan is back",
+      rows: [
+        { title: "Plan", detail: `DAEX Cloud ${restoredPlan.label}` },
+        { title: "Status", detail: "Active" },
+      ],
       text: "Your payment went through, so your plan and its credits are back.",
+      action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
     });
+    return;
+  }
+
+  // Paid subscription lifecycle confirmations (new plan, upgrade/switch, scheduled cancel, ended back to Free).
+  // Best-effort: a notification/pricing read error must never fail Stripe webhook delivery after the plan change committed.
+  try {
+    const beforeStripe = stripePlanIdOf(before);
+    const afterStripe = stripePlanIdOf(after);
+    const formatUtcDate = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+    const formatCredits = async (userId: string, milli: number) => {
+      const scale = await pricingV3Reaches(env as GravityEnv, userId, await pricingV3Mode(env as GravityEnv)) ? CREDIT_SCALE : 1;
+      return (Math.round((milli * scale) / 100) / 10).toLocaleString("en-US");
+    };
+    if (beforeStripe === "free" && afterStripe !== "free" && after.plan === "paid") {
+      const planMeta = CLOUD_PLANS[afterStripe];
+      const creditsLabel = await formatCredits(after.user_id, planMeta.includedMilli);
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "PLAN ACTIVE", tone: "green" },
+        subject: `Welcome to DAEX Cloud ${planMeta.label}`,
+        preheader: `${creditsLabel} monthly credits and up to ${planMeta.computerLimit} cloud computers are ready.`,
+        rows: [
+          { title: "Plan", detail: `DAEX Cloud ${planMeta.label}` },
+          { title: "Monthly credits", detail: creditsLabel },
+          { title: "Cloud computers", detail: `Up to ${planMeta.computerLimit} at once` },
+          { title: "Included", detail: "Unlimited Small Linux & Cloud iPhone" },
+        ],
+        text: `Thanks for upgrading to DAEX Cloud ${planMeta.label}. Your credits are active right now and renew automatically every month.`,
+        action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        secondary: { label: "Questions? Contact support", url: SUPPORT_MAILTO },
+        idempotencyKey: `billing-plan-active/${after.user_id}/${after.stripe_subscription_id ?? afterStripe}`,
+      });
+      return;
+    }
+    if (beforeStripe !== "free" && afterStripe !== "free" && beforeStripe !== afterStripe && after.plan === "paid") {
+      const planMeta = CLOUD_PLANS[afterStripe];
+      const creditsLabel = await formatCredits(after.user_id, planMeta.includedMilli);
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "PLAN UPDATED", tone: "violet" },
+        subject: `Your DAEX Cloud plan is now ${planMeta.label}`,
+        preheader: `Your account is now on ${planMeta.label} (${creditsLabel} monthly credits).`,
+        rows: [
+          { title: "New plan", detail: `DAEX Cloud ${planMeta.label}` },
+          { title: "Monthly credits", detail: creditsLabel },
+          { title: "Cloud computers", detail: `Up to ${planMeta.computerLimit} at once` },
+        ],
+        text: `Your DAEX Cloud subscription has been updated to ${planMeta.label}. Your new limits are active now.`,
+        action: { label: "Open DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `billing-plan-switched/${after.user_id}/${beforeStripe}-${afterStripe}/${after.period_start}`,
+      });
+      return;
+    }
+    if (before.plan === "paid" && after.plan === "paid" && before.cancel_at_period_end === 0 && after.cancel_at_period_end === 1 && !warnedAhead) {
+      const planMeta = CLOUD_PLANS[afterStripe];
+      const endsOn = formatUtcDate(after.period_end);
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "SUBSCRIPTION", tone: "neutral" },
+        subject: `Your DAEX Cloud ${planMeta.label} plan ends on ${endsOn}`,
+        preheader: `You keep ${planMeta.label} access until ${endsOn}, then move to Free.`,
+        rows: [
+          { title: "Current plan", detail: `DAEX Cloud ${planMeta.label}` },
+          { title: "Active until", detail: `${endsOn} (UTC)` },
+          { title: "After that", detail: "Free plan (lanes & chats stay)" },
+        ],
+        text: `Your DAEX Cloud ${planMeta.label} subscription is set to cancel at the end of your billing period. You can keep using all ${planMeta.label} features until ${endsOn}, or resume anytime in DAEX Cloud settings.`,
+        action: { label: "Manage billing", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `billing-canceling/${after.user_id}/${after.period_end}`,
+      });
+      return;
+    }
+    if (before.plan === "paid" && after.plan === "free") {
+      await sendCloudEmail(env, {
+        userId: after.user_id,
+        kind: "billing",
+        badge: { label: "SUBSCRIPTION", tone: "neutral" },
+        subject: "Your DAEX Cloud account is now on the Free plan",
+        preheader: "Your paid subscription ended — your lanes and chats stay in your account.",
+        rows: [
+          { title: "Current plan", detail: "Free" },
+          { title: "Lanes & chats", detail: "Kept in your account" },
+        ],
+        text: "Your paid DAEX Cloud subscription has ended, and your account is now on the Free plan. You can upgrade again anytime in DAEX Cloud settings.",
+        action: { label: "View plans in DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+        idempotencyKey: `billing-ended/${after.user_id}/${before.stripe_subscription_id ?? after.period_end}`,
+      });
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.billing_lifecycle_email_failed", { userId: after.user_id, message: error instanceof Error ? error.message : "unknown" });
   }
 }
 
@@ -1390,7 +1518,7 @@ export async function applyCheckout(env: CloudEnv, userId: string, subscription:
   let account = await loadAccount(env, userId, now);
   const cancelDuplicate = async (): Promise<void> => {
     // Two Checkouts finished: keep the first plan and don't leave the person paying twice.
-    await stripeRequest(env, "DELETE", `/subscriptions/${encodeURIComponent(subscription.id)}`);
+    await stripeRequest(env, "DELETE", `/subscriptions/${encodeURIComponent(subscription.id)}`, { prorate: "false", invoice_now: "false" });
     reportCloudFailure("cloud.duplicate_subscription_cancelled", { userId, subscriptionId });
     await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud double purchase to refund", text: `Subscription ${subscription.id} duplicated an existing plan and was cancelled. Refund its first invoice.` });
   };
@@ -1599,11 +1727,31 @@ async function claimStripeEvent(env: CloudEnv, eventId: string, type: string, no
   return retaken.meta.changes === 1 ? "claimed" : "in_progress";
 }
 
+// A wrong signing secret rejects every delivery. Count only distinct, fresh delivery seconds
+// with a full digest, never parse an unsigned body or write to D1 on this public endpoint.
+let rejectedDeliveries: number[] = [];
+function noteWebhookMismatch(header: string | null, now: number): void {
+  const match = /^t=(\d+)(?:,v1=[a-fA-F0-9]{64})+(?:,v0=[a-fA-F0-9]{64})?$/.exec(header ?? "");
+  if (!match || Math.abs(now / 1000 - Number(match[1])) > SIGNATURE_TOLERANCE_SECONDS) return;
+  const second = Number(match[1]);
+  rejectedDeliveries = rejectedDeliveries.filter((at) => Math.abs(now / 1000 - at) <= SIGNATURE_TOLERANCE_SECONDS);
+  if (rejectedDeliveries.includes(second)) return;
+  rejectedDeliveries = [...rejectedDeliveries.slice(-4), second];
+  if (rejectedDeliveries.length === 5) {
+    rejectedDeliveries = [];
+    reportProviderFailure("cloud.stripe_webhook_verification_failed", {
+      provider: "stripe", step: "verify_signature", code: "signature_mismatch",
+    }, "cloud", { status: 400, distinctSeconds: 5, windowSeconds: SIGNATURE_TOLERANCE_SECONDS });
+  }
+}
+
 async function handleStripeWebhook(request: Request, env: CloudEnv, waitUntil: CloudWaitUntil): Promise<Response> {
   if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
   const secret = env.STRIPE_WEBHOOK_SECRET?.trim();
   if (!secret) {
-    logCloud("cloud.stripe_webhook_not_configured");
+    reportProviderFailure("cloud.stripe_webhook_not_configured", {
+      provider: "stripe", step: "configuration", code: "missing_secret",
+    }, "cloud", { status: 503 });
     return json({ error: "not configured" }, 503);
   }
   const now = Date.now();
@@ -1613,9 +1761,12 @@ async function handleStripeWebhook(request: Request, env: CloudEnv, waitUntil: C
     return json({ error: "payload too large" }, 413);
   }
   const rawBody = read.text;
-  if (!await verifyStripeSignature(rawBody, request.headers.get("stripe-signature"), secret, now)) {
+  const signature = request.headers.get("stripe-signature");
+  if (!await verifyStripeSignature(rawBody, signature, secret, now)) {
+    if (rawBody.trimStart().startsWith("{") && /"object"\s*:\s*"event"/.test(rawBody)) noteWebhookMismatch(signature, now);
     return json({ error: "invalid signature" }, 400);
   }
+  rejectedDeliveries = [];
   let event: StripeObject;
   try {
     event = JSON.parse(rawBody) as StripeObject;

@@ -8,6 +8,268 @@ import XCTest
 /// hides a project that a machine still shows.
 final class AccountProjectsJoinTests: XCTestCase {
 
+  #if DEBUG
+  @MainActor
+  func testMcpProjectAccountSurvivesStaleEditsAndRemovalWithoutSubstitution() async throws {
+    let storeProject = project("a", name: "storefront")
+    let other = project("b", name: "marketing")
+    let work = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "sentry", "url": "https://mcp.sentry.dev/mcp", "transport": "http",
+      "connectionId": "id-work", "enabled": true,
+    ]))
+    let personal = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "sentry-personal", "url": "https://mcp.sentry.dev/mcp", "transport": "http",
+      "connectionId": "id-personal", "enabled": true, "headerNames": ["Authorization"],
+      "projects": ["mode": "only", "projects": [storeProject.repoKey]],
+    ]))
+    let client = PreviewMcpRegistryClient(servers: [work], vaultKeys: [])
+    let store = McpRegistryStore(client: client)
+    let before = try await store.projectSettings(for: storeProject)
+    let error = await store.saveServer(
+      personal, secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "personal-example")],
+      editing: nil, replacingIn: storeProject, confirmedAccounts: [work], reviewedProject: before
+    )
+    XCTAssertNil(error)
+    XCTAssertTrue(store.hasSavedAuthHeader(for: personal))
+    let keys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keys, ["mcp/_id-personal/header/Authorization"])
+    let conflict = await store.saveProjectAccess(.defaultAccess, for: storeProject, original: before)
+    XCTAssertNotNil(conflict)
+
+    let saved = try await store.projectSettings(for: storeProject)
+    XCTAssertTrue(saved.access.allowsConnection(personal, projectKeys: storeProject.mcpScopeKeys))
+    XCTAssertFalse(saved.access.allowsConnection(work, projectKeys: storeProject.mcpScopeKeys))
+    let unaffected = try await store.projectSettings(for: other)
+    XCTAssertTrue(unaffected.access.allowsConnection(work, projectKeys: other.mcpScopeKeys))
+    XCTAssertFalse(unaffected.access.allowsConnection(personal, projectKeys: other.mcpScopeKeys))
+
+    // Another computer removes and recreates the account with its old tool name.
+    var replacement = personal
+    replacement.connectionId = "id-replacement"
+    XCTAssertFalse(store.hasSavedAuthHeader(for: replacement))
+    let current = try await client.readSettings(fence: client.currentAccountFence())
+    try await client.writeSettings(servers: [work, replacement], pin: nil,
+                                   expected: current.comparedRows(), fence: client.currentAccountFence())
+    let after = try await store.projectSettings(for: storeProject)
+    XCTAssertFalse(after.access.allowsConnection(work, projectKeys: storeProject.mcpScopeKeys))
+    XCTAssertFalse(after.access.allowsConnection(replacement, projectKeys: storeProject.mcpScopeKeys))
+
+    // Old editors cannot update the sign-in that took over the same name.
+    var paused = personal
+    paused.enabled = false
+    let stale = await store.saveServer(paused, secrets: [], editing: personal)
+    XCTAssertNotNil(stale)
+    XCTAssertEqual(store.server(named: personal.name), replacement)
+    client.accountFence = "next-account"
+    let switched = await store.removeServer(work)
+    XCTAssertFalse(switched)
+    let unchanged = try await client.readSettings(fence: client.currentAccountFence())
+    XCTAssertEqual(unchanged.servers, [work, replacement])
+    XCTAssertEqual(unchanged.project(storeProject).access, after.access)
+  }
+  @MainActor
+  func testMcpDestinationChangeRetriesOnlyTheOldAccountsSignInCleanup() async throws {
+    let original = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "errors", "url": "https://old.example/mcp", "transport": "http",
+      "connectionId": "original", "enabled": true,
+    ]))
+    let token = McpRegistryServerItem.oauthTokenKey(server: original.vaultSlot)
+    let marker = McpRegistryServerItem.oauthRequiredKey(server: original.vaultSlot)
+    let unrelated = McpRegistryServerItem.oauthTokenKey(server: "another")
+    let client = PreviewMcpRegistryClient(servers: [original], vaultKeys: [token, marker, unrelated])
+    let store = McpRegistryStore(client: client)
+    var moved = original
+    moved.url = "https://new.example/mcp"
+    client.failNextVaultDelete = true
+    let error = await store.saveServer(moved, secrets: [], editing: original)
+    XCTAssertNil(error)
+    XCTAssertEqual(store.retryCredentialsFor?.url, moved.url)
+    await store.retryCredentialUpdate()
+    let keys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keys, [unrelated])
+    XCTAssertNil(store.retryCredentialsFor)
+  }
+
+  @MainActor
+  func testMcpDestinationAndSecretEditStagesNewSlotAndPreservesProjectAssociation() async throws {
+    let storeProject = project("a", name: "storefront")
+    let legacy = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "errors", "url": "https://old.example/mcp", "transport": "http",
+      "headerNames": ["Authorization", "X-Team"], "enabled": true,
+      "where": ["mode": "only", "machines": ["mac_studio", "macbook_pro"]],
+    ]))
+    let oldAuthKey = McpRegistryServerItem.vaultSecretKey(server: legacy.vaultSlot, field: .header, name: "Authorization")
+    let oldTeamKey = McpRegistryServerItem.vaultSecretKey(server: legacy.vaultSlot, field: .header, name: "X-Team")
+    let oldOAuthKey = McpRegistryServerItem.oauthTokenKey(server: legacy.vaultSlot)
+    let accessRow = try XCTUnwrap(storeProject.mcpAccessRow)
+    let client = PreviewMcpRegistryClient(
+      servers: [legacy],
+      vaultKeys: [oldOAuthKey],
+      projectAccess: [accessRow: McpProjectAccess(mode: .only, selections: [legacy.serviceKey: [legacy.projectSelectionId]])],
+      vaultValues: [oldAuthKey: "old-auth", oldTeamKey: "old-team"]
+    )
+    let store = McpRegistryStore(client: client)
+
+    // Mixing saved + new fields on a destination change is rejected without touching the vault.
+    var moved = legacy
+    moved.url = "https://new.example/mcp"
+    moved.whereScope = IntegrationWhereScope(whereMode: .only, machines: ["macbook_pro", "windows_pc"])
+    let mixedErr = await store.saveServer(
+      moved,
+      secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "new-auth")],
+      editing: legacy
+    )
+    XCTAssertNotNil(mixedErr)
+    XCTAssertEqual(client.storedVaultValues, [oldAuthKey: "old-auth", oldTeamKey: "old-team"])
+
+    // A refused commit narrows the old slot to the intersection, cleans only the new slot, and leaves old values intact.
+    client.changeRevisionBeforeWrite = true
+    let refusedErr = await store.saveServer(
+      moved,
+      secrets: [
+        McpSecretDraft(field: .header, name: "Authorization", value: "new-auth"),
+        McpSecretDraft(field: .header, name: "X-Team", value: "new-team"),
+      ],
+      editing: legacy
+    )
+    XCTAssertNotNil(refusedErr)
+    let keysAfterRefusal = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keysAfterRefusal, [oldAuthKey, oldTeamKey, oldOAuthKey])
+    XCTAssertEqual(client.storedVaultValues, [oldAuthKey: "old-auth", oldTeamKey: "old-team"])
+    XCTAssertEqual(client.storedVaultWhere[oldAuthKey], IntegrationWhereScope(whereMode: .only, machines: ["macbook_pro"]))
+
+    // Accepted edit stages under a fresh UUID slot, preserves legacy projectAccountId, cleans old slot & widens new without deleting new OAuth.
+    client.failNextVaultDelete = true
+    let acceptedErr = await store.saveServer(
+      moved,
+      secrets: [
+        McpSecretDraft(field: .header, name: "Authorization", value: "new-auth"),
+        McpSecretDraft(field: .header, name: "X-Team", value: "new-team"),
+      ],
+      editing: legacy
+    )
+    XCTAssertNil(acceptedErr)
+    let updated = try XCTUnwrap(store.server(named: legacy.name))
+    XCTAssertNotNil(updated.connectionId)
+    XCTAssertNotEqual(updated.vaultSlot, legacy.vaultSlot)
+    XCTAssertEqual(updated.projectAccountId, "legacy:errors")
+    XCTAssertEqual(updated.projectSelectionId, "legacy:errors")
+    XCTAssertEqual(McpRegistryServerItem(json: updated.json), updated)
+    var spoofedJson = updated.json
+    spoofedJson["projectAccountId"] = "legacy:other"
+    XCTAssertNil(McpRegistryServerItem(json: spoofedJson)?.projectAccountId)
+
+    let snapshot = try await store.projectSettings(for: storeProject)
+    XCTAssertTrue(snapshot.access.allowsConnection(updated, projectKeys: storeProject.mcpScopeKeys))
+
+    let newAuthKey = McpRegistryServerItem.vaultSecretKey(server: updated.vaultSlot, field: .header, name: "Authorization")
+    let newTeamKey = McpRegistryServerItem.vaultSecretKey(server: updated.vaultSlot, field: .header, name: "X-Team")
+    let newOAuthKey = McpRegistryServerItem.oauthTokenKey(server: updated.vaultSlot)
+    XCTAssertEqual(client.storedVaultWhere[newAuthKey], IntegrationWhereScope(whereMode: .only, machines: ["macbook_pro"]))
+
+    // Desktop signs into the new slot before retry; retry cleans old slot and preserves + widens new OAuth.
+    client.seedVaultKey(newOAuthKey, value: "new-oauth")
+    await store.retryCredentialUpdate()
+    XCTAssertNil(store.retryCredentialsFor)
+    let finalKeys = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(finalKeys, [newAuthKey, newTeamKey, newOAuthKey])
+    XCTAssertEqual(client.storedVaultValues[newAuthKey], "new-auth")
+    XCTAssertEqual(client.storedVaultValues[newTeamKey], "new-team")
+    XCTAssertEqual(client.storedVaultWhere[newAuthKey], moved.whereScope)
+    XCTAssertEqual(client.storedVaultWhere[newOAuthKey], moved.whereScope)
+
+    // Stale edit with pre-rotation snapshot is rejected; new/duplicate server strips projectAccountId.
+    var staleDraft = legacy
+    staleDraft.enabled = false
+    let staleError = await store.saveServer(staleDraft, secrets: [], editing: legacy)
+    XCTAssertNotNil(staleError)
+
+    var duplicate = updated
+    duplicate.name = "errors-copy"
+    duplicate.label = "Copy"
+    duplicate.connectionId = nil
+    let dupErr = await store.saveServer(duplicate, secrets: [], editing: nil, confirmedAccounts: [updated])
+    XCTAssertNil(dupErr)
+    let createdDup = try XCTUnwrap(store.server(named: "errors-copy"))
+    XCTAssertNil(createdDup.projectAccountId)
+    XCTAssertFalse(snapshot.access.allowsConnection(createdDup, projectKeys: storeProject.mcpScopeKeys))
+  }
+
+  @MainActor
+  func testMcpEditSameDestRefusalServiceKeySwitchAndTransportReconciliation() async throws {
+    let custom = try XCTUnwrap(McpRegistryServerItem(json: [
+      "name": "custom", "url": "https://custom.example/mcp", "transport": "http",
+      "connectionId": "cid-1", "headerNames": ["Authorization"], "enabled": true,
+    ]))
+    let oldAuthKey = McpRegistryServerItem.vaultSecretKey(server: custom.vaultSlot, field: .header, name: "Authorization")
+    let client = PreviewMcpRegistryClient(servers: [custom], vaultKeys: [], vaultValues: [oldAuthKey: "orig-secret"])
+    let store = McpRegistryStore(client: client)
+
+    // Same-destination replacement must never overwrite the existing slot before commit succeeds.
+    client.changeRevisionBeforeWrite = true
+    let refusedReplace = await store.saveServer(
+      custom,
+      secrets: [McpSecretDraft(field: .header, name: "Authorization", value: "replaced-secret")],
+      editing: custom
+    )
+    XCTAssertNotNil(refusedReplace)
+    XCTAssertEqual(client.storedVaultValues[oldAuthKey], "orig-secret")
+
+    // In-place destination change that alters serviceKey (custom -> Sentry vendor) is rejected.
+    var switchedService = custom
+    switchedService.url = "https://mcp.sentry.dev/mcp"
+    let serviceErr = await store.saveServer(switchedService, secrets: [], editing: custom)
+    XCTAssertNotNil(serviceErr)
+    XCTAssertEqual(store.server(named: custom.name)?.url, custom.url)
+
+    // A pinned catalogue label must not hide a change to a different service.
+    var sentry = switchedService
+    sentry.catalogueId = "sentry"
+    let vendor = McpRegistryStore(client: PreviewMcpRegistryClient(servers: [sentry], vaultKeys: []))
+    var notion = sentry
+    notion.url = "https://mcp.notion.com/mcp"
+    let wrongVendor = await vendor.saveServer(notion, secrets: [], editing: sentry)
+    XCTAssertNotNil(wrongVendor)
+    XCTAssertEqual(vendor.server(named: sentry.name), sentry)
+
+    // Transport failure before commit cleans only the newly staged slot and keeps old slot intact.
+    var asStdio = custom
+    asStdio.transport = .stdio
+    asStdio.url = nil
+    asStdio.command = "npx"
+    asStdio.args = ["-y", "@example/custom-mcp"]
+    asStdio.headerNames = []
+    asStdio.envNames = ["API_KEY"]
+    client.nextWriteError = .transport
+    let lostBeforeCommit = await store.saveServer(
+      asStdio,
+      secrets: [McpSecretDraft(field: .env, name: "API_KEY", value: "stdio-secret")],
+      editing: custom
+    )
+    XCTAssertNotNil(lostBeforeCommit)
+    let keysAfterLoss = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keysAfterLoss, [oldAuthKey])
+    XCTAssertEqual(client.storedVaultValues[oldAuthKey], "orig-secret")
+
+    // Transport failure after commit reconciles via re-read, keeps new slot, and cleans up old slot.
+    client.dropNextWriteResponse = true
+    let reconciled = await store.saveServer(
+      asStdio,
+      secrets: [McpSecretDraft(field: .env, name: "API_KEY", value: "stdio-secret")],
+      editing: custom
+    )
+    XCTAssertNil(reconciled)
+    let saved = try XCTUnwrap(store.server(named: custom.name))
+    XCTAssertEqual(saved.transport, .stdio)
+    XCTAssertEqual(saved.projectAccountId, "cid-1")
+    XCTAssertNotEqual(saved.connectionId, "cid-1")
+    let newEnvKey = McpRegistryServerItem.vaultSecretKey(server: saved.vaultSlot, field: .env, name: "API_KEY")
+    let keysAfterReconcile = try await client.listSecretVaultKeys(fence: client.currentAccountFence())
+    XCTAssertEqual(keysAfterReconcile, [newEnvKey])
+    XCTAssertEqual(client.storedVaultValues[newEnvKey], "stdio-secret")
+  }
+  #endif
+
   // MARK: - List answers
 
   func testListAnswersReplaceOnResetAndMergeDeltas() {
@@ -181,7 +443,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     ]
     for (fleetKey, checkout, identity, sent, expected) in cases {
       XCTAssertEqual(
-        resolver.accountProjectId(fleetKey: fleetKey, checkoutId: checkout, gitHubIdentity: identity, sentId: sent),
+        resolver.accountProjectId(fleetKey: fleetKey, checkoutId: checkout, repoIdentity: identity, sentId: sent),
         expected,
         "\(fleetKey ?? "-") \(checkout) \(identity ?? "-") \(sent ?? "-")"
       )
@@ -192,15 +454,15 @@ final class AccountProjectsJoinTests: XCTestCase {
     let ade = project("a", name: "ade")
     let web = project("b", name: "web")
     let resolver = hubAccountResolver(live: [ade, web], removed: [], merged: [:], accountMachineKey: { _ in nil })
-    // The focused machine has `ade` in a folder named `work`, with no origin.
-    var focused = MobileProjectSummary(id: "project_f", displayName: "work", rootPath: "/f/work",
+    // The workspace owner has `ade` in a folder named `work`, with no origin.
+    var projectLink = MobileProjectSummary(id: "project_f", displayName: "work", rootPath: "/f/work",
                                        laneCount: 0, isAvailable: true, isCached: false)
-    focused.accountProjectId = ade.id
+    projectLink.accountProjectId = ade.id
     let machines = [
       fleetMachine("machine:one", [
-        // `ade` again, under another folder name: joins the focused card.
+        // `ade` again, under another folder name: joins the workspace card.
         rosterProject("project_1", folder: "ade-checkout", origin: nil, sentId: ade.id),
-        // Same folder name as the focused card, but the account says `web`.
+        // Same folder name as the workspace card, but the account says `web`.
         rosterProject("project_2", folder: "work", origin: nil, sentId: web.id),
       ]),
       fleetMachine("machine:two", [
@@ -208,7 +470,7 @@ final class AccountProjectsJoinTests: XCTestCase {
         rosterProject("project_3", folder: "website", origin: "github.com/owner/web", sentId: nil),
       ]),
     ]
-    let merge = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: machines, resolver: resolver)
+    let merge = hubMergeFleetRosters(projectLink: [(project: projectLink, roster: nil)], machines: machines, resolver: resolver)
     XCTAssertEqual(merge.projectLocations["project_f"]?.map(\.project.id), ["project_1"])
     XCTAssertEqual(merge.extraProjects.count, 1)
     let webCard = merge.extraProjects[0].summary.id
@@ -216,20 +478,53 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(merge.accountIdByCardId, ["project_f": ade.id, webCard: web.id])
 
     // Without an account the same folder name merges, and `ade-checkout` does not.
-    let plain = hubMergeFleetRosters(focused: [(project: focused, roster: nil)], machines: machines)
+    let plain = hubMergeFleetRosters(projectLink: [(project: projectLink, roster: nil)], machines: machines)
     XCTAssertEqual(plain.projectLocations["project_f"]?.map(\.project.id), ["project_2"])
+  }
+
+  /// A project DAEX hosts has no copy left once its cloud computers are
+  /// deleted: only its address names its saved chats. They stay on its card and
+  /// in its Work list, as a GitHub project's do, also after it went to GitHub.
+  func testAHostedProjectKeepsTheSavedWorkOfDeletedCloudComputers() throws {
+    let slug = "k3jd92ksla0x1mfpq7rt5uvw"
+    let address = "git.ade-app.dev/p/\(slug)"
+    var hosted = AccountProject(
+      id: projectId("a"), host: "daex", repoId: nil, repoKey: "repo:\(address)", owner: "p", name: "Notes",
+      defaultBranch: nil, addedAt: 1, removedAt: nil, mergedInto: nil, aliases: ["repo:\(address)"], copies: []
+    )
+    hosted.storageKind = "daex"
+    let published = project("b", name: "notes", aliases: ["repo:github.com/owner/notes", "repo:\(address)"])
+    let machines = [fleetMachine("cloud-saved:gone", [
+      rosterProject(address, folder: slug, origin: address, sentId: nil),
+      rosterProject("other", folder: slug, origin: "git.ade-app.dev/p/\(String(slug.reversed()))", sentId: nil),
+    ])]
+    for account in [hosted, published] {
+      let join = try XCTUnwrap(HubCardBuild(
+        workspaceRosters: [], states: [], machines: machines, workspaceLinkKey: nil, computers: [:],
+        governsHub: true, live: [account], removed: [], merged: [:], display: [:], directory: [],
+        hidden: [], hasOwnComputer: false
+      ).build()?.pass?.join)
+      XCTAssertEqual(Array(join.accountIdByCardId.values), [account.id], account.host)
+      XCTAssertTrue(join.unmatchedProjects.isEmpty, account.host)
+
+      let checkouts = workRemoteMachineRepos(
+        machines: machines, identity: nil, folderKey: slug,
+        account: WorkAccountCopies(project: account) { _ in (ids: [], main: nil) }
+      )
+      XCTAssertEqual(checkouts.map(\.projectId), [address], account.host)
+    }
   }
 
   func testBackgroundMergeHidesFoldedCheckoutsByBothMachineIdentities() throws {
     let stable = hubHiddenFolderKey(computerKey: "machine:one", projectId: "p1")
     let legacy = hubHiddenFolderKey(computerKey: "account-two", projectId: "p2")
     let input = HubCardBuild(
-      focusedRosters: [], states: [],
+      workspaceRosters: [], states: [],
       machines: [
         fleetMachine("machine:one", [rosterProject("p1", folder: "work", origin: nil, sentId: nil)]),
         fleetMachine("machine:two", [rosterProject("p2", folder: "work", origin: nil, sentId: nil)]),
       ],
-      focusedKey: nil,
+      workspaceLinkKey: nil,
       computers: [
         "machine:one": HubBuildComputer(accountKey: "account-one", name: "First", reachable: true),
         "machine:two": HubBuildComputer(accountKey: "account-two", name: "Second", reachable: true),
@@ -548,7 +843,7 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testCommandsForTheOpenComputersOtherCloneNameThatClone() async throws {
     let (service, database, lead) = try serviceWithTwoClones()
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
 
     func sent(_ action: String, _ run: @escaping @MainActor () async -> Void) async throws -> (projectId: String?, args: [String: Any]?) {
       try await self.sent(action, by: service, run)
@@ -570,7 +865,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     // that the lane id or the caller's project names.
     let both = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both")
     XCTAssertThrowsError(try service.laneRepo(laneId: both))
-    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let clone = try XCTUnwrap(service.workspaceMachineOtherCheckouts().first)
     let picked = try await sent("lanes.rename") {
       try? await service.renameLane(service.copyLaneIds(of: [clone]).laneId(both, in: clone), name: "Renamed")
     }
@@ -621,14 +916,15 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testALeadDeleteNeverNamesTheThreadsOfTheOtherCopy() throws {
     let (service, _, _) = try serviceWithTwoClones()
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
     let mainLead = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats.first { $0.id == "lead" })
-    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let clone = try XCTUnwrap(service.workspaceMachineOtherCheckouts().first)
     let cloneLead = try XCTUnwrap(clone.chats.first { $0.id == "lead" })
 
     func threads(of lead: TerminalSessionSummary, listed: [TerminalSessionSummary]) -> [String] {
       service.leadDeletePlan(
         for: lead,
+        at: service.place(ofSession: lead.id),
         sessions: service.leadDeleteCandidateSessions(of: lead, additional: listed),
         chatSummaries: [:],
         listedCount: 0
@@ -651,22 +947,28 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testALaneDeleteGoesToTheCopyItsIdMeans() async throws {
     let (service, _, _) = try serviceWithTwoClones()
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
-    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
+    let clone = try XCTUnwrap(service.workspaceMachineOtherCheckouts().first)
 
     let named = try await sent("lanes.delete", by: service) {
-      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
+      let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone")
+      guard let place = try? service.place(ofLane: laneId) else { return }
+      _ = service.beginLaneDeletion(laneId, at: place)
     }
     XCTAssertEqual(named.projectId, "clone")
     XCTAssertEqual(named.args?["laneId"] as? String, "lane-both")
 
     let onlyThere = try await sent("lanes.delete", by: service) {
-      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone"))
+      let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone")
+      guard let place = try? service.place(ofLane: laneId) else { return }
+      _ = service.beginLaneDeletion(laneId, at: place)
     }
     XCTAssertEqual(onlyThere.projectId, "clone")
 
     let ambiguous = await firstSent("lanes.delete", by: service) {
-      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both"))
+      let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both")
+      guard let place = try? service.place(ofLane: laneId) else { return }
+      _ = service.beginLaneDeletion(laneId, at: place)
     }
     XCTAssertNil(ambiguous)
 
@@ -687,6 +989,209 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(restored, workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
   }
 
+  /// The menu names one copy. When the id means another copy at the send, the
+  /// delete goes to neither, and the person reads why.
+  @MainActor
+  func testADeleteWhoseOwnerChangedSendsNothing() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
+    let laneId = "lane-both"
+    let chatPlace = service.place(ofSession: "lead")
+    let cloneLane = workRemoteLaneId(machineKey: machineKey, laneId: laneId, checkoutProjectId: "clone")
+    let clonePlace = try service.place(ofLane: cloneLane)
+    service.setRemoteMachineChatScope(
+      sessionId: "lead", machineKey: machineKey, projectId: "clone", projectRootPath: "/clone/Repo"
+    )
+
+    var refusals: [String] = []
+    func refused(_ action: String, _ run: @escaping @MainActor () async throws -> Void) async {
+      let command = await firstSent(action, by: service) {
+        do { try await run() } catch { refusals.append(error.localizedDescription) }
+      }
+      XCTAssertNil(command, action)
+    }
+    await refused("chat.delete") { try await service.deleteChatSession(sessionId: "lead", at: chatPlace) }
+    await refused("chat.archive") { try await service.archiveChatSession(sessionId: "lead", at: chatPlace) }
+    await refused("lanes.delete") { try await service.deleteLane(laneId, at: clonePlace) }
+    XCTAssertEqual(refusals, Array(repeating: syncPlaceChangedError.localizedDescription, count: 3))
+    XCTAssertEqual(service.pendingOperationCount, 0)
+
+    let current = try await sent("chat.delete", by: service) {
+      try? await service.deleteChatSession(sessionId: "lead", at: service.place(ofSession: "lead"))
+    }
+    XCTAssertEqual(current.projectId, "clone")
+  }
+
+  /// A lane takes every chat in it. One that starts while an earlier lane is
+  /// deleted was on no screen, so its lane and the Lead stay, also when the
+  /// computer does not answer the next try.
+  @MainActor
+  func testALeadDeleteNeverTakesAChatThatCameAfterThePress() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let roster = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats)
+    var chats = roster.filter { $0.id != "chat-main" }.map { $0.asTerminalSessionSummary(laneName: "") }
+    var helper = try XCTUnwrap(chats.first { $0.id == "thread-main" })
+    helper.id = "helper"
+    helper.laneId = "lane-main"
+    chats.append(helper)
+    var late = helper
+    late.id = "late"
+    late.laneId = "lane-both"
+    let plan = try XCTUnwrap(service.leadDeletePlan(
+      for: try XCTUnwrap(chats.first { $0.id == "lead" }), at: service.place(ofSession: "lead"),
+      sessions: chats, chatSummaries: [:], listedCount: 0
+    ))
+    let model = WorkLeadDeleteModel.model(for: plan, sync: service) { _ in }
+
+    var answered: Set<String> = []
+    var deleted: [String] = []
+    var lists = 0
+    var silentAt: Int?
+    /// Answers as the computer until `isDone`.
+    func serve(until isDone: () -> Bool) async throws {
+      let limit = Date().addingTimeInterval(20)
+      while !isDone() {
+        guard Date() < limit else { return XCTFail("No end") }
+        for id in service.capturedOutboundRequestIdsForTesting(type: "command") where answered.insert(id).inserted {
+          let command = service.capturedCommandForTesting(requestId: id)
+          var result: Any = ["ok": true]
+          if command?.action == "lanes.delete" {
+            deleted.append(service.capturedCommandArgsForTesting(requestId: id)?["laneId"] as? String ?? "")
+          } else if command?.action == "chat.delete" {
+            deleted.append("chat")
+          } else if command?.action == "work.listSessions" {
+            let isMain = command?.projectId == "main"
+            if isMain { lists += 1 }
+            guard !isMain || lists != silentAt else {
+              service.failCapturedRequestForTesting(requestId: id, error: URLError(.timedOut))
+              continue
+            }
+            let now = deleted.isEmpty ? chats : chats.filter { $0.id != "helper" } + [late]
+            result = ["sessions": try JSONSerialization.jsonObject(with: JSONEncoder().encode(isMain ? now : []))]
+          }
+          service.completeCapturedRequestForTesting(requestId: id, result: result)
+        }
+        await Task.yield()
+      }
+    }
+    func press() async throws {
+      model.confirm()
+      XCTAssertTrue(model.isRunning)
+      try await serve { !model.isRunning }
+    }
+
+    model.start()
+    try await serve { !model.isChecking }
+    XCTAssertEqual(Set(model.lanesGoing.map(\.laneId)), ["lane-both", "lane-main"])
+
+    try await press()
+    XCTAssertEqual(deleted, ["lane-main"])
+    XCTAssertEqual(model.newChats, ["late"])
+    XCTAssertNotNil(model.stopped)
+
+    // The next press confirms "late" too. The second list, right before the lane, does not come.
+    silentAt = lists + 2
+    try await press()
+    XCTAssertEqual(deleted, ["lane-main"])
+    XCTAssertNotNil(model.stopped)
+    XCTAssertFalse(model.isDone)
+
+    try await press()
+    XCTAssertEqual(deleted, ["lane-main", "lane-both"])
+    XCTAssertTrue(model.isDone)
+  }
+
+  /// A lane can be checked again while its first check has no answer yet. The
+  /// late answer or time limit of the first one must not be what a delete counts on.
+  @MainActor
+  func testAnOlderCheckOfALaneNeverReplacesTheNewerOne() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let risk = SyncRemoteCommandDescriptor(action: "lanes.getDeleteRisk", policy: SyncRemoteCommandPolicy(viewerAllowed: true))
+    service.setRemoteCommandDescriptorsForTesting([risk])
+    let chats = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats)
+      .filter { $0.id != "chat-main" }.map { $0.asTerminalSessionSummary(laneName: "") }
+    let plan = try XCTUnwrap(service.leadDeletePlan(
+      for: try XCTUnwrap(chats.first { $0.id == "lead" }), at: service.place(ofSession: "lead"),
+      sessions: chats, chatSummaries: [:], listedCount: 0
+    ))
+    let model = WorkLeadDeleteModel.model(for: plan, sync: service) { _ in }
+    let row = try XCTUnwrap(model.rows.first)
+    func wait(_ isDone: () -> Bool) async {
+      let limit = Date().addingTimeInterval(20)
+      while !isDone(), Date() < limit { await Task.yield() }
+      XCTAssertTrue(isDone())
+    }
+    func asked() -> [String] {
+      service.capturedOutboundRequestIdsForTesting(type: "command")
+        .filter { service.capturedCommandForTesting(requestId: $0)?.action == "lanes.getDeleteRisk" }
+    }
+    func answer(_ id: String, commits: Int) {
+      service.completeCapturedRequestForTesting(requestId: id, result: ["dirty": false, "unpushedCommitCount": commits])
+    }
+    func commits() -> Int? {
+      guard case .lane(let risk) = model.work[row.id] else { return nil }
+      return risk.unpushedCommitCount
+    }
+
+    model.start()
+    await wait { asked().count == 1 }
+    // The computer goes off and comes back, so the lane is checked again.
+    service.disconnect(clearCredentials: false)
+    model.computersChanged()
+    XCTAssertEqual(model.rows.first?.off, true)
+    service.configureConnectedTransportForTesting()
+    service.setRemoteCommandDescriptorsForTesting([risk])
+    model.computersChanged()
+    await wait { asked().count == 2 }
+
+    let ids = asked()
+    answer(ids[0], commits: 1)
+    // A later question that goes the same way: once it is answered, so is the first one.
+    let later = Task { await service.leadWorkCheck(of: row) }
+    await wait { asked().count == 3 }
+    answer(asked()[2], commits: 3)
+    _ = await later.value
+    XCTAssertEqual(model.work[row.id], .checking)
+    answer(ids[1], commits: 2)
+    await wait { commits() != nil }
+    XCTAssertEqual(commits(), 2)
+
+    // The same with the time limits, which no test waits for.
+    var checks = WorkLeadWorkChecks()
+    let first = checks.start("lane")
+    checks.timeOut(first, of: "lane")
+    XCTAssertEqual(checks.answers["lane"], .failed)
+    checks.finish(first, of: "lane", .cloud(unpushed: false, restedAt: 5))
+    XCTAssertEqual(checks.answers["lane"], .cloud(unpushed: false, restedAt: 5), "a late answer of the current check counts")
+
+    let second = checks.start("lane")
+    checks.timeOut(first, of: "lane")
+    checks.finish(first, of: "lane", .cloud(unpushed: true, restedAt: 4))
+    XCTAssertEqual(checks.answers["lane"], .checking)
+    checks.finish(second, of: "lane", .failed)
+    checks.finish(first, of: "lane", .cloud(unpushed: true, restedAt: 4))
+    XCTAssertEqual(checks.answers["lane"], .failed)
+    XCTAssertEqual(checks.computer("lane"), .cloud(unpushed: false, restedAt: 5), "a failed check keeps the confirmed rest")
+  }
+
+  /// A sleeping computer is not asked for its chats, so only the same one, in
+  /// the same rest, may go with what the person saw.
+  func testASleepingLaneGoesOnlyWithTheComputerThatThePersonSaw() throws {
+    let target = CloudLaneDeleteTarget(instanceId: "box", accountMachineKey: "Key", laneId: "lane", laneName: "Lane", unpushed: false)
+    func isUnchanged(id: String = "box", status: String = "stopped", key: String = "key", lane: String = "lane", rest: Int = 5) throws -> Bool {
+      let json = #"{"id":"\#(id)","status":"\#(status)","metadata":{"ade_machine_key":"\#(key)","ade_lane_id":"\#(lane)"},"backups":{"saved":true,"restedAt":\#(rest)}}"#
+      let now = try JSONDecoder().decode(CloudServerInstance.self, from: Data(json.utf8))
+      return target.isUnchanged(now, resting: true, restedAt: 5)
+    }
+    XCTAssertTrue(try isUnchanged())
+    XCTAssertFalse(try isUnchanged(status: "running"))
+    XCTAssertFalse(try isUnchanged(status: "deleted"))
+    XCTAssertFalse(try isUnchanged(rest: 6))
+    XCTAssertFalse(try isUnchanged(id: "box-2"))
+    XCTAssertFalse(try isUnchanged(key: "other"))
+    XCTAssertFalse(try isUnchanged(lane: "other"))
+  }
+
   /// A chat asked for in one copy is there or nowhere: another copy's chat with
   /// the same id is other work.
   @MainActor
@@ -694,7 +1199,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     let (service, _, _) = try serviceWithTwoClones()
     func project(of chatId: String, in projectId: String?) -> String? {
       service.fleetChatLocation(
-        sessionId: chatId, preferredMachineKey: service.focusedMachineKey, preferredProjectId: projectId
+        sessionId: chatId, preferredMachineKey: service.workspaceMachineKey, preferredProjectId: projectId
       )?.projectId
     }
     XCTAssertEqual(project(of: "lead", in: "clone"), "clone")
@@ -707,7 +1212,7 @@ final class AccountProjectsJoinTests: XCTestCase {
   @MainActor
   func testARestoredLaneOfTheCloneStaysThereBeforeTheRosterArrives() throws {
     let (service, _, _) = try serviceWithTwoClones(rosterArrives: false)
-    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let machineKey = try XCTUnwrap(service.workspaceMachineKey)
     let scope = service.screenScope
     let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone")
     AppRestorationStore.shared.setRoute(LanesTabRoute(laneId: laneId), for: .lanes, scope: scope)
@@ -729,6 +1234,38 @@ final class AccountProjectsJoinTests: XCTestCase {
     )
     service.removeAllPairingsForSignOut()
     XCTAssertNil(service.remoteMachineChat(sessionId: "old-chat"))
+  }
+
+  /// A link can open another project over the page that connects Linear or Jira.
+  /// The sign-in must not go to that one. The repository's other copy has the
+  /// same connection only when the account keeps it.
+  @MainActor
+  func testAConnectionIsNeverMadeInAProjectOpenedMeanwhile() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let page = service.openProject
+    var outcome: LinearOAuthOutcome?
+    func signIn() async -> (projectId: String?, args: [String: Any]?)? {
+      await firstSent("cto.startLinearMobileOAuth", by: service) {
+        outcome = await LinearOAuthRunner().connect(using: service, for: .project(page))
+      }
+    }
+    let asked = await signIn()
+    XCTAssertNotNil(asked)
+
+    service.setActiveProjectForTesting(projectId: "clone", rootPath: "/clone/Repo")
+    XCTAssertTrue(service.isSameProject(page, shared: true))
+    XCTAssertFalse(service.isSameProject(page, shared: false))
+
+    service.seedRemoteProjectCatalogForTesting([MobileProjectSummary(
+      id: "other", displayName: "Other", rootPath: "/other", repoOwner: "owner", repoName: "other",
+      laneCount: 1, isAvailable: true, isCached: true
+    )])
+    service.setActiveProjectForTesting(projectId: "other", rootPath: "/other")
+    XCTAssertFalse(service.isSameProject(page, shared: true))
+    outcome = nil
+    let askedOther = await signIn()
+    XCTAssertNil(askedOther)
+    guard case .failed = outcome else { return XCTFail("The sign-in must say that another project is open.") }
   }
 
   /// The open project "main" and the copy "clone", both on the open computer.
@@ -756,7 +1293,7 @@ final class AccountProjectsJoinTests: XCTestCase {
       "brain": ["deviceId": "host-two-clones", "deviceName": "Mac Studio"],
       "features": ["crossProjectChat": true],
     ])
-    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "lanes.delete", "lanes.restoreDeleted", "chat.approve", "chat.openBundle"].map {
+    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "lanes.delete", "lanes.restoreDeleted", "chat.approve", "chat.openBundle", "chat.delete", "chat.archive"].map {
       SyncRemoteCommandDescriptor(action: $0, policy: SyncRemoteCommandPolicy(viewerAllowed: true))
     })
     service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in
@@ -882,7 +1419,7 @@ final class AccountProjectsJoinTests: XCTestCase {
   ) -> HubAccountJoinCard {
     HubAccountJoinCard(
       cardId: id,
-      gitHubIdentity: identity,
+      repoIdentity: identity,
       copies: copies.map { HubAccountCopyRef(accountMachineKey: $0.0, checkoutId: $0.1) },
       accountProjectId: sentId
     )

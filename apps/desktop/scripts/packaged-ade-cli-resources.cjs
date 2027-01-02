@@ -11,7 +11,6 @@ const REQUIRED_PACKAGED_ADE_CLI_PAYLOAD_PATHS = Object.freeze([
   "watchdogCheck.cjs",
   "bootstrap.cjs",
   "ptyHostWorker.cjs",
-  "cursorSdkWorker.cjs",
   "droidSdkWorker.cjs",
   "copilotSdkWorker.cjs",
   "piSdkWorker.cjs",

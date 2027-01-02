@@ -29,6 +29,13 @@ import { machineScopedId } from "../../state/foreignMachineReads";
 import { connectionOnline } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot, withMachineTimeout } from "../../state/projectMachines";
 import { useThisMachineKey } from "../../state/useRepositoryCopies";
+import { useAccountScope } from "../../state/accountScopedStorage";
+import {
+  consumeUnknownPersonalDraftMachine,
+  peekUnknownPersonalDraftMachine,
+  personalDraftMachineStorageKey,
+  rememberUnknownPersonalDraftMachine,
+} from "../chat/personalDraftIsolation";
 import { useWebChatsMachines } from "../../webclient/workspace/useWebChatsMachines";
 import { createPersonalAgentChatApi, personalCallResult, type PersonalChatsBridge } from "./personalAgentChatApi";
 import { BRAND } from "../../../shared/brand";
@@ -97,44 +104,75 @@ export type PersonalChatMachinesState = {
   /** True once the machine list has been read; before that a short list may just be unread. */
   settled: boolean;
   /** The picker beside the composer: where a new chat runs. */
-  draftOptions: Array<{ id: string; name: string }>;
+  draftOptions: Array<{ id: string; name: string; unavailableReason?: string }>;
   draftOptionId: string;
-  /** The machine a new chat is created on, or null while none is reachable. */
+  /** The draft's intended destination. Keep its identity through desktop reconnects. */
   draftMachineId: string | null;
-  /** Resolves to an error message, or null when the pick landed. */
+  draftMachineUnavailable: boolean;
+  /** Resolves to an error message, or null when the pick landed or a newer one replaced it. */
   selectDraft: (optionId: string) => Promise<string | null>;
+  /**
+   * The name of the picked machine while it connects (web only). `draftMachineId`
+   * is still the previous machine then, so a draft must not be sent.
+   */
+  draftSwitchingTo: string | null;
   /** The machine the window is bound to: the Browser tab's docked chat lives there. */
   boundMachineId: string | null;
 };
 
-const DRAFT_MACHINE_STORAGE_KEY = "ade.chats.draftMachine.v1";
-
-function readStoredDraftMachine(): string {
+function readStoredDraftMachine(storageKey: string | null): string {
+  const earlyPick = peekUnknownPersonalDraftMachine();
+  if (!storageKey) return earlyPick || THIS_MACHINE_ID;
+  if (earlyPick) return earlyPick;
   try {
-    return window.localStorage.getItem(DRAFT_MACHINE_STORAGE_KEY)?.trim() || THIS_MACHINE_ID;
+    return window.localStorage.getItem(storageKey)?.trim() || THIS_MACHINE_ID;
   } catch {
     return THIS_MACHINE_ID;
   }
 }
 
-function storeDraftMachine(machineId: string): void {
+function storeDraftMachine(storageKey: string | null, machineId: string): void {
+  if (!storageKey) {
+    rememberUnknownPersonalDraftMachine(machineId);
+    return;
+  }
   try {
-    window.localStorage.setItem(DRAFT_MACHINE_STORAGE_KEY, machineId);
+    window.localStorage.setItem(storageKey, machineId);
   } catch {
     // Storage unavailable: the pick holds for this visit.
   }
 }
 
-function boundMachineIdFor(binding: OpenProjectBinding | null | undefined): string {
+export function boundMachineIdFor(binding: OpenProjectBinding | null | undefined): string {
   return binding?.kind === "remote" ? binding.targetId : THIS_MACHINE_ID;
 }
 
 /** The machines the Chats page lists and creates on. */
 export function usePersonalChatMachines(): PersonalChatMachinesState {
   const webMachines = useWebChatsMachines();
+  const accountScopeValue = useAccountScope();
+  const draftMachineKey = personalDraftMachineStorageKey(accountScopeValue, Boolean(webMachines));
   const projectBinding = useAppStore((state) => state.projectBinding);
   const { snapshot, loaded } = useRemoteConnectionSnapshot(!webMachines);
-  const [storedDraft, setStoredDraft] = useState(readStoredDraftMachine);
+  const [storedDraftState, setStoredDraftState] = useState<{ key: string | null; value: string }>(() => ({
+    key: draftMachineKey,
+    value: readStoredDraftMachine(draftMachineKey),
+  }));
+  // Resolve synchronously when the account scope changes so the selected
+  // machine matches the hydrated draft on the very first render (including
+  // adopting an early pick made before the first account identity resolved).
+  const storedDraft = storedDraftState.key === draftMachineKey
+    ? storedDraftState.value
+    : readStoredDraftMachine(draftMachineKey);
+  useEffect(() => {
+    if (draftMachineKey) {
+      const earlyPick = consumeUnknownPersonalDraftMachine();
+      if (earlyPick) storeDraftMachine(draftMachineKey, earlyPick);
+    }
+    if (storedDraftState.key !== draftMachineKey) {
+      setStoredDraftState({ key: draftMachineKey, value: storedDraft });
+    }
+  }, [draftMachineKey, storedDraft, storedDraftState.key]);
   const cloudIndex = useAdeCloudLaneComputers();
   const thisMachineKey = useThisMachineKey(!webMachines);
 
@@ -156,10 +194,10 @@ export function usePersonalChatMachines(): PersonalChatMachinesState {
   }, [cloudIndex, snapshot, thisMachineKey]);
 
   const selectDesktopDraft = useCallback(async (machineId: string) => {
-    storeDraftMachine(machineId);
-    setStoredDraft(machineId);
+    storeDraftMachine(draftMachineKey, machineId);
+    setStoredDraftState({ key: draftMachineKey, value: machineId });
     return null;
-  }, []);
+  }, [draftMachineKey]);
 
   return useMemo<PersonalChatMachinesState>(() => {
     if (webMachines) {
@@ -170,22 +208,35 @@ export function usePersonalChatMachines(): PersonalChatMachinesState {
         machines,
         settled: true,
         draftOptions: webMachines.options,
-        draftOptionId: webMachines.machineId ?? "",
+        draftOptionId: webMachines.switchingTo?.id ?? webMachines.machineId ?? "",
         draftMachineId: webMachines.targetId,
+        draftMachineUnavailable: false,
         selectDraft: webMachines.select,
+        draftSwitchingTo: webMachines.switchingTo?.name ?? null,
         boundMachineId: webMachines.targetId,
       };
     }
-    // A machine picked earlier that is not connected now: new chats run here
-    // until it is back, and the pick is kept for then.
-    const draftMachineId = desktopMachines.some((machine) => machine.id === storedDraft) ? storedDraft : THIS_MACHINE_ID;
+    // A missing connection is not a pick. Falling back to This computer here
+    // would move a saved draft's files before their owner even reconnects.
+    const draftOptions: PersonalChatMachinesState["draftOptions"] = desktopMachines.map(({ id, name }) => ({ id, name }));
+    const draftMachineUnavailable = !desktopMachines.some((machine) => machine.id === storedDraft);
+    if (draftMachineUnavailable) {
+      const target = snapshot?.connections.find((connection) => connection.target.id === storedDraft)?.target;
+      draftOptions.push({
+        id: storedDraft,
+        name: target?.name || target?.hostname || "Selected computer",
+        unavailableReason: "Reconnect or choose another computer.",
+      });
+    }
     return {
       machines: desktopMachines,
       settled: loaded || snapshot != null,
-      draftOptions: desktopMachines.map(({ id, name }) => ({ id, name })),
-      draftOptionId: draftMachineId,
-      draftMachineId,
+      draftOptions,
+      draftOptionId: storedDraft,
+      draftMachineId: storedDraft,
+      draftMachineUnavailable,
       selectDraft: selectDesktopDraft,
+      draftSwitchingTo: null,
       boundMachineId: boundMachineIdFor(projectBinding),
     };
   }, [desktopMachines, loaded, projectBinding, selectDesktopDraft, snapshot, storedDraft, webMachines]);

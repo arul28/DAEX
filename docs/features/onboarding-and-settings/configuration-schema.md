@@ -110,8 +110,7 @@ branch mapping, Jira project keys (joined), the Linear batch prompt, most of
 (`laneOverlayPolicies`) and each test suite (`tests.suite.<id>`). Lane
 templates, the default template and the project icon follow it through their own
 stores. These stay on the computer: `ai.apiKeys` (the key store),
-`ai.localProviders`, `ai.customProviders`, `ai.chat.continueAfterRestart`, `ai.chat.jevZenCreditEnabled` (spends this
-computer's Zen sign-in), the `writablePaths` lists, `browser`, `laneCleanup`, `laneHotSpares`, and
+`ai.localProviders`, `ai.customProviders`, `ai.chat.continueAfterRestart`, the `writablePaths` lists, `browser`, `laneCleanup`, `laneHotSpares`, and
 `linearSync` (no runtime code reads it).
 
 A key with a `home` in that table is saved elsewhere. Only a person's change
@@ -204,7 +203,7 @@ writes its row; a file's value is never moved up.
   `piExtensionsEnabled` (default true; only in `edit` / `full-auto`, only
   `~/.pi/agent/extensions`), `claudePluginUiEnabled` (default false),
   `promptSuggestionsEnabled` (default false), `smartDecisionsEnabled` (default
-  true) with its group switches, `jevZenCreditEnabled` (default false),
+  true) with its group switches,
   `modelHintMode`. Behaviour lives in the [chat docs](../chat/README.md).
 - **Helper models are not configurable.** `featureModelOverrides`,
   `featureReasoningOverrides` and `sessionIntelligence.*.modelId` still parse

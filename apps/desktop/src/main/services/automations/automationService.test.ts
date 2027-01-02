@@ -789,18 +789,17 @@ describe("automationService integration", () => {
 
     try {
       await expect(service.triggerManually({ id: "agent-budget" })).rejects.toThrow("Budget exceeded");
-      expect(budgetCapService.checkSpendCap).toHaveBeenCalledWith({
-        surface: "automation",
-        provider: expect.any(String),
-        automationRuleId: "agent-budget",
-      });
+      expect(budgetCapService.checkSpendCap).toHaveBeenCalledWith({ surface: "automation", provider: expect.any(String), modelId: expect.any(String), automationRuleId: "agent-budget" });
       expect(createSession).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });
     }
   });
 
-  it("checks the budget cap against the resolved provider group", async () => {
+  it.each(["standalone", "bound CLI", "queued CLI"])("checks the budget cap against the resolved provider for %s", async (route) => {
+    const getTurnStatus = vi.fn(async () => ({ cliSession: { provider: "codex", model: "gpt-5.4" } }));
+    // The first check is free, but the CLI switches to a paid route before dispatch.
+    if (route === "queued CLI") getTurnStatus.mockResolvedValueOnce({ cliSession: { provider: "opencode", model: "ollama/auto" } });
     const { db } = createInMemoryAdeDb();
     const logger = createLogger();
     const projectId = "proj";
@@ -825,11 +824,9 @@ describe("automationService integration", () => {
       billingCode: "auto:test",
       execution: {
         kind: "agent-session" as const,
+        ...(route === "standalone" ? {} : { session: { chatSessionId: "cli-bound" } }),
       },
-      modelConfig: {
-          modelId: "openai/gpt-5.4",
-          thinkingLevel: "medium",
-        },
+      modelConfig: { modelId: "openai/gpt-5.4", thinkingLevel: "medium" },
       prompt: "Summarize the current state.",
     };
 
@@ -853,17 +850,13 @@ describe("automationService integration", () => {
       projectRoot,
       laneService,
       projectConfigService,
-      agentChatService: {
-        createSession,
-      } as any,
-      budgetCapService: {
-        checkSpendCap,
-      } as any,
+      agentChatService: { createSession, getSessionSummary: async () => null, getTurnStatus } as any,
+      budgetCapService: { checkSpendCap } as any,
     });
 
     try {
       await expect(service.triggerManually({ id: "agent-budget-provider" })).rejects.toThrow("Budget exceeded");
-      expect(checkSpendCap).toHaveBeenCalledWith({ surface: "automation", provider: "codex", automationRuleId: "agent-budget-provider" });
+      expect(checkSpendCap).toHaveBeenCalledWith({ surface: "automation", provider: "codex", modelId: expect.any(String), automationRuleId: "agent-budget-provider" });
       expect(createSession).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(projectRoot, { recursive: true, force: true });

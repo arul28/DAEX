@@ -1,7 +1,7 @@
 /**
- * The spend cap's check before a chat turn starts (ADE-233), for the chat
- * service. A send (or a rerun) on an idle chat asks the cap; a steer into a
- * running turn never does, because a turn already running always finishes.
+ * The spend cap check (ADE-233) for the chat service. A send (or a rerun) on
+ * an idle chat asks the cap; a steer into a running turn never does, because a
+ * turn already running always finishes.
  *
  * - **Billing.** Dollar caps count only pay-per-use turns and percent caps
  *   only plan turns, so the check needs to know how the next turn bills. It
@@ -28,6 +28,7 @@ type GateSession = Pick<AgentChatSession, "id" | "provider" | "model" | "modelId
 export type ChatSpendCapCheck = (args: {
   surface: "chat" | "automation";
   provider: string;
+  modelId?: string | null;
   billing: SpendCapBilling;
 }) => Promise<SpendCapDecision>;
 
@@ -44,7 +45,7 @@ export type ChatSpendCapGateDeps<M extends { session: GateSession }> = {
   env?: NodeJS.ProcessEnv;
 };
 
-export type RefusedSend = Pick<AgentChatSendArgs, "text" | "displayText" | "attachments" | "contextAttachments" | "metadata">;
+export type RefusedSend = Pick<AgentChatSendArgs, "runtimeActor" | "sentByUser" | "text" | "displayText" | "attachments" | "contextAttachments" | "metadata">;
 
 const MAX_REMEMBERED_SESSIONS = 2_000;
 const MAX_SHOWN_WARNINGS = 256;
@@ -90,6 +91,38 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
     return held && held.route === routeOf(managed.session) ? held.billing : billingFromSetup(managed);
   };
 
+  function refuseTurn(managed: M, sent: RefusedSend | null, message: string, cap: SpendCapDecision): string {
+    const turnId = randomUUID();
+    if (sent) deps.emitRefusedUserMessage(managed, sent, turnId);
+    deps.logger.info("agent_chat.spend_cap_refused_turn", { sessionId: managed.session.id, turnId, capSource: cap.capSource });
+    const presentation: ChatErrorPresentation = {
+      title: "Spend cap reached",
+      body: message,
+      nextAction: "Change the spend cap in Settings › Usage, then send again.",
+    };
+    deps.emitEvent(managed, {
+      type: "error",
+      message,
+      errorInfo: {
+        category: "budget",
+        provider: managed.session.provider,
+        model: managed.session.model,
+        presentation,
+      },
+      turnId,
+    });
+    deps.emitEvent(managed, { type: "status", turnStatus: "failed", message, turnId });
+    deps.emitEvent(managed, {
+      type: "done",
+      turnId,
+      status: "failed",
+      model: managed.session.model,
+      ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
+    });
+    deps.persist(managed);
+    return message;
+  }
+
   return {
     /** A turn settled: how it billed holds for the chat's next turn on the same route. */
     noteSettledTurn(managed: M, account: AgentChatUsageAccount | null | undefined): void {
@@ -117,6 +150,7 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
         decision = await deps.check({
           surface: managed.session.surface === "automation" ? "automation" : "chat",
           provider: managed.session.provider ?? "any",
+          modelId: managed.session.modelId ?? managed.session.model ?? null,
           billing,
         });
       } catch (error) {
@@ -132,35 +166,7 @@ export function createChatSpendCapGate<M extends { session: GateSession }>(deps:
         deps.emitEvent(managed, { type: "system_notice", noticeKind: "warning", severity: "warning", message: decision.message });
       }
       if (decision.action !== "block" || !decision.message) return null;
-      const turnId = randomUUID();
-      if (sent) deps.emitRefusedUserMessage(managed, sent, turnId);
-      deps.logger.info("agent_chat.spend_cap_refused_turn", { sessionId: managed.session.id, turnId, capSource: decision.capSource });
-      const presentation: ChatErrorPresentation = {
-        title: "Spend cap reached",
-        body: decision.message,
-        nextAction: "Change the spend cap in Settings › Usage, then send again.",
-      };
-      deps.emitEvent(managed, {
-        type: "error",
-        message: decision.message,
-        errorInfo: {
-          category: "budget",
-          provider: managed.session.provider,
-          model: managed.session.model,
-          presentation,
-        },
-        turnId,
-      });
-      deps.emitEvent(managed, { type: "status", turnStatus: "failed", message: decision.message, turnId });
-      deps.emitEvent(managed, {
-        type: "done",
-        turnId,
-        status: "failed",
-        model: managed.session.model,
-        ...(managed.session.modelId ? { modelId: managed.session.modelId } : {}),
-      });
-      deps.persist(managed);
-      return decision.message;
+      return refuseTurn(managed, sent, decision.message, decision);
     },
   };
 }

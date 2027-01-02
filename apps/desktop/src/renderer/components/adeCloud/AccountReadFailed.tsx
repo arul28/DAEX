@@ -11,6 +11,7 @@ const PERSON_CAN_FIX = new Set([
   "linear_renewing",
   "linear_not_connected",
   "jira_not_connected",
+  "jira_refused",
   "jira_site_unsupported",
   "rate_limited",
   "signed_out",

@@ -42,7 +42,7 @@ final class WorkLaunchAccountState {
   }
 
   /// Read the account commands from the machine that owns the launch. A
-  /// machine with no live roster must never fall back to the focused host's
+  /// machine with no live roster must never fall back to the workspace owner's
   /// accounts: that id would name a different machine's login. True when the
   /// machine answered for this scope: only then do `choices` prove a pick wrong.
   @discardableResult

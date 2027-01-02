@@ -10,9 +10,7 @@ extension WorkSessionSettingsSheet {
         try await syncService.listChatModels(provider: summary.provider),
         provider: summary.provider
       )
-      let scopedModels = summary.provider == "cursor"
-        ? workFilterChatModelsForCursorAvailability(loadedModels, mode: .chat)
-        : loadedModels
+      let scopedModels = loadedModels
       models = scopedModels
 
       func modelId(matching candidate: String?) -> String? {
@@ -45,17 +43,14 @@ extension WorkSessionSettingsSheet {
 
   @MainActor
   func submit() async {
-    let cursorOwnsName = CursorCloudNaming.ownsName(summary.cursorCloudAgentId)
     let trimmedTitle = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !cursorOwnsName {
       guard !trimmedTitle.isEmpty else {
         ADEHaptics.error()
         errorMessage = "Chat title cannot be empty."
         return
       }
-    }
 
-    let titleChanged = !cursorOwnsName && trimmedTitle != resolvedInitialTitle
+    let titleChanged = trimmedTitle != resolvedInitialTitle
     let modelChanged = !workModelIdsEquivalent(selectedModelId, resolvedInitialModelId)
     let normalizedReasoning = selectedReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
     let reasoningPayload = normalizedReasoning.isEmpty ? "" : normalizedReasoning
@@ -77,7 +72,6 @@ extension WorkSessionSettingsSheet {
     var copilotContextTier: String?
     var copilotAutoTier: String?
     var devinPermissionMode: String?
-    var cursorModeId: String?
     var runtimeChanged = false
 
     switch WorkPermissionFamily(summary.provider) {
@@ -126,13 +120,6 @@ extension WorkSessionSettingsSheet {
         let wire = workRuntimeWireFields(provider: summary.provider, mode: selectedRuntimeMode)
         copilotPermissionMode = wire.copilotPermissionMode
       }
-    case .cursor:
-      if selectedRuntimeMode != initialRuntimeMode {
-        runtimeChanged = true
-        let wire = workRuntimeWireFields(provider: summary.provider, mode: selectedRuntimeMode)
-        permissionMode = wire.permissionMode
-        cursorModeId = wire.cursorModeId
-      }
     case .pi:
       if selectedRuntimeMode != initialRuntimeMode {
         runtimeChanged = true
@@ -178,7 +165,6 @@ extension WorkSessionSettingsSheet {
           copilotContextTier: copilotContextTier,
           copilotAutoTier: copilotAutoTier,
           devinPermissionMode: devinPermissionMode,
-          cursorModeId: cursorModeId,
           manuallyNamed: titleChanged ? true : nil
         )
       }
@@ -218,31 +204,34 @@ extension WorkSessionSettingsSheet {
         if let lead = knownLead {
           HStack(spacing: 12) {
             LeadAvatarView(lead: lead, seed: seed, size: 44, animated: false)
-            Text("Runs other threads for you.")
+            Text("Runs other chats for you.")
               .font(.caption)
               .foregroundStyle(ADEColor.textSecondary)
             Spacer(minLength: 0)
           }
           Button {
             ADEHaptics.light()
-            customizeLeadTarget = syncService.ownLocalSession(id: sessionId)
+            let row = syncService.ownLocalSession(id: sessionId)
               ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.asTerminalSessionSummary(laneName: laneName)
+            customizeLeadTarget = row.map {
+              WorkSessionTarget(session: $0, place: leadPlace ?? syncService.place(ofSession: sessionId))
+            }
           } label: {
             leadButtonLabel("Customize Lead", systemImage: "paintpalette")
           }
           .buttonStyle(.bordered)
           Button {
-            changeLead { try await syncService.setSessionLead(sessionId: sessionId, lead: nil, clearLead: true) }
+            changeLead { try await syncService.setSessionLead(sessionId: sessionId, lead: nil, clearLead: true, at: leadPlace) }
           } label: {
             leadButtonLabel("Demote to chat", systemImage: "arrow.down.circle")
           }
           .buttonStyle(.bordered)
         } else {
-          Text("A Lead runs other threads for you, keeps them together under one avatar, and tells you what matters.")
+          Text("A Lead runs other chats for you, keeps them together under one avatar, and tells you what matters.")
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
           Button {
-            changeLead { try await syncService.promoteToLead(sessionId: sessionId, title: summary.title) }
+            changeLead { try await syncService.promoteToLead(sessionId: sessionId, title: summary.title, at: leadPlace) }
           } label: {
             leadButtonLabel("Promote to Lead", systemImage: "sparkles")
           }
@@ -258,7 +247,7 @@ extension WorkSessionSettingsSheet {
       .disabled(leadBusy)
     }
     .sheet(item: $customizeLeadTarget) { lead in
-      WorkLeadCustomizeSheet(session: lead) {
+      WorkLeadCustomizeSheet(target: lead) {
         knownLead = syncService.currentLead(sessionId: sessionId)
         await onSaved()
       }

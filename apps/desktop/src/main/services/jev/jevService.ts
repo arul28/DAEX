@@ -8,8 +8,7 @@
  * user an error. Callers must treat `null` as normal.
  *
  * One call tries the routes in order (`callRoutes`): OpenCode's free Jev, no
- * key needed; Jev on the user's own OpenCode Zen balance, only when they opt
- * in and are signed in (`jevAvailability`); then the ADE bonus, ADE's key
+ * key needed, then the ADE bonus, ADE's key
  * behind the account directory, capped per account per day. Every feature may
  * reach the bonus; only when it is spent too do callers use their built-in
  * rules. Each route has its own breaker, so a spent free allowance moves calls
@@ -47,7 +46,6 @@ import {
 import type { Logger } from "../logging/logger";
 import { asRecord, finiteNumberOrNull, sha256Hex } from "../shared/utils";
 import { createJevTally, type JevTallyDetails, type JevTallyStore, type JevUsage } from "./jevTally";
-import { forgetJevCredential, jevAvailability } from "./jevZenCredential";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -65,8 +63,6 @@ const OPENCODE_JEV_URLS = [
  * `jev-1.16-free` answer 400 "Model is unavailable".
  */
 const FREE_MODEL = "jev-1.13-free";
-/** Paid Jev on the user's own OpenCode Zen balance (opt-in). Same probe: paid Zen serves 1.16 (401 without a key, not 400). */
-const ZEN_CREDIT_MODEL = "jev-1.16";
 /** The ADE bonus: the account directory forwards to Jev with ADE's key, capped per account per day. */
 const BONUS_PATH = "/jev/systemone";
 /** Falling through to the next route needs at least this much of the call's time left. */
@@ -122,11 +118,10 @@ const reportedToday = new Map<string, string>();
 /** One breaker per route: the free allowance running out says nothing about the bonus. */
 const breakers: Record<JevRoute, Breaker> = {
   free: { until: 0, reason: null, consecutiveFailures: 0, transientOpens: 0, preferredUrl: 0 },
-  zen_credit: { until: 0, reason: null, consecutiveFailures: 0, transientOpens: 0, preferredUrl: 0 },
   bonus: { until: 0, reason: null, consecutiveFailures: 0, transientOpens: 0, preferredUrl: 0 },
 };
 
-/** Where one call goes: OpenCode free, OpenCode on the user's Zen credit, or the ADE bonus. */
+/** Where one call goes: OpenCode free or the DAEX bonus. */
 type Route = { id: JevRoute; urls: readonly string[]; token: string | null; model: string };
 
 let inFlight = 0;
@@ -348,8 +343,6 @@ async function callJev<T>(args: {
     return { ok: false, reason: "rate_limited", breakerOpened: openBreaker(breaker, "rate_limited", wait, nowMs) };
   }
   if (status === 401 || status === 402 || status === 403) {
-    // The token may have been revoked or rotated; read the store again next time.
-    if (route.id === "zen_credit") forgetJevCredential();
     return { ok: false, reason: "auth_rejected", status, breakerOpened: openBreaker(breaker, "auth_rejected", AUTH_BACKOFF_MS, nowMs) };
   }
   if (status === 400 || status === 413 || status === 422) {
@@ -406,8 +399,6 @@ export type JevServiceDeps = {
   isEnabled: (feature?: JevFeature) => boolean;
   appVersion?: string | null;
   tallyStore?: JevTallyStore | null;
-  /** Opt-in: once the free allowance is out, spend the user's own OpenCode Zen balance. Read per call. */
-  useZenCredit?: () => boolean;
   /** The ADE bonus: the account directory's origin and the signed-in ADE account's bearer. */
   bonus?: {
     baseUrl: () => string | null;
@@ -496,8 +487,6 @@ export function createJevService(deps: JevServiceDeps): JevService {
   const bonusBase = (): string | null => deps.bonus?.baseUrl()?.trim().replace(/\/+$/, "") || null;
   /** Known to be signed out of ADE: the bonus cannot take a call, and that is expected. */
   const bonusSignedOut = (): boolean => deps.bonus?.signedIn?.() === false;
-  /** The user's Zen sign-in, only while they opted in to spend their Zen credit. */
-  const zenCredential = (nowMs: number) => (deps.useZenCredit?.() ? jevAvailability(nowMs) : null);
 
   /** The account token within `budgetMs`: a token read may refresh over the network. */
   const fetchBonusToken = async (budgetMs: number): Promise<{ token: string | null; timedOut: boolean }> => {
@@ -530,12 +519,6 @@ export function createJevService(deps: JevServiceDeps): JevService {
     free: (_request, nowMs) => (
       breakerOpen(breakers.free, nowMs) ? null : { id: "free", urls: OPENCODE_JEV_URLS, token: null, model: FREE_MODEL }
     ),
-
-    zen_credit: (_request, nowMs) => {
-      if (breakerOpen(breakers.zen_credit, nowMs)) return null;
-      const credential = zenCredential(nowMs);
-      return credential?.ok ? { id: "zen_credit", urls: OPENCODE_JEV_URLS, token: credential.token, model: ZEN_CREDIT_MODEL } : null;
-    },
 
     bonus: async (request, nowMs, budgetMs) => {
       // A runtime built without the bonus never offers it: nothing to report.
@@ -758,11 +741,9 @@ export function createJevService(deps: JevServiceDeps): JevService {
     status() {
       const nowMs = Date.now();
       const reason = availabilityReason();
-      const zen = jevAvailability(nowMs);
       // The resolvers' own "is this route set up" checks, without fetching a token.
       const answerable = reason === "ok" && (
         !breakerOpen(breakers.free, nowMs)
-        || (!breakerOpen(breakers.zen_credit, nowMs) && Boolean(zenCredential(nowMs)?.ok))
         || (!breakerOpen(breakers.bonus, nowMs) && !bonusSignedOut() && bonusBase() != null)
       );
       return {
@@ -780,7 +761,7 @@ export function createJevService(deps: JevServiceDeps): JevService {
             consecutiveFailures: breaker.consecutiveFailures,
           };
         }),
-        zen: zen.ok ? "signed_in" : zen.reason,
+        zen: "not_signed_in",
         inFlight,
         counts: structuredClone(counts),
         today: tally.today(nowMs),

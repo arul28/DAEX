@@ -7,6 +7,7 @@ import {
   upstreamChatOfRoute,
   upstreamIssueOfRoute,
 } from "../../../shared/upstreamRoutes";
+import { SETTINGS_PROJECT_PARAM, isAccountProjectId } from "../../../shared/settingsLinkParams";
 import { createLinkStash } from "./linkStash";
 
 // The link a visitor arrived with, held across sign-in and the welcome page.
@@ -84,8 +85,8 @@ function settingsSlug(value: string | null): string | null {
  * and has no deeplink target: Upstream, Settings, the Scouts list or Activity.
  * Null for any other address.
  *
- * Only known routes pass, with the Settings tab and card as the one query and
- * hash value. So the answer is always a path of this app, and an OAuth code, a
+ * Only known routes pass, with the Settings tab, card and project as the only
+ * values. So the answer is always a path of this app, and an OAuth code, a
  * token or an invite in the address does not reach storage.
  */
 export function pendingPageOf(address: string): string | null {
@@ -105,7 +106,9 @@ export function pendingPageOf(address: string): string | null {
     case "/settings": {
       const tab = settingsSlug(url.searchParams.get("tab"));
       const anchor = settingsSlug(url.hash.slice(1));
-      return `/settings${tab ? `?tab=${tab}` : ""}${anchor ? `#${anchor}` : ""}`;
+      const project = tab === "projects" ? url.searchParams.get(SETTINGS_PROJECT_PARAM) : null;
+      const opened = isAccountProjectId(project) ? `&${SETTINGS_PROJECT_PARAM}=${project}` : "";
+      return `/settings${tab ? `?tab=${tab}${opened}` : ""}${anchor ? `#${anchor}` : ""}`;
     }
     case "/bots":
       return "/bots";

@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import Sentry
+import os
 
 /// Crash and error reporting through Sentry (sentry-cocoa). App target only:
 /// keep Sentry out of `ADE/Shared`, `ADEWidgets` and `ADEClip`, which compile
@@ -48,6 +49,11 @@ enum CrashReporting {
     guard let dsn = resolvedDSN(environment: environment) else { return }
 
     didStart = true
+    // Pre-compile the scrubber's ICU regexes off the main thread so the first
+    // launch breadcrumb never compiles them synchronously inside `beforeBreadcrumb`.
+    DispatchQueue.global(qos: .utility).async {
+      ADECrashScrubber.warmPatterns()
+    }
     // Made now, so that its clock starts with the process and not with the first publish.
     _ = ADEHangContext.shared
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
@@ -122,6 +128,72 @@ enum CrashReporting {
     }
     setReviewTags()
     setUser(accountId: nil)
+    // SyncService loads the replica and outbox before ADEApp.init calls start().
+    // Drain only after the SDK and its privacy hooks are fully installed.
+    let pending = syncDiagnostics.withLock { state in
+      state.ready = true
+      return state.seen
+    }
+    for (failure, context) in pending { sendSyncFailure(failure, context: context) }
+  }
+
+  /// No payloads, host codes, paths or underlying errors cross this boundary.
+  enum SyncFailure: String, Error {
+    case replicaOpen = "database.replica_open"
+    case replicaReset = "database.replica_reset"
+    case outboxDecode = "sync.outbox_decode"
+    case outboxEncode = "sync.outbox_encode"
+    case outboxInvalid = "sync.outbox_drop_invalid"
+    case outboxUnsupported = "sync.outbox_drop_unsupported"
+    case outboxProtocol = "sync.outbox_drop_protocol"
+    case chatSnapshot = "sync.pending_chat_storage"
+    case cursorStorage = "sync.cursor_storage"
+    case batchStorage = "sync.batch_storage"
+    case intentPayload = "intent.missing_target"
+    case intentProtocol = "intent.command_protocol"
+    case incomingFrame = "sync.incoming_frame"
+    case fleetFrame = "sync.fleet_frame"
+    case changesetApply = "sync.changeset_apply"
+    case changesetExport = "sync.changeset_export"
+    case changesetEncode = "sync.changeset_encode"
+    case changesetStalled = "sync.changeset_stalled"
+    case historyReset = "sync.host_history_reset"
+    case changeLogPrune = "sync.changelog_prune"
+    case chatLogReset = "chat_log.corruption_reset"
+    case chatLogOpen = "chat_log.unavailable"
+    case chatLogFlush = "chat_log.flush_failed"
+  }
+
+  // At most once per category per process, even across reconnects. Keep the
+  // SDK off the database queue and main actor, including on a startup failure.
+  private static let syncDiagnostics = OSAllocatedUnfairLock(
+    initialState: (ready: false, seen: [SyncFailure: [String: String]]())
+  )
+
+  static func reportSyncFailure(
+    _ failure: SyncFailure,
+    operation: StaticString? = nil,
+    reason: StaticString? = nil,
+    outcome: StaticString? = nil,
+    retry: StaticString? = nil
+  ) {
+    let context = syncDiagnostics.withLock { state -> [String: String]? in
+      guard state.seen[failure] == nil else { return nil }
+      var fields = ["area": failure.rawValue]
+      fields["operation"] = operation?.description
+      fields["reason"] = reason?.description
+      fields["outcome"] = outcome?.description
+      fields["retry"] = retry?.description
+      state.seen[failure] = fields
+      return state.ready ? fields : nil
+    }
+    if let context { sendSyncFailure(failure, context: context) }
+  }
+
+  private static func sendSyncFailure(_ failure: SyncFailure, context: [String: String]) {
+    DispatchQueue.global(qos: .utility).async {
+      capture(failure, context: context, withText: false)
+    }
   }
 
   /// Marks, or stops marking, every later event as one from Apple's review farm.
@@ -185,7 +257,19 @@ enum CrashReporting {
         context["category"] = "no_answer"
       }
       context["code"] = change.code
-      expected = change.status == nil || change.code == "verification_required"
+      let expectedCodes: Set<String> = [
+        "verification_required",
+        "unverified_ip_rate_limited",
+        "account_blocked",
+        "rate_limited",
+        "hosted_daily_limit",
+        "hosted_storage_quota_exceeded",
+        "too_many_projects",
+        "free_plan_refused",
+        "github_required",
+        "free_github_hold",
+      ]
+      expected = change.status == nil || change.code.map(expectedCodes.contains) == true
     } else if let copy = error as? PhoneCopyFailure {
       context["category"] = copy.isRefusal ? "refused" : "copy_stopped"
       expected = copy.isRefusal
@@ -735,30 +819,95 @@ enum ADECrashScrubber {
     return event
   }
 
+  static let maxBreadcrumbStringLength = 512
+
+  /// Touches lazy `NSRegularExpression` tables off the main thread at launch so
+  /// the first breadcrumb never pays ICU regex compilation on the main thread.
+  static func warmPatterns() {
+    _ = secretRules
+    _ = relayPathPatterns
+    _ = secretKeyPattern
+  }
+
+  /// Strips SwiftUI generic specialization noise (`UIHostingController<ModifiedContent<...>>`)
+  /// from Sentry `ui.lifecycle` screen names before scrubbing or JSON serialization.
+  static func normalizedLifecycleScreen(_ screen: String) -> String {
+    guard let genericStart = screen.firstIndex(of: "<") else { return screen }
+    let base = screen[..<genericStart]
+    return base.isEmpty ? screen : String(base)
+  }
+
+  private static func truncateBreadcrumbString(_ input: String) -> String {
+    guard input.count > maxBreadcrumbStringLength else { return input }
+    return String(input.prefix(maxBreadcrumbStringLength - 1)) + "…"
+  }
+
   static func scrub(_ crumb: Sentry.Breadcrumb) -> Sentry.Breadcrumb? {
     if let message = crumb.message {
-      crumb.message = scrubString(message)
+      crumb.message = truncateBreadcrumbString(scrubString(message))
     }
-    if let data = crumb.data {
-      crumb.data = scrubDictionary(data)
+    if var data = crumb.data {
+      if crumb.category == "ui.lifecycle", let screen = data["screen"] as? String {
+        data["screen"] = normalizedLifecycleScreen(screen)
+      }
+      crumb.data = scrubBreadcrumbMap(data, depth: 0)
     }
     return crumb
   }
 
   static func scrubString(_ input: String) -> String {
+    guard !input.isEmpty else { return input }
+    var hasSlash = false
+    var hasEqOrColon = false
+    var hasUnderscore = false
+    var hasDash = false
+    var hasDot = false
+    var hasAt = false
+    var hasWhitespace = false
+    var hasUpperA = false
+    for byte in input.utf8 {
+      switch byte {
+      case UInt8(ascii: "/"): hasSlash = true
+      case UInt8(ascii: "="), UInt8(ascii: ":"): hasEqOrColon = true
+      case UInt8(ascii: "_"): hasUnderscore = true
+      case UInt8(ascii: "-"): hasDash = true
+      case UInt8(ascii: "."): hasDot = true
+      case UInt8(ascii: "@"): hasAt = true
+      case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"), 0x0B, 0x0C:
+        hasWhitespace = true
+      case UInt8(ascii: "A"): hasUpperA = true
+      default:
+        if byte >= 0x80 { hasWhitespace = true }
+      }
+    }
+    if !hasSlash && !hasEqOrColon && !hasUnderscore && !hasDash && !hasDot && !hasAt && !hasWhitespace && !hasUpperA {
+      return input
+    }
+    let flags = ScrubScanFlags(
+      hasSlash: hasSlash,
+      hasEqOrColon: hasEqOrColon,
+      hasUnderscore: hasUnderscore,
+      hasDash: hasDash,
+      hasDot: hasDot,
+      hasAt: hasAt,
+      hasWhitespace: hasWhitespace,
+      hasUpperA: hasUpperA
+    )
     var output = input
-    for pattern in secretPatterns {
+    for rule in secretRules where rule.mayMatch(output, flags) {
       let range = NSRange(output.startIndex..<output.endIndex, in: output)
-      output = pattern.stringByReplacingMatches(
+      output = rule.pattern.stringByReplacingMatches(
         in: output,
         options: [],
         range: range,
         withTemplate: "[redacted]"
       )
     }
-    for (pattern, template) in relayPathPatterns {
-      let range = NSRange(output.startIndex..<output.endIndex, in: output)
-      output = pattern.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+    if hasSlash {
+      for (pattern, template) in relayPathPatterns {
+        let range = NSRange(output.startIndex..<output.endIndex, in: output)
+        output = pattern.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: template)
+      }
     }
     return output
   }
@@ -777,28 +926,75 @@ enum ADECrashScrubber {
 
   // MARK: - Private
 
+  private struct ScrubScanFlags {
+    let hasSlash: Bool
+    let hasEqOrColon: Bool
+    let hasUnderscore: Bool
+    let hasDash: Bool
+    let hasDot: Bool
+    let hasAt: Bool
+    let hasWhitespace: Bool
+    let hasUpperA: Bool
+  }
+
+  private struct SecretRule {
+    let pattern: NSRegularExpression
+    let mayMatch: (String, ScrubScanFlags) -> Bool
+  }
+
+  /// Code-unit literal substring check (immune to Swift extended grapheme
+  /// cluster boundaries like `"/\u{0301}"` that diverge from `NSRegularExpression`).
+  private static func containsLiteral(_ string: String, _ needle: String) -> Bool {
+    string.range(of: needle, options: .literal) != nil
+  }
+
+  private static func makeSecretRule(
+    _ pattern: String,
+    _ mayMatch: @escaping (String, ScrubScanFlags) -> Bool
+  ) -> SecretRule? {
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+    return SecretRule(pattern: regex, mayMatch: mayMatch)
+  }
+
   /// The secret shapes of `apps/desktop/src/shared/sentry/scrub.ts` (keep the
   /// two lists in step), plus PostHog keys, home-directory paths, and
-  /// `code`/`pin` assignments (pairing codes).
-  private static let secretPatterns: [NSRegularExpression] = [
-    #"sk-[A-Za-z0-9_-]{16,}"#,
-    #"(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]+"#,
-    #"xox[abprs]-[A-Za-z0-9-]+"#,
-    #"AKIA[0-9A-Z]{16}"#,
-    #"AIza[0-9A-Za-z_-]{35}"#,
-    #"lin_(?:api|oauth)_[A-Za-z0-9]{20,}"#,
-    #"sntrys_[A-Za-z0-9_=-]{20,}"#,
-    #"(?:xai-|gsk_|hf_|npm_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}"#,
-    #"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#,
-    #"ya29\.[A-Za-z0-9._-]{20,}"#,
-    #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
-    #"(?i)(?:Bearer|Basic)\s+\S+"#,
-    #"(?i)(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"#,
-    #"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#,
-    #"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|(?:__clerk_)?ticket)"?\s*[:=]\s*(?:"[^"\n]*"|[^\s&#",;}]+)"#,
-    #"phc_[A-Za-z0-9_-]{8,}"#,
-    #"/Users/[^/\s]+"#,
-  ].compactMap { try? NSRegularExpression(pattern: $0) }
+  /// `code`/`pin` assignments (pairing codes). Each entry pairs its regex with
+  /// a mathematically necessary precondition so ordinary breadcrumb strings
+  /// skip ICU regex execution on the main thread.
+  private static let secretRules: [SecretRule] = [
+    makeSecretRule(#"sk-[A-Za-z0-9_-]{16,}"#) { s, f in f.hasDash && s.utf8.count >= 19 && containsLiteral(s, "sk-") },
+    makeSecretRule(#"(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_)[A-Za-z0-9_]+"#) { s, f in
+      f.hasUnderscore && (containsLiteral(s, "gh") || containsLiteral(s, "github_pat_"))
+    },
+    makeSecretRule(#"xox[abprs]-[A-Za-z0-9-]+"#) { s, f in f.hasDash && containsLiteral(s, "xox") },
+    makeSecretRule(#"AKIA[0-9A-Z]{16}"#) { s, f in f.hasUpperA && s.utf8.count >= 20 && containsLiteral(s, "AKIA") },
+    makeSecretRule(#"AIza[0-9A-Za-z_-]{35}"#) { s, f in f.hasUpperA && s.utf8.count >= 39 && containsLiteral(s, "AIza") },
+    makeSecretRule(#"lin_(?:api|oauth)_[A-Za-z0-9]{20,}"#) { s, f in f.hasUnderscore && s.utf8.count >= 28 && containsLiteral(s, "lin_") },
+    makeSecretRule(#"sntrys_[A-Za-z0-9_=-]{20,}"#) { s, f in f.hasUnderscore && s.utf8.count >= 27 && containsLiteral(s, "sntrys_") },
+    makeSecretRule(#"(?:xai-|gsk_|hf_|npm_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}"#) { s, f in
+      (f.hasUnderscore || f.hasDash) && s.utf8.count >= 19
+    },
+    makeSecretRule(#"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#) { s, f in
+      f.hasUnderscore && s.utf8.count >= 29 && (containsLiteral(s, "crsr_") || containsLiteral(s, "grok_"))
+    },
+    makeSecretRule(#"ya29\.[A-Za-z0-9._-]{20,}"#) { s, f in f.hasDot && s.utf8.count >= 25 && containsLiteral(s, "ya29.") },
+    makeSecretRule(#"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#) { s, f in f.hasDot && containsLiteral(s, "eyJ") },
+    makeSecretRule(#"(?i)(?:Bearer|Basic)\s+\S+"#) { s, f in
+      f.hasWhitespace && (
+        s.range(of: "bearer", options: [.caseInsensitive, .literal]) != nil
+        || s.range(of: "basic", options: [.caseInsensitive, .literal]) != nil
+      )
+    },
+    makeSecretRule(#"(?i)(?<=://)[^\s/@:]+:[^\s/@]+(?=@)"#) { s, f in f.hasAt && f.hasSlash && f.hasEqOrColon && containsLiteral(s, "://") },
+    makeSecretRule(#"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"#) { s, f in
+      f.hasDash && containsLiteral(s, "PRIVATE KEY")
+    },
+    makeSecretRule(#"(?i)\b(?:api[_-]?key|token|secret|password|authorization|cookie|code|pin|(?:__clerk_)?ticket)"?\s*[:=]\s*(?:"[^"\n]*"|[^\s&#",;}]+)"#) { _, f in
+      f.hasEqOrColon
+    },
+    makeSecretRule(#"phc_[A-Za-z0-9_-]{8,}"#) { s, f in f.hasUnderscore && s.utf8.count >= 12 && containsLiteral(s, "phc_") },
+    makeSecretRule(#"/Users/[^/\s]+"#) { s, f in f.hasSlash && containsLiteral(s, "/Users/") },
+  ].compactMap { $0 }
 
   /// The relays address a machine by its `machineKey` in the URL path, and a
   /// custom webhook by `/hooks/<id>/<token>`. Rewritten wherever they appear;
@@ -837,6 +1033,28 @@ enum ADECrashScrubber {
       return scrubMap(dictionary, depth: depth + 1)
     case let array as [Any]:
       return array.map { scrubValue($0, depth: depth + 1) }
+    default:
+      return value
+    }
+  }
+
+  private static func scrubBreadcrumbMap(_ dictionary: [String: Any], depth: Int) -> [String: Any] {
+    var output: [String: Any] = [:]
+    for (key, value) in dictionary {
+      output[key] = keyLooksSecret(key) ? "[redacted]" : scrubBreadcrumbValue(value, depth: depth)
+    }
+    return output
+  }
+
+  private static func scrubBreadcrumbValue(_ value: Any, depth: Int) -> Any {
+    guard depth < 6 else { return "[truncated]" }
+    switch value {
+    case let string as String:
+      return truncateBreadcrumbString(scrubString(string))
+    case let dictionary as [String: Any]:
+      return scrubBreadcrumbMap(dictionary, depth: depth + 1)
+    case let array as [Any]:
+      return array.map { scrubBreadcrumbValue($0, depth: depth + 1) }
     default:
       return value
     }
@@ -908,22 +1126,46 @@ final class ADEHangContext {
   private static let reported = 10
 
   private let lock = NSLock()
-  /// Matched pair captured together at init so `hangUptime` stays aligned with
-  /// `ProcessInfo.processInfo.systemUptime` even across device sleep or iOS
-  /// prewarming (never breaking publish-bucket mapping).
-  private let startedAt: TimeInterval
   private let startedDate: Date
   /// Launch-age anchor: prefers kernel `p_starttime` only on a non-prewarmed
   /// cold launch when the gap to `startedDate` is within the launch window.
   private let launchStartDate: Date
-  private var counts: [String: [Int]] = [:]
-  private var newestSecond: [String: Int] = [:]
+  // Sentry timestamps advance during device sleep, but systemUptime pauses.
+  // Stamp each slot in the event's clock so a resume cannot shift the window.
+  private struct Bucket {
+    var second = 0
+    var count = 0
+
+    mutating func record(at second: Int) {
+      count = self.second == second ? count + 1 : 1
+      self.second = second
+    }
+  }
+  private var counts: [String: [Bucket]] = [:]
+  private var clockAnchor: (wall: Date, instant: ContinuousClock.Instant)?
+  private var lastClockChange: Date?
+
+  // Keep only recent transitions. A hang can be delivered after a later
+  // foreground, so never attach the current scene or socket to an older event.
+  enum Stage: String {
+    case firstRender = "first_render"
+    case bootstrap, background, foreground, refresh, probe, replace, reconnect, connecting, resting
+  }
+  private var stages: [(date: Date, stage: Stage)] = []
+
+  func noteStage(_ stage: Stage, at date: Date? = nil, continuousNow: ContinuousClock.Instant? = nil) {
+    lock.lock()
+    defer { lock.unlock() }
+    let now = date ?? Date()
+    _ = clockChanged(at: now, instant: continuousNow ?? .now)
+    if stages.count == 16 { stages.removeFirst() }
+    stages.append((now, stage))
+  }
 
   init() {
     let nowUptime = ProcessInfo.processInfo.systemUptime
     let nowDate = Date()
     self.startedDate = nowDate
-    self.startedAt = nowUptime
     let isPrewarmed = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1"
     if !isPrewarmed,
        let procStart = Self.processStartDate(),
@@ -954,34 +1196,90 @@ final class ADEHangContext {
     return Date(timeIntervalSince1970: seconds)
   }
 
-  func notePublish(_ source: String, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-    let second = Int(uptime)
+  private static func slot(for second: Int) -> Int {
+    (second % kept + kept) % kept
+  }
+
+  // ContinuousClock includes sleep. A wall-clock correction can repeat a
+  // window even when the new wall time is later than the last publish.
+  // Check on reads too, since there may be no intervening publishes.
+  private func clockChanged(at wall: Date, instant: ContinuousClock.Instant) -> Bool {
+    defer { clockAnchor = (wall, instant) }
+    guard let anchor = clockAnchor else { return false }
+    let elapsed = wall.timeIntervalSince(anchor.wall)
+    let drift = (instant - anchor.instant) - .seconds(elapsed)
+    // Allow sub-bucket jitter between sampling the two clocks.
+    guard elapsed < 0 || drift > .milliseconds(500) || drift < .milliseconds(-500) else { return false }
+    lastClockChange = wall
+    counts.removeAll(keepingCapacity: true)
+    stages.removeAll(keepingCapacity: true)
+    return true
+  }
+
+  func notePublish(_ source: String, at date: Date? = nil, continuousNow: ContinuousClock.Instant? = nil) {
     lock.lock()
     defer { lock.unlock() }
-    var buckets = advanced(source, to: second)
-    buckets[second % Self.kept] += 1
-    counts[source] = buckets
-    newestSecond[source] = second
+    let now = date ?? Date()
+    _ = clockChanged(at: now, instant: continuousNow ?? .now)
+    let second = Int(now.timeIntervalSince1970)
+    let slot = Self.slot(for: second)
+    counts[source, default: Array(repeating: Bucket(), count: Self.kept)][slot].record(at: second)
   }
 
   /// The context for a hang detected at `date`. Nil when that is before this
   /// process started (a fatal hang, reported by the launch after it).
-  func snapshot(at date: Date?, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [String: Any]? {
-    let hangUptime = date.map { startedAt + $0.timeIntervalSince(startedDate) } ?? uptime
-    guard hangUptime >= startedAt else { return nil }
-    let hangSecond = Int(hangUptime)
-    let nowSecond = max(Int(uptime), hangSecond)
-    let eventDate = date ?? Date()
-    let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
+  func snapshot(
+    at date: Date?, now suppliedNow: Date? = nil, continuousNow: ContinuousClock.Instant? = nil
+  ) -> [String: Any]? {
+    // Sample the clock under the lock so a concurrent publish crossing a
+    // second boundary cannot look like a clock correction.
     lock.lock()
     defer { lock.unlock() }
+    let now = suppliedNow ?? Date()
+    let eventDate = date ?? now
+    guard eventDate >= startedDate else { return nil }
+    let hangSecond = Int(eventDate.timeIntervalSince1970)
+    let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
     var result: [String: Any] = ["seconds_since_launch": launchAgeSeconds]
-    // A hang so long that its start has left the ring: the counts are gone.
-    guard nowSecond - hangSecond <= Self.kept - Self.reported else { return result }
+    // A stage or publish may have observed the jump before this delayed
+    // event arrived. Never attach the new window to a pre-reset event.
+    if clockChanged(at: now, instant: continuousNow ?? .now)
+      || (lastClockChange.map { eventDate < $0 } ?? false) {
+      result["publishes_status"] = "clock_changed"
+      return result
+    }
+    let nowSecond = Int(now.timeIntervalSince1970)
+    guard hangSecond <= nowSecond else {
+      result["publishes_status"] = "future_timestamp"
+      return result
+    }
+    let delay = nowSecond - hangSecond
+    result["report_delay_seconds"] = min(delay, Self.kept)
+    let history = stages.prefix { $0.date <= eventDate }
+    if let recent = history.last, eventDate.timeIntervalSince(recent.date) <= Double(Self.kept) {
+      result["last_stage"] = recent.stage.rawValue
+      result["stage_age_seconds"] = Int(eventDate.timeIntervalSince(recent.date))
+    }
+    if let scene = history.last(where: { $0.stage == .background || $0.stage == .foreground }),
+       scene.stage == .foreground, eventDate.timeIntervalSince(scene.date) <= Double(Self.kept) {
+      result["seconds_since_foreground"] = Int(eventDate.timeIntervalSince(scene.date))
+      if let background = history.last(where: { $0.stage == .background }) {
+        let gap = scene.date.timeIntervalSince(background.date)
+        result["background_gap"] = gap < 10 ? "under_10s" : gap < 60 ? "under_1m" : "at_least_1m"
+      }
+    }
+    guard delay <= Self.kept - Self.reported else {
+      result["publishes_status"] = "window_expired"
+      return result
+    }
+    result["publishes_status"] = "ok"
     var publishes: [String: Any] = [:]
-    for source in counts.keys.sorted() {
-      let buckets = advanced(source, to: nowSecond)
-      let before = (0..<Self.reported).map { buckets[((hangSecond - $0) % Self.kept + Self.kept) % Self.kept] }
+    for (source, buckets) in counts {
+      let before = (0..<Self.reported).map { offset in
+        let second = hangSecond - offset
+        let bucket = buckets[Self.slot(for: second)]
+        return bucket.second == second ? bucket.count : 0
+      }
       publishes[source] = [
         "last_\(Self.reported)s": before.reduce(0, +),
         "peak_per_second": before.max() ?? 0,
@@ -989,18 +1287,5 @@ final class ADEHangContext {
     }
     result["publishes"] = publishes
     return result
-  }
-
-  /// The source's buckets with every second between its newest publish and
-  /// `second` emptied, so an old burst does not count as a recent one.
-  private func advanced(_ source: String, to second: Int) -> [Int] {
-    var buckets = counts[source] ?? Array(repeating: 0, count: Self.kept)
-    guard let newest = newestSecond[source] else { return buckets }
-    let elapsed = second - newest
-    if elapsed >= Self.kept { return Array(repeating: 0, count: Self.kept) }
-    if elapsed > 0 {
-      for step in 1...elapsed { buckets[(newest + step) % Self.kept] = 0 }
-    }
-    return buckets
   }
 }

@@ -308,6 +308,99 @@ enum WorkMarkdownBlockKind: Equatable {
       return "proofCompare|\(compare.before.artifactId)|\(compare.before.label)|\(compare.after.artifactId)|\(compare.after.label)|\(compare.caption)"
     }
   }
+
+  /// Computes `workStableDigest(cacheKey)` in one streaming FNV-1a pass
+  /// without allocating intermediate joined/interpolated strings.
+  fileprivate func stableDigest() -> String {
+    if case .rule = self {
+      return workRuleBlockDigest
+    }
+    var hasher = WorkFNV1aHasher()
+    switch self {
+    case .paragraph(let text):
+      hasher.combine(ascii: "paragraph|")
+      hasher.combine(text)
+    case .heading(let level, let text):
+      hasher.combine(ascii: "heading|")
+      hasher.combine(asciiDecimal: level)
+      hasher.combine(byte: 0x7C)
+      hasher.combine(text)
+    case .list(let items):
+      hasher.combine(ascii: "list|")
+      for (index, item) in items.enumerated() {
+        if index > 0 { hasher.combine(byte: 0x1F) }
+        for (ancestorIndex, ancestor) in item.ancestors.enumerated() {
+          if ancestorIndex > 0 { hasher.combine(byte: 0x2C) }
+          hasher.combine(ancestor)
+        }
+        if !item.ancestors.isEmpty { hasher.combine(byte: 0x2C) }
+        hasher.combine(item.column)
+        hasher.combine(byte: 0x1D)
+        switch item.marker {
+        case .bullet:
+          hasher.combine(byte: 0x2D)
+        case .ordered(let number):
+          hasher.combine(asciiDecimal: number)
+          hasher.combine(byte: 0x2E)
+        case .continuation:
+          hasher.combine(byte: 0x2B)
+        }
+        hasher.combine(byte: 0x1D)
+        hasher.combine(item.text)
+      }
+    case .blockquote(let lines):
+      hasher.combine(ascii: "blockquote|")
+      for (index, line) in lines.enumerated() {
+        if index > 0 { hasher.combine(byte: 0x1F) }
+        hasher.combine(line)
+      }
+    case .table(let headers, let rows, let alignments):
+      hasher.combine(ascii: "table|")
+      for (index, header) in headers.enumerated() {
+        if index > 0 { hasher.combine(byte: 0x1F) }
+        hasher.combine(header)
+      }
+      hasher.combine(byte: 0x7C)
+      for (rowIndex, row) in rows.enumerated() {
+        if rowIndex > 0 { hasher.combine(byte: 0x1E) }
+        for (cellIndex, cell) in row.enumerated() {
+          if cellIndex > 0 { hasher.combine(byte: 0x1F) }
+          hasher.combine(cell)
+        }
+      }
+      hasher.combine(byte: 0x7C)
+      for (index, alignment) in alignments.enumerated() {
+        if index > 0 { hasher.combine(byte: 0x2C) }
+        hasher.combine(alignment.rawValue)
+      }
+    case .code(let language, let code):
+      hasher.combine(ascii: "code|")
+      if let language {
+        hasher.combine(language)
+      }
+      hasher.combine(byte: 0x7C)
+      hasher.combine(code)
+    case .rule:
+      return workRuleBlockDigest
+    case .proofCitation(let artifactId, let caption):
+      hasher.combine(ascii: "proofCitation|")
+      hasher.combine(artifactId)
+      hasher.combine(byte: 0x7C)
+      hasher.combine(caption)
+    case .proofCompare(let compare):
+      hasher.combine(ascii: "proofCompare|")
+      hasher.combine(compare.before.artifactId)
+      hasher.combine(byte: 0x7C)
+      hasher.combine(compare.before.label)
+      hasher.combine(byte: 0x7C)
+      hasher.combine(compare.after.artifactId)
+      hasher.combine(byte: 0x7C)
+      hasher.combine(compare.after.label)
+      hasher.combine(byte: 0x7C)
+      hasher.combine(compare.caption)
+    }
+    return hasher.finalizeHex()
+  }
 }
 
 /// One side of a ```proof-compare block. Mirrors `ProofCompareSide` in
@@ -408,7 +501,7 @@ struct WorkMarkdownBlock: Identifiable, Equatable {
   init(id: String, kind: WorkMarkdownBlockKind, digest: String? = nil) {
     self.id = id
     self.kind = kind
-    self.digest = digest ?? workStableDigest(kind.cacheKey)
+    self.digest = digest ?? kind.stableDigest()
   }
 }
 
@@ -462,105 +555,154 @@ func parseMarkdownBlocksForStreaming(
   cacheKey: String,
   appendOnly: Bool
 ) -> [WorkMarkdownBlock] {
-  let key = cacheKey as NSString
-  let cached = workStreamingMarkdownCache.object(forKey: key)
-  if let cached,
-     cached.appendBoundaryUTF8Count == markdown.utf8.count,
-     workString(markdown, equalsUTF8: cached.fullText)
-  {
-    return cached.blocks
+  enum LookupOutcome {
+    case hit([WorkMarkdownBlock])
+    case incremental(
+      settledBoundaryUTF8Count: Int,
+      settledBlockCount: Int,
+      generation: UInt64,
+      purgeGeneration: UInt64
+    )
+    case fullParse(generation: UInt64?, purgeGeneration: UInt64)
   }
 
-  if let cached,
-     cached.isPlainProse,
-     appendOnly,
-     workString(markdown, hasUTF8Prefix: cached.fullText),
-     let appended = workStreamingAppendText(from: markdown, after: cached)
-  {
-    let blocks = workAppendPlainProse(
-      cached.blocks,
-      replacingTrailingWhitespace: cached.trailingWhitespace,
-      appendedText: cached.trailingWhitespace + appended
-    )
-    workStreamingMarkdownCache.setObject(
-      WorkStreamingMarkdownCacheBox(
-        fullText: markdown,
-        blocks: blocks,
-        isPlainProse: true,
-        trailingWhitespace: workTrailingWhitespace(in: markdown)
-      ),
-      forKey: key
-    )
+  let markdownUTF8Count = markdown.utf8.count
+  let outcome: LookupOutcome = workStreamingMarkdownCache.withLock { cache in
+    let purgeGeneration = cache.purgeGeneration
+    guard let entry = cache.entryUnlocked(forKey: cacheKey) else {
+      return .fullParse(generation: nil, purgeGeneration: purgeGeneration)
+    }
+    if entry.appendBoundaryUTF8Count == markdownUTF8Count,
+       workString(markdown, equalsUTF8: entry.fullText)
+    {
+      return .hit(entry.blocks)
+    }
+    if appendOnly,
+       markdownUTF8Count > entry.appendBoundaryUTF8Count,
+       workString(markdown, hasUTF8Prefix: entry.fullText)
+    {
+      if entry.isPlainProse,
+         let appended = workStreamingAppendText(
+           from: markdown,
+           afterUTF8Count: entry.appendBoundaryUTF8Count
+         )
+      {
+        var blocks: [WorkMarkdownBlock] = []
+        swap(&blocks, &entry.blocks)
+        workAppendPlainProseInPlace(
+          &blocks,
+          replacingTrailingWhitespace: entry.trailingWhitespace,
+          appendedText: entry.trailingWhitespace + appended
+        )
+        entry.fullText = markdown
+        entry.blocks = blocks
+        entry.appendBoundaryUTF8Count = markdownUTF8Count
+        entry.trailingWhitespace = workTrailingWhitespace(in: markdown)
+        entry.generation = cache.nextGenerationUnlocked()
+        return .hit(blocks)
+      }
+      // Multi-block streaming fast path: reuse all frozen leading blocks and parse
+      // only the active tail starting at `settledBoundaryUTF8Count`. Requires the
+      // entire previous `fullText` to match byte-for-byte as a prefix so rewrites
+      // that change the lookahead establishing the cut (e.g. indenting a line after
+      // a list) always fall back to a full parse.
+      if entry.settledBoundaryUTF8Count > 0 {
+        return .incremental(
+          settledBoundaryUTF8Count: entry.settledBoundaryUTF8Count,
+          settledBlockCount: entry.settledBlockCount,
+          generation: entry.generation,
+          purgeGeneration: purgeGeneration
+        )
+      }
+    }
+    return .fullParse(generation: entry.generation, purgeGeneration: purgeGeneration)
+  }
+
+  let expectedGeneration: UInt64?
+  let capturedPurgeGeneration: UInt64
+  switch outcome {
+  case .hit(let blocks):
     return blocks
-  }
-
-  // Multi-block streaming fast path: reuse all frozen leading blocks and parse
-  // only the active tail starting at `settledBoundaryUTF8Count`. Requires the
-  // entire previous `fullText` to match byte-for-byte as a prefix so rewrites
-  // that change the lookahead establishing the cut (e.g. indenting a line after
-  // a list) always fall back to a full parse.
-  if let cached,
-     appendOnly,
-     cached.settledBoundaryUTF8Count > 0,
-     markdown.utf8.count >= cached.appendBoundaryUTF8Count,
-     workString(markdown, hasUTF8Prefix: cached.fullText)
-  {
+  case .incremental(
+    let settledBoundaryUTF8Count,
+    let settledBlockCount,
+    let generation,
+    let purgeGeneration
+  ):
+    expectedGeneration = generation
+    capturedPurgeGeneration = purgeGeneration
     let tailStart = markdown.utf8.index(
       markdown.utf8.startIndex,
-      offsetBy: cached.settledBoundaryUTF8Count
+      offsetBy: settledBoundaryUTF8Count
     )
-    let tailText = String(markdown[tailStart...])
     let tailParsed = parseMarkdownBlocksIncremental(
-      tailText,
-      baseBlockIndex: cached.settledBlocks.count
+      markdown[tailStart...],
+      baseBlockIndex: settledBlockCount
     )
-    var combined = cached.settledBlocks
-    combined.reserveCapacity(cached.settledBlocks.count + tailParsed.blocks.count)
-    combined.append(contentsOf: tailParsed.blocks)
-
-    let nextSettledBlocks: [WorkMarkdownBlock]
-    let nextSettledBoundaryUTF8: Int
-    if tailParsed.settledBlockCount > 0 || tailParsed.settledUTF8Length > 0 {
-      var grownSettled = cached.settledBlocks
-      grownSettled.reserveCapacity(cached.settledBlocks.count + tailParsed.settledBlockCount)
-      grownSettled.append(contentsOf: tailParsed.blocks.prefix(tailParsed.settledBlockCount))
-      nextSettledBlocks = grownSettled
-      nextSettledBoundaryUTF8 = cached.settledBoundaryUTF8Count + tailParsed.settledUTF8Length
-    } else {
-      nextSettledBlocks = cached.settledBlocks
-      nextSettledBoundaryUTF8 = cached.settledBoundaryUTF8Count
+    let committed: [WorkMarkdownBlock]? = workStreamingMarkdownCache.withLock { cache in
+      guard cache.purgeGeneration == capturedPurgeGeneration,
+            let entry = cache.entryUnlocked(forKey: cacheKey),
+            entry.generation == generation
+      else { return nil }
+      var combined: [WorkMarkdownBlock] = []
+      swap(&combined, &entry.blocks)
+      if combined.count > settledBlockCount {
+        combined.removeLast(combined.count - settledBlockCount)
+      }
+      combined.append(contentsOf: tailParsed.blocks)
+      entry.fullText = markdown
+      entry.blocks = combined
+      entry.isPlainProse = false
+      entry.trailingWhitespace = ""
+      entry.appendBoundaryUTF8Count = markdownUTF8Count
+      entry.settledBlockCount = settledBlockCount + tailParsed.settledBlockCount
+      entry.settledBoundaryUTF8Count = settledBoundaryUTF8Count + tailParsed.settledUTF8Length
+      entry.generation = cache.nextGenerationUnlocked()
+      return combined
     }
-
-    workStreamingMarkdownCache.setObject(
-      WorkStreamingMarkdownCacheBox(
-        fullText: markdown,
-        blocks: combined,
-        isPlainProse: false,
-        trailingWhitespace: "",
-        settledBlocks: nextSettledBlocks,
-        settledBoundaryUTF8Count: nextSettledBoundaryUTF8
-      ),
-      forKey: key
-    )
-    return combined
+    if let committed {
+      return committed
+    }
+  case .fullParse(let generation, let purgeGeneration):
+    expectedGeneration = generation
+    capturedPurgeGeneration = purgeGeneration
   }
 
-  let parsed = parseMarkdownBlocksIncremental(markdown, baseBlockIndex: 0)
+  let parsed = parseMarkdownBlocksIncremental(markdown[...], baseBlockIndex: 0)
   let blocks = parsed.blocks
-  let settledBlocks = parsed.settledBlockCount > 0
-    ? Array(blocks.prefix(parsed.settledBlockCount))
-    : []
-  workStreamingMarkdownCache.setObject(
-    WorkStreamingMarkdownCacheBox(
-      fullText: markdown,
-      blocks: blocks,
-      isPlainProse: parsed.settledUTF8Length == 0 && workIsPlainProse(markdown, blocks: blocks),
-      trailingWhitespace: parsed.settledUTF8Length == 0 ? workTrailingWhitespace(in: markdown) : "",
-      settledBlocks: settledBlocks,
-      settledBoundaryUTF8Count: parsed.settledUTF8Length
-    ),
-    forKey: key
-  )
+  let isPlainProse = parsed.settledUTF8Length == 0 && workIsPlainProse(markdown, blocks: blocks)
+  let trailingWhitespace = parsed.settledUTF8Length == 0 ? workTrailingWhitespace(in: markdown) : ""
+  workStreamingMarkdownCache.withLock { cache in
+    // A rewrite or restarted stream may be shorter. Only a concurrent
+    // update to this entry, eviction or a purge invalidates the write.
+    guard cache.purgeGeneration == capturedPurgeGeneration else { return }
+    let existing = cache.entryUnlocked(forKey: cacheKey)
+    guard existing?.generation == expectedGeneration else { return }
+    let generation = cache.nextGenerationUnlocked()
+    if let existing {
+      existing.fullText = markdown
+      existing.blocks = blocks
+      existing.isPlainProse = isPlainProse
+      existing.trailingWhitespace = trailingWhitespace
+      existing.appendBoundaryUTF8Count = markdownUTF8Count
+      existing.settledBlockCount = parsed.settledBlockCount
+      existing.settledBoundaryUTF8Count = parsed.settledUTF8Length
+      existing.generation = generation
+    } else {
+      cache.storeUnlocked(
+        WorkStreamingMarkdownEntry(
+          fullText: markdown,
+          blocks: blocks,
+          isPlainProse: isPlainProse,
+          trailingWhitespace: trailingWhitespace,
+          settledBlockCount: parsed.settledBlockCount,
+          settledBoundaryUTF8Count: parsed.settledUTF8Length,
+          generation: generation
+        ),
+        forKey: cacheKey
+      )
+    }
+  }
   return blocks
 }
 
@@ -659,12 +801,12 @@ private func workTrailingWhitespace(in text: String) -> String {
 
 private func workStreamingAppendText(
   from markdown: String,
-  after cached: WorkStreamingMarkdownCacheBox
+  afterUTF8Count appendBoundaryUTF8Count: Int
 ) -> String? {
-  guard markdown.utf8.count > cached.appendBoundaryUTF8Count else { return nil }
+  guard markdown.utf8.count > appendBoundaryUTF8Count else { return nil }
   let start = markdown.utf8.index(
     markdown.utf8.startIndex,
-    offsetBy: cached.appendBoundaryUTF8Count
+    offsetBy: appendBoundaryUTF8Count
   )
   let appended = String(markdown[start...])
   guard workHasPlainProseCharacters(appended),
@@ -672,15 +814,15 @@ private func workStreamingAppendText(
   return appended
 }
 
-private func workAppendPlainProse(
-  _ blocks: [WorkMarkdownBlock],
+private func workAppendPlainProseInPlace(
+  _ blocks: inout [WorkMarkdownBlock],
   replacingTrailingWhitespace: String,
   appendedText: String
-) -> [WorkMarkdownBlock] {
+) {
   guard !appendedText.isEmpty,
         let last = blocks.last,
         case .paragraph(let lastText) = last.kind
-  else { return blocks }
+  else { return }
 
   let baseCount = blocks.count - 1
   let settledLastText: String
@@ -699,15 +841,16 @@ private func workAppendPlainProse(
     ? candidate
     : String(candidate.dropLast(trailingWhitespace.count))
   let replacement = workBoundedProseChunks(renderedCandidate)
-  var result = Array(blocks.dropLast())
-  result.reserveCapacity(baseCount + replacement.count)
+  blocks.removeLast()
+  if replacement.count > 1 {
+    blocks.reserveCapacity(baseCount + replacement.count)
+  }
   for (offset, chunk) in replacement.enumerated() {
-    result.append(WorkMarkdownBlock(
+    blocks.append(WorkMarkdownBlock(
       id: "markdown-block-\(baseCount + offset)",
       kind: .paragraph(chunk)
     ))
   }
-  return result
 }
 
 /// Most characters a single rendered prose row may carry.
@@ -1009,51 +1152,200 @@ private struct WorkIncrementalMarkdownParseResult {
   let settledUTF8Length: Int
 }
 
-/// Splits `markdown` into lines matching `replacingOccurrences(of: "\r\n", with: "\n")
+private struct WorkMarkdownSourceLine {
+  let raw: Substring
+  let trimmed: Substring
+  let endUTF8Offset: Int
+}
+
+/// Zero-copy trim matching `CharacterSet.whitespaces` (`' '`, `'\t'`, and
+/// Unicode `Zs` space separators) without bridging to Foundation `NSString`.
+@inline(__always)
+private func workTrimHorizontalWhitespace(_ text: Substring) -> Substring {
+  let utf8 = text.utf8
+  var start = utf8.startIndex
+  var end = utf8.endIndex
+  while start < end {
+    let byte = utf8[start]
+    if byte == 0x20 || byte == 0x09 {
+      start = utf8.index(after: start)
+    } else if byte < 0x80 {
+      break
+    } else {
+      let scalar = text.unicodeScalars[start]
+      if scalar.properties.generalCategory == .spaceSeparator {
+        start = text.unicodeScalars.index(after: start)
+      } else {
+        break
+      }
+    }
+  }
+  while end > start {
+    let prev = utf8.index(before: end)
+    let byte = utf8[prev]
+    if byte == 0x20 || byte == 0x09 {
+      end = prev
+    } else if byte < 0x80 {
+      break
+    } else {
+      let scalarStart = text.unicodeScalars.index(before: end)
+      let scalar = text.unicodeScalars[scalarStart]
+      if scalar.properties.generalCategory == .spaceSeparator {
+        end = scalarStart
+      } else {
+        break
+      }
+    }
+  }
+  return text[start..<end]
+}
+
+/// Zero-copy trim matching `CharacterSet.whitespacesAndNewlines` without
+/// bridging to Foundation `NSString`.
+@inline(__always)
+private func workTrimWhitespaceAndNewlines(_ text: Substring) -> Substring {
+  let utf8 = text.utf8
+  var start = utf8.startIndex
+  var end = utf8.endIndex
+  while start < end {
+    let byte = utf8[start]
+    if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+      start = utf8.index(after: start)
+    } else if byte < 0x80 {
+      break
+    } else {
+      let scalar = text.unicodeScalars[start]
+      if scalar.properties.isWhitespace {
+        start = text.unicodeScalars.index(after: start)
+      } else {
+        break
+      }
+    }
+  }
+  while end > start {
+    let prev = utf8.index(before: end)
+    let byte = utf8[prev]
+    if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+      end = prev
+    } else if byte < 0x80 {
+      break
+    } else {
+      let scalarStart = text.unicodeScalars.index(before: end)
+      let scalar = text.unicodeScalars[scalarStart]
+      if scalar.properties.isWhitespace {
+        end = scalarStart
+      } else {
+        break
+      }
+    }
+  }
+  return text[start..<end]
+}
+
+@inline(__always)
+private func workIsMarkdownRule(_ trimmed: Substring) -> Bool {
+  guard trimmed.utf8.count == 3 else { return false }
+  return trimmed == "---" || trimmed == "***" || trimmed == "___"
+}
+
+@inline(__always)
+private func workDecimalDigitCount(_ value: Int) -> Int {
+  if value == 0 { return 1 }
+  var digits = value < 0 ? 1 : 0
+  var mag = UInt64(value.magnitude)
+  while mag > 0 {
+    mag /= 10
+    digits += 1
+  }
+  return digits
+}
+
+/// Splits `markdown` into zero-copy lines matching `replacingOccurrences(of: "\r\n", with: "\n")
 /// .split(separator: "\n", omittingEmptySubsequences: false)` while recording
 /// the exact UTF-8 byte offset right after each line's terminating `\n`.
 private func workSplitMarkdownLinesWithUTF8Ends(
-  _ markdown: String
-) -> (lines: [String], lineEndUTF8Offsets: [Int]) {
+  _ markdown: Substring
+) -> [WorkMarkdownSourceLine] {
   let utf8 = markdown.utf8
-  var lines: [String] = []
-  var endOffsets: [Int] = []
-  var lineStart = utf8.startIndex
-  var cursor = utf8.startIndex
-  var byteOffset = 0
+  var result: [WorkMarkdownSourceLine] = []
+  result.reserveCapacity(max(4, utf8.count / 32 + 1))
 
-  while cursor < utf8.endIndex {
-    let byte = utf8[cursor]
-    let next = utf8.index(after: cursor)
-    byteOffset += 1
-    if byte == 0x0A { // '\n'
-      var contentEnd = cursor
-      if contentEnd > lineStart {
-        let prev = utf8.index(before: contentEnd)
-        if utf8[prev] == 0x0D { // '\r' in "\r\n"
-          contentEnd = prev
-        }
+  let baseStart = utf8.startIndex
+  let usedFastPath = utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+    var lineStartOffset = 0
+    var i = 0
+    let count = buffer.count
+    while i < count {
+      if buffer[i] == 0x0A { // '\n'
+        let contentEndOffset = (i > lineStartOffset && buffer[i - 1] == 0x0D) ? i - 1 : i
+        let lineStart = utf8.index(baseStart, offsetBy: lineStartOffset)
+        let contentEnd = utf8.index(baseStart, offsetBy: contentEndOffset)
+        let raw = markdown[lineStart..<contentEnd]
+        result.append(WorkMarkdownSourceLine(
+          raw: raw,
+          trimmed: workTrimHorizontalWhitespace(raw),
+          endUTF8Offset: i + 1
+        ))
+        lineStartOffset = i + 1
       }
-      lines.append(String(markdown[lineStart..<contentEnd]))
-      endOffsets.append(byteOffset)
-      lineStart = next
+      i += 1
     }
-    cursor = next
+    let lineStart = utf8.index(baseStart, offsetBy: lineStartOffset)
+    let raw = markdown[lineStart..<utf8.endIndex]
+    result.append(WorkMarkdownSourceLine(
+      raw: raw,
+      trimmed: workTrimHorizontalWhitespace(raw),
+      endUTF8Offset: count
+    ))
+    return true
   }
-  lines.append(String(markdown[lineStart..<utf8.endIndex]))
-  endOffsets.append(byteOffset)
-  return (lines, endOffsets)
+
+  if usedFastPath == nil {
+    var lineStart = baseStart
+    var cursor = baseStart
+    var byteOffset = 0
+    while cursor < utf8.endIndex {
+      let byte = utf8[cursor]
+      let next = utf8.index(after: cursor)
+      byteOffset += 1
+      if byte == 0x0A { // '\n'
+        var contentEnd = cursor
+        if contentEnd > lineStart {
+          let prev = utf8.index(before: contentEnd)
+          if utf8[prev] == 0x0D { // '\r' in "\r\n"
+            contentEnd = prev
+          }
+        }
+        let raw = markdown[lineStart..<contentEnd]
+        result.append(WorkMarkdownSourceLine(
+          raw: raw,
+          trimmed: workTrimHorizontalWhitespace(raw),
+          endUTF8Offset: byteOffset
+        ))
+        lineStart = next
+      }
+      cursor = next
+    }
+    let raw = markdown[lineStart..<utf8.endIndex]
+    result.append(WorkMarkdownSourceLine(
+      raw: raw,
+      trimmed: workTrimHorizontalWhitespace(raw),
+      endUTF8Offset: byteOffset
+    ))
+  }
+
+  return result
 }
 
 private func parseMarkdownBlocksInternal(_ markdown: String) -> [WorkMarkdownBlock] {
-  parseMarkdownBlocksIncremental(markdown, baseBlockIndex: 0).blocks
+  parseMarkdownBlocksIncremental(markdown[...], baseBlockIndex: 0).blocks
 }
 
 private func parseMarkdownBlocksIncremental(
-  _ markdown: String,
+  _ markdown: Substring,
   baseBlockIndex: Int
 ) -> WorkIncrementalMarkdownParseResult {
-  let (lines, lineEndUTF8Offsets) = workSplitMarkdownLinesWithUTF8Ends(markdown)
+  let lines = workSplitMarkdownLinesWithUTF8Ends(markdown)
   let lastLineIndex = lines.count - 1
   var index = 0
   var blocks: [WorkMarkdownBlock] = []
@@ -1065,15 +1357,42 @@ private func parseMarkdownBlocksIncremental(
     blocks.append(WorkMarkdownBlock(id: "markdown-block-\(baseBlockIndex + blocks.count)", kind: kind))
   }
 
-  func appendParagraph(_ lines: [String]) {
-    let text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    if !text.isEmpty {
+  func appendParagraphText(_ raw: Substring) {
+    let trimmedText = workTrimWhitespaceAndNewlines(raw)
+    if !trimmedText.isEmpty {
       // One paragraph can still become several rows: see
       // `workBoundedProseChunks` for why a single multi-screen row is not
       // something the transcript's `LazyVStack` can survive.
-      for chunk in workBoundedProseChunks(text) {
+      for chunk in workBoundedProseChunks(String(trimmedText)) {
         appendBlock(.paragraph(chunk))
       }
+    }
+  }
+
+  func appendParagraphRange(_ range: Range<Int>) {
+    let count = range.count
+    guard count > 0 else { return }
+    if count == 1 {
+      appendParagraphText(lines[range.lowerBound].raw)
+      return
+    }
+    var joined = ""
+    var totalUTF8 = count - 1
+    for i in range {
+      totalUTF8 += lines[i].raw.utf8.count
+    }
+    joined.reserveCapacity(totalUTF8)
+    for i in range {
+      if i > range.lowerBound { joined.append("\n") }
+      joined.append(contentsOf: lines[i].raw)
+    }
+    let trimmedText = workTrimWhitespaceAndNewlines(joined[...])
+    guard !trimmedText.isEmpty else { return }
+    let text = trimmedText.startIndex == joined.startIndex && trimmedText.endIndex == joined.endIndex
+      ? joined
+      : String(trimmedText)
+    for chunk in workBoundedProseChunks(text) {
+      appendBlock(.paragraph(chunk))
     }
   }
 
@@ -1085,146 +1404,181 @@ private func parseMarkdownBlocksIncremental(
 
   while index < lines.count {
     let startLine = index
-    let line = lines[index]
-    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    let trimmed = lines[index].trimmed
 
     if trimmed.isEmpty {
       index += 1
       if stillSettling && startLine < lastLineIndex {
         settledBlockCount = blocks.count
-        settledUTF8Length = lineEndUTF8Offsets[startLine]
+        settledUTF8Length = lines[startLine].endUTF8Offset
       } else {
         stillSettling = false
       }
       continue
     }
 
-    if trimmed.hasPrefix("```") {
-      let language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+    let firstByte = trimmed.utf8[trimmed.utf8.startIndex]
+
+    if firstByte == 0x60, trimmed.hasPrefix("```") {
+      let language = workTrimWhitespaceAndNewlines(trimmed.dropFirst(3))
       index += 1
-      var codeLines: [String] = []
-      while index < lines.count, !lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-        codeLines.append(lines[index])
+      let codeStart = index
+      while index < lines.count,
+            !(lines[index].trimmed.utf8.first == 0x60 && lines[index].trimmed.hasPrefix("```"))
+      {
         index += 1
       }
+      let codeEnd = index
       var closingLineIndex: Int? = nil
       if index < lines.count {
         closingLineIndex = index
         index += 1
       }
-      let code = codeLines.joined(separator: "\n")
-      if language.lowercased() == workProofCompareFenceLanguage, let compare = workParseProofCompare(code) {
+      let code: String
+      let codeLineCount = codeEnd - codeStart
+      if codeLineCount == 0 {
+        code = ""
+      } else if codeLineCount == 1 {
+        code = String(lines[codeStart].raw)
+      } else {
+        var joined = ""
+        var totalUTF8 = codeLineCount - 1
+        for i in codeStart..<codeEnd {
+          totalUTF8 += lines[i].raw.utf8.count
+        }
+        joined.reserveCapacity(totalUTF8)
+        for i in codeStart..<codeEnd {
+          if i > codeStart { joined.append("\n") }
+          joined.append(contentsOf: lines[i].raw)
+        }
+        code = joined
+      }
+      if language.utf8.count == workProofCompareFenceLanguage.utf8.count,
+         language.lowercased() == workProofCompareFenceLanguage,
+         let compare = workParseProofCompare(code)
+      {
         appendBlock(.proofCompare(compare))
       } else {
-        appendBlock(.code(language: language.isEmpty ? nil : language, code: code))
+        appendBlock(.code(language: language.isEmpty ? nil : String(language), code: code))
       }
       if stillSettling, let closeLine = closingLineIndex, closeLine < lastLineIndex {
         settledBlockCount = blocks.count
-        settledUTF8Length = lineEndUTF8Offsets[closeLine]
+        settledUTF8Length = lines[closeLine].endUTF8Offset
       } else {
         stillSettling = false
       }
       continue
     }
 
-    if let citation = workProofCitation(fromLine: trimmed) {
+    if firstByte == 0x21, trimmed.hasPrefix("!["), let citation = workProofCitation(fromLine: String(trimmed)) {
       appendBlock(.proofCitation(artifactId: citation.artifactId, caption: citation.caption))
       index += 1
       if stillSettling && startLine < lastLineIndex {
         settledBlockCount = blocks.count
-        settledUTF8Length = lineEndUTF8Offsets[startLine]
+        settledUTF8Length = lines[startLine].endUTF8Offset
       } else {
         stillSettling = false
       }
       continue
     }
 
-    if let heading = trimmed.firstIndex(where: { $0 != "#" }), heading > trimmed.startIndex, trimmed[..<heading].allSatisfy({ $0 == "#" }) {
-      let level = trimmed[..<heading].count
-      let text = trimmed[heading...].trimmingCharacters(in: .whitespaces)
+    if firstByte == 0x23,
+       let heading = trimmed.firstIndex(where: { $0 != "#" }),
+       heading > trimmed.startIndex
+    {
+      let level = trimmed.utf8.distance(from: trimmed.startIndex, to: heading)
+      let text = String(workTrimHorizontalWhitespace(trimmed[heading...]))
       appendBlock(.heading(level, text))
       index += 1
       if stillSettling && startLine < lastLineIndex {
         settledBlockCount = blocks.count
-        settledUTF8Length = lineEndUTF8Offsets[startLine]
+        settledUTF8Length = lines[startLine].endUTF8Offset
       } else {
         stillSettling = false
       }
       continue
     }
 
-    if ["---", "***", "___"].contains(trimmed) {
+    if workIsMarkdownRule(trimmed) {
       appendBlock(.rule)
       index += 1
       if stillSettling && startLine < lastLineIndex {
         settledBlockCount = blocks.count
-        settledUTF8Length = lineEndUTF8Offsets[startLine]
+        settledUTF8Length = lines[startLine].endUTF8Offset
       } else {
         stillSettling = false
       }
       continue
     }
 
-    if trimmed.hasPrefix(">") {
+    if firstByte == 0x3E, trimmed.hasPrefix(">") {
       var quoteLines: [String] = []
       while index < lines.count {
-        let value = lines[index].trimmingCharacters(in: .whitespaces)
-        guard value.hasPrefix(">") else { break }
-        quoteLines.append(String(value.dropFirst()).trimmingCharacters(in: .whitespaces))
+        let value = lines[index].trimmed
+        guard value.utf8.first == 0x3E, value.hasPrefix(">") else { break }
+        quoteLines.append(String(workTrimHorizontalWhitespace(value.dropFirst())))
         index += 1
       }
       appendBlock(.blockquote(quoteLines))
       if stillSettling && index < lastLineIndex && index > startLine {
         settledBlockCount = blocks.count
-        settledUTF8Length = lineEndUTF8Offsets[index - 1]
+        settledUTF8Length = lines[index - 1].endUTF8Offset
       } else {
         stillSettling = false
       }
       continue
     }
 
-    if isMarkdownTableHeader(lines: lines, index: index) {
-      let headers = splitMarkdownTableRow(lines[index])
+    if workIsMarkdownTableHeader(lines: lines, index: index) {
+      let headers = splitMarkdownTableRow(lines[index].raw)
       let alignments = workMarkdownTableAlignments(
-        separatorRow: lines[index + 1],
+        separatorRow: String(lines[index + 1].raw),
         columnCount: headers.count
       )
       index += 2
       var rows: [[String]] = []
-      while index < lines.count, lines[index].contains("|") {
-        rows.append(splitMarkdownTableRow(lines[index]))
+      while index < lines.count,
+            lines[index].raw.utf8.contains(0x7C),
+            lines[index].raw.contains("|")
+      {
+        rows.append(splitMarkdownTableRow(lines[index].raw))
         index += 1
       }
       appendBlock(.table(headers: headers, rows: rows, alignments: alignments))
       if stillSettling && index < lastLineIndex && index > startLine {
         settledBlockCount = blocks.count
-        settledUTF8Length = lineEndUTF8Offsets[index - 1]
+        settledUTF8Length = lines[index - 1].endUTF8Offset
       } else {
         stillSettling = false
       }
       continue
     }
 
-    if let list = parseMarkdownListRun(startingAt: index, in: lines) {
+    if let firstListItem = workParseMarkdownListLineItem(trimmed) {
+      let list = workParseMarkdownListRun(
+        startingAt: index,
+        in: lines,
+        firstItem: firstListItem
+      )
       if list.items.count == 1,
          case .ordered = list.items[0].marker,
-         workLooksLikeInlineNumberedProse(trimmed) {
+         trimmed.utf8.count > workMarkdownProseRowCharacterLimit,
+         workLooksLikeInlineNumberedProse(String(trimmed)) {
         // A model sometimes emits a numbered narrative on one physical line:
         // `1. First sentence. 2. Second sentence.` Markdown sees that as one
         // ordered-list item, but rendering it as one item recreates the giant
         // LazyVStack row this parser bounds for prose. Preserve the source
         // markers and let the prose splitter turn it into stable rows.
-        appendParagraph([trimmed])
+        appendParagraphText(trimmed)
       } else {
         appendListBlocks(list.items)
       }
       index = list.nextIndex
       if stillSettling && index < lastLineIndex && index > startLine {
-        let nextTrimmed = lines[index].trimmingCharacters(in: .whitespaces)
-        var terminatorSettled = !nextTrimmed.isEmpty
+        var terminatorSettled = !lines[index].trimmed.isEmpty
         if !terminatorSettled {
           var probe = index + 1
-          while probe < lines.count, lines[probe].trimmingCharacters(in: .whitespaces).isEmpty {
+          while probe < lines.count, lines[probe].trimmed.isEmpty {
             probe += 1
           }
           // A list run can continue across blank lines if followed by an
@@ -1234,7 +1588,7 @@ private func parseMarkdownBlocksIncremental(
         }
         if terminatorSettled {
           settledBlockCount = blocks.count
-          settledUTF8Length = lineEndUTF8Offsets[index - 1]
+          settledUTF8Length = lines[index - 1].endUTF8Offset
         } else {
           stillSettling = false
         }
@@ -1244,38 +1598,53 @@ private func parseMarkdownBlocksIncremental(
       continue
     }
 
-    var paragraphLines: [String] = []
+    // `lines[startLine]` already failed every non-paragraph block check above,
+    // so it belongs to this paragraph and the scan continues from `startLine + 1`.
+    let paragraphStart = startLine
+    index = startLine + 1
     var brokeOnTableHeader = false
     while index < lines.count {
-      let value = lines[index].trimmingCharacters(in: .whitespaces)
-      if value.isEmpty || value.hasPrefix("```") || value.hasPrefix(">") || isMarkdownListItem(value, ordered: false) || isMarkdownListItem(value, ordered: true) || ["---", "***", "___"].contains(value) {
+      let value = lines[index].trimmed
+      if value.isEmpty {
         break
       }
-      if isMarkdownTableHeader(lines: lines, index: index) {
+      let valueFirstByte = value.utf8[value.utf8.startIndex]
+      if (valueFirstByte == 0x60 && value.hasPrefix("```"))
+        || (valueFirstByte == 0x3E && value.hasPrefix(">"))
+        || workIsAnyMarkdownListItem(value)
+        || workIsMarkdownRule(value)
+      {
+        break
+      }
+      if workIsMarkdownTableHeader(lines: lines, index: index) {
         brokeOnTableHeader = true
         break
       }
-      // A citation line is its own block, never part of a paragraph. The
-      // first line is exempt: the citation branch above already took it, so
-      // a break here would leave `index` unadvanced.
-      if !paragraphLines.isEmpty, workProofCitation(fromLine: value) != nil { break }
+      // A citation line is its own block, never part of a paragraph.
+      if valueFirstByte == 0x21, value.hasPrefix("!["), workProofCitation(fromLine: String(value)) != nil {
+        break
+      }
       // Only break for REAL headings (hashes followed by text). A line of
       // only '#' characters is not matched by the heading branch above, so
       // breaking on it here would leave `index` unadvanced and spin this
       // parser forever — streaming snapshots routinely end mid-heading
       // (e.g. the text so far is exactly "#").
-      if value.hasPrefix("#"), value.contains(where: { $0 != "#" }) { break }
-      paragraphLines.append(lines[index])
+      if valueFirstByte == 0x23,
+         value.hasPrefix("#"),
+         value.contains(where: { $0 != "#" })
+      {
+        break
+      }
       index += 1
     }
-    appendParagraph(paragraphLines)
+    appendParagraphRange(paragraphStart..<index)
     if stillSettling
       && index < lastLineIndex
       && index > startLine
       && (!brokeOnTableHeader || index + 1 < lastLineIndex)
     {
       settledBlockCount = blocks.count
-      settledUTF8Length = lineEndUTF8Offsets[index - 1]
+      settledUTF8Length = lines[index - 1].endUTF8Offset
     } else {
       stillSettling = false
     }
@@ -1327,38 +1696,194 @@ func workLooksLikeInlineNumberedProse(_ line: String) -> Bool {
 
 /// Leading indentation of a source line in columns (a tab counts as four).
 func workMarkdownLineIndent(_ line: String) -> Int {
+  workMarkdownLineIndent(line[...])
+}
+
+@inline(__always)
+private func workMarkdownLineIndent(_ line: Substring) -> Int {
   var width = 0
-  for character in line {
-    if character == " " {
+  for byte in line.utf8 {
+    if byte == 0x20 {
       width += 1
-    } else if character == "\t" {
+    } else if byte == 0x09 {
       width += 4
+    } else if byte < 0x80 || width == 0 {
+      return width
     } else {
-      break
+      var exact = 0
+      for character in line {
+        if character == " " {
+          exact += 1
+        } else if character == "\t" {
+          exact += 4
+        } else {
+          break
+        }
+      }
+      return exact
     }
   }
   return width
 }
 
+@inline(__always)
+private func workAdvanceRegexWhitespace(in text: Substring, from start: String.Index) -> String.Index? {
+  let utf8 = text.utf8
+  let end = utf8.endIndex
+  var cursor = start
+  while cursor < end {
+    let byte = utf8[cursor]
+    if byte == 0x20 || (byte >= 0x09 && byte <= 0x0D) {
+      cursor = utf8.index(after: cursor)
+    } else if byte < 0x80 {
+      break
+    } else {
+      let scalar = text.unicodeScalars[cursor]
+      if scalar.properties.isWhitespace {
+        cursor = text.unicodeScalars.index(after: cursor)
+      } else {
+        break
+      }
+    }
+  }
+  return cursor > start ? cursor : nil
+}
+
+@inline(__always)
+private func workFormatListItemText(_ rawText: Substring) -> String {
+  let utf8 = rawText.utf8
+  if utf8.count >= 4, utf8[utf8.startIndex] == 0x5B { // '['
+    // GFM task lists: render the checkbox marker as a glyph instead of leaking
+    // literal "[ ]" / "[x]" into the prose (desktop's remark-gfm renders real
+    // checkboxes for these).
+    if rawText.hasPrefix("[ ] ") {
+      return "☐ " + rawText.dropFirst(4)
+    }
+    if rawText.hasPrefix("[x] ") || rawText.hasPrefix("[X] ") {
+      return "☑ " + rawText.dropFirst(4)
+    }
+  }
+  return String(rawText)
+}
+
+private func workParseUnicodeOrderedListLineItem(
+  _ trimmed: Substring
+) -> (ordered: Bool, number: Int?, text: String)? {
+  let scalars = trimmed.unicodeScalars
+  var cursor = scalars.startIndex
+  while cursor < scalars.endIndex, scalars[cursor].properties.generalCategory == .decimalNumber {
+    cursor = scalars.index(after: cursor)
+  }
+  guard cursor > scalars.startIndex,
+        cursor < scalars.endIndex,
+        scalars[cursor] == "."
+  else { return nil }
+  let afterDot = scalars.index(after: cursor)
+  guard let textStart = workAdvanceRegexWhitespace(in: trimmed, from: afterDot) else {
+    return nil
+  }
+  let number = Int(trimmed[scalars.startIndex..<cursor])
+  return (true, number, workFormatListItemText(trimmed[textStart...]))
+}
+
 /// A list-item line, already trimmed: its kind, source number, and text.
-private func workMarkdownListLineItem(_ trimmed: String) -> (ordered: Bool, number: Int?, text: String)? {
-  if let regex = workMarkdownListRegex(ordered: false),
-     let text = markdownListItemText(trimmed, regex: regex) {
-    return (false, nil, text)
+/// Matches `^[-*+]\s+` (unordered) and `^\d+\.\s+` (ordered) directly on UTF-8
+/// without `NSCache`, `NSString` bridging, or ICU `NSRegularExpression`.
+private func workParseMarkdownListLineItem(
+  _ trimmed: Substring
+) -> (ordered: Bool, number: Int?, text: String)? {
+  let utf8 = trimmed.utf8
+  guard let firstByte = utf8.first else { return nil }
+
+  if firstByte == 0x2D || firstByte == 0x2A || firstByte == 0x2B { // '-', '*', '+'
+    let afterMarker = utf8.index(after: utf8.startIndex)
+    guard let textStart = workAdvanceRegexWhitespace(in: trimmed, from: afterMarker) else {
+      return nil
+    }
+    return (false, nil, workFormatListItemText(trimmed[textStart...]))
   }
-  if let regex = workMarkdownListRegex(ordered: true),
-     let text = markdownListItemText(trimmed, regex: regex) {
-    return (true, markdownOrderedListItemNumber(trimmed), text)
+
+  if firstByte >= 0x30 && firstByte <= 0x39 { // '0'...'9'
+    var cursor = utf8.startIndex
+    var value = 0
+    var digitCount = 0
+    while cursor < utf8.endIndex {
+      let byte = utf8[cursor]
+      if byte >= 0x30 && byte <= 0x39 {
+        if digitCount < 18 {
+          value = value * 10 + Int(byte - 0x30)
+        }
+        digitCount += 1
+        cursor = utf8.index(after: cursor)
+      } else if byte >= 0x80 {
+        return workParseUnicodeOrderedListLineItem(trimmed)
+      } else {
+        break
+      }
+    }
+    guard cursor < utf8.endIndex, utf8[cursor] == 0x2E else { return nil } // '.'
+    let afterDot = utf8.index(after: cursor)
+    guard let textStart = workAdvanceRegexWhitespace(in: trimmed, from: afterDot) else {
+      return nil
+    }
+    let number: Int? = digitCount <= 18 ? value : Int(trimmed[utf8.startIndex..<cursor])
+    return (true, number, workFormatListItemText(trimmed[textStart...]))
   }
+
+  if firstByte >= 0x80 {
+    return workParseUnicodeOrderedListLineItem(trimmed)
+  }
+
   return nil
+}
+
+@inline(__always)
+private func workIsUnorderedListItem(_ text: Substring) -> Bool {
+  let utf8 = text.utf8
+  guard let firstByte = utf8.first,
+        firstByte == 0x2D || firstByte == 0x2A || firstByte == 0x2B
+  else { return false }
+  let afterMarker = utf8.index(after: utf8.startIndex)
+  return workAdvanceRegexWhitespace(in: text, from: afterMarker) != nil
+}
+
+@inline(__always)
+private func workIsOrderedListItem(_ text: Substring) -> Bool {
+  let utf8 = text.utf8
+  guard let firstByte = utf8.first else { return false }
+  if firstByte >= 0x30 && firstByte <= 0x39 {
+    var cursor = utf8.startIndex
+    while cursor < utf8.endIndex {
+      let byte = utf8[cursor]
+      if byte >= 0x30 && byte <= 0x39 {
+        cursor = utf8.index(after: cursor)
+      } else if byte >= 0x80 {
+        return workParseUnicodeOrderedListLineItem(text) != nil
+      } else {
+        break
+      }
+    }
+    guard cursor < utf8.endIndex, utf8[cursor] == 0x2E else { return false }
+    let afterDot = utf8.index(after: cursor)
+    return workAdvanceRegexWhitespace(in: text, from: afterDot) != nil
+  }
+  if firstByte >= 0x80 {
+    return workParseUnicodeOrderedListLineItem(text) != nil
+  }
+  return false
+}
+
+@inline(__always)
+private func workIsAnyMarkdownListItem(_ text: Substring) -> Bool {
+  workIsUnorderedListItem(text) || workIsOrderedListItem(text)
 }
 
 /// A bare marker with no text yet (`-`, `*`, `12`, `12.`). Streaming snapshots
 /// routinely end on one while the next sub-item is being typed; treating it as
 /// continuation text would flash a stray "-" line under the parent item.
-private func workMarkdownIsBareListMarker(_ trimmed: String) -> Bool {
+private func workMarkdownIsBareListMarker(_ trimmed: Substring) -> Bool {
   if trimmed == "-" || trimmed == "*" || trimmed == "+" { return true }
-  let digits = trimmed.hasSuffix(".") ? trimmed.dropLast() : Substring(trimmed)
+  let digits = trimmed.hasSuffix(".") ? trimmed.dropLast() : trimmed
   return !digits.isEmpty && digits.count <= 9 && digits.allSatisfy(\.isNumber)
 }
 
@@ -1374,10 +1899,26 @@ private func workMarkdownIsBareListMarker(_ trimmed: String) -> Bool {
 /// separate blocks as before; a blank line followed by an indented line keeps
 /// the run going, so a blank-separated sub-list still nests under its parent.
 func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: [WorkMarkdownListItem], nextIndex: Int)? {
-  guard index < lines.count,
-        workMarkdownListLineItem(lines[index].trimmingCharacters(in: .whitespaces)) != nil
-  else { return nil }
+  guard index < lines.count else { return nil }
+  let sourceLines = lines.map { line in
+    let raw = line[...]
+    return WorkMarkdownSourceLine(
+      raw: raw,
+      trimmed: workTrimHorizontalWhitespace(raw),
+      endUTF8Offset: 0
+    )
+  }
+  guard let firstItem = workParseMarkdownListLineItem(sourceLines[index].trimmed) else {
+    return nil
+  }
+  return workParseMarkdownListRun(startingAt: index, in: sourceLines, firstItem: firstItem)
+}
 
+private func workParseMarkdownListRun(
+  startingAt index: Int,
+  in lines: [WorkMarkdownSourceLine],
+  firstItem: (ordered: Bool, number: Int?, text: String)
+) -> (items: [WorkMarkdownListItem], nextIndex: Int) {
   struct Group {
     let ordered: Bool
     let depth: Int
@@ -1396,12 +1937,11 @@ func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: 
     var text: String
   }
 
-  let baseIndent = workMarkdownLineIndent(lines[index])
+  let baseIndent = workMarkdownLineIndent(lines[index].raw)
   var groups: [Group] = []
   var stack: [Level] = []
   var rows: [RawRow] = []
   var sawBlank = false
-  var cursor = index
 
   func openGroup(ordered: Bool, number: Int?, depth: Int) -> Int {
     groups.append(Group(ordered: ordered, depth: depth, nextNumber: number ?? 1, maxDigits: 0))
@@ -1413,7 +1953,7 @@ func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: 
     if ordered {
       let number = groups[level.group].nextNumber
       groups[level.group].nextNumber = number + 1
-      groups[level.group].maxDigits = max(groups[level.group].maxDigits, String(number).count)
+      groups[level.group].maxDigits = max(groups[level.group].maxDigits, workDecimalDigitCount(number))
       marker = .ordered(number)
     } else {
       marker = .bullet
@@ -1421,30 +1961,33 @@ func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: 
     rows.append(RawRow(path: level.path, marker: marker, text: text))
   }
 
+  let firstGroup = openGroup(ordered: firstItem.ordered, number: firstItem.number, depth: 0)
+  let firstLevel = Level(group: firstGroup, markerIndent: baseIndent, path: [firstGroup])
+  stack.append(firstLevel)
+  appendItem(ordered: firstItem.ordered, text: firstItem.text, level: firstLevel)
+  var cursor = index + 1
+
   while cursor < lines.count {
     let line = lines[cursor]
-    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    let trimmed = line.trimmed
 
     if trimmed.isEmpty {
       var next = cursor + 1
-      while next < lines.count, lines[next].trimmingCharacters(in: .whitespaces).isEmpty {
+      while next < lines.count, lines[next].trimmed.isEmpty {
         next += 1
       }
       guard next < lines.count,
-            workMarkdownLineIndent(lines[next]) >= baseIndent + 2,
-            !lines[next].trimmingCharacters(in: .whitespaces).hasPrefix("```")
+            workMarkdownLineIndent(lines[next].raw) >= baseIndent + 2,
+            !(lines[next].trimmed.utf8.first == 0x60 && lines[next].trimmed.hasPrefix("```"))
       else { break }
       sawBlank = true
       cursor = next
       continue
     }
 
-    let indent = workMarkdownLineIndent(line)
-    if let item = workMarkdownListLineItem(trimmed) {
-      if stack.isEmpty {
-        let group = openGroup(ordered: item.ordered, number: item.number, depth: 0)
-        stack.append(Level(group: group, markerIndent: indent, path: [group]))
-      } else if indent >= stack[stack.count - 1].markerIndent + 2, !rows.isEmpty {
+    let indent = workMarkdownLineIndent(line.raw)
+    if let item = workParseMarkdownListLineItem(trimmed) {
+      if indent >= stack[stack.count - 1].markerIndent + 2, !rows.isEmpty {
         let parent = stack[stack.count - 1]
         let group = openGroup(ordered: item.ordered, number: item.number, depth: stack.count)
         stack.append(Level(group: group, markerIndent: indent, path: parent.path + [group]))
@@ -1472,7 +2015,7 @@ func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: 
 
     // Unindented prose, or a fence at any indent, ends the list (a fenced
     // block keeps its own renderer).
-    guard indent > baseIndent, !trimmed.hasPrefix("```") else { break }
+    guard indent > baseIndent, !(trimmed.utf8.first == 0x60 && trimmed.hasPrefix("```")) else { break }
     if cursor == lines.count - 1, workMarkdownIsBareListMarker(trimmed) {
       cursor += 1
       break
@@ -1484,15 +2027,14 @@ func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: 
     }
     let level = stack[stack.count - 1]
     if !sawBlank, !popped, !rows.isEmpty {
-      rows[rows.count - 1].text += "\n" + trimmed
+      rows[rows.count - 1].text += "\n"
+      rows[rows.count - 1].text.append(contentsOf: trimmed)
     } else {
-      rows.append(RawRow(path: level.path, marker: .continuation, text: trimmed))
+      rows.append(RawRow(path: level.path, marker: .continuation, text: String(trimmed)))
     }
     sawBlank = false
     cursor += 1
   }
-
-  guard !rows.isEmpty else { return nil }
 
   func column(_ group: Int) -> WorkMarkdownListMarkerColumn {
     let value = groups[group]
@@ -1502,7 +2044,7 @@ func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: 
     WorkMarkdownListItem(
       marker: row.marker,
       column: column(row.path[row.path.count - 1]),
-      ancestors: row.path.dropLast().map(column),
+      ancestors: row.path.count == 1 ? [] : row.path.dropLast().map(column),
       text: row.text
     )
   }
@@ -1510,15 +2052,35 @@ func parseMarkdownListRun(startingAt index: Int, in lines: [String]) -> (items: 
 }
 
 func isMarkdownListItem(_ line: String, ordered: Bool) -> Bool {
-  guard let regex = workMarkdownListRegex(ordered: ordered) else { return false }
-  return markdownListItemText(line, regex: regex) != nil
+  ordered ? workIsOrderedListItem(line[...]) : workIsUnorderedListItem(line[...])
+}
+
+@inline(__always)
+private func workIsMarkdownTableSeparator(_ separator: Substring) -> Bool {
+  var sawPipe = false
+  for byte in separator.utf8 {
+    if byte == 0x7C { // '|'
+      sawPipe = true
+    } else if byte != 0x2D && byte != 0x3A && byte != 0x20 { // '-', ':', ' '
+      return false
+    }
+  }
+  return sawPipe
+}
+
+@inline(__always)
+private func workIsMarkdownTableHeader(lines: [WorkMarkdownSourceLine], index: Int) -> Bool {
+  guard index + 1 < lines.count else { return false }
+  let header = lines[index].raw
+  guard header.utf8.contains(0x7C), header.contains("|") else { return false }
+  return workIsMarkdownTableSeparator(lines[index + 1].trimmed)
 }
 
 func isMarkdownTableHeader(lines: [String], index: Int) -> Bool {
   guard index + 1 < lines.count else { return false }
   let header = lines[index]
-  let separator = lines[index + 1].trimmingCharacters(in: .whitespaces)
-  return header.contains("|") && separator.contains("|") && separator.replacingOccurrences(of: "|", with: "").allSatisfy { $0 == "-" || $0 == ":" || $0 == " " }
+  guard header.utf8.contains(0x7C), header.contains("|") else { return false }
+  return workIsMarkdownTableSeparator(workTrimHorizontalWhitespace(lines[index + 1][...]))
 }
 
 func markdownListItemText(_ line: String, regex: NSRegularExpression) -> String? {
@@ -1537,13 +2099,8 @@ func markdownListItemText(_ line: String, regex: NSRegularExpression) -> String?
 }
 
 func markdownOrderedListItemNumber(_ line: String) -> Int? {
-  guard let regex = ADECodeRenderingCache.shared.regex(for: #"^(\d+)\.\s+"#) else { return nil }
-  let range = NSRange(location: 0, length: (line as NSString).length)
-  guard let match = regex.firstMatch(in: line, options: [], range: range),
-        match.numberOfRanges > 1,
-        let numberRange = Range(match.range(at: 1), in: line)
-  else { return nil }
-  return Int(String(line[numberRange]))
+  guard let parsed = workParseMarkdownListLineItem(line[...]), parsed.ordered else { return nil }
+  return parsed.number
 }
 
 func workMarkdownListRegex(ordered: Bool) -> NSRegularExpression? {
@@ -1552,9 +2109,13 @@ func workMarkdownListRegex(ordered: Bool) -> NSRegularExpression? {
 }
 
 func splitMarkdownTableRow(_ row: String) -> [String] {
+  splitMarkdownTableRow(row[...])
+}
+
+private func splitMarkdownTableRow(_ row: Substring) -> [String] {
   var cells = row
     .split(separator: "|", omittingEmptySubsequences: false)
-    .map { $0.trimmingCharacters(in: .whitespaces) }
+    .map { String(workTrimHorizontalWhitespace($0)) }
   if cells.first == "" {
     cells.removeFirst()
   }
@@ -1604,41 +2165,186 @@ private let workStreamingInlineMarkdownCache: NSCache<NSString, WorkMarkdownCach
 }()
 
 /// Per-message state for `parseMarkdownBlocksForStreaming`, keyed by message
-/// id. Immutable snapshot box (replaced wholesale on each delta) so concurrent
-/// readers never observe a half-updated entry. Only one message streams at a
-/// time per session, so the limit stays tiny.
-private final class WorkStreamingMarkdownCacheBox: NSObject {
-  let fullText: String
-  let blocks: [WorkMarkdownBlock]
-  let isPlainProse: Bool
-  let trailingWhitespace: String
-  let appendBoundaryUTF8Count: Int
-  let settledBlocks: [WorkMarkdownBlock]
-  let settledBoundaryUTF8Count: Int
+/// id. Guarded by `workStreamingMarkdownCache`'s lock so append-only updates
+/// can reuse the uniquely referenced `blocks` buffer in place (amortized
+/// O(delta) instead of copying the entire settled prefix twice per delta),
+/// while Swift's Array copy-on-write keeps any snapshot retained by a caller
+/// immutable. Only one message streams at a time per session, so the LRU stays
+/// tiny.
+private final class WorkStreamingMarkdownEntry {
+  var fullText: String
+  var blocks: [WorkMarkdownBlock]
+  var isPlainProse: Bool
+  var trailingWhitespace: String
+  var appendBoundaryUTF8Count: Int
+  var settledBlockCount: Int
+  var settledBoundaryUTF8Count: Int
+  var generation: UInt64
 
   init(
     fullText: String,
     blocks: [WorkMarkdownBlock],
     isPlainProse: Bool = false,
     trailingWhitespace: String = "",
-    settledBlocks: [WorkMarkdownBlock] = [],
-    settledBoundaryUTF8Count: Int = 0
+    settledBlockCount: Int = 0,
+    settledBoundaryUTF8Count: Int = 0,
+    generation: UInt64 = 1
   ) {
     self.fullText = fullText
     self.blocks = blocks
     self.isPlainProse = isPlainProse
     self.trailingWhitespace = trailingWhitespace
     self.appendBoundaryUTF8Count = fullText.utf8.count
-    self.settledBlocks = settledBlocks
+    self.settledBlockCount = settledBlockCount
     self.settledBoundaryUTF8Count = settledBoundaryUTF8Count
+    self.generation = generation
   }
 }
 
-private let workStreamingMarkdownCache: NSCache<NSString, WorkStreamingMarkdownCacheBox> = {
-  let cache = NSCache<NSString, WorkStreamingMarkdownCacheBox>()
-  cache.countLimit = 8
-  return cache
-}()
+private final class WorkStreamingMarkdownCache: @unchecked Sendable {
+  private let lock = NSLock()
+  private let maxEntries = 8
+  private var entries: [String: WorkStreamingMarkdownEntry] = [:]
+  private var order: [String] = []
+  private var generationCounter: UInt64 = 0
+  private(set) var purgeGeneration: UInt64 = 0
+
+  func withLock<R>(_ body: (WorkStreamingMarkdownCache) -> R) -> R {
+    lock.lock()
+    defer { lock.unlock() }
+    return body(self)
+  }
+
+  func nextGenerationUnlocked() -> UInt64 {
+    generationCounter &+= 1
+    return generationCounter
+  }
+
+  func entryUnlocked(forKey key: String) -> WorkStreamingMarkdownEntry? {
+    guard let entry = entries[key] else { return nil }
+    if order.last != key, let idx = order.firstIndex(of: key) {
+      order.remove(at: idx)
+      order.append(key)
+    }
+    return entry
+  }
+
+  func storeUnlocked(_ entry: WorkStreamingMarkdownEntry, forKey key: String) {
+    entries[key] = entry
+    if let idx = order.firstIndex(of: key) {
+      order.remove(at: idx)
+    }
+    order.append(key)
+    while order.count > maxEntries {
+      let evicted = order.removeFirst()
+      entries.removeValue(forKey: evicted)
+    }
+  }
+
+  func removeAllObjects() {
+    lock.lock()
+    purgeGeneration &+= 1
+    entries.removeAll(keepingCapacity: false)
+    order.removeAll(keepingCapacity: false)
+    lock.unlock()
+  }
+}
+
+private let workStreamingMarkdownCache = WorkStreamingMarkdownCache()
+
+private let workRuleBlockDigest = workStableDigest("rule")
+
+private struct WorkFNV1aHasher {
+  private var hash: UInt64 = 0xcbf29ce484222325
+
+  @inline(__always)
+  mutating func combine(byte: UInt8) {
+    hash ^= UInt64(byte)
+    hash &*= 0x100000001b3
+  }
+
+  @inline(__always)
+  mutating func combine(ascii: StaticString) {
+    var h = hash
+    ascii.withUTF8Buffer { buffer in
+      for byte in buffer {
+        h ^= UInt64(byte)
+        h &*= 0x100000001b3
+      }
+    }
+    hash = h
+  }
+
+  @inline(__always)
+  mutating func combine(_ string: String) {
+    var h = hash
+    let usedFastPath = string.utf8.withContiguousStorageIfAvailable { buffer -> Bool in
+      for byte in buffer {
+        h ^= UInt64(byte)
+        h &*= 0x100000001b3
+      }
+      return true
+    }
+    if usedFastPath == nil {
+      for byte in string.utf8 {
+        h ^= UInt64(byte)
+        h &*= 0x100000001b3
+      }
+    }
+    hash = h
+  }
+
+  @inline(__always)
+  mutating func combine(asciiDecimal value: Int) {
+    if value == 0 {
+      combine(byte: 0x30)
+      return
+    }
+    if value < 0 {
+      combine(byte: 0x2D)
+    }
+    var magnitude = UInt64(value.magnitude)
+    var digits: (
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+    ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var count = 0
+    var h = hash
+    withUnsafeMutableBytes(of: &digits) { raw in
+      let buf = raw.bindMemory(to: UInt8.self)
+      while magnitude > 0 {
+        let q = magnitude / 10
+        buf[count] = UInt8(0x30 + (magnitude - q * 10))
+        count += 1
+        magnitude = q
+      }
+      var i = count
+      while i > 0 {
+        i -= 1
+        h ^= UInt64(buf[i])
+        h &*= 0x100000001b3
+      }
+    }
+    hash = h
+  }
+
+  @inline(__always)
+  mutating func combine(_ column: WorkMarkdownListMarkerColumn) {
+    switch column {
+    case .bullet(let depth):
+      combine(byte: 0x62)
+      combine(asciiDecimal: depth)
+    case .ordered(let digits):
+      combine(byte: 0x6F)
+      combine(asciiDecimal: digits)
+    }
+  }
+
+  @inline(__always)
+  func finalizeHex() -> String {
+    String(hash, radix: 16, uppercase: false)
+  }
+}
 
 /// Cheap content identity for in-memory render caches (markdown block digests,
 /// preview identities). FNV-1a, not a cryptographic hash: it runs on every
@@ -1650,12 +2356,9 @@ private let workStreamingMarkdownCache: NSCache<NSString, WorkStreamingMarkdownC
 /// attacker-influenceable keys. Keep the two separate: cheapening the disk
 /// token, or making this one cryptographic, breaks the side that matters.
 func workStableDigest(_ string: String) -> String {
-  var hash: UInt64 = 0xcbf29ce484222325
-  for byte in string.utf8 {
-    hash ^= UInt64(byte)
-    hash &*= 0x100000001b3
-  }
-  return String(hash, radix: 16, uppercase: false)
+  var hasher = WorkFNV1aHasher()
+  hasher.combine(string)
+  return hasher.finalizeHex()
 }
 
 /// Renders inline Markdown, with a separate lane for the revision that is still

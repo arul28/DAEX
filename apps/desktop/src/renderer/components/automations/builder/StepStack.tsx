@@ -61,6 +61,7 @@ export function StepStack({
   triggerType,
   suites,
   runtimePin = null,
+  agentOnCloud = false,
   onChange,
 }: {
   steps: WorkflowStep[];
@@ -68,6 +69,7 @@ export function StepStack({
   suites: TestSuiteDefinition[];
   /** The machine the rule runs on; null is this window's. */
   runtimePin?: OpenProjectBinding | null;
+  agentOnCloud?: boolean;
   onChange: (next: WorkflowStep[]) => void;
 }) {
   const keysRef = useRef<string[]>(steps.map(() => newKey()));
@@ -136,6 +138,7 @@ export function StepStack({
               triggerType={triggerType}
               suites={suites}
               runtimePin={runtimePin}
+              agentOnCloud={agentOnCloud}
               isCleanup={false}
               onChange={(next) => updateStep(index, next)}
               onRemove={() => removeStep(index)}

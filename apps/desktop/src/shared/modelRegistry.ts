@@ -3,6 +3,8 @@
 // ---------------------------------------------------------------------------
 
 import { ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias } from "./adeFreeModels";
+import { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId } from "./opencodeProviders";
+import type { ApiModelMetadata } from "./apiConnections";
 import type { CodexAccessProgram, CodexDaybreakAvailability } from "./codexDaybreak";
 import type { AgentChatCopilotAutoTierOption } from "./types/chat";
 import bundledModelManifestJson from "./model-manifest.json";
@@ -30,27 +32,7 @@ import type { AttachmentMediaKind } from "./attachmentMedia";
 export type AuthType = "cli-subscription" | "api-key" | "oauth" | "openrouter" | "local";
 
 export type ProviderFamily =
-  | "anthropic"
-  | "openai"
-  | "opencode"
-  | "google"
-  | "mistral"
-  | "deepseek"
-  | "xai"
-  | "groq"
-  | "together"
-  | "openrouter"
-  | "ollama"
-  | "lmstudio"
-  | "cursor"
-  | "factory"
-  | "pi"
-  | "qwen"
-  | "moonshot"
-  | "github-copilot"
-  | "devin"
-  | "antigravity"
-  | "muse";
+  "anthropic" | "openai" | "opencode" | "google" | "mistral" | "deepseek" | "xai" | "groq" | "together" | "openrouter" | "ollama" | "lmstudio" | "factory" | "pi" | "qwen" | "moonshot" | "github-copilot" | "devin" | "antigravity" | "muse";
 
 export type LocalProviderFamily = Extract<ProviderFamily, "ollama" | "lmstudio">;
 
@@ -61,20 +43,9 @@ export type ModelCapabilities = {
   streaming: boolean;
 };
 
-export type CursorModelAvailability = {
-  cli: boolean;
-  sdk: boolean;
-};
-
-export type CursorCliModelVariant = {
-  modelId: string;
-  reasoningEffort?: string;
-  fastMode?: boolean;
-};
-
 export type LocalModelHarnessProfile = "verified" | "guarded" | "read_only";
 
-export type ModelDescriptor = {
+export type ModelDescriptor = ApiModelMetadata & {
   id: string;
   shortId: string;
   aliases?: string[];
@@ -131,8 +102,6 @@ export type ModelDescriptor = {
   cacheReadPricePer1M?: number;
   /** Curated cost tier for UI display. */
   costTier?: "low" | "medium" | "high" | "very_high";
-  /** Cursor: every catalog variant of this model only runs in max mode. */
-  cursorMaxModeOnly?: boolean;
   /** ADE-owned safety/tooling profile for local and experimental models. */
   harnessProfile?: LocalModelHarnessProfile;
   /** Source of runtime-discovered descriptors for debugging and UI hints. */
@@ -192,10 +161,6 @@ export type ModelDescriptor = {
   piProfileId?: string;
   piProviderId?: string;
   piModelId?: string;
-  /** Cursor models can be available through local CLI, Cursor SDK/API chat, or both. */
-  cursorAvailability?: CursorModelAvailability;
-  /** Concrete Cursor CLI ids reachable from an abstract picker row. */
-  cursorCliVariants?: CursorCliModelVariant[];
   /**
    * The provider ships in ADE behind a preview label. Settings renders the chip;
    * pickers ignore it and render every provider identically.
@@ -230,26 +195,13 @@ export type DynamicLocalModelDescriptorOptions = {
 };
 
 export type ModelProviderGroup =
-  | "claude"
-  | "codex"
-  | "muse"
-  | "opencode"
-  | "cursor"
-  | "droid"
-  | "pi"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity";
+  "claude" | "codex" | "muse" | "opencode" | "droid" | "pi" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity";
 
 /** Every provider group, in the order surfaces list them. */
 export const MODEL_PROVIDER_GROUPS = [
   "claude",
   "codex",
   "muse",
-  "cursor",
   "opencode",
   "pi",
   "copilot",
@@ -363,94 +315,6 @@ export function resolveOpenCodeFastEffortSelection(
 export function usesCodexNamedEffortLabels(providerModelId: string | null | undefined): boolean {
   const normalized = (providerModelId?.trim() ?? "").replace(/^openai\//i, "");
   return /^(?:gpt-6(?:\.\d+)?-[a-z]+|gpt-5\.6-(?:sol|terra|luna))$/i.test(normalized);
-}
-
-function normalizeCursorControlValue(value: string | null | undefined): string | null {
-  const normalized = String(value ?? "").trim().toLowerCase().replace(/[_\s]+/g, "-");
-  if (!normalized) return null;
-  if (normalized === "extra-high" || normalized === "extra_high") return "xhigh";
-  return normalized;
-}
-
-function normalizeCursorCliVariantReasoning(value: string | null | undefined): string | null {
-  const normalized = normalizeCursorControlValue(value);
-  if (!normalized) return null;
-  return normalized === "extra-high" ? "xhigh" : normalized;
-}
-
-function cursorCliVariantMatchesReasoning(
-  variant: CursorCliModelVariant,
-  reasoningEffort: string | null,
-): boolean {
-  if (!reasoningEffort) return !variant.reasoningEffort;
-  return normalizeCursorCliVariantReasoning(variant.reasoningEffort) === reasoningEffort;
-}
-
-function cursorCliVariantMatchesFast(
-  variant: CursorCliModelVariant,
-  fastMode: boolean,
-): boolean {
-  return (variant.fastMode === true) === fastMode;
-}
-
-export function resolveCursorCliModelVariant(
-  descriptor: ModelDescriptor,
-  options?: {
-    reasoningEffort?: string | null;
-    fastMode?: boolean | null;
-  },
-): string {
-  const variants = descriptor.cursorCliVariants ?? [];
-  if (!variants.length) {
-    const base = descriptor.providerModelId.trim();
-    if (options?.fastMode === true && modelSupportsFastMode(descriptor) && base && !base.toLowerCase().endsWith("-fast")) {
-      const fastRef = `${base}-fast`;
-      const normalizedBase = base.toLowerCase();
-      const normalizeAlias = (alias: string): string => {
-        const normalized = alias.trim().toLowerCase();
-        return normalized.startsWith("cursor/") ? normalized.slice("cursor/".length) : normalized;
-      };
-      const matchingAlias = (descriptor.aliases ?? []).find((alias) => normalizeAlias(alias) === fastRef.toLowerCase())
-        ?? (descriptor.aliases ?? []).find((alias) => {
-          const normalized = normalizeAlias(alias);
-          return normalized.endsWith("-fast") && normalized.startsWith(`${normalizedBase}-`);
-        });
-      const selected = matchingAlias?.trim();
-      if (selected) return selected.toLowerCase().startsWith("cursor/") ? selected.slice("cursor/".length) : selected;
-      return fastRef;
-    }
-    return descriptor.providerModelId;
-  }
-
-  const reasoning = normalizeCursorCliVariantReasoning(options?.reasoningEffort);
-  const fastMode = options?.fastMode === true;
-  const exact = variants.find((variant) =>
-    cursorCliVariantMatchesReasoning(variant, reasoning)
-    && cursorCliVariantMatchesFast(variant, fastMode)
-  );
-  if (exact) return exact.modelId;
-
-  if (reasoning) {
-    const reasoningOnly = variants.find((variant) =>
-      cursorCliVariantMatchesReasoning(variant, reasoning)
-      && cursorCliVariantMatchesFast(variant, false)
-    );
-    if (reasoningOnly) return reasoningOnly.modelId;
-  }
-
-  if (fastMode) {
-    const fastDefault = variants.find((variant) =>
-      cursorCliVariantMatchesReasoning(variant, null)
-      && cursorCliVariantMatchesFast(variant, true)
-    ) ?? variants.find((variant) => cursorCliVariantMatchesFast(variant, true));
-    if (fastDefault) return fastDefault.modelId;
-  }
-
-  const defaultVariant = variants.find((variant) =>
-    cursorCliVariantMatchesReasoning(variant, null)
-    && cursorCliVariantMatchesFast(variant, false)
-  );
-  return defaultVariant?.modelId ?? variants[0]?.modelId ?? descriptor.providerModelId;
 }
 
 // ---------------------------------------------------------------------------
@@ -1278,6 +1142,38 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     isCliWrapped: true,
   },
   {
+    id: "qwen/qwen4-max",
+    shortId: "qwen4-max",
+    aliases: ["qwen4-max"],
+    displayName: "Qwen4 Max",
+    family: "qwen",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 65_536,
+    capabilities: ALL_CAPS,
+    color: "#5B3EE8",
+    providerRoute: "qwen-acp",
+    providerModelId: "qwen4-max",
+    cliCommand: "qwen",
+    isCliWrapped: true,
+  },
+  {
+    id: "qwen/qwen4-35b-a3b",
+    shortId: "qwen4-35b-a3b",
+    aliases: ["qwen4-35b-a3b"],
+    displayName: "Qwen4 35B-A3B",
+    family: "qwen",
+    authTypes: ["cli-subscription"],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 65_536,
+    capabilities: ALL_CAPS,
+    color: "#5B3EE8",
+    providerRoute: "qwen-acp",
+    providerModelId: "qwen4-35b-a3b",
+    cliCommand: "qwen",
+    isCliWrapped: true,
+  },
+  {
     id: "qwen/qwen3.7-plus",
     shortId: "qwen3.7-plus",
     aliases: ["qwen3.7-plus", "qwen3-7-plus"],
@@ -1349,9 +1245,10 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     isCliWrapped: true,
   },
 
-  // ---- Grok (CLI-wrapped via `grok`, ACP, first-class) ----
-  // Verified against the CLI's own live model cache: two visible models, both
-  // 500K context, and `xhigh` effort only on 4.6.
+  // ---- Grok Build (CLI and ACP) ----
+  // Starting choices with known CLI ids. Keep the existing default. Account
+  // previews (e.g. Grok 5 Beta) and effort tiers come from the target session.
+  // https://docs.grok.com/build/agents-window/models-and-pricing#included-models
   {
     id: "xai/grok-4-6",
     shortId: "grok-4.6",
@@ -1362,11 +1259,26 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     contextWindow: 500_000,
     maxOutputTokens: 64_000,
     capabilities: NO_REASONING,
-    reasoningTiers: ["low", "medium", "high", "xhigh"],
-    defaultReasoningEffort: "high",
     color: "#DC2626",
     providerRoute: "grok-acp",
     providerModelId: "grok-4.6",
+    cliCommand: "grok",
+    isCliWrapped: true,
+  },
+  {
+    // Preserve the id already used by live 4.7 chats.
+    id: "xai/grok-4.7",
+    shortId: "grok-4.7",
+    aliases: ["grok-4.7"],
+    displayName: "Grok 4.7",
+    family: "xai",
+    authTypes: ["cli-subscription"],
+    contextWindow: 256_000,
+    maxOutputTokens: 64_000,
+    capabilities: NO_REASONING,
+    color: "#DC2626",
+    providerRoute: "grok-acp",
+    providerModelId: "grok-4.7",
     cliCommand: "grok",
     isCliWrapped: true,
   },
@@ -1380,9 +1292,7 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
     authTypes: ["cli-subscription"],
     contextWindow: 500_000,
     maxOutputTokens: 64_000,
-    capabilities: NO_REASONING,
-    reasoningTiers: ["low", "medium", "high"],
-    defaultReasoningEffort: "high",
+    capabilities: BASIC_CAPS,
     color: "#B91C1C",
     providerRoute: "grok-acp",
     providerModelId: "grok-4.5",
@@ -1590,7 +1500,6 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   antigravityRow("claude-opus-5-5", "antigravity-claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high"]),
   antigravityRow("claude-sonnet-5-5", "antigravity-claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"]),
 
-  // ---- Cursor SDK models: discovered at runtime via @cursor/sdk (see cursorModelsDiscovery + getResolvedAvailableModels) ----
 
   // ---- Local (Ollama) ----
   {
@@ -1632,6 +1541,8 @@ let dynamicPiById = new Map<string, ModelDescriptor>();
 let dynamicPiByAlias = new Map<string, ModelDescriptor>();
 /** Live-discovered ACP models, one map per provider group. Curated rows win. */
 const dynamicAcpByProvider = new Map<LiveModelProviderGroup, Map<string, ModelDescriptor>>();
+// Qwen settings and persisted reports need provider order across the curated/live split.
+const qwenReport = new Map<string, ModelDescriptor>();
 let dynamicAcpByAlias = new Map<string, ModelDescriptor>();
 /**
  * Live ACP reports of models the registry already curates, per provider, keyed
@@ -1656,9 +1567,16 @@ function rebuildCuratedAcpLiveRows(): void {
     for (const [curatedId, live] of reports) {
       const curated = curatedById.get(curatedId);
       const tiers = live.reasoningTiers?.filter((tier) => tier.trim().length > 0) ?? [];
-      // A live report with no effort list says nothing about efforts; the
-      // researched tiers stay.
-      if (!curated || !tiers.length) continue;
+      // Grok Build can advertise just the model selector. Its explicit
+      // empty list clears the older curated CLI's effort control.
+      if (!curated) continue;
+      if (!tiers.length) {
+        if (live.providerRoute === "grok-acp" && live.reasoningTiers?.length === 0) {
+          const { reasoningTiers: _tiers, defaultReasoningEffort: _effort, ...row } = curated;
+          next.set(curatedId, row);
+        }
+        continue;
+      }
       const defaultEffort = [live.defaultReasoningEffort, curated.defaultReasoningEffort]
         .find((effort): effort is string => Boolean(effort) && tiers.includes(effort as string));
       const merged: ModelDescriptor = {
@@ -2287,12 +2205,7 @@ export type DynamicOpenCodeModelDescriptorOptions = {
   reportedTiers?: boolean;
 };
 
-/** Stable ADE id for an OpenCode-backed model: `opencode/<providerId>/<encodeURIComponent(modelId)>`. */
-export function encodeOpenCodeRegistryId(openCodeProviderId: string, openCodeModelId: string): string {
-  const p = openCodeProviderId.trim();
-  const m = openCodeModelId.trim();
-  return `opencode/${p}/${encodeURIComponent(m)}`;
-}
+export { decodeOpenCodeRegistryId, encodeOpenCodeRegistryId };
 
 /**
  * The registry id of the picker row for an OpenCode provider and model, after
@@ -2304,24 +2217,6 @@ export function openCodeRegistryIdFor(openCodeProviderId: string, openCodeModelI
   const modelId = openCodeModelId.trim();
   const canonical = providerId.toLowerCase() === "anthropic" ? normalizeAnthropicRuntimeAlias(modelId) : null;
   return encodeOpenCodeRegistryId(providerId, canonical?.modelId ?? modelId);
-}
-
-export function decodeOpenCodeRegistryId(id: string): { openCodeProviderId: string; openCodeModelId: string } | null {
-  const trimmed = id.trim();
-  const prefix = "opencode/";
-  if (!trimmed.toLowerCase().startsWith(prefix)) return null;
-  const rest = trimmed.slice(prefix.length);
-  const slash = rest.indexOf("/");
-  if (slash <= 0 || slash >= rest.length - 1) return null;
-  const providerId = rest.slice(0, slash);
-  const encodedModel = rest.slice(slash + 1);
-  try {
-    const modelId = decodeURIComponent(encodedModel);
-    if (!providerId.trim().length || !modelId.trim().length) return null;
-    return { openCodeProviderId: providerId, openCodeModelId: modelId };
-  } catch {
-    return null;
-  }
 }
 
 export function normalizeAnthropicRuntimeAlias(modelId: string): {
@@ -2727,7 +2622,7 @@ const ACP_GROUP_METADATA: Record<
   },
   // Antigravity's curated rows are the offline and DAEX Cloud fallback until
   // live ACP discovery reports the account's catalog. Its own family keeps the
-  // ids (`antigravity/<id>`) apart from the Gemini rows OpenCode and Cursor
+  // ids (`antigravity/<id>`) apart from the Gemini rows OpenCode
   // carry under `google`.
   antigravity: {
     family: "antigravity",
@@ -2817,6 +2712,21 @@ export function createDynamicAcpModelDescriptor(
 }
 
 /**
+ * Public launch choices with account-dependent access. Keep separate from
+ * local picker rows and defaults. Only the actual session can accept a pick.
+ */
+export const CLOUD_PREVIEW_MODELS = [
+  { provider: "grok", model: createDynamicAcpModelDescriptor("grok", "grok-5-beta", {
+    displayName: "Grok 5 Beta", contextWindow: 256_000,
+  }) },
+] as const;
+
+export function cloudPreviewModel(provider: string, name: string): ModelDescriptor | undefined {
+  return CLOUD_PREVIEW_MODELS.find((entry) => entry.provider === provider
+    && (name === entry.model.id || name === entry.model.providerModelId))?.model;
+}
+
+/**
  * The curated row a live ACP report names, if the registry curates that model.
  *
  * Matched on the curated id, or on the provider's own model id within the same
@@ -2863,10 +2773,14 @@ function replaceLiveModelDescriptors(
   const next = new Map<string, ModelDescriptor>();
   const reports = new Map<string, ModelDescriptor>();
   const expectedRoute = ACP_GROUP_METADATA[provider].providerRoute;
+  if (provider === "qwen") qwenReport.clear();
   for (const descriptor of descriptors) {
     if (next.size >= ACP_DYNAMIC_MODEL_LIMIT) break;
     if (descriptor.providerRoute !== expectedRoute) continue;
     const curated = curatedAcpRowForLiveModel(provider, descriptor);
+    if (provider === "qwen" && (!curated || !reports.has(curated.id))) {
+      qwenReport.set(curated?.id ?? descriptor.id, descriptor);
+    }
     if (curated) {
       if (!reports.has(curated.id)) reports.set(curated.id, descriptor);
       continue;
@@ -2910,6 +2824,7 @@ export function hasLiveAcpModelCatalog(provider: LiveModelProviderGroup): boolea
 
 /** Every live report for a provider as it arrived, curated or not. What a persisted catalog stores. */
 export function getLiveAcpModelDescriptors(provider: AcpModelProviderGroup): ModelDescriptor[] {
+  if (provider === "qwen") return [...qwenReport.values()];
   return [
     ...(liveAcpReportsByProvider.get(provider)?.values() ?? []),
     ...getDynamicAcpModelDescriptors(provider),
@@ -2955,7 +2870,7 @@ export function mergeDynamicAcpModelDescriptors(
   descriptors: ModelDescriptor[],
 ): void {
   // Uncurated models first, as before: at the size cap they are the ones kept.
-  const existing = [
+  const existing = provider === "qwen" ? getLiveAcpModelDescriptors(provider) : [
     ...getDynamicAcpModelDescriptors(provider),
     ...(liveAcpReportsByProvider.get(provider)?.values() ?? []),
   ];
@@ -3107,142 +3022,6 @@ export function ensureOpenCodeBaseURL(url: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Cursor SDK — dynamic descriptors (`cursor/<providerModelId>` from @cursor/sdk)
-// ---------------------------------------------------------------------------
-
-export type CursorCliLineGroup = "auto" | "anthropic" | "composer" | "openai" | "google" | "grok" | "other";
-
-/** Order of Cursor SDK sub-sections inside the subscription bucket model picker. */
-export const CURSOR_CLI_LINE_ORDER: CursorCliLineGroup[] = [
-  "auto",
-  "anthropic",
-  "composer",
-  "openai",
-  "google",
-  "grok",
-  "other",
-];
-
-export function cursorCliLineGroupFromSdkId(providerModelId: string): CursorCliLineGroup {
-  const s = providerModelId.trim().toLowerCase();
-  if (s === "auto") return "auto";
-  if (s.includes("composer")) return "composer";
-  if (/claude|fable|sonnet|opus|haiku/.test(s)) return "anthropic";
-  if (/gemini/.test(s)) return "google";
-  if (/grok/.test(s)) return "grok";
-  if (/gpt|(?:^|[:/])o\d|codex/.test(s)) return "openai";
-  return "other";
-}
-
-export function cursorCliLineGroupLabel(group: CursorCliLineGroup): string {
-  const labels: Record<CursorCliLineGroup, string> = {
-    auto: "Auto",
-    anthropic: "Anthropic (via Cursor)",
-    composer: "Cursor Composer",
-    openai: "OpenAI (via Cursor)",
-    google: "Google (via Cursor)",
-    grok: "xAI Grok (via Cursor)",
-    other: "Other (via Cursor)",
-  };
-  return labels[group] ?? "Cursor";
-}
-
-function formatCursorSdkFallbackDisplayName(providerModelId: string): string {
-  return providerModelId
-    .split(/[-_/]+/g)
-    .filter(Boolean)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(" ");
-}
-
-function colorForCursorSdkId(providerModelId: string): string {
-  const s = providerModelId.toLowerCase();
-  if (s === "auto") return DYNAMIC_MODEL_COLORS.cursor.auto;
-  if (/claude|fable|sonnet|opus|haiku/.test(s)) return DYNAMIC_MODEL_COLORS.cursor.anthropic;
-  if (/composer/.test(s)) return DYNAMIC_MODEL_COLORS.cursor.composer;
-  if (/gemini/.test(s)) return DYNAMIC_MODEL_COLORS.cursor.google;
-  if (/grok/.test(s)) return DYNAMIC_MODEL_COLORS.cursor.grok;
-  if (/gpt|(?:^|[:/])o\d|codex/.test(s)) return DYNAMIC_MODEL_COLORS.cursor.openai;
-  return DYNAMIC_MODEL_COLORS.cursor.fallback;
-}
-
-export function parseDynamicCursorModelRef(modelId: string): { providerModelId: string } | null {
-  const trimmed = modelId.trim();
-  const lower = trimmed.toLowerCase();
-  if (!lower.startsWith("cursor/")) return null;
-  const sdk = trimmed.slice("cursor/".length).trim();
-  if (!sdk.length) return null;
-  if (!/^[\w.-]+$/i.test(sdk)) return null;
-  return { providerModelId: sdk };
-}
-
-export function createDynamicCursorCliModelDescriptor(
-  providerModelId: string,
-  cliDisplayName?: string | null,
-  options?: {
-    contextWindow?: number;
-    reasoningTiers?: string[];
-    serviceTiers?: string[];
-    aliases?: string[];
-    capabilities?: Partial<ModelCapabilities>;
-    cursorAvailability?: CursorModelAvailability;
-    cursorCliVariants?: CursorCliModelVariant[];
-    cursorMaxModeOnly?: boolean;
-  },
-): ModelDescriptor {
-  const id = `cursor/${providerModelId}`;
-  const display =
-    typeof cliDisplayName === "string" && cliDisplayName.trim().length
-      ? cliDisplayName.trim()
-      : formatCursorSdkFallbackDisplayName(providerModelId);
-  // Cursor's universal `auto` router runs in both SDK chats and the CLI; give
-  // it both flags when no live discovery has tagged it yet so DAEX Cloud and
-  // offline pickers do not filter `cursor/auto` out.
-  const cursorAvailability = options?.cursorAvailability
-    ?? (providerModelId.trim().toLowerCase() === "auto" ? { cli: true, sdk: true } : undefined);
-  return {
-    id,
-    shortId: providerModelId,
-    displayName: display,
-    family: "cursor",
-    authTypes: ["api-key"],
-    contextWindow: options?.contextWindow ?? 0,
-    maxOutputTokens: 32_000,
-    capabilities: {
-      ...ALL_CAPS,
-      ...(options?.capabilities ?? {}),
-    },
-    color: colorForCursorSdkId(providerModelId),
-    providerRoute: "cursor-sdk",
-    providerModelId,
-    cliCommand: "cursor",
-    ...(options?.reasoningTiers?.length ? { reasoningTiers: [...options.reasoningTiers] } : {}),
-    ...(options?.serviceTiers?.length ? { serviceTiers: [...options.serviceTiers] } : {}),
-    ...(options?.aliases?.length ? { aliases: [...options.aliases] } : {}),
-    ...(cursorAvailability ? { cursorAvailability: { ...cursorAvailability } } : {}),
-    ...(options?.cursorCliVariants?.length ? { cursorCliVariants: options.cursorCliVariants.map((variant) => ({ ...variant })) } : {}),
-    ...(options?.cursorMaxModeOnly ? { cursorMaxModeOnly: true } : {}),
-    isCliWrapped: false,
-  };
-}
-
-/** Sort Cursor SDK models for pickers: line group order, then display name. */
-export function sortCursorCliDescriptorsForPicker(descriptors: ModelDescriptor[]): ModelDescriptor[] {
-  const rank = (g: CursorCliLineGroup) => {
-    const i = CURSOR_CLI_LINE_ORDER.indexOf(g);
-    return i === -1 ? CURSOR_CLI_LINE_ORDER.length : i;
-  };
-  return [...descriptors].sort((a, b) => {
-    const ga = cursorCliLineGroupFromSdkId(a.providerModelId);
-    const gb = cursorCliLineGroupFromSdkId(b.providerModelId);
-    const ra = rank(ga);
-    const rb = rank(gb);
-    if (ra !== rb) return ra - rb;
-    return compareTextInsensitive(a.displayName, b.displayName);
-  });
-}
-
-// ---------------------------------------------------------------------------
 // Factory Droid SDK — dynamic descriptors (`droid/<modelId>`) backed by the local Droid CLI.
 // ---------------------------------------------------------------------------
 
@@ -3373,7 +3152,7 @@ function formatDroidCliFallbackDisplayName(providerModelId: string): string {
   const knownCompact = KNOWN_DROID_COMPACT_DISPLAY_NAMES[trimmed.toLowerCase()];
   if (knownCompact) return knownCompact;
   if (!trimmed.toLowerCase().startsWith("custom:")) {
-    return formatCursorSdkFallbackDisplayName(trimmed);
+    return trimmed;
   }
 
   const rawTail = trimmed.slice("custom:".length).trim();
@@ -3508,7 +3287,7 @@ export function sortDroidCliDescriptorsForPicker(descriptors: ModelDescriptor[])
 /**
  * Descriptors BUILT by the parse-and-construct tail of {@link getModelById}.
  *
- * A dynamic id (`pi:…`, an OpenCode ref, `ollama/…`, `cursor/…`, `droid/…`) is
+ * A dynamic id (`pi:…`, an OpenCode ref, `ollama/…`, `droid/…`) is
  * in no index, so every lookup rebuilt its descriptor from scratch — and the
  * chat pane resolves tens of them per mount, several times over, to order and
  * label its model lists. Keyed by {@link registryGeneration} so a manifest
@@ -3593,8 +3372,6 @@ function constructDynamicModelDescriptor(normalized: string): ModelDescriptor | 
   if (local) return createDynamicLocalModelDescriptor(local.provider, local.modelId);
   const openCode = parseDynamicOpenCodeModelRef(normalized);
   if (openCode) return createDynamicOpenCodeModelDescriptor(openCode.modelId);
-  const cursor = parseDynamicCursorModelRef(normalized);
-  if (cursor) return createDynamicCursorCliModelDescriptor(cursor.providerModelId);
   const droid = parseDynamicDroidModelRef(normalized);
   if (droid) return createDynamicDroidCliModelDescriptor(droid.providerModelId);
   // A Muse model a chat recorded before this process saw a live `model/list`
@@ -3633,7 +3410,6 @@ export function getAvailableModels(
     openai: "codex",
     anthropic: "claude",
     google: "gemini",
-    cursor: "cursor",
     factory: "droid",
     // The ACP families. Without an entry each falls through to "any CLI
     // subscription at all", which is how a Claude login would make Grok's
@@ -3731,7 +3507,7 @@ export function shorthandModelNameRefusal(modelRef: unknown): string | null {
   const raw = modelRef.trim();
   if (!raw.length) return null;
   const lower = raw.toLowerCase();
-  // A dynamic row (OpenCode, Cursor, Droid, Pi, a local model) is named by its
+  // A dynamic row (OpenCode, Droid, Pi, a local model) is named by its
   // own id; only the curated aliases and short ids are shorthand.
   if (!byAlias.has(lower) && !byShortId.has(lower)) return null;
   const rows = curatedRows();
@@ -3802,11 +3578,6 @@ export function resolveModelDescriptorForProvider(
       || (descriptor.aliases ?? []).some((alias) => alias.trim().toLowerCase() === normalized);
   });
   if (!candidates.length) {
-    if (providerHint === "cursor") {
-      const prefixed = normalized.includes("/") ? normalized : `cursor/${normalized}`;
-      const direct = getModelById(prefixed);
-      if (direct && !direct.deprecated) return direct;
-    }
     if (providerHint === "droid") {
       const prefixed = normalized.includes("/") ? normalized : `droid/${normalized}`;
       const direct = getModelById(prefixed);
@@ -3842,12 +3613,11 @@ export function resolveModelDescriptorForProvider(
  */
 export function resolveCliProviderForModel(
   descriptor: ModelDescriptor,
-): "claude" | "codex" | "muse" | "cursor" | "droid" | "pi" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | null {
+): "claude" | "codex" | "muse" | "droid" | "pi" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | null {
   if (descriptor.providerRoute === "pi-sdk") return "pi";
   if (descriptor.providerRoute === "copilot-sdk") return "copilot";
   if (!descriptor.isCliWrapped) return null;
   if (descriptor.family === "muse") return "muse";
-  if (descriptor.family === "cursor") return "cursor";
   if (descriptor.family === "factory") return "droid";
   if (descriptor.family === "qwen") return "qwen";
   if (descriptor.family === "moonshot") return "kimi";
@@ -3861,14 +3631,13 @@ export function resolveCliProviderForModel(
 }
 
 /**
- * Resolve a model descriptor to its provider group ("claude" | "codex" | "cursor" | "droid" | "opencode").
+ * Resolve a model descriptor to its provider group ("claude" | "codex" | "droid" | "opencode").
  * Native provider models map to their runtime; OpenCode-backed and local API models map to "opencode".
  */
 export function resolveProviderGroupForModel(
   descriptor: ModelDescriptor,
 ): ModelProviderGroup {
   if (descriptor.providerRoute === "pi-sdk") return "pi";
-  if (descriptor.family === "cursor") return "cursor";
   return resolveCliProviderForModel(descriptor) ?? "opencode";
 }
 
@@ -3888,7 +3657,6 @@ const PROVIDER_MODEL_ID_IS_RUNTIME_REF: ReadonlySet<ModelProviderGroup> = new Se
   "claude",
   "codex",
   "muse",
-  "cursor",
   "droid",
   "pi",
   "qwen",
@@ -3933,7 +3701,6 @@ function listProviderModelsInternal(provider: ModelProviderGroup): ModelDescript
   const curated = curatedRows().filter((descriptor) => {
     if (descriptor.deprecated) return false;
     if (cliFamily) return descriptor.isCliWrapped && descriptor.family === cliFamily;
-    if (provider === "cursor") return descriptor.family === "cursor";
     return !descriptor.isCliWrapped;
   });
   // Curated rows first (with the efforts a live session reported), then the
@@ -4047,17 +3814,6 @@ function pickDefaultOpenCodeModel(models: ModelDescriptor[]): ModelDescriptor | 
   ]);
 }
 
-/** Default when choosing among Cursor SDK models (prefers Auto, then Sonnet, Composer, GPT-5.4). */
-export function pickDefaultCursorDescriptorFromCliList(models: ModelDescriptor[]): ModelDescriptor | undefined {
-  return pickPreferredModel(models, [
-    (m) => m.providerModelId === "auto",
-    (m) => /fable/i.test(m.providerModelId) || /fable/i.test(m.displayName),
-    (m) => /sonnet/i.test(m.providerModelId) || /sonnet/i.test(m.displayName),
-    (m) => /composer/i.test(m.providerModelId),
-    (m) => /gpt-5\.4/i.test(m.providerModelId),
-  ]);
-}
-
 export function pickDefaultDroidDescriptorFromCliList(models: ModelDescriptor[]): ModelDescriptor | undefined {
   return pickPreferredModel(models, [
     (m) => /fable/i.test(m.providerModelId) || /fable/i.test(m.displayName),
@@ -4078,7 +3834,6 @@ function pickDefaultModelForProvider(
   }
   if (provider === "claude") return pickDefaultClaudeModel(models);
   if (provider === "codex") return pickDefaultCodexModel(models);
-  if (provider === "cursor") return pickDefaultCursorDescriptorFromCliList(models);
   if (provider === "droid") return pickDefaultDroidDescriptorFromCliList(models);
   if (provider === "pi") return models[0];
   if (provider === "muse") return models.find((model) => model.id === MUSE_DEFAULT_MODEL_ID) ?? models[0];
@@ -4086,12 +3841,9 @@ function pickDefaultModelForProvider(
   // row is already the one ADE wants selected. Restating a preference here
   // would be a second place to keep in step with the list itself.
   if (provider === "qwen") {
-    // Custom models the Qwen CLI already has (a local OpenAI-compatible
-    // server, OpenRouter, DashScope) outrank the curated Alibaba rows, because
-    // those curated ids 502 on a proxy that does not serve them.
-    const discovered = getDynamicAcpModelDescriptors("qwen")[0];
-    if (discovered) return models.find((model) => model.id === discovered.id) ?? models[0];
-    return models[0];
+    // A configured model keeps its priority when it joins the bundled catalog.
+    const first = qwenReport.keys().next().value;
+    return models.find((model) => model.id === first) ?? models[0];
   }
   if (provider === "copilot") return models.find((model) => model.providerModelId === "auto") ?? models[0];
   if (provider === "kimi" || provider === "grok" || provider === "devin" || provider === "antigravity") {
@@ -4104,9 +3856,6 @@ export function getDefaultModelDescriptor(
   provider: ModelProviderGroup,
 ): ModelDescriptor | undefined {
   const models = listProviderModelsInternal(provider);
-  if (provider === "cursor" && models.length === 0) {
-    return pickDefaultCursorDescriptorFromCliList([createDynamicCursorCliModelDescriptor("auto", "Auto")]);
-  }
   if (provider === "droid" && models.length === 0) {
     // Droid's own list names this id, and so does models.dev (2026-12-24).
     return pickDefaultDroidDescriptorFromCliList([

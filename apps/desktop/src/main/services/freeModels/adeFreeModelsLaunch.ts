@@ -9,7 +9,7 @@ import { ADE_FREE_MODELS, ADE_FREE_OPENCODE_PROVIDER_ID, isAdeFreeModelId } from
 /** A chat on an ADE Free Model on a machine with no ADE sign-in. */
 export const ADE_FREE_MODELS_SIGN_IN_MESSAGE = `Sign in to ${BRAND.NAME} to use ${BRAND.NAME} Free Models.`;
 /** An ADE Free Model asked for in a terminal: a terminal can't show the sponsored cards that pay for it. */
-export const ADE_FREE_MODELS_CHAT_ONLY_MESSAGE = `${BRAND.NAME} Free Models are chat-only.`;
+export { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE } from "../../../shared/adeFreeModels";
 /** An automation, a scheduled wake or a helper task asked for one: they run only while someone has the chat open. */
 export const ADE_FREE_MODELS_UNWATCHED_MESSAGE =
   `${BRAND.NAME} Free Models run only while you have the chat open in ${BRAND.NAME}, so automations and scheduled wake-ups can't use them. Pick another model for this one.`;

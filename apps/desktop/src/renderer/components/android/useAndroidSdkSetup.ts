@@ -5,6 +5,7 @@ import type {
   AndroidSdkInstallState,
   AndroidSdkSetupPlan,
 } from "../../../shared/types/androidEmulator";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { describeAndroidError, type AndroidErrorDescription } from "./androidDeviceState";
 
 /**
@@ -161,7 +162,8 @@ export function useAndroidSdkSetup(
         sdkRoot: choicesRef.current.chosenRoot,
         includeAndroidCli: choicesRef.current.includeAndroidCli,
         acceptedLicenseIds,
-        acceptedLicense: true,
+        // Only the web client's android.invoke requires a separate consent flag.
+        ...(isWebClientMode() ? { acceptedLicense: true } : {}),
         surface,
       };
       const next = await api.installSdk(request, pinRef.current);

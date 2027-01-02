@@ -51,6 +51,10 @@ on:
         description: The commit to build.
         required: true
         type: string
+      stack_result:
+        description: Pass or measured stack overage from this beta run, if available.
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
       git_ref:
@@ -224,6 +228,7 @@ jobs:
           POSTHOG_HOST: ${{ secrets.POSTHOG_HOST }}
           LABEL: ${{ needs.gate.outputs.label }}
           SHA: ${{ needs.gate.outputs.sha }}
+          IOS_STACK_RESULT: ${{ inputs.stack_result }}
           DRY_RUN: ${{ inputs.dry_run && 'true' || '' }}
         run: |
           set -euo pipefail

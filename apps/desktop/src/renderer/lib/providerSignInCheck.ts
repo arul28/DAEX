@@ -10,9 +10,12 @@
  * or a remote ADE too old to have it reads "unknown" with a plain reason.
  */
 import type { AiProviderSignInCheck, OpenProjectBinding } from "../../shared/types";
-import { isUnsupportedAdeActionError } from "../../shared/codedError";
+import { isLegacyProviderRefusalError, isUnsupportedAdeActionError } from "../../shared/codedError";
 import { invalidateAiDiscoveryCache } from "./aiDiscoveryCache";
 import { BRAND } from "../../shared/brand";
+
+/** The answer for a computer whose DAEX can't check this provider. */
+const OLDER_HOST_REASON = `That computer runs an older ${BRAND.NAME}. Update ${BRAND.NAME} there to re-check.`;
 
 function unknownCheck(provider: string, reason: string): AiProviderSignInCheck {
   return { provider, state: "unknown", reason, account: null, checkedAt: new Date().toISOString() };
@@ -28,14 +31,13 @@ export async function checkProviderSignIn(
     if (typeof verify !== "function") {
       return unknownCheck(provider, `This ${BRAND.NAME} cannot check a sign-in. The status shows what is saved.`);
     }
-    return await verify({ provider }, pin ?? null);
+    const check = await verify({ provider }, pin ?? null);
+    // Some older hosts put their refusal in the answer instead of an error.
+    return check.reason && isLegacyProviderRefusalError(check.reason) ? unknownCheck(provider, OLDER_HOST_REASON) : check;
   } catch (error) {
     // A remote ADE from before the check refuses the action as not callable.
     if (isUnsupportedAdeActionError(error)) {
-      return unknownCheck(
-        provider,
-        `That computer runs an older ${BRAND.NAME} that cannot check a sign-in. The status shows what is saved there.`,
-      );
+      return unknownCheck(provider, OLDER_HOST_REASON);
     }
     const message = error instanceof Error ? error.message : String(error);
     return unknownCheck(provider, message || "The check failed.");

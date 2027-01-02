@@ -17,6 +17,25 @@ func workPendingChatCreationCommandId(_ session: TerminalSessionSummary) -> Stri
   String(session.id.dropFirst(workPendingChatCreationIdPrefix.count))
 }
 
+/// The `status` of a pending row whose create may have run: it is never sent
+/// again by itself. `runtimeState` stays idle, so the row files as before.
+private let workUnconfirmedChatCreationStatus = "unconfirmed"
+
+func workIsUnconfirmedChatCreationSession(_ session: TerminalSessionSummary) -> Bool {
+  workIsPendingChatCreationSession(session) && session.status == workUnconfirmedChatCreationStatus
+}
+
+func workPendingChatCreationLabel(_ session: TerminalSessionSummary) -> String {
+  workIsUnconfirmedChatCreationSession(session) ? "Delivery unconfirmed" : "Pending sync"
+}
+
+/// The header of the section that holds both kinds of pending row.
+func workPendingChatCreationSectionLabel(_ sessions: [TerminalSessionSummary]) -> String {
+  let unconfirmed = sessions.filter(workIsUnconfirmedChatCreationSession).count
+  if unconfirmed == 0 { return "Pending sync" }
+  return unconfirmed == sessions.count ? "Delivery unconfirmed" : "Pending sync · Unconfirmed"
+}
+
 /// Strips composite fleet prefixes (`fleet|<machine>|<lane>` or fleet-marked
 /// project ids) so raw internal ids never appear in orphan headers or lane chips.
 func workSanitizedOrphanLaneLabel(_ name: String?, fallback laneId: String) -> String {
@@ -50,7 +69,8 @@ func workSanitizedOrphanLaneLabel(_ name: String?, fallback laneId: String) -> S
 /// spinner/timer) along with the user's saved prompt text/model/lane.
 func workPendingChatCreationOptimisticSession(
   _ creation: PendingChatCreation,
-  lane: LaneSummary?
+  lane: LaneSummary?,
+  unconfirmed: Bool = false
 ) -> TerminalSessionSummary {
   TerminalSessionSummary(
     id: workPendingChatCreationIdPrefix + creation.id,
@@ -63,7 +83,7 @@ func workPendingChatCreationOptimisticSession(
     goal: nil,
     toolType: toolTypeForProvider(creation.provider),
     title: creation.name,
-    status: "idle",
+    status: unconfirmed ? workUnconfirmedChatCreationStatus : "idle",
     startedAt: creation.queuedAt,
     endedAt: nil,
     exitCode: nil,
@@ -112,54 +132,15 @@ func workSessionDeepLink(
   )
 }
 
-/// Whether the composer gates freeform typing behind a structured reply. Only a
-/// live pending-input card (question / plan / permission) blocks — a bare
-/// `awaiting-input` session status with no derived pending input does NOT lock
-/// the composer, since that state can transiently lag after a plan is approved
-/// (pending inputs clear a beat before the status does) and the user should keep
-/// typing normally through it.
-func workChatComposerBlocksFreeformInput(pendingInputCount: Int, sessionStatus: String) -> Bool {
-  pendingInputCount > 0
+/// Only a live blocking request hides the composer. Session status can lag
+/// behind the answer, so restore the draft as soon as the last gate clears.
+func workChatComposerBlocksFreeformInput(_ pendingInputs: [WorkPendingInputItem]) -> Bool {
+  pendingInputs.contains(where: \.blocksComposer)
 }
 
-func workChatComposerPlaceholder(pendingInputCount: Int, sessionStatus: String) -> String {
-  if workChatComposerBlocksFreeformInput(pendingInputCount: pendingInputCount, sessionStatus: sessionStatus) {
-    return "Answer the prompt above..."
-  }
-  return "Type to vibecode..."
-}
-
-func workChatComposerPlaceholder(pendingInputs: [WorkPendingInputItem], sessionStatus: String) -> String {
-  if pendingInputs.count == 1,
-     case .planApproval = pendingInputs[0] {
-    return "Review the plan above..."
-  }
-  let blockingCount = pendingInputs.filter(\.blocksComposer).count
-  if workChatComposerBlocksFreeformInput(pendingInputCount: blockingCount, sessionStatus: sessionStatus) {
-    return "Answer the prompt above..."
-  }
-  return "Type to vibecode..."
-}
-
-/// What the composer may still do while a blocking pending input is open.
-///
-/// Three answers, not one, because they are not the same question. A pending
-/// question locks TEXT and SEND — those replies have to go through the
-/// structured card the runtime is awaiting — but it does NOT lock FILES.
-/// Attaching while you answer is the one moment you most want it (the agent
-/// just asked which of two screenshots to use), and no provider adapter carries
-/// a file inside a structured answer, so a staged file rides the NEXT user turn
-/// instead. Mirrors the desktop `AskQuestionComposer`, whose paperclip is gated
-/// on `canAttach` rather than on the pending-input gate.
-///
-/// Every other reason composing is unavailable — no host, a subagent transcript
-/// being read, a chat that cannot send at all — still closes attaching, because
-/// those are facts about the chat rather than about the open question.
 struct WorkComposerInputGate: Equatable {
   /// Typing into the main composer field.
   let canCompose: Bool
-  /// Staging photos, videos, and files for the next turn.
-  let canAttach: Bool
   /// Dispatching the composed message.
   let canSend: Bool
 }
@@ -173,18 +154,8 @@ func workChatComposerInputGate(
 ) -> WorkComposerInputGate {
   WorkComposerInputGate(
     canCompose: canComposeMessages && !hasPendingInputGate,
-    canAttach: canComposeMessages,
     canSend: canSendMessages && (!sending || sendWillQueue) && !hasPendingInputGate
   )
-}
-
-/// Note shown over the composer's attach rows when files are still stageable
-/// but text is locked — i.e. a blocking question is open. Says where the file
-/// goes, because a live paperclip over a dead text field otherwise reads like a
-/// bug. Nil whenever typing and attaching agree, which needs no explanation.
-func workChatComposerAttachHint(canCompose: Bool, canAttach: Bool) -> String? {
-  guard canAttach, !canCompose else { return nil }
-  return "Files ride your next message"
 }
 
 func workMobileShowsToolCardInTimeline(_: WorkToolCardModel) -> Bool {
@@ -212,7 +183,7 @@ struct WorkSubagentCapability: Equatable {
 
 func workResolveSubagentCapability(provider: String?) -> WorkSubagentCapability {
   switch providerFamilyKey(provider ?? "") {
-  case "codex", "claude", "opencode", "cursor", "droid", "factory", "muse":
+  case "codex", "claude", "opencode", "droid", "factory", "muse":
     return WorkSubagentCapability(canList: true)
   default:
     return .none
@@ -500,8 +471,6 @@ func defaultWorkChatTitle(provider: String) -> String {
     return "Muse chat"
   case "opencode":
     return "OpenCode chat"
-  case "cursor":
-    return "Cursor chat"
   default:
     return "Claude chat"
   }
@@ -513,7 +482,6 @@ func toolTypeForProvider(_ provider: String) -> String {
   case "pi": return "pi-chat"
   case "muse": return "muse-chat"
   case "opencode": return "opencode-chat"
-  case "cursor": return "cursor"
   default: return "claude-chat"
   }
 }
@@ -529,9 +497,8 @@ func workHarnessPresetBodyLabel(_ harness: String) -> String {
   case "pi": return "Pi"
   case "qwen": return "Qwen Code"
   case "kimi": return "Kimi"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
-  case "cursor": return "Cursor"
   default: return harness.isEmpty ? "Custom" : harness
   }
 }
@@ -543,7 +510,6 @@ func providerLabel(_ provider: String) -> String {
   case "claude": return "Claude"
   case "anthropic": return "Anthropic"
   case "opencode": return "OpenCode"
-  case "cursor": return "Cursor Composer"
   case "droid", "factory": return "Droid"
   case "pi": return "Pi"
   case "muse": return "Muse"
@@ -553,7 +519,7 @@ func providerLabel(_ provider: String) -> String {
   case "qwen": return "Qwen"
   case "kimi": return "Kimi"
   case "deepseek": return "DeepSeek"
-  case "grok": return "Grok"
+  case "grok": return "Grok Build"
   case "copilot": return "GitHub Copilot"
   case "devin": return "Devin"
   case "antigravity": return "Antigravity"
@@ -568,7 +534,6 @@ func shortProviderLabel(_ toolType: String?) -> String {
   if raw.isEmpty { return "Shell" }
   switch raw {
   case "shell": return "Shell"
-  case "cursor": return "Cursor"
   case "aider": return "Aider"
   case "continue": return "Continue"
   default: break
@@ -599,6 +564,10 @@ func shortModelLabel(_ model: String?) -> String {
 
 func providerIcon(_ provider: String) -> String {
   switch providerFamilyKey(provider) {
+  case "minimax":
+    return "waveform"
+  case "particle":
+    return "atom"
   case "codex", "openai":
     return "sparkle"
   case "opencode":
@@ -607,8 +576,6 @@ func providerIcon(_ provider: String) -> String {
     return "terminal.fill"
   case "muse":
     return "sparkles"
-  case "cursor":
-    return "cursorarrow"
   case "droid", "factory":
     return "cpu"
   case "ollama":
@@ -625,6 +592,8 @@ func providerIcon(_ provider: String) -> String {
     return "bolt.fill"
   case "copilot":
     return "chevron.left.forwardslash.chevron.right"
+  case workApiKeysGroupKey:
+    return "key.fill"
   default:
     return "brain.head.profile"
   }
@@ -636,13 +605,16 @@ let workOpenAIMakerLogoKey = "maker-openai"
 
 /// Returns the bundled branded-logo asset name for a provider family when one
 /// exists, so the session row and chat header can render the real Claude /
-/// Codex / Cursor / OpenCode mark instead of a generic SF Symbol. Matches the
+/// Codex / OpenCode mark instead of a generic SF Symbol. Matches the
 /// desktop `ToolLogo` palette (LobeHub static SVGs copied into the iOS asset
 /// catalog). Returns nil for unknown providers so callers can fall back to
 /// `providerIcon(_:)`.
 func providerAssetName(_ provider: String?) -> String? {
   guard let provider, !provider.isEmpty else { return nil }
+  if provider.lowercased() == "xai" { return "ProviderXAI" }
   switch providerFamilyKey(provider) {
+  case "maker-anthropic":
+    return "ProviderAnthropic"
   case workOpenAIMakerLogoKey:
     return "ProviderOpenAI"
   case "zai":
@@ -658,8 +630,6 @@ func providerAssetName(_ provider: String?) -> String? {
     return "ProviderCodex"
   case "openai":
     return "ProviderOpenAI"
-  case "cursor":
-    return "ProviderCursor"
   case "opencode":
     return "ProviderOpenCode"
   case "droid", "factory":
@@ -673,7 +643,7 @@ func providerAssetName(_ provider: String?) -> String? {
   case "deepseek":
     return "ProviderDeepSeek"
   case "grok":
-    return "ProviderXAI"
+    return "ProviderGrokBuild"
   case "copilot":
     // GitHub's Copilot mark is the one already bundled for the GitHub surfaces.
     return "ProviderGitHub"
@@ -697,8 +667,6 @@ func workRailLogoProvider(for catalogGroupKey: String) -> String {
     return "anthropic"
   case "codex", "openai":
     return "openai"
-  case "cursor":
-    return "cursor"
   case "droid", "factory":
     return "droid"
   case "opencode":
@@ -748,7 +716,7 @@ let workKnownUpstreamBrandKeys: Set<String> = [
   "claude", "codex", "google", "xai", "grok", "deepseek", "kimi", "moonshot",
   "qwen", "mistral", "groq", "openrouter", "together", "meta", "minimax",
   "zai", "perplexity", "nvidia", "cohere", "huggingface", "cerebras",
-  "baseten", "fireworks", "xiaomi", "cursor", "droid", "copilot",
+  "baseten", "fireworks", "xiaomi", "droid", "copilot",
 ]
 
 /// The maker named by a model id, for a route whose provider key names the
@@ -777,7 +745,7 @@ func workUpstreamBrandInModelId(_ raw: String) -> String? {
   return nil
 }
 
-/// Per-model row logo key. Mirrors desktop `ModelRowLogo` so Cursor/Droid/OpenCode
+/// Per-model row logo key. Mirrors desktop `ModelRowLogo` so Droid/OpenCode
 /// rows show the upstream brand (Claude, OpenAI, Gemini, etc.) instead of the
 /// runtime group logo.
 func workModelRowLogoProvider(for model: WorkModelOption, catalogGroupKey: String?) -> String {
@@ -787,18 +755,6 @@ func workModelRowLogoProvider(for model: WorkModelOption, catalogGroupKey: Strin
   // A DAEX Free Model wears its maker's mark on every page.
   if let free = workAdeFreeModel(modelId: model.id) { return free.maker.logoKey }
 
-  if group == "cursor" || modelId.contains("cursor/") || modelId.contains("composer") {
-    if modelId == "auto" || modelId.contains("composer") {
-      return "cursor"
-    }
-    if let brand = workUpstreamBrand(modelId: modelId) {
-      return brand
-    }
-    if modelId.contains("grok") {
-      return "xai"
-    }
-    return "cursor"
-  }
 
   if group == "droid" || group == "factory" || modelId.hasPrefix("droid/") {
     if let brand = workUpstreamBrand(modelId: modelId) {
@@ -812,7 +768,7 @@ func workModelRowLogoProvider(for model: WorkModelOption, catalogGroupKey: Strin
   }
 
   // Copilot resells other vendors' models, so its rows show the upstream mark
-  // for the same reason Cursor and Droid rows do.
+  // for the same reason Droid rows do.
   if group == "copilot" || modelId.hasPrefix("github-copilot/") {
     if let brand = workUpstreamBrand(modelId: modelId) {
       return brand
@@ -898,8 +854,6 @@ func providerTint(_ provider: String?) -> Color {
     return .orange
   case "muse":
     return ADESharedTheme.brandMuse
-  case "cursor":
-    return .indigo
   case "droid":
     return .gray
   case "ollama":
@@ -979,7 +933,7 @@ func workChatProviderFamilyFromToolType(_ toolType: String?) -> String? {
 /// Routed Pi models must stay on Pi rather than falling through to Claude.
 func workNormalizedChatProvider(_ provider: String) -> String {
   let family = providerFamilyKey(provider)
-  return ["claude", "codex", "muse", "cursor", "opencode", "droid", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity"].contains(family)
+  return ["claude", "codex", "muse", "opencode", "droid", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity"].contains(family)
     ? family
     : "claude"
 }
@@ -1238,55 +1192,6 @@ func workDroidRuntimeMode(droidPermissionMode: String?, permissionMode: String?)
   }
 }
 
-func workInitialCursorModeId(_ summary: AgentChatSessionSummary) -> String {
-  if summary.cursorModeIdWasCleared == true {
-    return "agent"
-  }
-  return summary.cursorModeId ?? workCursorCurrentModeId(summary.cursorModeSnapshot) ?? "agent"
-}
-
-func workCursorModeIds(_ snapshot: RemoteJSONValue?, fallback: String) -> [String] {
-  if case .object(let object) = snapshot,
-     case .array(let entries)? = object["availableModeIds"] {
-    let ids = entries.compactMap { value -> String? in
-      guard case .string(let string) = value else { return nil }
-      let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-      return trimmed.isEmpty ? nil : trimmed
-    }
-    if !ids.isEmpty {
-      return ids
-    }
-  }
-  return [fallback]
-}
-
-func workCursorCurrentModeId(_ snapshot: RemoteJSONValue?) -> String? {
-  guard case .object(let object)? = snapshot,
-        case .string(let currentModeId)? = object["currentModeId"]
-  else {
-    return nil
-  }
-  let trimmed = currentModeId.trimmingCharacters(in: .whitespacesAndNewlines)
-  return trimmed.isEmpty ? nil : trimmed
-}
-
-func workCursorModeLabel(_ modeId: String) -> String {
-  let normalized = modeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  if normalized.isEmpty { return "Agent" }
-  switch normalized {
-  case "agent": return "Agent"
-  case "ask": return "Ask"
-  case "manual": return "Manual"
-  default:
-    return normalized
-      .split(whereSeparator: { $0 == "-" || $0 == "_" || $0 == "/" })
-      .map { part in
-        let word = String(part)
-        return word.prefix(1).uppercased() + word.dropFirst()
-      }
-      .joined(separator: " ")
-  }
-}
 
 func sessionStatusLabel(for status: String) -> String {
   switch status {
@@ -1299,7 +1204,11 @@ func sessionStatusLabel(for status: String) -> String {
 
 /// Computers send timestamps with and without fractional seconds.
 func workParsedDate(_ value: String?) -> Date? {
-  RemoteRosterTimestamp.parseDate(value)
+  guard let value, !value.isEmpty else { return nil }
+  if let fast = RemoteRosterTimestamp.fastParseASCII(value) {
+    return fast
+  }
+  return RemoteRosterTimestamp.parseDate(value)
 }
 
 func formattedSessionDuration(startedAt: String, endedAt: String?) -> String {
@@ -1380,7 +1289,7 @@ func noticeTitle(for kind: String) -> String {
   case "hook": return "Hook notice"
   case "file_persist": return "File persistence"
   case "provider_health": return "Provider health"
-  case "thread_error": return "Thread notice"
+  case "thread_error": return "Chat notice"
   case "warning": return "Warning"
   case "error": return "Error"
   case "config": return "Configuration notice"
@@ -1530,7 +1439,7 @@ func workToolArgPreview(toolName: String, argsText: String?) -> String? {
       return stringValue("question")
     case "computer use", "computer_use":
       if let status = stringValue("status") { return "· \(status)" }
-      // Cursor Cloud's typed `computerUse` call: its description, else the actions it ran.
+      // Typed `computerUse` call: its description, else the actions it ran.
       if let description = stringValue("description") { return description }
       guard let actions = object["actions"] as? [[String: Any]] else { return nil }
       let parts: [String] = actions.compactMap { action in

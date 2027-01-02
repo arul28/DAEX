@@ -1,5 +1,5 @@
 import type { ComponentProps } from "react";
-import { AndroidLogo, DeviceMobile } from "@phosphor-icons/react";
+import { AndroidLogo } from "@phosphor-icons/react";
 import { cn } from "../ui/cn";
 import { Button } from "../ui/Button";
 import { Spinner } from "../ui/Spinner";
@@ -72,7 +72,8 @@ export function AndroidDeviceLoadingCard({
   return (
     <DeviceLoadingCard
       tool="android"
-      glyph={DeviceMobile}
+      shape="phone"
+      mark={AndroidLogo}
       name={name}
       subtitle={spec}
       step={stage}

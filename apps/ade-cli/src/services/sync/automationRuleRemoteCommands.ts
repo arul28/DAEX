@@ -21,7 +21,7 @@ import type { SyncRemoteCommandAction, SyncRemoteCommandPolicy } from "../../../
  */
 export type AutomationRuleRemoteSource = {
   list(): AutomationRuleSummary[];
-  saveDraft(req: AutomationSaveDraftRequest): AutomationSaveDraftResult;
+  saveDraft(req: AutomationSaveDraftRequest): Promise<AutomationSaveDraftResult>;
   deleteRule(args: { id: string }): AutomationRuleSummary[];
 };
 

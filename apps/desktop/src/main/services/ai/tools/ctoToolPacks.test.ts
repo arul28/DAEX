@@ -330,9 +330,10 @@ describe("destructive CTO tools", () => {
     expect(deleteRule).toHaveBeenCalledWith({ id: "rule-1" });
   });
 
-  it("stamps savedBy agent and strips draft.savedBy in saveAutomation", async () => {
+  it("stamps the Scout and strips draft.savedBy in saveAutomation", async () => {
     const saveDraft = vi.fn().mockReturnValue({ rule: { id: "rule-new" }, rules: [] });
     const tools = createCtoOperatorTools(runtimeShapedDeps({
+      bots: { selfBotId: () => "bot_abcdefghijklmnopqrstuvwxyz" } as CtoOperatorToolDeps["bots"],
       automationPlannerService: {
         parseNaturalLanguage: vi.fn(),
         validateDraft: vi.fn(),
@@ -341,7 +342,7 @@ describe("destructive CTO tools", () => {
       },
     }));
     await tools.saveAutomation!.execute({ draft: { name: "fresh", savedBy: "person" } } as never);
-    expect(saveDraft).toHaveBeenCalledWith({ draft: { name: "fresh" }, savedBy: "agent" });
+    expect(saveDraft).toHaveBeenCalledWith({ draft: { name: "fresh" }, savedBy: "agent" }, "bot_abcdefghijklmnopqrstuvwxyz");
   });
 });
 

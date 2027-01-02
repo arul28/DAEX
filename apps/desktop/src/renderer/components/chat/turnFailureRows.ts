@@ -7,9 +7,10 @@ import { isFreeModelErrorDetail } from "./freeModelFailure";
 type ErrorEvent = Extract<AgentChatEvent, { type: "error" }>;
 type GroupedRow = ChatTranscriptGroupedEnvelope;
 
-export type ProviderFailureRecovery = { kind: "capacity" | "rate_limit" };
+export type ProviderFailureRecovery = { kind: "capacity" | "rate_limit" | "model_unavailable" };
 
 export function classifyProviderFailure(event: ErrorEvent): ProviderFailureRecovery | null {
+  if (typeof event.errorInfo === "object" && event.errorInfo?.modelUnavailable) return { kind: "model_unavailable" };
   const identity = `${
     typeof event.errorInfo === "string" ? event.errorInfo : event.errorInfo?.category ?? ""
   } ${event.message}`.toLowerCase().replace(/[^a-z0-9]+/g, "");
@@ -33,7 +34,8 @@ function recoveryKind(event: ErrorEvent): "auth" | ProviderFailureRecovery["kind
 
 function failureSignature(event: ErrorEvent): string {
   const category = typeof event.errorInfo === "string" ? event.errorInfo : event.errorInfo?.category ?? "";
-  return `${category}\u0000${event.message.trim()}`;
+  const routineId = typeof event.errorInfo === "object" ? event.errorInfo?.scheduledRoutineId : undefined;
+  return `${category}\u0000${routineId ?? ""}\u0000${event.message.trim()}`;
 }
 
 function rowTurnId(event: GroupedRow["event"]): string | null {

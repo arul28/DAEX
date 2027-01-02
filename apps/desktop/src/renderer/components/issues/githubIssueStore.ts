@@ -337,14 +337,15 @@ function loadProjectRepo(projectRoot: string, pin: GitHubIssuePin): Promise<GitH
 /**
  * The GitHub repository behind this project's origin, or null. An account
  * project names its repository, so that answer needs no call (and works with
- * no machine online). A folder on this computer only asks the reader machine.
+ * no machine online). A folder on this computer only asks the reader machine;
+ * with `ask` off, it only reads the answer another caller got.
  */
-export function useProjectGitHubRepo(): { repo: GitHubRepo | null; checked: boolean } {
+export function useProjectGitHubRepo(ask = true): { repo: GitHubRepo | null; checked: boolean; canAsk: boolean } {
   const projectRoot = useActiveProjectRoot();
   const tabRepo = repoRefForTab(useActiveRepositoryTab());
   const tabRepoOwner = tabRepo?.owner ?? null;
   const tabRepoName = tabRepo?.name ?? null;
-  const pin = useGitHubIssuePin();
+  const pin = useActiveRepositoryReader(ask);
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const pinKey = pin?.key ?? null;
@@ -354,15 +355,15 @@ export function useProjectGitHubRepo(): { repo: GitHubRepo | null; checked: bool
     () => EMPTY_REPO,
   );
   useEffect(() => {
-    if (tabRepoOwner || !projectRoot || !pinRef.current) return;
+    if (!ask || tabRepoOwner || !projectRoot || !pinRef.current) return;
     void loadProjectRepo(projectRoot, pinRef.current);
-  }, [pinKey, projectRoot, tabRepoOwner]);
+  }, [ask, pinKey, projectRoot, tabRepoOwner]);
   const namedRepo = useMemo(
     () => (tabRepoOwner && tabRepoName ? { owner: tabRepoOwner, name: tabRepoName } : null),
     [tabRepoName, tabRepoOwner],
   );
-  if (namedRepo) return { repo: namedRepo, checked: true };
-  return { repo: entry.repo, checked: entry.checked };
+  if (namedRepo) return { repo: namedRepo, checked: true, canAsk: pin != null };
+  return { repo: entry.repo, checked: entry.checked, canAsk: pin != null };
 }
 
 /* ── Badge summary: issues enabled + open count ─────────────────────────── */

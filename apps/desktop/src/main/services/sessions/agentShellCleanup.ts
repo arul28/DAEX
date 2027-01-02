@@ -102,10 +102,12 @@ function agentShellDeleteDue(row: CandidateRow, nowMs: number): boolean {
 export function createAgentShellCleanup({
   db,
   deleteSession,
+  archiveSession,
 }: {
   db: AdeDb;
   /** Removes the row; false when there was no row. */
   deleteSession: (sessionId: string) => boolean;
+  archiveSession: (sessionId: string) => boolean;
 }) {
   let timer: ReturnType<typeof setInterval> | null = null;
   let reportError: (error: unknown) => void = () => {};
@@ -134,6 +136,18 @@ export function createAgentShellCleanup({
   };
 
   const cleanup = {
+    /** Only new agent watch --command shells qualify. Watching an existing
+     * terminal never opts it in. Keep the launch timestamp to fence restarts. */
+    markWatchedCommand(sessionId: string, startedAt: string): void {
+      if (!sessionId || !startedAt) return;
+      tableMayHaveRows = true;
+      emptyConfirmedAtMs = null;
+      db.run(
+        "insert or replace into watched_command_cleanup (session_id, started_at) values (?, ?)",
+        [sessionId, startedAt],
+      );
+    },
+
     markAgentLaunched(sessionId: string): void {
       if (!sessionId) return;
       tableMayHaveRows = true;
@@ -205,6 +219,7 @@ export function createAgentShellCleanup({
     /** No-op for shells this ledger does not track (every user shell). */
     markUserInput(sessionId: string): void {
       if (!sessionId) return;
+      db.run("delete from watched_command_cleanup where session_id = ?", [sessionId]);
       db.run(
         "update agent_shell_cleanup set user_input_at = coalesce(user_input_at, ?) where session_id = ?",
         [new Date().toISOString(), sessionId],
@@ -252,7 +267,8 @@ export function createAgentShellCleanup({
       timer = null;
     },
 
-    /** Deletes every due shell; returns the deleted session ids. */
+    /** Archive finished watch commands and delete due App Control shells.
+     * Returns only the ids that were deleted. */
     sweep(nowMs: number = Date.now()): string[] {
       // Skip 60 s idle queries once confirmed empty, but re-probe every 10 min
       // so rows written by another process sharing the project DB still get swept.
@@ -260,7 +276,9 @@ export function createAgentShellCleanup({
         return [];
       }
       const hasLedgerRows = (): boolean =>
-        Boolean(db.get<{ found: number }>("select 1 as found from agent_shell_cleanup limit 1"));
+        Boolean(db.get<{ found: number }>(
+          "select 1 as found from agent_shell_cleanup union all select 1 from watched_command_cleanup limit 1",
+        ));
       if (!hasLedgerRows()) {
         tableMayHaveRows = false;
         emptyConfirmedAtMs = nowMs;
@@ -268,6 +286,27 @@ export function createAgentShellCleanup({
       }
       tableMayHaveRows = true;
       emptyConfirmedAtMs = null;
+      // Watches run one-shot commands. Even on a long-lived Lead, put their
+      // finished rows in Archive after the same grace period. Exit status and
+      // logs remain readable by terminal id, including unsuccessful attempts.
+      const commands = db.all<{ sessionId: string; endedAt: string | null; expired: number }>(
+        `select w.session_id as sessionId, s.ended_at as endedAt,
+                case when s.id is null then 1 else 0 end as expired
+           from watched_command_cleanup w
+           left join terminal_sessions s on s.id = w.session_id
+            and s.started_at = w.started_at and s.archived_at is null
+            and s.tool_type = 'shell' and s.chat_session_id is not null and coalesce(s.pinned, 0) = 0
+          where s.id is null or s.status in ('completed', 'failed', 'disposed')`,
+      );
+      for (const row of commands) {
+        if (held.has(row.sessionId)) continue;
+        if (!row.expired) {
+          const endedMs = Date.parse(row.endedAt ?? "");
+          if (!Number.isFinite(endedMs) || nowMs - endedMs < AGENT_SHELL_DELETE_GRACE_MS) continue;
+          archiveSession(row.sessionId);
+        }
+        db.run("delete from watched_command_cleanup where session_id = ?", [row.sessionId]);
+      }
       const rows = db.all<CandidateRow>(
         `
           select

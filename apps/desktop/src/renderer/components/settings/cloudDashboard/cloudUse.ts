@@ -81,7 +81,7 @@ export type CloudUseRow = {
 
 export type CloudUseGroup = {
   key: string;
-  kind: "lead" | "lanes" | "borrowed" | "scouts" | "other" | "kept";
+  kind: "lead" | "lanes" | "borrowed" | "borrowedLanes" | "scouts" | "other" | "kept";
   title: string;
   lead: { config: SessionLeadConfig; chatId: string; target: CloudUseTarget } | null;
   rows: CloudUseRow[];
@@ -182,6 +182,7 @@ type Placed = { row: CloudUseRow; lead: CloudChatFact | null; group: Exclude<Clo
 const GROUP_TITLE: Record<Placed["group"], string> = {
   lanes: "Lanes",
   borrowed: "Borrowed by a chat",
+  borrowedLanes: "Borrowed by a lane",
   scouts: "Scouts",
   other: "Other computers",
   kept: "Lanes without a computer",
@@ -296,6 +297,33 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
         group: "borrowed",
       };
     }
+    if (machine?.runnerLaneId) {
+      const laneId = machine.runnerLaneId;
+      const origin = machine.runnerProjectOrigin ?? null;
+      const project = projectName(origin, projects);
+      const laneChats = [...chats.values()]
+        .filter((chat) => chat.laneId === laneId && sameRepository(chat.projectOrigin, origin, projects))
+        .sort((a, b) => Number(a.subagent) - Number(b.subagent) || b.updatedAtMs - a.updatedAtMs);
+      const newest = laneChats[0] ?? null;
+      const kind = lane.isMac ? "Mac" : "Computer";
+      return {
+        row: {
+          key: lane.key,
+          name: project ? `A lane in ${project}` : "A lane",
+          what: `${kind}, used by this lane${project ? ` in ${project}` : ""}`,
+          work: null,
+          safe: false,
+          // The lane's newest known chat opens on the computer where the lane lives, never on the borrowed runner itself.
+          target: newest
+            ? { ...chatTarget(newest), projectOrigin: newest.projectOrigin ?? origin } as CloudUseTarget
+            : { kind: "lane", laneId, machineKeys: [], projectOrigin: origin },
+          lane,
+          setup: null,
+        },
+        lead: laneChats.find((chat) => chat.lead) ?? laneChats.map((chat) => leadOf(chat.chatId, chats)).find(Boolean) ?? null,
+        group: "borrowedLanes",
+      };
+    }
     if (machine?.botId) {
       return {
         row: {
@@ -342,7 +370,7 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
     }
     entry.rows.push(row);
   }
-  const order: Record<CloudUseGroup["kind"], number> = { lead: 0, lanes: 1, borrowed: 2, scouts: 3, other: 4, kept: 5 };
+  const order: Record<CloudUseGroup["kind"], number> = { lead: 0, lanes: 1, borrowed: 2, borrowedLanes: 3, scouts: 4, other: 5, kept: 6 };
   const busy = (group: CloudUseGroup) => group.rows.filter(rowRuns).length;
   const sorted = [...groups.values()].sort((a, b) => order[a.kind] - order[b.kind] || busy(b) - busy(a) || a.title.localeCompare(b.title));
   // "Lanes" beside a Lead's own reads as "all lanes": say that these are the others.

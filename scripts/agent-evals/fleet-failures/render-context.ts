@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { buildCodingAgentSystemPrompt, type AdeRuntimeKind } from "../../../apps/desktop/src/main/services/ai/tools/systemPrompt";
+import { buildLeadPrompt } from "../../../apps/desktop/src/main/services/chat/leadPrompt";
 import { buildAdeSessionActivityGuidance } from "../../../apps/desktop/src/shared/adeCliGuidance";
 import { setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible } from "../../../apps/desktop/src/shared/agentSkillRoots";
 
@@ -54,25 +55,35 @@ const targets: Array<{ id: string; runtime: AdeRuntimeKind; nativeSkillListing: 
   { id: "codex", runtime: "codex-app-server", nativeSkillListing: false },
 ];
 
+// The host env decides whether the prompt says "you run on a DAEX Cloud computer", so it is set for that render only.
+const hosts = [{ suffix: "", instanceId: "" }, { suffix: "-cloud", instanceId: "evalcloud1" }];
+
 fs.mkdirSync(outDir, { recursive: true });
-for (const target of targets) {
-  const activity = buildAdeSessionActivityGuidance({
-    sessionId: "eval-session-0001",
-    cliPath: placeholderCli,
-    shell,
-  });
-  const base = buildCodingAgentSystemPrompt({
-    cwd: placeholderRepo,
-    mode: "coding",
-    permissionMode: "full-auto",
-    interactive: true,
-    runtime: target.runtime,
-    adeSkillRoots: [skillRoot],
-    sessionActivityGuidance: activity,
-    nativeSkillListing: target.nativeSkillListing,
-    computerUseDirectiveIncluded: true,
-    codeHostKind: "github",
-  });
-  const full = applyVariantPatches(`${base}\n\n${computerUseDirective}\n`, variantDirArg);
-  fs.writeFileSync(path.join(outDir, `prompt-${target.id}-${shell}.md`), full, "utf8");
+// A Lead's job rides its first turn's text, not the system prompt (`leadPrompt.ts`).
+fs.writeFileSync(path.join(outDir, "lead.md"), buildLeadPrompt({ silentWakes: true }), "utf8");
+for (const host of hosts) {
+  delete process.env.DAEX_CLOUD_INSTANCE_ID;
+  delete process.env.ADE_CLOUD_INSTANCE_ID;
+  if (host.instanceId) process.env.ADE_CLOUD_INSTANCE_ID = host.instanceId;
+  for (const target of targets) {
+    const activity = buildAdeSessionActivityGuidance({
+      sessionId: "eval-session-0001",
+      cliPath: placeholderCli,
+      shell,
+    });
+    const base = buildCodingAgentSystemPrompt({
+      cwd: placeholderRepo,
+      mode: "coding",
+      permissionMode: "full-auto",
+      interactive: true,
+      runtime: target.runtime,
+      adeSkillRoots: [skillRoot],
+      sessionActivityGuidance: activity,
+      nativeSkillListing: target.nativeSkillListing,
+      computerUseDirectiveIncluded: true,
+      codeHostKind: "github",
+    });
+    const full = applyVariantPatches(`${base}\n\n${computerUseDirective}\n`, variantDirArg);
+    fs.writeFileSync(path.join(outDir, `prompt-${target.id}${host.suffix}-${shell}.md`), full, "utf8");
+  }
 }

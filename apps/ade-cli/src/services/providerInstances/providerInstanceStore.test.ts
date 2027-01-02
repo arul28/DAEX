@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import {
   type ProviderInstanceStore,
   type ProviderInstanceStoreChange,
 } from "./providerInstanceStore";
+import * as codexRpc from "../../../../desktop/src/main/services/usage/codexAppServerRpc";
 import { removeTestTree } from "../../test/filesystem";
 
 const roots: string[] = [];
@@ -50,6 +52,18 @@ afterEach(async () => {
 });
 
 describe("providerInstanceStore", () => {
+  it("keeps the defaults and reports only a malformed registry, once across repeated reads", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { store } = makeStore();
+      const defaults = store.list();
+      expect(issues).toEqual([]);
+      fs.writeFileSync(store.registryPath, "{private-fixture");
+      expect(store.list()).toEqual(defaults);
+      expect(store.list()).toEqual(defaults);
+      expect(issues).toEqual([["brain", "provider_registry", "malformed"]]);
+    });
+  });
+
   it("synthesizes one default account per provider with no file on disk", () => {
     const { store, homeDir } = makeStore();
 
@@ -63,6 +77,25 @@ describe("providerInstanceStore", () => {
     expect(instances[0].configHome).toBe(path.join(homeDir, ".claude"));
     expect(instances[1].configHome).toBe(path.join(homeDir, ".codex"));
     expect(fs.existsSync(store.registryPath)).toBe(false);
+  });
+
+  it("keeps key-only access separate from OAuth routing and never records the key", async () => {
+    const { store, homeDir } = makeStore({ env: { ANTHROPIC_API_KEY: "private-fixture" }, readAccount: undefined });
+    const codex = path.join(homeDir, ".codex");
+    fs.mkdirSync(codex, { recursive: true });
+    const auth = path.join(codex, "auth.json");
+    fs.writeFileSync(auth, JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "private-fixture" }));
+    await store.refreshAccounts("codex");
+    for (const row of store.list()) expect(row).toMatchObject({ signedIn: false, apiKeyLogin: true });
+    expect(JSON.stringify(store.list())).not.toContain("private-fixture");
+    const both = makeStore({ env: { ANTHROPIC_API_KEY: "key", CLAUDE_CODE_OAUTH_TOKEN: "subscription" } });
+    expect(both.store.get("claude")?.environmentLogin).toBe(true);
+    expect(both.store.get("claude")?.apiKeyLogin).toBeUndefined();
+    fs.writeFileSync(auth, JSON.stringify({ tokens: { account_id: "workspace-id" } }));
+    await store.refreshAccounts("codex");
+    expect(store.get("codex")?.apiKeyLogin).toBeUndefined();
+    expect(store.get("codex")?.signedIn).toBe(true);
+    expect(fs.readFileSync(store.registryPath, "utf8")).not.toContain("private-fixture");
   });
 
   it("resolves the default config home from the provider env var, not a frozen copy", () => {
@@ -142,8 +175,8 @@ describe("providerInstanceStore", () => {
     );
   });
 
-  it("gives codex accounts the CODEX_HOME login command", () => {
-    const { store } = makeStore();
+  it("logs in and verifies keyring-backed Codex in the same CODEX_HOME", async () => {
+    const { store } = makeStore({ readAccount: undefined });
 
     const created = store.create({ provider: "codex", label: "Personal" });
 
@@ -152,6 +185,23 @@ describe("providerInstanceStore", () => {
       args: ["login"],
       env: { CODEX_HOME: created.instance.configHome },
     });
+    const { id, configHome } = created.instance;
+    fs.mkdirSync(configHome, { recursive: true });
+    fs.writeFileSync(path.join(configHome, "config.toml"), 'cli_auth_credentials_store = "keyring"');
+    fs.writeFileSync(path.join(configHome, "auth.json"), JSON.stringify({ tokens: { account_id: "stale" } }));
+    const account = { type: "chatgpt", email: "work@example.org", planType: "business" };
+    const rpc = vi.spyOn(codexRpc, "runCodexAppServerJsonRpc").mockResolvedValueOnce(new Map([[2, { result: { account, workspaceRouting: { chatgptAccountId: "team" } } }]]))
+      .mockRejectedValue(new Error("unavailable"));
+    try {
+      await store.refreshAccounts("codex", id);
+      expect(rpc).toHaveBeenCalledWith(expect.objectContaining({ configHome }));
+      expect(store.get(id)).toMatchObject({ signedIn: true, account: { id: "team", email: account.email, plan: "ChatGPT Business" } });
+      await expect(store.refreshAccounts("codex", id)).rejects.toThrow(/verify/);
+      await store.refreshAccounts("codex");
+      expect(store.get(id)?.account?.id).toBe("team");
+    } finally {
+      rpc.mockRestore();
+    }
   });
 
   it("keeps ids unique when two accounts share a label", () => {
@@ -297,20 +347,49 @@ describe("providerInstanceStore", () => {
     expect(store.list().map((instance) => instance.id)).toEqual(["claude", "codex"]);
   });
 
-  it("round-trips per-provider settings and defaults them off", () => {
-    const { store, changes } = makeStore();
+  it.each(["claude", "codex"] as const)("keeps %s key selection on this computer until a subscription is selected", provider => {
+    const { store, adeDir } = makeStore();
+    store.setProviderSettings(provider, { preferApiKey: true });
+    const reopened = createProviderInstanceStore({ adeDir, env: {} });
+    expect(reopened.getProviderSettings(provider).preferApiKey).toBe(true);
+    reopened.setDefault(provider);
+    expect(reopened.getProviderSettings(provider).preferApiKey).toBeFalsy();
+  });
+
+  it("round-trips per-provider settings, defaults them off, and strips Smart Balance for Codex and Auto-start for all providers", () => {
+    const { store, changes, adeDir } = makeStore();
 
     expect(store.getProviderSettings("claude")).toEqual({
       smartBalance: false,
       autoStartWindows: false,
     });
-    expect(store.setProviderSettings("claude", { smartBalance: true })).toEqual({
+    expect(store.setProviderSettings("claude", { smartBalance: true, autoStartWindows: true })).toEqual({
       smartBalance: true,
       autoStartWindows: false,
     });
     expect(store.getProviderSettings("claude").smartBalance).toBe(true);
-    expect(store.getProviderSettings("codex").smartBalance).toBe(false);
-    expect(changes.at(-1)).toEqual({ reason: "setSettings", provider: "claude" });
+    expect(store.setProviderSettings("codex", { smartBalance: true, autoStartWindows: true })).toEqual({
+      smartBalance: false,
+      autoStartWindows: false,
+    });
+    expect(store.getProviderSettings("codex")).toEqual({
+      smartBalance: false,
+      autoStartWindows: false,
+    });
+    expect(changes.at(-1)).toEqual({ reason: "setSettings", provider: "codex" });
+
+    // Legacy on-disk settings with Codex smartBalance or autoStartWindows enabled are coerced off on read.
+    const filePath = path.join(adeDir, "provider-instances.json");
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as { settings?: Record<string, unknown> };
+    raw.settings = {
+      ...raw.settings,
+      codex: { smartBalance: true, autoStartWindows: true },
+      claude: { smartBalance: true, autoStartWindows: true },
+    };
+    fs.writeFileSync(filePath, JSON.stringify(raw));
+    const reloaded = createProviderInstanceStore({ adeDir, env: {} });
+    expect(reloaded.getProviderSettings("codex")).toEqual({ smartBalance: false, autoStartWindows: false });
+    expect(reloaded.getProviderSettings("claude")).toEqual({ smartBalance: true, autoStartWindows: false });
   });
 
   it("keeps each account's own settings apart and takes only a Claude 1-hour subagent cache", () => {
@@ -318,13 +397,16 @@ describe("providerInstanceStore", () => {
     const work = store.create({ provider: "claude", label: "Work" }).instance;
     const codex = store.getDefault("codex");
 
-    store.setProviderSettings("claude", { compaction: { atTokens: 300_000 } }, work.id);
+    store.setProviderSettings("claude", { compaction: { atTokens: 300_000 }, nickname: "  Studio  " }, work.id);
     store.setProviderSettings("claude", { subagentPromptCacheTtl: "1h" }, work.id);
     // A patch that names one account setting leaves the other alone.
     expect(store.get(work.id)).toMatchObject({ subagentPromptCacheTtl: "1h", compaction: { atTokens: 300_000 } });
     expect(store.getDefault("claude").subagentPromptCacheTtl).toBeUndefined();
     // The choice survives a new store over the same file.
-    expect(createProviderInstanceStore({ adeDir, env: {} }).get(work.id)?.subagentPromptCacheTtl).toBe("1h");
+    expect(createProviderInstanceStore({ adeDir, env: {} }).get(work.id)).toMatchObject({ subagentPromptCacheTtl: "1h", nickname: "Studio" });
+    expect(store.getDefault("claude").nickname).toBeUndefined();
+    store.setProviderSettings("claude", { nickname: null }, work.id);
+    expect(store.get(work.id)?.nickname).toBeUndefined();
 
     store.setProviderSettings("claude", { compaction: null }, work.id);
     expect(store.get(work.id)?.compaction).toBeUndefined();
@@ -384,6 +466,30 @@ describe("providerInstanceStore", () => {
     expect(refreshed.find((instance) => instance.id === "claude")?.signedIn).toBe(false);
     // With no email and no login, it is named for that, never by its id.
     expect(refreshed.find((instance) => instance.id === "claude")?.label).toBe("Not signed in");
+  });
+
+  it("distinguishes a signed-out secondary Claude account from a cancelled add across restarts", async () => {
+    let signedIn = true;
+    const readAccount = async () => signedIn ? { email: "work@example.com" } : {};
+    const { store, adeDir, homeDir } = makeStore({ readAccount });
+    const work = store.create({ provider: "claude" }).instance;
+    await store.refreshAccounts("claude");
+    store.setProviderSettings("claude", { nickname: "Work" }, work.id);
+    const unused = store.create({ provider: "claude" }).instance;
+    signedIn = false;
+    await store.refreshAccounts("claude");
+
+    const reopened = createProviderInstanceStore({ adeDir, homeDir, env: {}, readAccount });
+    const cleared = reopened.get(work.id);
+    expect(cleared).toMatchObject({ signedIn: false, previouslySignedIn: true });
+    expect(cleared?.account).toBeUndefined();
+    expect(cleared?.nickname).toBeUndefined();
+    expect(reopened.get(unused.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get("claude")?.previouslySignedIn).toBeUndefined();
+    signedIn = true;
+    await reopened.refreshAccounts("claude");
+    expect(reopened.get(work.id)?.previouslySignedIn).toBeUndefined();
+    expect(reopened.get(work.id)?.signedIn).toBe(true);
   });
 
   it("preserves a known account when its config is malformed", async () => {
@@ -554,12 +660,20 @@ describe("providerInstanceStore", () => {
   it("gives a shared login to the working default account, else the first working one", async () => {
     const { store } = makeStore({
       readAccount: async (_provider, configHome) => (
-        configHome.includes("provider-homes") ? { email: "shared@example.com" } : {}
+        configHome.includes("provider-homes") ? { email: "shared@example.com", id: path.basename(configHome) } : {}
       ),
     });
     const first = store.create({ provider: "claude", label: "First" });
     const second = store.create({ provider: "claude", label: "Second" });
     await store.refreshAccounts();
+
+    const work = store.create({ provider: "codex", label: "Business" });
+    const personal = store.create({ provider: "codex", label: "Personal" });
+    await store.refreshAccounts("codex");
+    for (const { instance } of [work, personal]) {
+      expect(store.get(instance.id)?.sameLoginAs).toBeUndefined();
+    }
+    expect(store.resolve("codex", "shared@example.com").fellBack).toBe(true);
 
     // With both working, the first in list order owns the shared email.
     expect(store.get(first.instance.id)?.sameLoginAs).toBeUndefined();
@@ -664,43 +778,34 @@ describe("providerInstanceStore", () => {
     expect(store.loginCommand("codex").env).toEqual({});
   });
 
-  // A person's own computer holds the passes they turned on for it, but
-  // "New chats" stays on their own login; a pass default that leaves after the
-  // person signed in to the same email moves to that login.
-  it("keeps a person's own default when passes come and go on their computer", async () => {
-    const { store } = makeStore({
-      readAccount: async (_provider, configHome) => (configHome.includes("provider-homes") && !configHome.includes("pass-") ? { email: "a@example.test" } : {}),
+  it("retires legacy passes without losing chat history or changing a native default", async () => {
+    const { store, adeDir } = makeStore({
+      readAccount: async (_provider, configHome) => configHome.includes("provider-homes") ? { email: "a@example.test" } : {},
     });
-    const pass = {
-      id: "pass-a0a0a0a0a0a1", key: "claude-pass/a0a0a0a0a0a1", email: "a@example.test", check: "match" as const,
-      expiresAt: Date.now() + 86_400_000, createdAt: Date.now() - 60_000,
-    };
-
-    expect(store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: null, preserveLocalDefault: true }).added).toEqual([pass.id]);
-    expect(store.list("claude").map((instance) => instance.id)).toContain(pass.id);
-    expect(store.cloudPassOf(pass.id)?.key).toBe(pass.key);
-    // Pass accounts are managed through the pass setting, never native login/logout/remove.
-    expect(() => store.loginCommand(pass.id)).toThrow(/Claude pass/);
-    expect(() => store.logoutCommand(pass.id)).toThrow(/Claude pass/);
-    expect(() => store.remove(pass.id)).toThrow(/Claude pass/);
-    // No default set means the base account holds it: a pass never takes it.
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe("claude");
-
-    // The pass was the default (as a cloud computer sets it), then the person signed in here to the same email.
-    store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: null });
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(pass.id);
     const own = store.create({ provider: "claude", label: "Own" }).instance;
     await store.refreshAccounts("claude");
-    const removed = store.syncCloudPasses({ passes: [], defaultId: null, smartBalance: null, preserveLocalDefault: true });
-    expect(removed.removed).toEqual([pass.id]);
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
-    // Removed pass records its email so existing chats migrate to the same-email native login.
-    expect(store.removedAccount("claude", pass.id)?.label).toBe("a@example.test");
+    store.setProviderSettings("claude", { smartBalance: true });
+    const id = "pass-a0a0a0a0a0a1";
+    const configHome = path.join(adeDir, "provider-homes", "claude", id);
+    const registry = JSON.parse(fs.readFileSync(store.registryPath, "utf8"));
+    registry.instances.push({
+      id, configHome, provider: "claude", label: id, createdAt: new Date().toISOString(),
+      cloudPass: { key: "claude-pass/a0a0a0a0a0a1", email: "a@example.test", check: "match", expiresAt: Date.now() },
+    });
+    registry.defaults.claude = id;
+    fs.writeFileSync(store.registryPath, JSON.stringify(registry));
+    expect(() => store.loginCommand(id)).toThrow(/Claude pass/);
+    expect(() => store.logoutCommand(id)).toThrow(/Claude pass/);
+    expect(() => store.remove(id)).toThrow(/Claude pass/);
 
-    // A pass that comes back never takes "New chats" from that login and clears its removed mark.
-    store.syncCloudPasses({ passes: [pass], defaultId: pass.id, smartBalance: true, preserveLocalDefault: true });
-    expect(store.list("claude").find((instance) => instance.isDefault)?.id).toBe(own.id);
-    expect(store.removedAccount("claude", pass.id)).toBeNull();
+    store.retireClaudePassAccounts();
+    expect(store.list("claude").map((instance) => instance.id)).not.toContain(id);
+    expect(store.removedAccount("claude", id)).toMatchObject({ label: "a@example.test", configHome });
+    expect(store.getDefault("claude").id).toBe(own.id);
+    expect(store.getProviderSettings("claude").smartBalance).toBe(true);
+    const migrated = fs.readFileSync(store.registryPath, "utf8");
+    store.retireClaudePassAccounts();
+    expect(fs.readFileSync(store.registryPath, "utf8")).toBe(migrated);
   });
 
   it("removes someone else's login from the machine's own account without keeping a trace or using it", async () => {

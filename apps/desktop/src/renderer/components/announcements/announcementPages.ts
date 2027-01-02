@@ -1,8 +1,10 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import { adeFreeModelById } from "../../../shared/adeFreeModels";
 import { BRAND } from "../../../shared/brand";
+import type { WhatsNewCataloguePageId } from "../../../shared/types/productAnalytics";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { isMacRuntimeTarget } from "../../lib/platform";
+import { scoutTextsOffered } from "./scoutTextsOffer";
 
 /**
  * The "What's new" catalogue: one entry per feature page. Add an entry when a
@@ -13,10 +15,11 @@ import { isMacRuntimeTarget } from "../../lib/platform";
  * - a page shows by itself for 21 days after its `added` date, then only in
  *   Help › What's new;
  * - a computer never shows the same page twice, wherever it showed first;
- * - at most 2 pages at a time, newest first: after an update (with the
- *   release notes as an "And more" page) or, at most once a week, inside a
- *   project, within the shared unasked budget (`unaskedBudget.ts`). Pages
- *   left over show on a later week.
+ * - once per update, at most 2 of the pages it brought, newest first: after
+ *   an update the person installed (with the release notes as an "And more"
+ *   page), or after an automatic one at a quiet moment inside a project, within
+ *   the shared unasked budget (`unaskedBudget.ts`). An update without new pages
+ *   opens nothing in a project. Pages left over stay in Help › What's new.
  *
  * Pages load lazily, so an entry costs nothing until it is shown. A showing
  * that opens by itself waits for its first page's code (`load`): the page's
@@ -30,16 +33,20 @@ export type AnnouncementPageProps = {
 };
 
 export type AnnouncementPageDef = {
-  /** Stable id; never reuse one for a different page. */
-  id: string;
+  /** Stable id; never reuse one for a different page. From the closed list analytics takes, so every page is counted. */
+  id: WhatsNewCataloguePageId;
   /** The day the page was added (YYYY-MM-DD), not the day its feature merged. */
   added: string;
   /** Names the page for assistive tech and the page dots. */
   title: string;
   /** True for features that exist only in the desktop app (never shown or synced as seen by ADE Web). */
   desktopOnly?: boolean;
-  /** Whether this account on this computer can use it (default: yes). Asked each time, never kept. */
-  available?: () => boolean;
+  /**
+   * Whether this account on this computer can use it (default: yes). Null
+   * while that is not known yet: the page does not show, but keeps its chance
+   * to (`announcementSeen.ts`). Asked each time, never kept.
+   */
+  available?: () => boolean | null;
   Page: LazyExoticComponent<ComponentType<AnnouncementPageProps>>;
   /** Fetches the page's code ahead of showing it; `Page` then renders without waiting. */
   load: () => Promise<unknown>;
@@ -80,10 +87,12 @@ function notchPageAvailable(): boolean {
   return notchSupported ?? isMacRuntimeTarget();
 }
 
-/** The account may pick GPT-6.2 Sol as a DAEX Free Model (opened to testers first). */
-function freeGptOffered(): boolean {
-  const state = cloudAccountNow()?.freeModels;
-  return state?.available === true && state.modelIds.some((id) => adeFreeModelById(id)?.alias === "gpt-6.2-sol");
+/** The account may pick GPT-6 Luna as a DAEX Free Model: every plan has it, where the server offers it. */
+function freeClaudeAndGptOffered(): boolean | null {
+  const account = cloudAccountNow();
+  if (!account) return null;
+  const state = account.freeModels;
+  return state?.available === true && state.modelIds.some((id) => adeFreeModelById(id)?.alias === "gpt-6-luna");
 }
 
 /**
@@ -105,13 +114,40 @@ function freeGptOffered(): boolean {
  *   `free-models` (now `free-gpt-models`), `start-from-home`,
  *   `updates-on-their-own`, `agent-cards` and `usage-at-a-glance` (removed)
  *   (all 2026-12-18).
+ * - `ways-to-chat` (now `everyday-things`, 2026-12-26).
+ * - `free-gpt-models` (now `claude-gpt-free`, 2026-12-27).
  */
 export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
+  {
+    id: "leads",
+    added: "2026-12-26",
+    title: "Leads",
+    ...lazyPage(() => import("./pages/LeadsAnnouncement")),
+  },
+  {
+    id: "text-your-scout",
+    added: "2026-12-26",
+    title: `Text your ${BRAND.BOT_NOUN}`,
+    available: scoutTextsOffered,
+    ...lazyPage(() => import("./pages/TextYourScoutAnnouncement")),
+  },
+  {
+    id: "claude-gpt-free",
+    added: "2026-12-26",
+    title: "Claude and GPT for free",
+    available: freeClaudeAndGptOffered,
+    ...lazyPage(() => import("./pages/ClaudeGptFreeAnnouncement")),
+  },
+  {
+    id: "everyday-things",
+    added: "2026-12-26",
+    title: "Small things, every day",
+    ...lazyPage(() => import("./pages/EverydayThingsAnnouncement")),
+  },
   {
     id: "daex-voice",
     added: "2026-12-18",
     title: "Talk to your agents",
-    desktopOnly: true,
     ...lazyPage(() => import("./pages/DaexVoiceAnnouncement")),
   },
   {
@@ -126,13 +162,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-18",
     title: "Faster and lighter",
     ...lazyPage(() => import("./pages/AdemarkAnnouncement")),
-  },
-  {
-    id: "free-gpt-models",
-    added: "2026-12-16",
-    title: "GPT-6 for free",
-    available: freeGptOffered,
-    ...lazyPage(() => import("./pages/FreeGptModelsAnnouncement")),
   },
   {
     id: "iphone-apps",
@@ -157,12 +186,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-14",
     title: "From issue to merged PR",
     ...lazyPage(() => import("./pages/IssueToPrAnnouncement")),
-  },
-  {
-    id: "ways-to-chat",
-    added: "2026-12-14",
-    title: "More ways to work in a chat",
-    ...lazyPage(() => import("./pages/WaysToChatAnnouncement")),
   },
   {
     id: "own-screen",

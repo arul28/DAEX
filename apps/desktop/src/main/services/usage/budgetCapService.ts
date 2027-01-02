@@ -102,6 +102,8 @@ export type SpendCapCheckArgs = {
   surface: SpendCapSurface;
   /** The provider id, or `any` when the caller does not know it yet. */
   provider: string;
+  /** Model id for providers with independent model-family quota pools (Antigravity). */
+  modelId?: string | null;
   billing?: SpendCapBilling;
   automationRuleId?: string | null;
   /** How long a check may wait for the account's totals (default 1.5 s). */
@@ -336,16 +338,48 @@ export function createBudgetCapService({
   // Percent
   // ------------------------------------------------------------------
 
-  function maxWindow(windowType: "weekly" | "five_hour" | "monthly", provider: string, loginId?: string): { percent: number; resetsAt: string | null; provider: string } | null {
+  function antigravityPoolForModel(modelId?: string | null): "gemini" | "claude_gpt" | null {
+    const raw = modelId?.trim().toLowerCase().replace(/^(?:antigravity[/-]|anthropic\/|openai\/|google\/)/, "") ?? "";
+    if (!raw) return null;
+    if (/^(?:claude|gpt|openai|o[134](?:[-_]|$))/.test(raw)) return "claude_gpt";
+    if (/^(?:gemini|orchestrator)/.test(raw)) return "gemini";
+    return null;
+  }
+
+  function maxWindow(
+    windowType: "weekly" | "five_hour" | "monthly",
+    provider: string,
+    loginId?: string,
+    modelId?: string | null,
+  ): { percent: number; resetsAt: string | null; provider: string } | null {
     const snapshot = usageTrackingService?.getUsageSnapshot();
     if (!snapshot) return null;
     // A login signed in only on another machine never runs work here, so its
     // windows cannot be what this machine's caps guard.
     const elsewhere = new Set((snapshot.accounts ?? []).filter((a) => a.notSignedInHere).map((a) => a.id));
-    const relevant = snapshot.windows.filter((w) => w.windowType === windowType
+    let relevant = snapshot.windows.filter((w) => w.windowType === windowType
       && !(w.accountId && elsewhere.has(w.accountId))
       && (provider === "any" || w.provider === provider)
       && (!loginId || w.accountId === loginId));
+    // Antigravity splits Gemini and Claude/GPT into independent quota pools:
+    // exhausting Claude & GPT must not block a Gemini chat under a spend cap,
+    // even when the target pool does not report that windowType (e.g. Gemini
+    // omitting 5h while Claude & GPT reports 5h at 100%). Legacy unlabelled
+    // Antigravity windows remain eligible as a fallback.
+    const pool = provider === "antigravity" ? antigravityPoolForModel(modelId) : null;
+    if (pool) {
+      const windowPool = (label?: string | null): "gemini" | "claude_gpt" | null => {
+        const lower = (label ?? "").trim().toLowerCase();
+        if (!lower) return null;
+        if (lower.includes("gemini")) return "gemini";
+        if (lower.includes("claude") || lower.includes("gpt")) return "claude_gpt";
+        return null;
+      };
+      const exact = relevant.filter((w) => w.provider !== "antigravity" || windowPool(w.label) === pool);
+      relevant = exact.some((w) => w.provider === "antigravity")
+        ? exact
+        : relevant.filter((w) => w.provider !== "antigravity" || windowPool(w.label) === null);
+    }
     if (relevant.length === 0) return null;
     const top = relevant.reduce((best, w) => (w.percentUsed > best.percentUsed ? w : best));
     return { percent: top.percentUsed, resetsAt: top.resetsAt ?? null, provider: top.provider };
@@ -412,7 +446,7 @@ export function createBudgetCapService({
         if (!windowType) continue;
         // "Any provider" caps each provider at its own window: a Codex chat is
         // measured by Codex's window, not another provider's.
-        const reading = maxWindow(windowType, rule.provider === "any" ? args.provider : rule.provider, rule.loginId);
+        const reading = maxWindow(windowType, rule.provider === "any" ? args.provider : rule.provider, rule.loginId, args.modelId);
         if (!reading || reading.percent < rule.limit) continue;
         const windowName = windowType === "five_hour" ? "5-hour" : windowType;
         const who = spendCapProviderLabel(reading.provider);

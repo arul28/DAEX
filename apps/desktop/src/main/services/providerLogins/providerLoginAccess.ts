@@ -90,7 +90,10 @@ export function createAccess(s: SyncShared) {
     if (generation !== accessGeneration) return state;
     s.lastAccess = state;
     if (state === "ready") joinTicks();
-    else leaveTicks();
+    else {
+      leaveTicks();
+      if (state === "no_access") void jobs.pass();
+    }
     if (state === "unreadable") {
       // A read between re-checks (a turn's, a sign-in's) leaves the armed one and its back-off as they are.
       if (accessRecheck) return state;

@@ -66,7 +66,7 @@ const STEPS: StageTab[] = [
     icon: Zap,
     title: "Agents run on their own.",
     line: "On a schedule, or when a PR or issue changes.",
-    media: win(`${R4}/automations.webp`, "The automation builder in DAEX: a PR follow-up thread runs an agent when a pull request updates, and merged lanes are cleaned up", { src: `${PHONE}/automations-phone.webp`, w: 668, h: 584 }),
+    media: win(`${R4}/automations.webp`, "The automation builder in DAEX: a PR follow-up chat runs an agent when a pull request updates, and merged lanes are cleaned up", { src: `${PHONE}/automations-phone.webp`, w: 668, h: 584 }),
   },
 ];
 

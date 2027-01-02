@@ -217,6 +217,43 @@ export class ChatFindIndex {
   }
 
   /**
+   * Re-fold rows that were already folded with obsolete text, skipping newly
+   * appended/backfilled rows so an explicit reader query sees up-to-date text
+   * without stalling on unread history. Returns true when every changed row is
+   * fresh (and `foldedAny` indicates whether at least one row was re-folded).
+   */
+  refoldChanged(budgetMs: number): { done: boolean; foldedAny: boolean } {
+    this.skipReady();
+    const deadline = performance.now() + budgetMs;
+    let foldedAny = false;
+    for (let i = this.cursor; i < this.order.length; i += 1) {
+      const entry = this.order[i]!;
+      const previous = this.folded.get(entry.key);
+      if (!previous || previous.source === entry.text) continue;
+      if (foldedAny && performance.now() >= deadline) {
+        return { done: false, foldedAny };
+      }
+      forgetDisplayedText(previous.source);
+      const shown = entry.markdown ? markdownDisplayedText(entry.text) : entry.text;
+      this.folded.set(entry.key, { source: entry.text, folded: foldFindCase(shown) });
+      foldedAny = true;
+    }
+    this.skipReady();
+    return { done: true, foldedAny };
+  }
+
+  /** True when any already-folded row has newer text waiting to be re-folded. */
+  hasStaleRefolds(): boolean {
+    this.skipReady();
+    for (let i = this.cursor; i < this.order.length; i += 1) {
+      const entry = this.order[i]!;
+      const previous = this.folded.get(entry.key);
+      if (previous && previous.source !== entry.text) return true;
+    }
+    return false;
+  }
+
+  /**
    * True when every row still to fold was folded before with older text: a
    * streaming reply, whose count can wait for the next live recount.
    */
@@ -229,15 +266,20 @@ export class ChatFindIndex {
   }
 
   /**
-   * Searchable rows in transcript order; rows never folded are left out. A row
-   * whose text changed since its last fold (a streaming reply) keeps that fold
-   * until the next one, so its matches stay in the count between folds.
+   * Searchable rows in transcript order; rows never folded are left out. By
+   * default a row whose text changed since its last fold (a streaming reply)
+   * keeps that fold until the next one so its matches stay in the count between
+   * paced folds; pass `excludeStale: true` for explicit reader queries so text
+   * that already disappeared is never counted.
    */
-  docs(): ChatFindDoc[] {
+  docs(options?: { excludeStale?: boolean }): ChatFindDoc[] {
+    const excludeStale = options?.excludeStale === true;
     const docs: ChatFindDoc[] = [];
     for (const entry of this.order) {
       const ready = this.folded.get(entry.key);
-      if (ready) docs.push({ key: entry.key, folded: ready.folded });
+      if (!ready) continue;
+      if (excludeStale && ready.source !== entry.text) continue;
+      docs.push({ key: entry.key, folded: ready.folded });
     }
     return docs;
   }

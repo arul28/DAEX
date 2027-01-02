@@ -15,6 +15,7 @@ import type {
 } from "../../../../shared/types";
 import type { AiPermissionSettings } from "../../../../shared/types";
 import { normalizeAutomationAgentLimits } from "../../../../shared/automationLimits";
+import { DEFAULT_API_CREDENTIAL_ID } from "../../../../shared/types/apiCredentials";
 import type { StepKind } from "../actionCatalog";
 import {
   type LaneDeleteOptions,
@@ -125,6 +126,16 @@ function stepHasRuntimeOptions(step: WorkflowStep): boolean {
   );
 }
 
+/** "default" names a different key when the chat moves to or from Cloud.
+ * The person must choose it again at the new destination. */
+export function clearAutomationKey<T extends { modelConfig?: ModelConfig }>(draft: T): T {
+  if (draft.modelConfig?.credentialId !== DEFAULT_API_CREDENTIAL_ID) return draft;
+  const modelConfig = { ...draft.modelConfig };
+  delete modelConfig.credentialId;
+  modelConfig.modelId = modelConfig.modelId.replace(/^(?:claude|codex):default:/, "");
+  return { ...draft, modelConfig };
+}
+
 /** Read a draft into an editable step list. */
 export function draftToSteps(draft: AutomationRuleDraft): WorkflowStep[] {
   const steps: WorkflowStep[] = [];
@@ -142,7 +153,10 @@ export function draftToSteps(draft: AutomationRuleDraft): WorkflowStep[] {
   } else if (execution?.kind === "built-in") {
     for (const action of execution.builtIn?.actions ?? []) {
       const step = actionToStep(action);
-      if (step) steps.push(step);
+      if (!step) continue;
+      // A step that names no model runs on the rule's, so show that one.
+      if (step.kind === "agent-session" && !step.modelConfig && draft.modelConfig) step.modelConfig = draft.modelConfig;
+      steps.push(step);
     }
   }
   return steps;
@@ -322,14 +336,23 @@ function stripStepTargetLane(step: WorkflowStep): WorkflowStep {
 }
 
 /** Fold an edited step list back into a draft. */
-export function applyStepsToDraft(draft: AutomationRuleDraft, steps: WorkflowStep[]): AutomationRuleDraft {
-  const stepsForSave = laneComesFromEvent(readLaneMode(draft)) ? steps.map(stripStepTargetLane) : steps;
+export function applyStepsToDraft(draft: AutomationRuleDraft, steps: WorkflowStep[], cloudHome = false): AutomationRuleDraft {
+  let stepsForSave = laneComesFromEvent(readLaneMode(draft)) ? steps.map(stripStepTargetLane) : steps;
 
   const soloAgent =
     stepsForSave.length === 1
     && stepsForSave[0]!.kind === "agent-session"
     && !stepHasRuntimeOptions(stepsForSave[0]!);
 
+  // A built-in step runs on the scheduler even when the rule makes a Cloud lane.
+  if ((cloudHome || draft.execution?.cloud) && soloAgent !== (draft.execution?.kind === "agent-session")) {
+    draft = clearAutomationKey(draft);
+    stepsForSave = stepsForSave.map(step => clearAutomationKey(step));
+  }
+
+  // Each step carries its own model and key. One left on the rule would bill a
+  // step that shows the computer's sign-in.
+  const { modelConfig: _ruleModel, ...draftWithoutModel } = draft;
   if (soloAgent) {
     const first = stepsForSave[0]!;
     const previousSession = draft.execution?.kind === "agent-session" ? draft.execution.session ?? {} : {};
@@ -338,7 +361,7 @@ export function applyStepsToDraft(draft: AutomationRuleDraft, steps: WorkflowSte
     delete sessionWithoutFast.stopAfterMin;
     delete sessionWithoutFast.stopWhenIdleMin;
     return {
-      ...draft,
+      ...draftWithoutModel,
       execution: {
         ...(draft.execution ?? { kind: "agent-session" }),
         kind: "agent-session",
@@ -365,7 +388,7 @@ export function applyStepsToDraft(draft: AutomationRuleDraft, steps: WorkflowSte
     .filter((action): action is AutomationDraftAction => action != null);
 
   return {
-    ...draft,
+    ...draftWithoutModel,
     execution: {
       ...(draft.execution ?? { kind: "built-in" }),
       kind: "built-in",

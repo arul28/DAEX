@@ -34,6 +34,8 @@ import type { CloudComputerState, CloudUpdateChannel } from "./cloud/contract";
 import {
   handleWipeReceipt,
   listMachineWipes,
+  listMachineWipesStatement,
+  parseMachineWipeRows,
   pendingWipeForRegister,
   listWipedDeviceIds,
   requestMachineWipe,
@@ -74,6 +76,7 @@ type MachineRow = {
   custom_name: string | null;
   platform: string | null;
   device_type: string | null;
+  kept_separate: number | null;
   pubkey: string | null;
   reachable_endpoints: string | null;
   power: string | null;
@@ -97,7 +100,7 @@ type MachineRow = {
  * as a field that is present on the register response and missing from the
  * list.
  */
-const MACHINE_ROW_COLUMNS = `user_id, machine_key, device_id, name, custom_name, platform, device_type,
+const MACHINE_ROW_COLUMNS = `user_id, machine_key, device_id, name, custom_name, platform, device_type, kept_separate,
            pubkey, reachable_endpoints, power, sleep_state, sleep_state_at,
            update_state, update_target_version, update_state_at,
            channel, ade_home, running_version, last_seen_at, created_at`;
@@ -163,6 +166,7 @@ type RegisterInput = {
   name: string;
   platform: string;
   deviceType: string;
+  keptSeparate: number | null;
   pubkey: string | null;
   reachableEndpoints: ReachableEndpoint[];
   power: MachinePowerState | null;
@@ -239,6 +243,7 @@ type MachineRecord = {
   customName: string | null;
   platform: string | null;
   deviceType: string | null;
+  keptSeparate?: boolean;
   pubkey: string | null;
   reachableEndpoints: ReachableEndpoint[];
   power: MachinePowerState | null;
@@ -560,6 +565,7 @@ function parseRegisterInput(value: unknown): RegisterInput | null {
     name,
     platform,
     deviceType,
+    keptSeparate: typeof value.keptSeparate === "boolean" ? Number(value.keptSeparate) : null,
     pubkey,
     reachableEndpoints,
     power,
@@ -631,6 +637,7 @@ function machineRecord(row: MachineRow, now: number): MachineRecord {
     customName: row.custom_name,
     platform: row.platform,
     deviceType: row.device_type,
+    ...(row.kept_separate != null ? { keptSeparate: row.kept_separate === 1 } : {}),
     pubkey: row.pubkey,
     reachableEndpoints: parseStoredEndpoints(row.reachable_endpoints),
     power: parseStoredPower(row.power),
@@ -971,6 +978,7 @@ async function touchUnchangedMachine(
        and (? is null or channel is ?)
        and (? is null or ade_home is ?)
        and (? is null or running_version is ?)
+       and (? is null or kept_separate is ?)
        -- The upsert's sticky yes: a stored 1 stays whatever comes in.
        and (? is null or chat_started = 1 or chat_started is ?)
        and update_track is ?
@@ -995,6 +1003,7 @@ async function touchUnchangedMachine(
     input.channel, input.channel,
     input.adeHome, input.adeHome,
     input.runningVersion, input.runningVersion,
+    input.keptSeparate, input.keptSeparate,
     input.chatStarted, input.chatStarted,
     input.updateTrack,
     input.updateState,
@@ -1069,7 +1078,7 @@ function upsertMachineStatement(
       reachable_endpoints, power, sleep_state, sleep_state_at,
       last_seen_at, created_at, hardware_id, channel, ade_home,
       update_state, update_target_version, update_state_at, custom_name, update_track, running_version,
-      chat_started
+      chat_started, kept_separate
     )
     -- A new row for an ADE Cloud computer lists under the computer's name
     -- (its lane), not its host name. The computer's metadata names the row
@@ -1079,7 +1088,7 @@ function upsertMachineStatement(
       (select nullif(trim(c.name), '') from cloud_computers c
         where c.user_id = ? and c.machine_key = ? and c.deleted_at is null
         order by c.created_at desc limit 1),
-      ?, ?, ?
+      ?, ?, ?, ?
      where (exists (select 1 from machines where user_id = ? and machine_key = ?)
         or (select count(*) from machines where user_id = ?) < ?)
        ${unlessForgotten ? "and not exists (select 1 from forgotten_machines where user_id = ? and machine_key = ?)" : ""}
@@ -1113,6 +1122,7 @@ function upsertMachineStatement(
       update_track = excluded.update_track,
       -- Coalesced like channel/ade_home: older hosts omit it; newer beats update it.
       running_version = coalesce(excluded.running_version, machines.running_version),
+      kept_separate = coalesce(excluded.kept_separate, machines.kept_separate),
       -- Once yes, always yes: a reinstall's fresh marker, or a beat from an
       -- older build, must not make an active computer read as unused again.
       chat_started = case
@@ -1171,6 +1181,7 @@ function upsertMachineStatement(
     input.updateTrack,
     input.runningVersion,
     input.chatStarted,
+    input.keptSeparate,
     args.userId,
     input.machineKey,
     args.userId,
@@ -1317,6 +1328,7 @@ function registerInputRow(userId: string, input: RegisterInput, nowMs: number): 
     custom_name: null,
     platform: input.platform,
     device_type: input.deviceType,
+    kept_separate: input.keptSeparate,
     pubkey: input.pubkey,
     reachable_endpoints: JSON.stringify(input.reachableEndpoints),
     power: input.power ? JSON.stringify(input.power) : null,
@@ -1557,28 +1569,88 @@ export async function buildAccountMachineListPayload(
   wipes?: Awaited<ReturnType<typeof listMachineWipes>>;
 }> {
   const windowMs = onlineWindowMs(env);
-  // Issue all independent reads concurrently (1 D1 RTT instead of sequential).
-  const [machineResult, cloud, forgotten, removed, wipes] = await Promise.all([
-    env.DB.prepare(`
-      select ${MACHINE_ROW_COLUMNS}
-        from machines
-       where user_id = ?
-       -- 500 is the machine-directory cap, matching the client's effective cap.
-       order by last_seen_at desc
-       limit 500
-    `).bind(userId).all<MachineRow>(),
-    preloaded?.cloudTruth !== undefined ? Promise.resolve(preloaded.cloudTruth) : cloudComputerTruth(env, userId),
-    forgottenMachines(env, userId),
-    removedMachines(env, userId),
-    listMachineWipes(env.DB, userId, now).catch((error: unknown) => {
-      reportCloudFailure("directory.machine_wipes_list_failed", {
-        userId,
-        message: scrubString(error instanceof Error ? error.message : String(error)),
-      });
-      return [];
-    }),
-  ]);
-  const rows = machineResult.results ?? [];
+  const machinesStmt = env.DB.prepare(`
+    select ${MACHINE_ROW_COLUMNS}
+      from machines
+     where user_id = ?
+     -- 500 is the machine-directory cap, matching the client's effective cap.
+     order by last_seen_at desc
+     limit 500
+  `).bind(userId);
+  let rows: MachineRow[];
+  let cloud: Map<string, CloudTruthRow>;
+  let forgotten: Array<{ machineKey: string; deviceId: string | null; name: string | null; forgottenAt: number }>;
+  let removed: Array<{ machineKey: string; deviceId: string | null; revokedAt: number }>;
+  let wipes: Awaited<ReturnType<typeof listMachineWipes>>;
+  try {
+    // Execute all independent machine-directory reads in 1 single D1 batch RTT (instead of 5 separate RPCs).
+    const needCloudTruth = preloaded?.cloudTruth === undefined;
+    const batchStmts: D1PreparedStatement[] = [
+      machinesStmt,
+      ...(needCloudTruth ? [env.DB.prepare(`
+        select machine_key, status, status_changed_at, idle_deleting_at from cloud_computers
+         where user_id = ? and deleted_at is null and machine_key is not null
+         order by created_at
+      `).bind(userId)] : []),
+      env.DB.prepare(`
+        select machine_key, device_id, name, forgotten_at from forgotten_machines
+         where user_id = ?
+         order by forgotten_at desc
+         limit ?
+      `).bind(userId, MAX_FORGOTTEN_LISTED),
+      env.DB.prepare(`
+        select machine_key, device_id, revoked_at
+          from revoked_machines
+         where user_id = ? and sign_out = 1
+         order by revoked_at desc
+         limit ?
+      `).bind(userId, MAX_REMOVED_LISTED),
+      listMachineWipesStatement(env.DB, userId, now),
+    ];
+    const batch = await env.DB.batch(batchStmts);
+    let idx = 0;
+    rows = (batch[idx++]?.results ?? []) as MachineRow[];
+    if (needCloudTruth) {
+      const cloudRows = (batch[idx++]?.results ?? []) as CloudTruthRow[];
+      cloud = new Map(cloudRows.map((row) => [row.machine_key.toLowerCase(), row]));
+    } else {
+      cloud = preloaded.cloudTruth!;
+    }
+    const forgottenRows = (batch[idx++]?.results ?? []) as Array<{ machine_key: string; device_id: string | null; name: string | null; forgotten_at: number }>;
+    forgotten = forgottenRows.map((row) => ({ machineKey: row.machine_key, deviceId: row.device_id ?? null, name: row.name, forgottenAt: row.forgotten_at }));
+    const removedRows = (batch[idx++]?.results ?? []) as Array<{ machine_key: string; device_id: string | null; revoked_at: number }>;
+    removed = removedRows.map((row) => ({ machineKey: row.machine_key, deviceId: row.device_id ?? null, revokedAt: row.revoked_at }));
+    wipes = parseMachineWipeRows(batch[idx++]?.results as Parameters<typeof parseMachineWipeRows>[0]);
+  } catch (batchError) {
+    // Never fan out 5× into an overloaded/resetting D1 database; fail fast on transient Cloudflare errors.
+    // For deterministic secondary-table or schema errors (e.g. partial-migration tests), report any
+    // unclassified batch error before falling back to isolated per-table reads.
+    if (cloudflareTransientKind(batchError)) {
+      throw batchError;
+    }
+    const batchMessage = batchError instanceof Error ? batchError.message : String(batchError);
+    if (!/no such (?:table|column):/i.test(batchMessage)) {
+      reportCloudFailure("directory.machine_list_batch_failed", { userId, message: scrubString(batchMessage) });
+    }
+    const [machineResult, cloudRead, forgottenRead, removedRead, wipesRead] = await Promise.all([
+      machinesStmt.all<MachineRow>(),
+      preloaded?.cloudTruth !== undefined ? Promise.resolve(preloaded.cloudTruth) : cloudComputerTruth(env, userId),
+      forgottenMachines(env, userId),
+      removedMachines(env, userId),
+      listMachineWipes(env.DB, userId, now).catch((error: unknown) => {
+        reportCloudFailure("directory.machine_wipes_list_failed", {
+          userId,
+          message: scrubString(error instanceof Error ? error.message : String(error)),
+        });
+        return [];
+      }),
+    ]);
+    rows = machineResult.results ?? [];
+    cloud = cloudRead;
+    forgotten = forgottenRead;
+    removed = removedRead;
+    wipes = wipesRead;
+  }
   const machines = rows.map((row) => withCloudTruth({
     ...machineRecord(row, now),
     online: typeof row.last_seen_at === "number" && now - row.last_seen_at <= windowMs,
@@ -1775,6 +1847,8 @@ async function handleDelete(
       env.DB.prepare("delete from machines where user_id = ? and machine_key = ?").bind(userId, machineKey),
       // Removing wins over hiding: the forget marker goes with the row.
       env.DB.prepare("delete from forgotten_machines where user_id = ? and machine_key = ?").bind(userId, machineKey),
+      // Shared-runner membership proofs for the removed computer go too (`runnerMembership.ts`).
+      env.DB.prepare("delete from cloud_runner_memberships where user_id = ? and lower(machine_key) = lower(?)").bind(userId, machineKey),
     ]);
     // End the computer's sign-in at Clerk. A grant Clerk did not confirm stays
     // queued for the minute cron, so a Clerk outage delays it, never drops it.
@@ -1939,6 +2013,7 @@ async function handleForget(
           forgotten_at = excluded.forgotten_at
       `).bind(userId, machineKey, existing.device_id, existing.pubkey ?? null, existing.custom_name ?? existing.name, forgottenAt),
       env.DB.prepare("delete from machines where user_id = ? and machine_key = ?").bind(userId, machineKey),
+      env.DB.prepare("delete from cloud_runner_memberships where user_id = ? and lower(machine_key) = lower(?)").bind(userId, machineKey),
     ]);
   }
   await dropAccountProjectCopies(userId, [machineKey], env, waitUntil);

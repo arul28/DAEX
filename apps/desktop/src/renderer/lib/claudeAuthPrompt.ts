@@ -1,3 +1,4 @@
+import { isInvalidProviderKey } from "../../shared/types/apiCredentials";
 import type { AgentChatEvent, AgentChatEventEnvelope, TerminalSessionSummary } from "../../shared/types";
 
 export const CLAUDE_AUTH_LOGIN_COMMAND = "claude auth login";
@@ -120,6 +121,10 @@ export function latestChatSignInFailure({
       sawFailedTurnBoundary = true;
       continue;
     }
+    // Older hosts put invalid_api_key under the generic unauthenticated
+    // category. Signing in again would retry with that same rejected key.
+    if (event.type === "error" && ((typeof event.errorInfo === "object" && event.errorInfo?.credentialFailure)
+      || isInvalidProviderKey(event.message + " " + (event.detail ?? "")))) return null;
     const agent = signedOutAgent(event, provider, { allowTextAuthError: sawFailedTurnBoundary });
     if (agent) {
       // A tool's own CLI being signed out is not the chat's provider.

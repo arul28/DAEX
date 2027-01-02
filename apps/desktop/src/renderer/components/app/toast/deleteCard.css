@@ -1,0 +1,125 @@
+/* The corner's one delete card: a row per delete. The kit's edge and text
+   colours on the toasts' opaque surface (a live blur here would make Chromium
+   redraw the window for every step). Colour comes only from the avatars and
+   what went or stayed. */
+
+.del-card {
+  pointer-events: auto;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid var(--kit-card-edge);
+  font-family: var(--font-sans);
+  color: var(--color-fg);
+}
+
+.del-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 10px 0 14px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.del-card-head > span { flex: 1; min-width: 0; }
+
+.del-card-rows {
+  list-style: none;
+  margin: 0;
+  padding: 12px 0;
+  max-height: min(60vh, 440px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.del-card-head + .del-card-rows { padding-top: 2px; }
+
+.del-row { overflow: hidden; }
+.del-row-in { display: flex; gap: 11px; padding: 6px 14px; }
+.del-row:first-child > .del-row-in { padding-top: 0; }
+.del-row:last-child > .del-row-in { padding-bottom: 0; }
+
+/* The avatar shrinks away and the tick takes its place. */
+.del-row-mark { position: relative; flex: none; width: 28px; height: 28px; }
+.del-row-mark > * { position: absolute; inset: 0; display: grid; place-items: center; }
+.del-row-tile {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+  color: var(--kit-text-2);
+}
+.del-row-tile[data-ended="done"] { color: var(--kit-ok); background: color-mix(in srgb, var(--kit-ok) 13%, transparent); }
+.del-row-tile[data-ended="stays"] { color: var(--kit-warn); background: color-mix(in srgb, var(--kit-warn) 13%, transparent); }
+
+.del-row-body { flex: 1; min-width: 0; }
+.del-row-close { float: right; margin: -2px -5px 0 6px; }
+.del-row-close + .del-row-main { width: auto; }
+.del-row-main {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.del-row-main { cursor: pointer; border-radius: var(--radius-sm); }
+button.del-row-main:focus-visible { outline: 2px solid color-mix(in srgb, var(--color-accent) 70%, transparent); outline-offset: 3px; }
+
+.del-row-title { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; line-height: 1.35; }
+.del-row-title > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.del-row-title[data-wrap] > span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
+.del-row-caret { flex: none; color: var(--kit-text-3); opacity: 0.7; transition: transform 150ms ease, opacity 100ms ease; }
+.del-row-main:hover .del-row-caret { opacity: 1; }
+.del-row-main[aria-expanded="true"] .del-row-caret { transform: rotate(90deg); }
+
+.del-row-line {
+  margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--kit-text-3);
+  font-variant-numeric: tabular-nums;
+}
+.del-row-line[data-wrap] {
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.del-row-meter { height: 3px; margin-top: 7px; }
+/* Nothing says how far a lane on its own is: a short light runs along. */
+.del-row-meter[data-unknown] > span { width: 32%; animation: del-row-run 1.5s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+@keyframes del-row-run {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(330%); }
+}
+
+.del-parts { list-style: none; margin: 0; padding: 8px 0 2px; }
+.del-part { display: flex; align-items: center; gap: 8px; min-height: 24px; font-size: 12px; color: var(--kit-text-3); }
+.del-part[data-state="running"] { color: var(--color-fg); }
+.del-part > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.del-part > em { flex: none; font-style: normal; font-size: 11px; color: var(--kit-text-3); }
+.del-part-mark { flex: none; display: grid; place-items: center; width: 12px; height: 12px; }
+.del-part-mark[data-state="done"] { color: var(--kit-ok); }
+.del-part-mark[data-state="stays"] { color: var(--kit-warn); }
+.del-part-mark[data-state="waiting"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 1.5px solid color-mix(in srgb, var(--color-fg) 18%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .del-row-meter[data-unknown] > span { animation: none; width: 100%; opacity: 0.4; }
+  .del-row-caret { transition: none; }
+}

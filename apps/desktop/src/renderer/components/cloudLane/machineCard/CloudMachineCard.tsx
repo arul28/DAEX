@@ -474,7 +474,7 @@ export function CloudMachineCard({
             <span>All work on GitHub{work.prState ? ` · pull request ${work.prState}` : ""}</span>
           </div>
         ) : null}
-        {ignored && (ignored.paths.length || ignored.more || ignored.incomplete) ? (
+        {ignored && !ignored.copied && (ignored.paths.length || ignored.more || ignored.incomplete) ? (
           <div className="adecm-safe" data-tone="warn" title={ignored.paths.join("\n")}>
             <Warning size={13} weight="fill" aria-hidden="true" />
             <span>{ignoredFilesLine(ignored)}</span>

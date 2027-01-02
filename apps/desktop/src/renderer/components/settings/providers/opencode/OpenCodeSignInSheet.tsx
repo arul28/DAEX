@@ -1,8 +1,7 @@
 /**
  * What an OpenCode sign-in shows inside a sign-in sheet, and the sheet itself
- * in the provider's own colors. `OAuthConnectModal` is this sheet alone;
- * `OpenCodeProviderDetailModal` runs the same sign-in in place, so there is
- * one sheet on screen and Cancel goes back to the provider.
+ * in the provider's own colors. `OpenCodeProviderDetailModal` runs the sign-in
+ * in place, so there is one sheet on screen and Cancel goes back to the provider.
  */
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Globe } from "@phosphor-icons/react";
@@ -72,7 +71,6 @@ export function OpenCodeSheet({
     <SignInSheetDialog
       providerId={providerId}
       brand={brand}
-      art={brand.artMark ? <span className="ade-oc-art" aria-hidden>{brand.artMark(148)}</span> : undefined}
       title={title}
       place={place}
       turn={turn}
@@ -80,6 +78,7 @@ export function OpenCodeSheet({
       closeLabel="Close"
       onClose={onClose}
       footerStatus={status}
+      // No "Use API key instead" here: the sheet's own row takes this provider's key.
       actions={actions}
       rootRef={rootRef}
     >
@@ -160,7 +159,7 @@ export function OpenCodeSignInBody({ signIn }: { signIn: OpenCodeSignIn }) {
       ) : null}
       {running ? <SignInAccountNote providerLabel={target.providerName} expectedAccount={null} /> : null}
       {running || stage === "done" ? (
-        <SignInSteps stage={stage === "done" ? "done" : stage === "waiting" ? "waiting" : "starting"} startHint="Getting OpenCode ready…">
+        <SignInSteps stage={stage === "done" ? "done" : stage === "waiting" ? "waiting" : "starting"}>
           <SignInCodePanel
             url={page?.url ?? null}
             deviceCode={page?.code ?? null}

@@ -64,6 +64,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 | `useWorkToolCatalog*.ts`, `useToolMachines.ts`, `useRemoteDeviceProbes.ts`, `chatDeviceSources.ts`, `remoteWorkCleanup.ts` | Where each device runs and how it is probed. |
 | `useWorkSidebarTool.ts`, `useWorkToolStatuses.ts`, `workToolRequests.ts`, `workToolErrors.ts`, `workSidebarSplitter.ts` | Open tools per lane, status lines, requests, error dots, splitter clamp. |
 | `useChatToolActivity.ts`, `useToolHandoff.ts`, `WorkToolPanelBar.tsx`, `workToolStartState.tsx` | Agent activity per tool, Take over / hand back on the brain's tool holds (`ToolHoldBar.tsx`, see computer-use README), start state. |
+| `components/device/DeviceLoadingCard.tsx`, `deviceBoot.css` | The boot screen of every simulator, emulator and cloud iPhone: device outline, steps, and the app that builds meanwhile (`DeviceBootView` in `DevicePaneControls.swift` on the phone). |
 | `useWorkShowRequests.ts`, `renderer/lib/workToolShowRequests.ts` | Work's side of `daex ui show` ([chat](../chat/README.md#agents-open-panes-daex-ui-show)). |
 | `useNativeToolSessions.ts`, `NativeToolFeedsContext.tsx`, `agentBrowserPresence.ts` | Shared browser/App Control/simulator feeds; "Using the browser". |
 | `workTerminalShells.ts`, `useAttachedTerminalShells.ts` | Shell counts per session. |
@@ -75,6 +76,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 |---|---|
 | `apps/ios/ADE/Views/Work/WorkRootScreen.swift` (+ extensions, `WorkRootComponents.swift`) | The phone's Work list; same visibility rule as desktop. |
 | `WorkSessionRowCard.swift`, `WorkSessionGrouping.swift`, `WorkStreamGroupBuckets.swift`, `WorkSpawnNesting.swift`, `WorkLaneFocus.swift` | Rows, grouping, four-shelf Workstream Groups, quiet zone, nesting, Focus rule. |
+| `WorkLeadDeleteSheet.swift`, `WorkLeadDeleteModel.swift`, `WorkMenuQuestions.swift` | Delete Lead with its lanes and chats; the questions and shared entries of the chat and lane menus. |
 | `TerminalSessionScreen.swift`, `SwiftTermSessionView.swift` | SwiftTerm terminal: `sinceOffset` subscribe, gap recovery, ordered input. |
 | `WorkChatSessionView.swift`, `WorkNewChatScreen.swift` and composer/card views | Chat and new-chat (DAEX chat or CLI session via `work.startCliSession`). |
 | `WorkImportSessionScreen.swift`, `WorkExternalSessionAffordances.swift` | Import flow and the Swift port of the import policy. |
@@ -127,7 +129,7 @@ one rule for the shelf, headers, board, Focus grid, palette and iOS.
 - **Lane ownership:** active Leads and Workstream Group members (and nested children/attached shells filed under any unarchived, unhidden Workstream Group member or effective Lead, including quiet settled/snoozed parents) are drawn outside their ungrouped lane so they never decide that lane's fold.
   - `collectOwnedOutsideLaneIds`, `collectNestedOwnedByRoots`, `selectFocusQueueSlices`, `mergeNestedChildToRootParentMaps`, `resolveNestedRootParentId`, and `collectWorkGroupFocus` (`workLaneFocus.ts`, backed by `workGroupFolds`) are shared by the sidebar and the Notch desk (`NotchDeskFeed.tsx` / `notchFocusDesk.ts`), with Notch always applying Focus folding rules regardless of the sidebar's `workFoldBusyLanes` toggle.
   - Lane-shape ownership (without `liveGroupRootIds`, decoupled from `workFoldBusyLanes`) is split from Focus-slice ownership (gated on `collectWorkGroupFocus(...).allSessionIds` and `activeLeadIds`), rescuing asking nested children of quiet or remote-nested parents via `rescuedNested` even when unrelated work folds their host lane.
-  - A Lead's crew is every chat whose chain of parents reaches it (`crewLeadIdOf`, and `crewOf` for the Lead's own list, badge and footer), `peer` chats too. It is display only: a `peer` still reports to nobody. A `peer` row says `reportingTakenOver`; true (a person took it out) or absent (an older host) keeps it a thread of its own. A chain that leaves the listed sessions, or an archived Lead, does the same, so a chat is never hidden. A lane still in setup carries `orchestrationParentSessionId` and `spawnKind` on its `ChatLaunchSnapshot`, and one that stopped asks for the person under its Lead.
+  - A Lead's crew is every chat whose chain of parents reaches it (`crewLeadIdOf`, and `crewOf` for the Lead's own list, badge and footer), `peer` chats too. It is display only: a `peer` still reports to nobody. A `peer` row says `reportingTakenOver`; true (a person took it out) or absent (an older host) keeps it a thread of its own. A chain that leaves the listed sessions, or an archived Lead, does the same, so a chat is never hidden. A lane still in setup carries `orchestrationParentSessionId` and `spawnKind` on its `ChatLaunchSnapshot`, and one that waits for a sign-in or an approval asks for the person under its Lead. One that failed says "failed", as every chat does.
   - Active promoted subagent Leads stay top-level on the Leads shelf (a Lead is never settled or snoozed; pinned+settled unsnoozed parents generally remain active in `isQuietParent` / SQL `parent_quiet` and `effectiveSessionFilingBuckets`), subagent/attached-shell flattening and filing inheritance stop at any effective Lead ancestor (`indexNestedSubagents` / `groupAttachedShellsByParentId` / `resolveNestedRootParentId` / `effectiveSessionFilingBuckets`, with attached CLIs inspecting their direct parent before walking `nestedToRoot`), settle/unsettle cascades (`listSubagentLinks`) stop at persisted Leads, and remote attached agent CLIs (`remote:<device>:<chat>`) hold their owning Workstream Group unfolded across all online machines (`parentSessions`, `busySubagentParentIds`, `crossRosterNestedToRoot`, and cross-machine `groupFocus`) when asking, overdue, stalled, or stale.
 - **Collapsed done counts:** the collapsed **Working** shelf header and collapsed Working Workstream Group headers show an inline `N done` count of top-level finished agent chats (clean finishes, stopped, ended — excluding failed, missed wakes, nested rows, and plain shells); ungrouped lanes in the **Working** shelf header also exclude deferred busy-launcher helpers (via `countDoneAgentSessions`), while collapsed Working Workstream Group headers count non-failed/non-needs-you/non-working/non-waiting members without the lane-level `deferredToBusyLauncher` check.
 - **Return-float:** lanes and Workstream Groups returning from the **Working** shelf float to the top of the active tier, newest return first (pins and the primary lane keep their fixed places above; lanes skip return-float in Manual sort, while Workstream Groups have no draggable manual order and always float unpinned returning groups).
@@ -136,7 +138,7 @@ one rule for the shelf, headers, board, Focus grid, palette and iOS.
 ### Rows from other machines
 
 - The list is the cross-machine union. It gets the unfiltered local roster, so a session never shows twice. Foreign lane keys are `<machineId>:<laneId>`.
-- Rows never name their machine; the hover card, the open chat's composer and the Start on picker do. A Devin or Cursor Cloud lane shows a cloud mark.
+- Rows never name their machine; the hover card, the open chat's composer and the Start on picker do. A Devin Cloud lane shows a cloud mark.
 - Every foreign row carries its `OpenProjectBinding`, and context actions pass it.
 - A dropped machine keeps its rows for the reconnect window (`applyReachability`, 45 s–2 min), then hides them until it reconnects; a list left empty names the computer and offers Reconnect. The open chat stays on screen. An asleep DAEX Cloud computer stays listed and readable; opening a row wakes it (`wakeRestingCloudMachine`).
 - Union reads stop while the window is hidden: chats every 10 s, lanes every 30 s (each costs a git status on that machine).
@@ -203,7 +205,7 @@ session's summary.
   mark. The top bar shows the phone only when no mark on screen
   claims it (`useCloudPhoneMarkShown`, counted with an IntersectionObserver).
   `cloudPhoneLive` is an account-owned cache.
-- **A wrong mark is worse than none.** Kimi, Grok, Devin and Antigravity chats
+- **A wrong mark is worse than none.** Kimi, Grok Build, Devin and Antigravity chats
   share one agent process per lane and login (`acpSessionPool.ts`), and a tool
   call from that process carries the chat id of whichever chat started it. So
   while two or more such chats of one provider are open on one lane, none of
@@ -261,8 +263,9 @@ Plain shells get none.
 
 - `@` mentions expand on the host into the same `<ade-mention>` block a chat send uses; `/` lists the provider's commands.
 - Every send goes through a queue (`cliInputBoxState.ts`, in local storage) and `agentChat.typeIntoCli` on the CLI's machine (`runtimePin`). The host types only at a free prompt (`typeIntoAgentCliWhenFree`); a busy CLI answers `deferred`, and the queue asks again with backoff.
-- DAEX reads the free prompt only for Claude, Codex, Cursor, Droid, OpenCode, Pi and Muse (`agentCliReadsFreePrompt`). For Qwen, Kimi, Grok, Copilot, Antigravity and Devin the host types at once (`typedAtOnce`). The same rule applies to wakes, scheduled prompts and `daex chat send`.
+- DAEX reads the free prompt only for Claude, Codex, Droid, OpenCode, Pi and Muse (`agentCliReadsFreePrompt`). For Qwen, Kimi, Grok Build, Copilot, Antigravity and Devin the host types at once (`typedAtOnce`). The same rule applies to wakes, scheduled prompts and `daex chat send`.
 - A send whose connection dropped mid-way retries once with the same id; still unconfirmed, it waits for **Send again** or **Remove**. Waiting texts move to the continue box when the CLI ends.
+- When a live roster shows the CLI again, the original queue resumes with its send IDs, attachments and delivery states. Windows coordinate claims through Web Locks. Editing the continuation replaces those rows with an unsent draft.
 
 ### Typing into an agent CLI on a far link
 
@@ -380,7 +383,7 @@ uses it too.
 
 - `buildTrackedCliLaunchCommand` returns explicit argv, so `ptyService.create` never types a launch line into a shell. Each provider maps the permission mode in its own `permissionModeTo*Flags`; `auto` is Claude only, `config-toml` Codex and OpenCode only.
 - Guidance: Claude through `--append-system-prompt`, others as a leading prompt or initial input; OpenCode gets the slim chat base prompt on its session.
-- An initial prompt goes into argv for Claude, Droid and OpenCode; Codex interactive and Cursor use `initialInput` after the PTY is ready.
+- An initial prompt goes into argv for Claude, Droid and OpenCode; Codex interactive uses `initialInput` after the PTY is ready.
 - Grok takes its first prompt as `grok -- [PROMPT]` on every platform, fresh and resume (`--` so a prompt starting with `-` is not a flag); it waits behind Grok's own folder-trust dialog. Grok writes any `-m` model into `$GROK_HOME/config.toml` as the new default, so every launch also sets a `GROK_CONFIG` overlay (`grokSessionConfigEnv`) naming the same model and effort, which keeps the person's default unchanged.
 - OpenCode launches attach to DAEX's shared server (`attachOpenCodeTerminal`); see [OpenCode CLI](README.md#opencode-cli-attach-to-ades-server).
 - Resume rebuilds a structured descriptor from `TerminalResumeMetadata` (`buildTrackedCliResumeLaunchCommand`), so Windows argv never passes through PowerShell quoting.

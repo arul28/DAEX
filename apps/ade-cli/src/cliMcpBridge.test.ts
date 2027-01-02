@@ -199,6 +199,49 @@ describe("cliMcpBridge", () => {
     }
   });
 
+  it("rechecks a Scout's project on a live bridge and never adopts a recreated account", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "daex-mcp-scout-"));
+    try {
+      const id = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const project = "repo:github.com/acme/shop";
+      const settings = path.join(home, "account-settings.json");
+      const save = (connectionId: string, allowed: string[], accountUserId = "user_a") => {
+        fs.writeFileSync(settings, JSON.stringify({ accountUserId, settings: {
+          "all\u0000mcp.servers": { value: [{
+            name: "tracker", connectionId, transport: "sse", url: "https://tracker.example/events", headerNames: ["Authorization"],
+            projects: { mode: "only", projects: [project] },
+          }] },
+          [`all\u0000bots.project.${id}`]: { value: { origin: "https://github.com/acme/shop.git" } },
+          [`${project}\u0000mcp.access`]: { value: { version: 1, mode: "only", selections: { "server.tracker": allowed } } },
+        } }));
+      };
+      save("original", ["original"]);
+      const credentials = new Map([
+        ["mcp/tracker/header/Authorization", "legacy"],
+        ["mcp/_original/header/Authorization", "current"],
+        ["mcp/_replacement/header/Authorization", "different"],
+      ]);
+      const resolver = createRegistryTargetResolver({
+        serverName: "tracker", adeHome: home, cwd: home, scoutBotId: id, readSecret: (key) => credentials.get(key) ?? null,
+      });
+      expect(resolver.resolve()).toMatchObject({ transport: "sse", headers: { Authorization: "current" } });
+      save("original", []);
+      expect(() => resolver.resolve()).toThrow(/disabled/);
+      save("replacement", ["replacement"]);
+      expect(() => resolver.resolve()).toThrow(/account.*changed/i);
+      save("original", ["original"]);
+      expect(resolver.resolve().transport).toBe("sse");
+      // Only the owner stamp changed. Never reuse a previously allowed
+      // bridge target while the next account's settings are still arriving.
+      fs.writeFileSync(path.join(home, "account-settings-owner.json"), JSON.stringify({ accountUserId: "user_b" }));
+      expect(() => resolver.resolve()).toThrow(/no cached MCP registry/i);
+      save("original", ["original"], "user_b");
+      expect(() => resolver.resolve()).toThrow(/account.*changed/i);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("falls back from Streamable HTTP 405 to legacy SSE and rejects cross-origin SSE endpoints", async () => {
     const encoder = new TextEncoder();
     const sseMessages: Array<(chunk: string) => void> = [];

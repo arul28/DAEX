@@ -760,7 +760,7 @@ export function readGitOriginUrlFromConfigOrGit(
  */
 export async function readGitOriginUrlAsync(
   projectRoot: string,
-  options?: { throwOnTransient?: boolean },
+  options?: { throwOnTransient?: boolean; fresh?: boolean },
 ): Promise<string | null> {
   try {
     const config = await readCheckoutGitConfigAsync(projectRoot);
@@ -769,7 +769,7 @@ export async function readGitOriginUrlAsync(
     if (fromFile !== undefined) return fromFile;
     const inspection = await inspectGitConfigsAsync(config);
     if (isConfirmedOriginless(config, inspection)) return null;
-    const standing = standingGitOriginAnswer(projectRoot, inspection);
+    const standing = options?.fresh ? null : standingGitOriginAnswer(projectRoot, inspection);
     if (standing && !(standing.failed && options?.throwOnTransient)) return standing.url;
     const result = await execFileAuto("git", ["config", "--get", "remote.origin.url"], {
       cwd: projectRoot,

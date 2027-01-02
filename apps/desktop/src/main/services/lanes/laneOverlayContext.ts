@@ -37,6 +37,7 @@ export function applyLeaseToOverrides(
 
 export type LaneOverlayContextDependencies = {
   laneService: {
+    getSummary?: (laneId: string, options: { includeStatus: boolean }) => Promise<LaneSummary | null>;
     list: (options: { includeArchived?: boolean; includeStatus: boolean }) => Promise<LaneSummary[]>;
   };
   projectConfigService: {
@@ -71,13 +72,17 @@ export async function resolveLaneOverlayContext(
   laneId: string,
   options: {
     includeArchived?: boolean;
+    skipReconciliation?: boolean;
   } = {},
 ): Promise<LaneOverlayContext> {
-  const lanes = await dependencies.laneService.list({
-    includeStatus: false,
-    ...(options.includeArchived === true ? { includeArchived: true } : {}),
-  });
-  const lane = lanes.find((entry) => entry.id === laneId);
+  // list() can purge a vanished worktree and its sessions before Delete Lead
+  // locks the lane and checks its roster. Never fall back to list in that path.
+  const lane = options.skipReconciliation
+    ? await dependencies.laneService.getSummary?.(laneId, { includeStatus: false })
+    : (await dependencies.laneService.list({
+        includeStatus: false,
+        ...(options.includeArchived === true ? { includeArchived: true } : {}),
+      })).find((entry) => entry.id === laneId);
   if (!lane) throw new Error(`Lane not found: ${laneId}`);
 
   const config = dependencies.projectConfigService.getEffective();

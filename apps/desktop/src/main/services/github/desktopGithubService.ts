@@ -278,6 +278,7 @@ function createSharedGhProbe(
     sharedGhAuth.statusInFlight.set(key, shared);
     try {
       const result = await work;
+      if (!result.ok && result.alreadyCooling) return result;
       let isNetworkFailure = false;
       if (!result.ok) {
         isNetworkFailure = isTransientGithubProbeFailure(result.error);

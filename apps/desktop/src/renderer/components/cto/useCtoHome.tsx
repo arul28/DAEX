@@ -159,7 +159,8 @@ export function useCtoHome(active: boolean, readOnly = false): CtoHomeState {
       if (!readOnly && account.available && local) {
         // The account has no choice but this machine does (made while signed
         // out). Share it, so other machines agree.
-        void persistCtoHome({ accountScope: keys.accountScope, pin: pin, localKey: keys.localKey, record: local });
+        // A Cloud key may no longer be usable. Keep the existing offline copy.
+        void persistCtoHome({ accountScope: keys.accountScope, pin: pin, localKey: keys.localKey, record: local }).catch(() => null);
       }
       setStored({ key: storeKey, loaded: true, record: local, localOnly: !account.available });
     })();
@@ -195,6 +196,7 @@ export function useCtoHome(active: boolean, readOnly = false): CtoHomeState {
     const record: CtoHomeMachineRecord = cloudInstanceId ? { ...base, cloudInstanceId } : base;
     const chooseGen = ++readGeneration.current;
     const { synced } = await persistCtoHome({ accountScope: keys.accountScope, pin: pin, localKey: keys.localKey, record });
+    if (cloudInstanceId && keys.accountScope && !synced) throw new Error("Couldn't save this Cloud home. Try again.");
     // The new home takes the CTO from the account copy: its notes, identity,
     // routines and last turns, even when the old home is asleep or gone. The
     // record goes with it so that machine agrees before its next sync.

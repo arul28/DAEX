@@ -632,13 +632,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
 
   func testWorkPrepareAndBuildRootSessionPresentationProducesExpectedRows() {
     let lane = makeLane(id: "lane-1", name: "Primary")
-    let session = makeSession(
-      id: "sess-1",
-      laneId: "lane-1",
-      title: "Fix bug",
-      status: "running",
-      runtimeState: "running"
-    )
+    let session = makeSession(id: "sess-1", laneId: lane.id, title: "Fix bug", status: "running", runtimeState: "running")
     // No summary is loaded (a launch, or its computer is asleep) and its roster
     // row carries no mark, so only the known id says this chat is a scout's.
     // Its terminal goes with it.
@@ -652,25 +646,22 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       lanes: [RemoteRosterLane(id: "lane-1", name: "Primary", color: nil, icon: nil, laneType: "worktree", branchRef: "main")],
       chats: [RemoteRosterChat(id: "scout-chat", laneId: "lane-1", title: "Scout", provider: "claude", model: nil, toolType: "claude-chat", status: .idle, lastActivityAt: nil)]
     )
-    let input = WorkRootPresentationBuildInput(
+    var input = WorkRootPresentationBuildInput(
       localSessions: [session, scout, scoutShell],
-      localLanes: [lane],
-      localArchivedLanes: [],
-      localChatSummaries: [:],
-      syncChatSummaryCache: [:],
+      localLanes: [lane], localArchivedLanes: [], localChatSummaries: [:], syncChatSummaryCache: [:],
       activeRoster: roster,
-      focusedListed: true,
+      workspaceListed: true,
       remoteMachineRepos: [],
       activeLaunches: [],
       sideChatPointerOverrides: [:],
       knownSideChatSessionIds: [],
       knownIdentitySessionIds: ["scout-chat"],
       deletingLaneIds: [],
-      focusedRosterLive: false,
+      workspaceRosterLive: false,
       pullRequests: [],
       githubPrs: [],
       optimisticSessions: [:],
-      includeFocusedOptimistic: true,
+      includeWorkspaceOptimistic: true,
       pendingCreationOptimisticSessions: [:],
       archivedSessionIdsStorage: "",
       selectedStatus: .all,
@@ -688,11 +679,23 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     let built = workPrepareAndBuildRootSessionPresentation(input: input)
     XCTAssertEqual(built.presentation.mergedSessions.map(\.id), ["sess-1"])
     XCTAssertTrue(built.startedElsewhereIds.isEmpty)
+
+    // A pending drawing is display-only, belongs to one copy, and cannot undo a demotion.
+    input.drawingLeads = [LeadGenerationKey(machineKey: "mac", projectId: "p1", sessionId: session.id)]
+    input.workspaceMachineKey = "mac"
+    func displayedLead() -> SessionLeadConfig? {
+      workPrepareAndBuildRootSessionPresentation(input: input).presentation.rowById[session.id]?.lead
+    }
+    XCTAssertNil(displayedLead())
+    input.localSessions[0].lead = createDefaultLeadConfig(seed: session.id, promotedAt: session.startedAt)
+    XCTAssertEqual(displayedLead()?.avatar.generating, true)
+    input.workspaceMachineKey = "other"
+    XCTAssertEqual(displayedLead(), input.localSessions[0].lead)
   }
 
   func testWorkSessionDestinationSyncInputsIsolatesUnrelatedSessionsAndMachines() {
     let base = WorkSessionDestinationSyncInputs(
-      focusedMachineKey: "mac-1",
+      workspaceMachineKey: "mac-1",
       isActiveProjectForContext: true,
       routedRemoteMachineKey: nil,
       remoteChatMachineKey: nil,
@@ -896,7 +899,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       sessions: allRows, optimisticSessions: [:], chatSummaries: [:],
       archivedSessionIds: [archRow.id], selectedStatus: .all, selectedLaneId: "all",
       searchText: "", organization: .byLane, orderedLanes: [laneA, lanePr],
-      pullRequests: [pendingPr], foldBusyLanes: true, now: now
+      pullRequests: [pendingPr], foldBusyLanes: true, workspaceMachineKey: "machine:mac1", now: now
     )
     let bucketsByName = Dictionary(uniqueKeysWithValues: mainPres.workStreamGroups.map { ($0.group.name, $0) })
     XCTAssertEqual(bucketsByName["Remote Coord"]?.shelf, .working)
@@ -1088,7 +1091,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       foldBusyLanes: true, now: now
     )
     let workingShelf = fullPres.sessionGroups.first { $0.id == workWorkingSectionId }
-    XCTAssertEqual(workingShelf?.displayCount, 4, "Working count must exclude nested subagents & filed shells")
+    XCTAssertEqual(workingShelf?.displayCount, 4, "Working count excludes nested subagents and chat-owned shells")
     XCTAssertEqual(workingShelf?.shelfDetail, "1 done")
     XCTAssertTrue(fullPres.busySubagentParentIds.contains(crossCoord.id))
     XCTAssertTrue(fullPres.sessionGroups.first { $0.laneId == laneFold.id }?.inWorkingShelf == true)
@@ -1162,18 +1165,25 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       id: "rm-legacy", laneId: "rm-lane", title: "Legacy Host", provider: "claude", model: "claude-opus",
       toolType: "claude-chat", status: .running, lastActivityAt: "2026-12-09T11:59:00.000Z"
     )
-    let remoteRepo = WorkRemoteMachineRepo(
-      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
-      lanes: [RemoteRosterLane(id: "rm-lane", name: "Remote", color: nil, icon: nil, laneType: "worktree", branchRef: "feat")],
-      chats: [remoteChat, legacyRemoteChat]
-    )
+    var watcher = legacyRemoteChat
+    watcher.id = "rm-watch"
+    watcher.restingPrWatch = SessionActivePrWatch(startedAt: "2026-12-09T11:00:00Z", count: 3, shipCount: 1)
+    watcher.usageLimitResume = AgentChatUsageLimitResume(state: .armed, provider: "claude", fireAt: "2026-12-09T13:00:00Z")
+    watcher.backgroundWork = SessionBackgroundWork(workingCount: 0, monitoringCount: 1)
+    func remoteRepo(_ chats: [RemoteRosterChat]) -> WorkRemoteMachineRepo {
+      WorkRemoteMachineRepo(
+        machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
+        lanes: [RemoteRosterLane(id: "rm-lane", name: "Remote", color: nil, icon: nil, laneType: "worktree", branchRef: "feat")],
+        chats: chats
+      )
+    }
     let input1 = WorkRootPresentationBuildInput(
       localSessions: [], localLanes: [], localArchivedLanes: [],
       localChatSummaries: [:], syncChatSummaryCache: [:],
-      activeRoster: nil, focusedListed: false, remoteMachineRepos: [remoteRepo],
+      activeRoster: nil, workspaceListed: false, remoteMachineRepos: [remoteRepo([remoteChat, legacyRemoteChat, watcher])],
       activeLaunches: [], sideChatPointerOverrides: [:], knownSideChatSessionIds: [],
-      deletingLaneIds: [], focusedRosterLive: false, pullRequests: [], githubPrs: [],
-      optimisticSessions: [:], includeFocusedOptimistic: false, pendingCreationOptimisticSessions: [:],
+      deletingLaneIds: [], workspaceRosterLive: false, pullRequests: [], githubPrs: [],
+      optimisticSessions: [:], includeWorkspaceOptimistic: false, pendingCreationOptimisticSessions: [:],
       archivedSessionIdsStorage: "", selectedStatus: .all, selectedLaneId: "all",
       machineFilterStorage: "", machineFilterOptions: [], searchText: "", terminalBuffers: [:],
       organization: .byLane, pinnedLaneIds: [], foldBusyLanes: true, laneReturnState: .empty,
@@ -1187,16 +1197,32 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(projected?.awaitingOwnWorkAt, "2026-12-09T11:58:00.000Z")
     XCTAssertEqual(projected?.turnOpenWorkCount, 0)
     XCTAssertEqual(built1.rosterStartedAtBySessionId["rm-legacy"], "2026-12-09T11:59:00.000Z")
+    XCTAssertEqual(built1.presentation.rowById["rm-legacy"]?.runtimeState, "running")
+    guard let row = built1.presentation.rowById[watcher.id], var watched = built1.effectiveChatSummaries[watcher.id]
+    else { return XCTFail("Missing remote watch") }
+    XCTAssertEqual(watched.activePrWatch, watcher.restingPrWatch)
+    XCTAssertEqual(watched.usageLimitResume?.fireAt, watcher.usageLimitResume?.fireAt)
+    XCTAssertTrue(workCanonicalSessionState(session: row, summary: watched, now: now).restingOnPrWatch)
+    watched.backgroundWork = SessionBackgroundWork(workingCount: 1, monitoringCount: 1)
+    XCTAssertEqual(workCanonicalSessionState(session: row, summary: watched, now: now).restingWork, .background(2))
 
     var updatedLegacy = legacyRemoteChat
     updatedLegacy.lastActivityAt = "2026-12-09T12:04:00.000Z"
     var input2 = input1
-    input2.remoteMachineRepos = [WorkRemoteMachineRepo(
-      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
-      lanes: remoteRepo.lanes, chats: [remoteChat, updatedLegacy]
-    )]
+    input2.localChatSummaries = built1.effectiveChatSummaries
+    watcher.restingPrWatch?.shipCount = 0
+    watcher.usageLimitResume = nil
+    input2.remoteMachineRepos = [remoteRepo([watcher])]
+    let switched = workPrepareAndBuildRootSessionPresentation(input: input2)
+    XCTAssertEqual(switched.effectiveChatSummaries[watcher.id]?.activePrWatch?.shipCount, 0)
+    XCTAssertNil(switched.effectiveChatSummaries[watcher.id]?.usageLimitResume)
+    watcher.status = .idle
+    watcher.restingPrWatch = nil
+    watcher.backgroundWork = nil
+    input2.remoteMachineRepos = [remoteRepo([remoteChat, updatedLegacy, watcher])]
     input2.rosterStartedAtBySessionId = built1.rosterStartedAtBySessionId
     let built2 = workPrepareAndBuildRootSessionPresentation(input: input2)
+    XCTAssertNil(built2.effectiveChatSummaries[watcher.id]?.activePrWatch)
     XCTAssertEqual(
       built2.presentation.rowById["rm-legacy"]?.startedAt,
       "2026-12-09T11:59:00.000Z",
@@ -1259,10 +1285,7 @@ final class WorkThreadEntityCacheTests: XCTestCase {
       toolType: "claude-chat", status: .idle, lastActivityAt: "2026-12-09T11:59:00.000Z"
     )
     var inputStale = input1
-    inputStale.remoteMachineRepos = [WorkRemoteMachineRepo(
-      machineKey: "mac2", machineName: "Studio", projectId: "p-remote", rootPath: "/tmp/r",
-      lanes: remoteRepo.lanes, chats: [liveOmittedRosterChat]
-    )]
+    inputStale.remoteMachineRepos = [remoteRepo([liveOmittedRosterChat])]
     inputStale.syncChatSummaryCache = ["rm-stale": staleCachedSummary]
     let builtStale = workPrepareAndBuildRootSessionPresentation(input: inputStale)
     let staleProjected = builtStale.presentation.rowById["rm-stale"]
@@ -1313,21 +1336,21 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     XCTAssertEqual(target2.checkoutProjectId, "proj-2")
     XCTAssertEqual(try syncLaneCheckout(for: target2, in: [checkout1, checkout2], namedProjectId: nil, answeredBy: { _ in [] })?.projectId, "proj-2")
 
-    // Focused-machine other checkout sharing "primary" with open project also gets `\u{1}<projectId>`.
-    let focusedRoster = RemoteRosterProject(
+    // Open checkout other checkout sharing "primary" with open project also gets `\u{1}<projectId>`.
+    let workspaceRoster = RemoteRosterProject(
       projectId: "proj-open", rootPath: "/open", displayName: "Open", iconDataUrl: nil,
       lastOpenedAt: nil, booted: true, runningCount: 0, attentionCount: 0,
       lanes: [RemoteRosterLane(id: "primary", name: "Primary", color: nil, icon: nil, laneType: "primary", branchRef: "main")],
       chats: []
     )
-    let focusedOther = WorkRemoteMachineRepo(
+    let workspaceOther = WorkRemoteMachineRepo(
       machineKey: "mac-a", machineName: "Mac A", projectId: "proj-other", rootPath: "/other",
       lanes: [RemoteRosterLane(id: "primary", name: "Primary Other", color: nil, icon: nil, laneType: "primary", branchRef: "dev")],
       chats: [RemoteRosterChat(id: "c-other", laneId: "primary", title: "Other", provider: "claude", model: nil, toolType: "claude-chat", status: .idle)]
     )
     let mergedFocused = workMergeRemoteMachineRows(
       sessions: [], lanes: [makeLane(id: "primary", name: "Primary")],
-      remote: [focusedOther], focused: focusedRoster, focusedMachineKey: "mac-a"
+      remote: [workspaceOther], projectLink: workspaceRoster, workspaceMachineKey: "mac-a"
     )
     XCTAssertEqual(
       mergedFocused.sessions.first { $0.id == "c-other" }?.laneId,
@@ -1364,10 +1387,10 @@ final class WorkThreadEntityCacheTests: XCTestCase {
     let turnBuilt = workPrepareAndBuildRootSessionPresentation(input: WorkRootPresentationBuildInput(
       localSessions: [], localLanes: [], localArchivedLanes: [],
       localChatSummaries: ["chat-turn": staleTurnSummary], syncChatSummaryCache: [:],
-      activeRoster: freshTurnRoster, focusedListed: true, remoteMachineRepos: [],
+      activeRoster: freshTurnRoster, workspaceListed: true, remoteMachineRepos: [],
       activeLaunches: [], sideChatPointerOverrides: [:], knownSideChatSessionIds: [],
-      deletingLaneIds: [], focusedRosterLive: true, pullRequests: [], githubPrs: [],
-      optimisticSessions: [:], includeFocusedOptimistic: false, pendingCreationOptimisticSessions: [:],
+      deletingLaneIds: [], workspaceRosterLive: true, pullRequests: [], githubPrs: [],
+      optimisticSessions: [:], includeWorkspaceOptimistic: false, pendingCreationOptimisticSessions: [:],
       archivedSessionIdsStorage: "", selectedStatus: .all, selectedLaneId: "all",
       machineFilterStorage: "", machineFilterOptions: [], searchText: "", terminalBuffers: [:],
       organization: .byLane, pinnedLaneIds: [], foldBusyLanes: true, laneReturnState: .empty,

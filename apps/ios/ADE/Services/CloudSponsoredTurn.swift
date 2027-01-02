@@ -218,7 +218,16 @@ func cloudSponsoredLastContextMessages(_ events: [WorkChatEnvelope], now: Date =
 }
 
 /// Whether the chat is still in its first turn, or ended it under `cloudSponsoredFirstTurnAfterSeconds` ago.
-func cloudSponsoredInFirstTurn(_ events: [WorkChatEnvelope], now: Date = Date()) -> Bool {
+func cloudSponsoredInFirstTurn(
+  _ events: [WorkChatEnvelope], cli: Bool = false, sentTurn: CloudSponsoredSentTurn? = nil,
+  turn: CloudSponsoredTurn? = nil, now: Date = Date()
+) -> Bool {
+  // A terminal has no chat events. Without a host turn there is no grace
+  // period, and a stuck active flag must not extend it indefinitely.
+  if cli {
+    guard turn?.finishedAt == nil, let start = sentTurn?.startedAt else { return false }
+    return now.timeIntervalSince(start) < 15 * 60
+  }
   var endedAt: Date?
   for envelope in events {
     guard case .done = envelope.event else { continue }
@@ -354,7 +363,9 @@ private func cloudSponsoredTurnRefusedForAds(_ events: [WorkChatEnvelope], doneI
       let own = errorTurnId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if own.isEmpty || turnId.isEmpty || own == turnId {
         let text = [message, detail ?? ""].joined(separator: " ")
-        if text.contains("free_models_no_cards") || text.contains("free_models_no_ads") || text.range(of: "Free Models are paid for by the", options: .caseInsensitive) != nil {
+        if text.contains("free_models_no_cards")
+          || text.contains("free_models_no_ads")
+          || text.range(of: "Free Models are paid for by the|(can't|unable to) serve ads on this connection|ads aren't loading on this connection", options: [.regularExpression, .caseInsensitive]) != nil {
           return true
         }
       }

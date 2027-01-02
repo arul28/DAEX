@@ -54,6 +54,7 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
     fs.mkdirSync(transcriptsDir, { recursive: true });
     const sessionStore = new Map<string, Record<string, unknown>>();
     const createdPtys: FakePty[] = [];
+    const spawnCalls: Array<{ file: string; args: string[] }> = [];
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const sessionService = {
       create: vi.fn((args: Record<string, unknown>) => {
@@ -85,7 +86,7 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
       setAttentionRequest: vi.fn(),
       touchActivity: vi.fn(),
       setSessionActivity: vi.fn(() => true),
-      agentShells: { start: vi.fn(), stop: vi.fn(), sweepQuietly: vi.fn(), markAgentRelaunched: vi.fn() },
+      agentShells: { start: vi.fn(), stop: vi.fn(), sweepQuietly: vi.fn(), markAgentRelaunched: vi.fn(), markWatchedCommand: vi.fn(), markAgentLaunched: vi.fn() },
       readTranscriptTail: vi.fn(async (_transcriptPath: string, _maxBytes: number) => ""),
     };
     const laneService = {
@@ -109,14 +110,15 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
       broadcastData: vi.fn(),
       broadcastExit: vi.fn(),
       loadPty: () => ({
-        spawn: () => {
+        spawn: (file: string, args: string[]) => {
+          spawnCalls.push({ file, args });
           const fake = createFakePty();
           createdPtys.push(fake);
           return fake;
         },
       }) as never,
     });
-    return { service, sessionService, createdPtys, projectRoot };
+    return { service, sessionService, createdPtys, spawnCalls, projectRoot };
   }
 
   it("advances monotonic cursors cleanly past 220 KB across live polls and after exit", async () => {
@@ -343,5 +345,40 @@ describe("remote shell readTerminal monotonic cursors & Windows .ps1 staging", (
       expect(errorResult.status).toBe(1);
       expect(fs.existsSync(errorPath)).toBe(false);
     }
+  });
+
+  it("launches watchedCommand shells non-interactively so they exit with status and enter cleanup", async () => {
+    const { service, sessionService, createdPtys, spawnCalls } = createHarness();
+    const created = await service.create(
+      {
+        laneId: "lane-1",
+        chatSessionId: "chat-watch",
+        title: "npm test",
+        startupCommand: "npm test",
+        toolType: "shell",
+        tracked: true,
+        cols: 120,
+        rows: 36,
+      },
+      { watchedCommand: true },
+    );
+
+    expect(sessionService.agentShells.markWatchedCommand).toHaveBeenCalledWith(created.sessionId, expect.any(String));
+    expect(spawnCalls).toHaveLength(1);
+    const spawned = spawnCalls[0]!;
+    if (process.platform === "win32") {
+      expect(spawned.args).toContain("-NonInteractive");
+      expect(spawned.args.includes("-EncodedCommand") || spawned.args.includes("-File")).toBe(true);
+    } else {
+      expect(spawned.args).toContain("-c");
+      expect(spawned.args).toContain("npm test");
+    }
+    // Must not type startupCommand into an interactive prompt after spawn.
+    expect(createdPtys[0]!.write).not.toHaveBeenCalled();
+
+    createdPtys[0]!._emitter.emit("exit", { exitCode: 0 });
+    expect(sessionService.end).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: created.sessionId, status: "completed", exitCode: 0 }),
+    );
   });
 });

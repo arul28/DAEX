@@ -6,7 +6,7 @@ import XCTest
 /// - Brief `.inactive` transitions (fold/unfold, Control Center, system sheets)
 ///   keep one stream connection alive with zero reload.
 /// - `.background` releases control and pauses the stream without ending the display.
-/// - Real disconnects and focused <-> fleet route changes clean up and restart.
+/// - Real disconnects and workspace <-> fleet route changes clean up and restart.
 /// - Explicit close of a temporary display always confirms before ending it
 ///   (even when the window snapshot is empty) so unsaved work is protected,
 ///   distinct from background and switching displays.
@@ -177,18 +177,18 @@ final class MachineDesktopLifecycleTests: XCTestCase {
 
   func testBriefInactivePreservesSingleConnectionWithoutReload() {
     var policy = MachineDesktopStreamPolicy()
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .start)
     XCTAssertTrue(policy.streamRunning)
 
     // Fold/unfold, Control Center, or system sheet transitions briefly through `.inactive`.
-    XCTAssertEqual(policy.update(scene: .inactive, route: .focused), .none)
+    XCTAssertEqual(policy.update(scene: .inactive, route: .projectLink), .none)
     XCTAssertTrue(policy.streamRunning)
 
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .none)
     XCTAssertTrue(policy.streamRunning)
 
     // Repeated redundant notifications stay no-ops.
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .none)
   }
 
   func testBackgroundPausesStreamAndForegroundResumesOnce() {
@@ -219,21 +219,21 @@ final class MachineDesktopLifecycleTests: XCTestCase {
     XCTAssertEqual(policy.update(scene: .active, route: .disconnected), .none)
     XCTAssertEqual(policy.update(scene: .active, route: .fleet), .start)
 
-    // Promotion from fleet socket to focused socket restarts on the new transport.
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .restartForRouteChange)
+    // Promotion from fleet socket to project socket restarts on the new transport.
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .restartForRouteChange)
     XCTAssertTrue(policy.streamRunning)
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .none)
   }
 
   func testTeardownBlocksLaterLifecycleEventsUntilReattached() {
     var policy = MachineDesktopStreamPolicy()
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .start)
     XCTAssertTrue(policy.teardown())
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .none)
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .none)
     XCTAssertEqual(policy.update(scene: .background, route: .disconnected), .none)
 
     policy.resetForAttach()
-    XCTAssertEqual(policy.update(scene: .active, route: .focused), .start)
+    XCTAssertEqual(policy.update(scene: .active, route: .projectLink), .start)
   }
 
   func testExplicitCloseOfTemporaryDisplayVsBackgroundVsSwitchDisplay() {

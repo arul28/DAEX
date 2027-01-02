@@ -14,8 +14,9 @@
  */
 
 import { authenticate } from "../callerToken";
-import { badRequest, fail, json, readJson, shortString } from "../cloud/http";
-import { reportCloudFailure } from "../cloud/store";
+import { accountBlocked, BlockLookupUnavailable, isCloudBlockedForRequest } from "../cloud/blocks";
+import { badRequest, fail, json, readJson, shortString, tooManyRequests } from "../cloud/http";
+import { reportCloudFailure, takeRequest } from "../cloud/store";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
 import {
@@ -210,6 +211,25 @@ export async function handleComposioRequest(request: Request, env: ComposioEnv):
 
   const signedOut = await refuseSignedOutMachine(request, userId, env, { tokenIssuedAtMs });
   if (signedOut) return withCors(signedOut, corsOrigin);
+
+  try {
+    if (await isCloudBlockedForRequest(env, userId, request)) return withCors(accountBlocked(), corsOrigin);
+  } catch (error) {
+    if (error instanceof BlockLookupUnavailable) {
+      reportCloudFailure("composio.block_lookup_unavailable", { surface: "worker", component: "composio" }, "composio");
+      return withCors(fail("unavailable", "DAEX can't check your account right now. Try again soon.", 503), corsOrigin);
+    }
+    throw error;
+  }
+
+  const rateBucket = route.kind === "mcp"
+    ? "composio_mcp"
+    : request.method === "GET"
+      ? "composio_read"
+      : "composio_write";
+  if (!await takeRequest(env, userId, rateBucket, Date.now())) {
+    return withCors(tooManyRequests(), corsOrigin);
+  }
 
   try {
     const response = await dispatchRoute(route, request, url, env, userId);

@@ -11,7 +11,7 @@ function harness(
   ownedByAnotherBrain: Set<string> = new Set(),
   overrides: Partial<Pick<
     Parameters<typeof createChatWaitRegistry>[0],
-    | "callerToldOfUserWait" | "callerIsLiveHere" | "wakeDeferred" | "isAgentCliSession" | "messageSession"
+    | "db" | "callerToldOfUserWait" | "callerIsLiveHere" | "wakeDeferred" | "isAgentCliSession" | "messageSession"
     | "getMovedAwayTarget" | "passMessageToMovedChat"
   >> = {},
 ) {
@@ -57,6 +57,27 @@ describe("chatWaitRegistry", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("keeps a held mobile CLI prompt separate from an agent send claiming the same origin", async () => {
+    const delivered: (string | undefined)[] = [];
+    const { registry, summaries } = harness({ cli: { status: "active" } }, new Set(), {
+      isAgentCliSession: () => true,
+      messageSession: async (_args, origin) => { delivered.push(origin); },
+    });
+    const args = { targetSessionIds: ["cli"], sendToSessionId: "cli", text: "review", sendMetadata: { cliOrigin: "mobile" } };
+    for (const origin of ["mobile", undefined] as const) {
+      const pending = registry.arm(args, origin);
+      await vi.advanceTimersByTimeAsync(150);
+      await pending;
+    }
+    expect(delivered).toEqual([]);
+    summaries.set("cli", { status: "idle" });
+    registry.signal("cli");
+    await vi.advanceTimersByTimeAsync(2_000);
+    registry.signal("cli");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(delivered).toEqual(["mobile", undefined]);
   });
 
   it("wakes the caller once even when the target's events overlap a check in flight", async () => {
@@ -209,6 +230,42 @@ describe("chatWaitRegistry", () => {
     ordered.registry.signalCliTurnEnded("cli");
     await vi.advanceTimersByTimeAsync(3_000);
     expect(typed).toEqual(["first", "second"]);
+  });
+
+  it("never acknowledges or types a queued CLI text when the queue write fails", async () => {
+    let full = true;
+    let saved: unknown = [];
+    const { registry, sent } = harness({ cli: { status: "idle" } }, new Set(), {
+      isAgentCliSession: () => true,
+      db: {
+        getJson: () => saved,
+        setJson: (_key, value) => {
+          if (full) throw new Error("SQLITE_FULL");
+          saved = structuredClone(value);
+        },
+      },
+    });
+    const args = { targetSessionIds: ["cli"], sendToSessionId: "cli", text: "send once" };
+    const refused = expect(registry.arm(args)).rejects.toMatchObject({ code: "cli_queue_unavailable" });
+    await vi.advanceTimersByTimeAsync(150);
+    await refused;
+    expect(await registry.list()).toEqual([]);
+    full = false;
+    const pending = registry.arm(args);
+    await vi.advanceTimersByTimeAsync(150);
+    const waiter = await pending;
+    full = true;
+    await expect(registry.cancel({ waiterId: waiter.id })).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sent).toEqual([]);
+    expect(await registry.list()).toEqual([waiter]);
+    expect(saved).toEqual([waiter]);
+    full = false;
+    registry.signal("cli");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sent.map(item => item.text)).toEqual(["send once"]);
+    expect(saved).toEqual([]);
+    registry.dispose();
   });
 
   it("does not fire a wait cancelled while its targets were being read", async () => {

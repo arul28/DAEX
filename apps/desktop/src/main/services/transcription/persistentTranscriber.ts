@@ -1,3 +1,4 @@
+import { crashExit, reportChildExit } from "../../sentry/childExit";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import type { Readable, Writable } from "node:stream";
@@ -335,7 +336,13 @@ export function createPersistentTranscriber({
       });
       if (isUnsupportedCpuExit(exitCode, signal)) {
         recordFailure("unsupported_cpu", { forever: true });
+        reportChildExit("transcribe_unsupported_cpu");
       } else if (wasLoading || crashedMidRequest || exitCode !== 0) {
+        // A failed first load cools down immediately. Only repeated exits
+        // in service exhaust the running worker's failure budget.
+        if (!wasLoading && consecutiveFailures + 1 >= MAX_CONSECUTIVE_FAILURES && crashExit(exitCode, signal)) {
+          reportChildExit("transcribe_crash_loop");
+        }
         recordFailure(reason, { beforeReady: wasLoading });
       }
       stopWorker(target, reason);

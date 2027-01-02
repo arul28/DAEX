@@ -166,7 +166,7 @@ import {
   type WorkNesting,
 } from "../../../shared/sessionSpawnNesting";
 import { WorkLeadsShelf, type WorkLeadShelfItem } from "../leads/WorkLeadsShelf";
-import { childIndexOfSessions, crewOf, isEffectiveLeadSession, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
+import { childIndexOfMachines, childIndexOfSessions, crewAsksOnGoneComputers, crewOf, isEffectiveLeadSession, resolveEffectiveLead, summarizeLeadCrew, useOptimisticLeadVersion } from "../leads/leadApi";
 import { QUIET_LABEL_CLASS } from "./sessionListStyles";
 import { usePendingChatLaunchLaneIds } from "../../state/chatLaunchStore";
 import { openPrInChatToolsPane } from "../chat/chatPrPaneRequests";
@@ -1393,6 +1393,7 @@ export function resolveLaneMenuForRow(
 
 export const SessionListPane = React.memo(function SessionListPane({
   lanes: lanesProp,
+  cliSetupRows,
   runningFiltered,
   awaitingInputFiltered,
   endedFiltered,
@@ -1469,6 +1470,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   onUpdateWorkGroupSessions,
 }: {
   lanes: LaneSummary[];
+  cliSetupRows?: React.ReactNode;
   runningFiltered: TerminalSessionSummary[];
   awaitingInputFiltered: TerminalSessionSummary[];
   endedFiltered: TerminalSessionSummary[];
@@ -3187,11 +3189,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     void optimisticLeadVersion;
     const items: WorkLeadShelfItem[] = [];
     const seenIds = new Set<string>();
-    const childIndexes = [childIndexOfSessions(clockSessions)];
-    const laneMachineBySessionId = new Map<string, string | null>();
-    for (const row of foreignRows) {
-      for (const s of row.sessions) laneMachineBySessionId.set(s.id, row.machineId);
-    }
+    const childIndexes = [childIndexOfSessions(allSessionsUnfiltered), childIndexOfMachines(foreignRows)];
 
     const buildItem = (
       session: TerminalSessionSummary,
@@ -3203,6 +3201,8 @@ export const SessionListPane = React.memo(function SessionListPane({
       seenIds.add(session.id);
 
       const children = crewOf(session.id, childIndexes);
+      const goneAsks = crewAsksOnGoneComputers(children, foreignRows);
+      const statusCrew = goneAsks.length ? children.filter((child) => !goneAsks.includes(child)) : children;
       const prIds = new Set<string>();
 
       const addLanePrs = (laneId: string, machineId: string | null) => {
@@ -3213,10 +3213,10 @@ export const SessionListPane = React.memo(function SessionListPane({
       };
       addLanePrs(session.laneId, meta?.machineId ?? null);
 
-      for (const child of children) addLanePrs(child.laneId, laneMachineBySessionId.get(child.id) ?? null);
+      for (const child of children) addLanePrs(child.laneId, foreignRowBySessionId.get(child.id)?.machineId ?? null);
 
       return {
-        ...summarizeLeadCrew(session, children, stallNowMs),
+        ...summarizeLeadCrew(session, statusCrew, stallNowMs),
         session,
         lead,
         binding: meta?.binding ?? null,
@@ -3257,8 +3257,9 @@ export const SessionListPane = React.memo(function SessionListPane({
     return { activeLeadShelfItems: items, activeLeadIdSet: idSet };
   }, [
     allSessions,
-    clockSessions,
+    allSessionsUnfiltered,
     filingBucketsForForeignSessions,
+    foreignRowBySessionId,
     foreignRows,
     optimisticLeadVersion,
     prsByLaneId,
@@ -4072,7 +4073,7 @@ export const SessionListPane = React.memo(function SessionListPane({
      */
     machineMarker?: CrossMachineLaneMarker | null;
     /** The headerless lane lives on a cloud; its card shows the mark. */
-    laneCloud?: "devin" | "cursor" | null;
+    laneCloud?: "devin" | null;
     /** Board cards only: the column states the status, so the card must not. */
     suppressStatusLabel?: boolean;
     /** A board card: shift-ranges walk the board's columns, not the sidebar. */
@@ -4315,12 +4316,12 @@ export const SessionListPane = React.memo(function SessionListPane({
 
     const renderSingleCard = (session: TerminalSessionSummary) => {
       const subagents = markNesting.subagentsByParentId.get(session.id);
-      if (!subagents?.length && !session.settledSubagentCount) return renderCardCore(session, cardOptions);
+      if (!subagents?.length && !session.settledSubagentCount && !session.rolledUpSubagentCount) return renderCardCore(session, cardOptions);
       return renderCardCore(session, {
         ...cardOptions,
         subagentMark: stableSubagentMark(
           session.id,
-          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, session.settledSubagentCount),
+          nestedSubagentMark(subagents ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, session.compactSettledSubagentCount ?? session.settledSubagentCount, session.rolledUpSubagentCount),
         ),
       });
     };
@@ -6543,10 +6544,10 @@ export const SessionListPane = React.memo(function SessionListPane({
       machineMarker: member.machineMarker,
       nesting: member.nesting,
       markNesting: member.markNesting,
-      subagentMark: subs?.length || member.session.settledSubagentCount
+      subagentMark: subs?.length || member.session.settledSubagentCount || member.session.rolledUpSubagentCount
         ? stableSubagentMark(
             member.session.id,
-            nestedSubagentMark(subs ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, member.session.settledSubagentCount),
+            nestedSubagentMark(subs ?? EMPTY_SESSIONS, effectiveForeignFilingNowMs, member.session.compactSettledSubagentCount ?? member.session.settledSubagentCount, member.session.rolledUpSubagentCount),
           )
         : null,
     });
@@ -7762,6 +7763,9 @@ export const SessionListPane = React.memo(function SessionListPane({
       ) : null}
 
       {/* Session list */}
+      {boardReplacesList && cliSetupRows ? (
+        <div className="max-h-[30%] shrink-0 overflow-y-auto px-1 pt-2">{cliSetupRows}</div>
+      ) : null}
       <div
         ref={listScrollRef}
         className={cn(
@@ -7804,7 +7808,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           ) : (
             boardElement
           )
-        ) : !hasAnySessions && !hasForeignSessions && chipFiltersActive && firstLoadFailure?.kind !== "error" ? (
+        ) : !cliSetupRows && !hasAnySessions && !hasForeignSessions && chipFiltersActive && firstLoadFailure?.kind !== "error" ? (
           // Chip filters persist across restarts, so an empty list has to say
           // WHY it is empty — otherwise a filter left on last week reads as
           // "all my work is gone". Another machine's matching rows still count:
@@ -7827,7 +7831,7 @@ export const SessionListPane = React.memo(function SessionListPane({
               Clear filters
             </button>
           </div>
-        ) : !hasAnySessions && !hasForeignSessions ? (
+        ) : !cliSetupRows && !hasAnySessions && !hasForeignSessions ? (
           <div className="flex flex-col items-center justify-center h-full px-3 py-10 text-center">
             <Terminal size={16} weight="regular" className="text-muted-fg/45 mb-2" />
             <div className="text-[12px] font-medium text-fg/70">
@@ -7878,6 +7882,7 @@ export const SessionListPane = React.memo(function SessionListPane({
           </div>
         ) : (
           <SessionListViewportProvider scrollContainerRef={listScrollRef} enabled={virtualizeSessionList}>
+            {cliSetupRows}
             {firstLoadFailure?.kind === "error" ? (
               <div className="mx-2 mb-1.5 flex items-start gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.06] px-2.5 py-2 text-[11px] text-fg/80">
                 <div className="min-w-0 flex-1">

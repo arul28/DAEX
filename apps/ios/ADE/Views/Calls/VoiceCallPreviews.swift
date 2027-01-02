@@ -33,7 +33,8 @@ struct VoiceCallPreviewHost: View {
       face.look = nil
       face.name = "Fix the login redirect on Safari"
       face.speaking = false
-      face.notice = "Nobody is talking. Ending in 8s"
+      // `-adePreviewPlain`: the call with nothing wrong, for a picture of it.
+      if !UserDefaults.standard.bool(forKey: "adePreviewPlain") { face.notice = "Nobody is talking. Ending in 8s" }
       face.activity = .init(kind: .handoff, label: "Running the tests again", running: true)
     }
     face.muted = muted

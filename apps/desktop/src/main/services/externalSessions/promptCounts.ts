@@ -37,7 +37,6 @@ const asStored = { marker: '"user', read: (record: Record<string, unknown>) => r
 /** Providers with a JSONL history. The others count from their own index. */
 const PROMPT_READERS: Partial<Record<ExternalSessionProvider, PromptReader>> = {
   claude: asStored,
-  cursor: asStored,
   droid: asStored,
   pi: asStored,
   codex: { ...asStored, isPreferred: isCanonicalCodexUserRecord },

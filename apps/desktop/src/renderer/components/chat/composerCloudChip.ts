@@ -1,13 +1,11 @@
 // The composer's DAEX Cloud chip: one segmented pill matching `@model`.
 //
-//   [ ☁ DAEX Cloud │ Linux │ Auto ]
-//   [ ☁ DAEX Cloud │ Linux │ Medium ]
+//   [ ☁ DAEX Cloud │ Linux │ Standard │ Medium ]
+//   [ ☁ DAEX Cloud │ Linux │ Full │ 8 CPU · 32 GB ]
 //   [ ☁ DAEX Cloud │ Mac ]
 //
-// The name part is fixed with the cloud mark. OS and Size are editable in
-// place: Tab walks OS → Size → out of the chip (switching OS to Mac collapses
-// Size since Cloud Mac has a single fixed spec). `data-composer-chip-text`
-// always holds the canonical `@cloud:` token (`@cloud:linux`,
+// Tab walks OS → kind → size. Mac has one fixed specification.
+// The data-composer-chip-text attribute holds the canonical `@cloud:` token (`@cloud:linux`,
 // `@cloud:linux?size=medium`, `@cloud:mac`), so serialization, copy, paste,
 // drafts, and send need nothing special.
 
@@ -19,6 +17,7 @@ import { BRAND } from "../../../shared/brand";
 import { cloudAdsViewOf, cloudRateText, cloudTierRatePair } from "../../../shared/cloudAdPriceWords";
 import { canBorrowCloudRunnerOs, cloudMacOfferOf, cloudMacRatePair, cloudMacShapeText } from "../../../shared/cloudMac";
 import {
+  cloudMentionKind,
   cloudMentionOsLabel,
   cloudMentionSizeLabel,
   formatCloudMentionToken,
@@ -27,10 +26,10 @@ import {
   type CloudMentionOs,
   type CloudMentionSize,
 } from "../../../shared/cloudMentions";
-import { CLOUD_TIER_IDS, cloudTiers, isCloudTierId, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { CLOUD_KIND_LABELS, cloudSizeKinds, cloudTiers, isCloudTierId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 
-export type CloudChipSegment = "os" | "size";
+export type CloudChipSegment = "os" | "kind" | "size";
 
 export type CloudChipOption = {
   value: string;
@@ -39,13 +38,11 @@ export type CloudChipOption = {
   disabled?: boolean;
 };
 
-type ComposerCloudTier = CloudTier & { id: CloudTierId };
-
 export type ComposerCloudInfo = {
   macAvailable: boolean;
   macDetail: string | null;
-  /** The offered sizes a mention can name: the ones with a tier. */
-  tiers: ComposerCloudTier[];
+  tiers: CloudTier[];
+  rates: Partial<Record<CloudTier["id"], string>>;
   sizeDetails: Partial<Record<CloudMentionSize, string>>;
   /** When this chat already runs on a DAEX Cloud computer, its OS (same OS cannot be borrowed). */
   hostCloudOs?: CloudMentionOs | null;
@@ -79,18 +76,17 @@ export function composerCloudInfo(
   hostCloudOs: CloudMentionOs | null = null,
 ): ComposerCloudInfo {
   const catalog = cloudCatalogOf(account ?? null);
-  // A mention's text names a size by its tier (`cloudMentions.ts`), which every app that shows it reads: the sizes with none are left out.
-  const tiers = cloudTiers(catalog).filter((tier): tier is ComposerCloudTier => isCloudTierId(tier.id));
+  const tiers = cloudTiers(catalog);
   const macOffer = cloudMacOfferOf(account ?? null);
   const ads = cloudAdsViewOf(account ?? null);
   const words = cloudUnitWords(account ?? null);
   // A chat on a cloud computer pays the full price for one it borrows: its ads cover its own.
   const fullPriceFirst = hostCloudOs ? false : undefined;
-  const sizeDetails: Partial<Record<CloudMentionSize, string>> = {
-    auto: "Agent picks for the task",
-  };
+  const rates: ComposerCloudInfo["rates"] = {};
+  const sizeDetails: ComposerCloudInfo["sizeDetails"] = {};
   for (const tier of tiers) {
     const rate = cloudRateText(cloudTierRatePair(tier), ads, words, "hour", fullPriceFirst);
+    rates[tier.id] = rate;
     const kind = tier.type === "vm" ? " · Docker/Android" : "";
     sizeDetails[tier.id] = `${tier.cpu} CPU · ${tier.memoryGb} GB${kind}${rate ? ` · ${rate}` : ""}`;
   }
@@ -104,6 +100,7 @@ export function composerCloudInfo(
     macAvailable: macOffer != null,
     macDetail,
     tiers,
+    rates,
     sizeDetails,
     hostCloudOs,
   };
@@ -125,11 +122,15 @@ export function cloudChipSegments(mention: CloudMention, info: ComposerCloudInfo
     // Same OS as the host computer: only offer switching to Mac when available.
     return info.macAvailable ? ["os"] : [];
   }
-  if (info.hostCloudOs === "mac") {
-    // On a cloud Mac host, Linux is the only borrowable OS (size still editable).
-    return ["size"];
-  }
-  return info.macAvailable ? ["os", "size"] : ["size"];
+  const segments: CloudChipSegment[] = [];
+  if (info.macAvailable && info.hostCloudOs !== "mac") segments.push("os");
+  if (info.tiers.length) segments.push("kind", "size");
+  return segments;
+}
+
+export function cloudChipValue(mention: CloudMention, segment: CloudChipSegment) {
+  if (segment === "os") return mention.os;
+  return segment === "kind" ? cloudMentionKind(mention.size) : mention.size;
 }
 
 /** Choices shown in the popover for one segment of a `@DAEX Cloud` chip. */
@@ -150,7 +151,7 @@ export function cloudChipOptions(
         });
       }
     } else {
-      options.push({ value: "linux", label: "Linux", detail: "Small to X-Large · Electron, Docker, Android" });
+      options.push({ value: "linux", label: "Linux", detail: "Standard or Full · choose a size" });
     }
     if (info.hostCloudOs === "mac") {
       if (currentMention?.os === "mac") {
@@ -173,24 +174,25 @@ export function cloudChipOptions(
     }
     return options;
   }
-  const tierIds = info.tiers.length > 0 ? info.tiers.map((tier) => tier.id) : CLOUD_TIER_IDS;
-  const options: CloudChipOption[] = [
-    { value: "auto", label: "Auto", detail: info.sizeDetails.auto ?? "Agent picks for the task" },
-  ];
-  for (const id of tierIds) {
-    options.push({
-      value: id,
-      label: cloudMentionSizeLabel(id),
-      detail: info.sizeDetails[id],
-    });
+  const kinds = cloudSizeKinds(info.tiers);
+  if (segment === "kind") {
+    return kinds.map(({ type, label }) => ({
+      value: type, label,
+      detail: type === "vm" ? "Includes Docker and Android" : "Agents, builds and tests",
+    }));
   }
-  return options;
+  const type = cloudMentionKind(currentMention?.size ?? null);
+  return info.tiers.filter(tier => !type || tier.type === type).map(tier => ({
+    value: tier.id,
+    label: (type ? "" : CLOUD_KIND_LABELS[tier.type] + " · ") + cloudMentionSizeLabel(tier.id),
+    detail: isCloudTierId(tier.id) ? info.sizeDetails[tier.id] : info.rates[tier.id],
+  }));
 }
 
-/** Default mention when picking `DAEX Cloud` from the `@` menu. */
-export function initialCloudMention(info?: Pick<ComposerCloudInfo, "hostCloudOs" | "macAvailable"> | null): CloudMention {
-  if (info?.hostCloudOs === "linux" && info.macAvailable) return { os: "mac", size: null };
-  return { os: "linux", size: "auto" };
+/** Pick the smallest offered size unless the draft already specified one. */
+export function initialCloudMention(info: ComposerCloudInfo): CloudMention {
+  if (info.hostCloudOs === "linux" && info.macAvailable) return { os: "mac", size: null };
+  return { os: "linux", size: info.tiers[0]?.id ?? "small" };
 }
 
 /** Build a segmented DAEX Cloud chip DOM node for the rich composer. */
@@ -240,35 +242,25 @@ export function renderCloudChip(
   chip.appendChild(name);
 
   const editableSegments = cloudChipSegments(normalized, info);
-  const osEditable = editableSegments.includes("os");
-  // Always show OS segment so the chip clearly communicates Linux vs Mac,
-  // clickable only when another OS is actually available to switch to.
-  const osPart = document.createElement("span");
-  if (osEditable) {
-    osPart.dataset.cloudSegment = "os";
-    osPart.tabIndex = 0;
-    osPart.setAttribute("role", "button");
-    osPart.setAttribute("aria-label", `${BRAND.CLOUD_NAME} OS: ${cloudMentionOsLabel(normalized.os)}`);
-    osPart.className = activeSegment === "os" ? SEGMENT_ACTIVE_CLASS : SEGMENT_CLASS;
-  } else {
-    osPart.className = SEGMENT_STATIC_CLASS;
+  function part(segment: CloudChipSegment, text: string) {
+    const node = document.createElement("span");
+    node.textContent = text;
+    node.className = SEGMENT_STATIC_CLASS;
+    if (editableSegments.includes(segment)) {
+      node.dataset.cloudSegment = segment;
+      node.tabIndex = 0;
+      node.setAttribute("role", "button");
+      node.setAttribute("aria-label", `${BRAND.CLOUD_NAME} ${segment === "os" ? "OS" : segment}: ${text}`);
+      node.className = activeSegment === segment ? SEGMENT_ACTIVE_CLASS : SEGMENT_CLASS;
+    }
+    chip.appendChild(node);
   }
-  osPart.textContent = sameOs
-    ? `${cloudMentionOsLabel(normalized.os)} · this computer`
-    : macUnavailable
-      ? `${cloudMentionOsLabel(normalized.os)} · unavailable`
-      : cloudMentionOsLabel(normalized.os);
-  chip.appendChild(osPart);
-
+  const os = cloudMentionOsLabel(normalized.os);
+  part("os", sameOs ? `${os} · this computer` : macUnavailable ? `${os} · unavailable` : os);
   if (normalized.os === "linux" && !sameOs) {
-    const sizePart = document.createElement("span");
-    sizePart.dataset.cloudSegment = "size";
-    sizePart.tabIndex = 0;
-    sizePart.setAttribute("role", "button");
-    sizePart.setAttribute("aria-label", `${BRAND.CLOUD_NAME} size: ${cloudMentionSizeLabel(normalized.size)}`);
-    sizePart.className = activeSegment === "size" ? SEGMENT_ACTIVE_CLASS : SEGMENT_CLASS;
-    sizePart.textContent = cloudMentionSizeLabel(normalized.size);
-    chip.appendChild(sizePart);
+    const kind = cloudMentionKind(normalized.size);
+    part("kind", kind ? CLOUD_KIND_LABELS[kind] : "Choose type");
+    part("size", cloudMentionSizeLabel(normalized.size));
   }
 }
 
@@ -288,7 +280,8 @@ export function cloudChipHoverTitle(mention: CloudMention, info: ComposerCloudIn
     ].filter(Boolean).join(" · ");
   }
   const sizeDetail = normalized.size ? info.sizeDetails[normalized.size] : undefined;
-  return [BRAND.CLOUD_NAME, "Linux", cloudMentionSizeLabel(normalized.size), sizeDetail].filter(Boolean).join(" · ");
+  const kind = cloudMentionKind(normalized.size);
+  return [BRAND.CLOUD_NAME, "Linux", kind && CLOUD_KIND_LABELS[kind], cloudMentionSizeLabel(normalized.size), sizeDetail].filter(Boolean).join(" · ");
 }
 
 export function setCloudChipActiveSegment(chip: HTMLElement, activeSegment: CloudChipSegment | null): void {
@@ -298,15 +291,16 @@ export function setCloudChipActiveSegment(chip: HTMLElement, activeSegment: Clou
   });
 }
 
-/** Update one segment of a cloud mention cleanly (Mac drops Linux size; Linux defaults to Auto). */
+/** A kind switch stays on the selected size when possible. Mac has no Linux size. */
 export function applyCloudMentionSegment(
   mention: CloudMention,
   segment: CloudChipSegment,
   value: string,
+  info: ComposerCloudInfo,
 ): CloudMention {
-  if (segment === "os") {
-    const nextOs: CloudMentionOs = value === "mac" ? "mac" : "linux";
-    return normalizeCloudMention({ os: nextOs, size: nextOs === "mac" ? null : (mention.size ?? "auto") });
-  }
-  return normalizeCloudMention({ os: "linux", size: value });
+  if (segment === "os" && value === "mac") return { os: "mac", size: null };
+  if (segment === "size") return normalizeCloudMention({ os: "linux", size: value });
+  const sizes = info.tiers.filter(tier => segment === "os" || tier.type === value);
+  const size = sizes.find(tier => tier.id === mention.size) ?? sizes[0];
+  return size ? { os: "linux", size: size.id } : mention;
 }

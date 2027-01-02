@@ -28,7 +28,6 @@ enum SettingsChatKey: String, CaseIterable {
   case smartSettleNudgeEnabled
   case smartPaletteEnabled
   case smartLaneEmojiEnabled
-  case jevZenCreditEnabled
   case claudePluginUiEnabled
   case scheduledWorkPaused
   case autoAllowAskUser
@@ -38,15 +37,12 @@ enum SettingsChatKey: String, CaseIterable {
   /// On unless saved as false (true), or off unless saved as true (false).
   var defaultOn: Bool {
     switch self {
-    case .promptSuggestionsEnabled, .jevZenCreditEnabled, .claudePluginUiEnabled, .scheduledWorkPaused:
+    case .promptSuggestionsEnabled, .claudePluginUiEnabled, .scheduledWorkPaused:
       return false
     default:
       return true
     }
   }
-
-  /// Read from this machine's own `local.yaml` only, as the brain does.
-  var localOnly: Bool { self == .jevZenCreditEnabled }
 }
 
 /// Jev's model and effort hint (`ai.chat.modelHintMode`).
@@ -110,18 +106,14 @@ struct SettingsProjectChatConfig: Equatable {
   var compaction: [String: SettingsProjectCompaction] = [:]
 
   func isOn(_ key: SettingsChatKey) -> Bool {
-    let saved = (key.localOnly ? local : effective)[key.rawValue]
+    let saved = effective[key.rawValue]
     return key.defaultOn ? saved != false : saved == true
   }
 
   /// The value a successful save leaves, so a page can keep one snapshot.
   mutating func set(_ key: SettingsChatKey, _ value: Bool) {
-    if key.localOnly {
-      local[key.rawValue] = value
-    } else {
-      effective[key.rawValue] = value
-      local[key.rawValue] = value
-    }
+    effective[key.rawValue] = value
+    local[key.rawValue] = value
   }
 
   init() {}
@@ -248,12 +240,33 @@ struct SettingsGitHubStatus: Decodable, Equatable {
   }
 }
 
-/// `jira.getConnectionStatus`, the fields the Integrations card shows.
+/// `jira.getConnectionStatus`, the fields the Integrations card and the Jira
+/// page show. The account server's answer has only the first two.
 struct SettingsJiraStatus: Decodable, Equatable {
+  struct Account: Decodable, Equatable {
+    var displayName: String?
+  }
+  struct Problem: Decodable, Equatable {
+    var message: String?
+  }
+
   var connected: Bool
   var siteUrl: String?
+  var email: String?
+  var account: Account?
   /// Present when the saved connection failed its last check.
-  var error: RemoteJSONValue?
+  var error: Problem?
+  /// Where the computer keeps the connection. Nil from an older one.
+  var credentialStorage: LinearConnectionStatus.CredentialStorage?
+
+  /// "acme.atlassian.net".
+  var siteHost: String? {
+    let host = (siteUrl ?? "")
+      .replacingOccurrences(of: "https://", with: "")
+      .replacingOccurrences(of: "http://", with: "")
+      .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    return host.isEmpty ? nil : host
+  }
 }
 
 /// `appStoreConnect.getStatus`: the account's App Store Connect teams/keys, never the key itself.
@@ -404,18 +417,6 @@ extension SyncService {
     try await sendSettingsWrite(action: "ai.updateConfig", args: ["chat": values])
   }
 
-  /// This machine's OpenCode Zen sign-in for Jev (`ai.jevStatus`). Nil when
-  /// the machine has no Jev, predates the command, or did not answer: the
-  /// desktop hides Smart decisions in all three cases.
-  func fetchJevZenState() async -> String? {
-    guard supportsRemoteAction("ai.jevStatus") else { return nil }
-    guard let raw = try? await sendCommand(action: "ai.jevStatus", args: [:], disconnectOnTimeout: false),
-          !isQueued(raw),
-          let payload = raw as? [String: Any]
-    else { return nil }
-    return payload["zen"] as? String
-  }
-
   // Providers
 
   /// `ai.getStatus` can take up to the host's 30 s budget; the phone waits a
@@ -459,7 +460,7 @@ extension SyncService {
   // Machine stats (`machine_stats.get`)
 
   func fetchMachineStats(fleetKey: String? = nil) async throws -> SettingsMachineStats {
-    if let fleetKey, fleetKey != focusedMachineKey {
+    if let fleetKey, fleetKey != workspaceMachineKey {
       guard let connection = machineFleet?.connection(for: fleetKey) else {
         throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Machine is not connected."])
       }
@@ -595,6 +596,33 @@ extension SyncService {
       args: [:],
       disconnectOnTimeout: false,
       timeoutNanoseconds: settingsStatusTimeout,
+      as: SettingsJiraStatus.self
+    )
+  }
+
+  /// The computer checks the token with Jira, then keeps it for the open
+  /// project. The token goes to that computer once and never back.
+  func connectJira(siteUrl: String, email: String, apiToken: String) async throws -> SettingsJiraStatus {
+    func trimmed(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+    return try await changeJira(
+      "jira.connect", args: ["siteUrl": trimmed(siteUrl), "email": trimmed(email), "apiToken": trimmed(apiToken)]
+    )
+  }
+
+  func disconnectJira() async throws -> SettingsJiraStatus {
+    try await changeJira("jira.disconnect")
+  }
+
+  /// Only live: a token never waits in the outbox, and a late disconnect could
+  /// remove a newer connection.
+  private func changeJira(_ action: String, args: [String: Any] = [:]) async throws -> SettingsJiraStatus {
+    try requireInvokableRemoteAction(action)
+    return try await sendDecodableCommand(
+      action: action,
+      args: args,
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: settingsStatusTimeout,
+      queueWhenOffline: false,
       as: SettingsJiraStatus.self
     )
   }

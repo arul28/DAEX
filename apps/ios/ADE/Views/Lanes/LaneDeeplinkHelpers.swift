@@ -147,6 +147,11 @@ enum LaneDeeplinkHelpers {
     return envelope.isEmpty ? nil : envelope
   }
 
+  /// One Settings page or card, by the desktop's id.
+  static func settingsLink(_ id: String) -> String {
+    httpsOpenURL(items: [("type", "settings"), ("id", id)])
+  }
+
   private static func sessionItems(laneId: String?, event: Int?, offset: Int?) -> [(String, String?)] {
     [
       ("lane", laneId?.trimmingCharacters(in: .whitespacesAndNewlines)),

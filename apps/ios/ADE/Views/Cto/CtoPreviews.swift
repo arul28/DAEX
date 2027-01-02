@@ -153,7 +153,7 @@ enum CtoPreviewData {
     [
       CtoChildRow(id: "c-1", laneId: "lane-auth", title: "Fix the login race", laneName: "auth-fix", provider: "codex", status: .working, startedAt: iso(minutesFromNow: -12)),
       CtoChildRow(id: "c-2", laneId: "lane-ios", title: "iOS avatar polish", laneName: "cto-ios", provider: "claude", status: .needsYou, startedAt: iso(minutesFromNow: -30)),
-      CtoChildRow(id: "c-3", laneId: "lane-docs", title: "Release notes draft", laneName: "docs", provider: "cursor", status: .idle, startedAt: iso(minutesFromNow: -200)),
+      CtoChildRow(id: "c-3", laneId: "lane-docs", title: "Release notes draft", laneName: "docs", provider: "grok", status: .idle, startedAt: iso(minutesFromNow: -200)),
     ]
   }
 
@@ -198,7 +198,7 @@ enum CtoPreviewData {
     )
   }
 
-  /// The models the Brain page's pickers list in the fixture (no machine to ask).
+  /// The models General's pickers list in the fixture (no machine to ask).
   static var modelCatalog: CloudModelCatalog {
     try! JSONDecoder().decode(CloudModelCatalog.self, from: Data(#"""
     {"providers":[
@@ -208,8 +208,8 @@ enum CtoPreviewData {
         {"id":"anthropic/claude-haiku-5","displayName":"Claude Haiku 5"}]},
       {"provider":"codex","label":"Codex","remoteSignIn":"desktop","defaultModelId":"openai/gpt-5.5","models":[
         {"id":"openai/gpt-5.5","displayName":"GPT-5.5","reasoningTiers":["low","medium","high"]}]},
-      {"provider":"cursor","label":"Cursor","remoteSignIn":"desktop","defaultModelId":"cursor/composer-2","models":[
-        {"id":"cursor/composer-2","displayName":"Composer 2"}]}
+      {"provider":"grok","label":"Grok Build","remoteSignIn":"desktop","defaultModelId":"xai/grok-4-6","models":[
+        {"id":"xai/grok-4-6","displayName":"Grok 4.6"}]}
     ]}
     """#.utf8))
   }
@@ -226,7 +226,7 @@ enum CtoPreviewData {
         steps: [
           AgentChatFallbackStep(modelId: "openai/gpt-5.5", provider: "codex", reasoningEffort: "high"),
           AgentChatFallbackStep(modelId: "anthropic/claude-opus-5", provider: "claude", account: .mostRoom),
-          AgentChatFallbackStep(modelId: "cursor/composer-2", provider: "cursor"),
+          AgentChatFallbackStep(modelId: "xai/grok-4-6", provider: "grok"),
           // The same model on a named account: its rule shows taken on the row above.
           AgentChatFallbackStep(modelId: "anthropic/claude-opus-5", provider: "claude", account: .account(instanceId: "work"), accountLabel: "Work"),
         ],

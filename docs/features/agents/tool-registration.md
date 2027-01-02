@@ -36,9 +36,6 @@ and the same role filtering.
   restart a stale runtime whose `runtimeInfo.defaultRole` cannot serve them.
 - **Standalone-chat detection needs the env.** A managed launcher that drops
   `ADE_CHAT_SESSION_ID` turns the session into the `external` role.
-- **The shim names its brain.** The Cursor SDK worker strips `ADE_HOME` and
-  `ADE_RUNTIME_SOCKET_PATH`; without the shim's defaults its CLI would fall
-  back to `~/.ade` and could reach the stable brain from a Beta chat.
 - **No batch file on Windows when avoidable.** cmd.exe adds ~20–25 ms per call
   and ends a command at the first line feed, so `ade.cmd` cut multi-line
   `--prompt` / `--text`. Both agent environments and Terminal installs
@@ -52,7 +49,7 @@ and the same role filtering.
   standalone chats) starts a tracked CLI in a PTY. `spawnChat` (CTO operator
   tool) creates an in-app chat. Agents start work with `daex new chat`.
 - **External CLI detection uses PATH.** `agentToolsService.ts` probes Claude
-  Code, Codex, Cursor, Devin, Aider and Continue (30 s cache); shell aliases are
+  Code, Codex, Devin, Aider and Continue (30 s cache); shell aliases are
   invisible to it. It is informational only.
 - **`ask_user` is rate-limited per session** (`askUserRateLimit`, a sliding
   window over `askUserEvents`, trimmed on each check).
@@ -72,10 +69,10 @@ factory). The CTO set is delivered as:
 |---|---|
 | Claude | In-process SDK MCP server `daex-cto` (without `allowManagedMcpServersOnly`, so the user's MCP servers survive) |
 | Codex | Dynamic-tool namespace `daex_cto` in `refreshCodexDynamicTools` |
-| Cursor, Droid, OpenCode, Copilot, Pi, Muse, HTTP-capable ACP | A dedicated HTTP MCP lease (`ensureHttpMcpServer(managed, "cto")`) with a bearer header |
+| Droid, OpenCode, Copilot, Pi, Muse, HTTP-capable ACP | A dedicated HTTP MCP lease (`ensureHttpMcpServer(managed, "cto")`) with a bearer header |
 | Antigravity (stdio-only ACP) | The same HTTP MCP lease reached through `daex mcp stdio-bridge` over stdio (env-passed loopback URL + auth headers) in a private `agy acp` process |
 
-Only Claude, Codex, Cursor, OpenCode, Copilot and Antigravity can be the CTO
+Only Claude, Codex, OpenCode, Copilot and Antigravity can be the CTO
 (`CTO_LIVE_REDIRECT_PROVIDERS`). What transports advertise is
 `createCtoAdvertisedToolMap`: the runtime map through
 `applyCtoToolPackVisibility`, which trims an unloaded pack's tools to a

@@ -1,9 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnOffThread } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
+import { isEmbeddedAdeRuntime } from "../../../../desktop/src/main/services/shared/processExecution";
+import { pathKey } from "../../../../desktop/src/main/services/shared/pathCompare";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
 import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
 import type { FolderPresence } from "../../../../desktop/src/shared/projectFolderState";
 import type { WorktreeParentRef } from "../../../../desktop/src/shared/types/core";
+import { volumeOf } from "./projectRootAccessMonitor";
 import { readLinkedWorktreeParentRoot } from "./projectRoots";
 
 /**
@@ -64,6 +68,28 @@ const LAST_ANSWER_LIMIT = 512;
  */
 const lastFolderStates = new Map<string, Exclude<ProjectFolderState, "unknown">>();
 
+// Invalidate cached disk reads at the probe, even if a new list sees the
+// drive back before the previous list gets as far as this project.
+const folderGenerations = new Map<string, () => boolean>();
+
+export function folderReadGuard(rootPath: string): () => boolean {
+  const key = pathKey(rootPath);
+  const previous = folderGenerations.get(key);
+  if (previous) return previous;
+  const valid = (): boolean => folderGenerations.get(key) === valid;
+  folderGenerations.set(key, valid);
+  if (folderGenerations.size > LAST_ANSWER_LIMIT) {
+    const oldest = folderGenerations.keys().next().value;
+    if (oldest !== undefined) folderGenerations.delete(oldest);
+  }
+  return valid;
+}
+
+function markNotAnswering(rootPath: string): void {
+  notAnswering.add(rootPath);
+  folderGenerations.delete(pathKey(rootPath));
+}
+
 function rememberFolderState(rootPath: string, state: ProjectFolderState): void {
   if (state === "unknown") return;
   lastFolderStates.delete(rootPath);
@@ -104,7 +130,8 @@ function volumeRoots(rootPath: string): string[] {
 
 /** Whether `root` is a mount point: another device than its parent folder. */
 async function isMountPoint(root: string): Promise<boolean> {
-  const [own, parent] = await Promise.all([fs.promises.stat(root), fs.promises.stat(path.dirname(root))]);
+  const own = await fs.promises.stat(root);
+  const parent = await fs.promises.stat(path.dirname(root));
   return own.dev !== parent.dev;
 }
 
@@ -160,19 +187,205 @@ function answerWithin(entry: PresenceEntry, budgetMs: number): ProjectFolderStat
   return entry.state;
 }
 
+// Node runs this same self-contained function with -e. Only indexes and
+// error codes travel back. A child can confirm presence, never deletion.
+export const FOLDER_PROBE_COMMAND = "__ade-folder-probe";
+
+export async function runFolderProbeBatch(stat: typeof fs.promises.stat): Promise<void> {
+  try {
+    let input = "";
+    for await (const chunk of process.stdin.setEncoding("utf8")) {
+      input += chunk;
+      if (input.length > 1024 * 1024) throw new Error("Oversize folder batch");
+    }
+    const roots: unknown = JSON.parse(input);
+    if (!Array.isArray(roots) || roots.length > 512 || !roots.every((root) => typeof root === "string")) {
+      throw new Error("Invalid folder batch");
+    }
+    await Promise.all(roots.map(async (root, index) => {
+      let result = "unknown";
+      try {
+        if ((await stat(root)).isDirectory()) result = "present";
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") result = code ?? "error";
+      }
+      // Flush individual answers even when a sibling hangs or the CLI exits.
+      await new Promise<void>((resolve, reject) => {
+        process.stdout.write(index + " " + result + "\n", (error) => error ? reject(error) : resolve());
+      });
+    }));
+  } catch {
+    // The parent reports failure. Never print input or a path-bearing error.
+    process.exitCode = 1;
+  }
+}
+
+type ProbeLogger = { warn(event: string, meta: Record<string, unknown>): void };
+let probeLogger: ProbeLogger | undefined;
+export function configureFolderProbeLogger(logger: ProbeLogger): void {
+  probeLogger = logger;
+}
+
+const nextWarning = new Map<string, number>();
+function warnProbe(stage: "spawn" | "stat" | "child", code?: string): void {
+  const now = Date.now();
+  if (!probeLogger || now < (nextWarning.get(stage) ?? 0)) return;
+  nextWarning.set(stage, now + 60_000);
+  const reason = code && ["ENOENT", "EACCES", "EPERM", "EIO", "EAGAIN", "EMFILE", "ENFILE", "ENOMEM", "ETIMEDOUT"].includes(code)
+    ? code : "other";
+  probeLogger.warn("project_folder.probe_failed", { stage, reason });
+}
+
+type PendingProbe = {
+  root: string;
+  volume: string;
+  group: string;
+  ready: boolean;
+  take(): void;
+  resolve(state: ProjectFolderState): void;
+};
+
+async function isolatedFolderProbes(batch: PendingProbe[]): Promise<void> {
+  const args = isEmbeddedAdeRuntime()
+    ? [FOLDER_PROBE_COMMAND]
+    : ["-e", "(" + runFolderProbeBatch.toString() + ")(require('node:fs').promises.stat)"];
+  try {
+    const child = spawnOffThread(process.execPath, args, {
+      envPatch: {
+        ELECTRON_RUN_AS_NODE: "1", NODE_OPTIONS: undefined,
+        ADE_CLI_NO_DELEGATE: "1", DAEX_CLI_NO_DELEGATE: "1",
+      },
+    });
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => child.kill("SIGKILL"), 1_500);
+      let pending = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        const lines = (pending + chunk.toString("utf8")).split("\n");
+        pending = lines.pop() ?? "";
+        for (const line of lines) {
+          const match = /^(\d+) (\w+)$/.exec(line);
+          if (!match) continue;
+          const probe = batch[Number(match[1])];
+          if (!probe) continue;
+          if (match[2] !== "present" && match[2] !== "unknown") warnProbe("stat", match[2]);
+          probe.resolve(match[2] === "present" ? "present" : "unknown");
+        }
+      });
+      child.once("error", (error: NodeJS.ErrnoException) => {
+        clearTimeout(timer);
+        warnProbe("spawn", error.code);
+        resolve();
+      });
+      child.once("close", (code: number | null) => {
+        clearTimeout(timer);
+        if (code !== 0) warnProbe("child", code === null ? "ETIMEDOUT" : undefined);
+        resolve();
+      });
+      child.stdin.end(JSON.stringify(batch.map((probe) => probe.root)));
+    });
+  } catch (error) {
+    warnProbe("spawn", (error as NodeJS.ErrnoException).code);
+  } finally {
+    for (const probe of batch) probe.resolve("unknown");
+  }
+}
+
+// Reserve one parent worker even if two root monitors stall. Keep each
+// volume reserved until its OS request or child actually finishes.
+const waitingProbes = new Set<PendingProbe>();
+const busyVolumes = new Set<string>();
+let poolBusy = false;
+let children = 0;
+
+async function pooledProbe(root: string): Promise<ProjectFolderState> {
+  try {
+    return (await fs.promises.stat(root)).isDirectory() ? "present" : "gone";
+  } catch (error) {
+    if (isMissing(error as NodeJS.ErrnoException)) return absentFolderState(root);
+    warnProbe("stat", (error as NodeJS.ErrnoException).code);
+    return "unknown";
+  }
+}
+
+function dispatchProbes(): void {
+  for (const first of waitingProbes) {
+    if (poolBusy && children >= 2) break;
+    if (busyVolumes.has(first.volume)) continue;
+    if (!poolBusy) {
+      first.take();
+      poolBusy = true;
+      busyVolumes.add(first.volume);
+      void pooledProbe(first.root).then(first.resolve).finally(() => {
+        busyVolumes.delete(first.volume);
+        poolBusy = false;
+        dispatchProbes();
+      });
+    } else if (first.ready) {
+      // Take siblings together before their individual timers fire. One
+      // process per folder would exhaust the deadline on healthy drives.
+      const batch: PendingProbe[] = [];
+      let size = 2;
+      for (const probe of waitingProbes) {
+        if (probe.group !== first.group || busyVolumes.has(probe.volume)) continue;
+        size += JSON.stringify(probe.root).length + 1;
+        if (size > 1024 * 1024 || batch.length >= 512) break;
+        probe.take();
+        batch.push(probe);
+      }
+      if (!batch.length) continue;
+      children++;
+      for (const probe of batch) busyVolumes.add(probe.volume);
+      void isolatedFolderProbes(batch).finally(() => {
+        for (const probe of batch) busyVolumes.delete(probe.volume);
+        children--;
+        dispatchProbes();
+      });
+    }
+  }
+}
+
+function probeFolder(root: string): Promise<ProjectFolderState> {
+  const device = volumeOf(root);
+  const volume = pathKey(device);
+  // For ordinary Unix paths volumeOf returns the path itself. They can
+  // share an overflow process without changing their admission keys.
+  const group = process.platform !== "win32" && device === root && !volumeRoots(root).length ? "" : volume;
+  return new Promise((resolve) => {
+    const probe: PendingProbe = {
+      root, volume, group, resolve, ready: false,
+      take() {
+        waitingProbes.delete(probe);
+        clearTimeout(slow);
+        clearTimeout(expiry);
+      },
+    };
+    const slow = setTimeout(() => {
+      probe.ready = true;
+      dispatchProbes();
+    }, FOLDER_ANSWER_MS);
+    const expiry = setTimeout(() => {
+      probe.take();
+      resolve("unknown");
+    }, FOLDER_CHECK_BUDGET_MS);
+    waitingProbes.add(probe);
+    dispatchProbes();
+  });
+}
+
 function startCheck(rootPath: string): PresenceEntry {
   const entry: PresenceEntry = { startedAt: Date.now(), settledAt: null, state: null, check: Promise.resolve() };
-  entry.check = fs.promises.stat(rootPath).then(
-    (stat): ProjectFolderState | Promise<ProjectFolderState> => (stat.isDirectory() ? "present" : "gone"),
-    (error: NodeJS.ErrnoException) => (isMissing(error) ? absentFolderState(rootPath) : "unknown"),
-  ).then((state) => {
+  entry.check = probeFolder(rootPath).then((state) => {
     entry.state = state;
     entry.settledAt = Date.now();
     // By the usual wait, not `FOLDER_ANSWER_MS`: a busy brain alone takes that long to hear of a deleted folder.
     const answer = answerWithin(entry, FOLDER_CHECK_BUDGET_MS);
     rememberFolderState(rootPath, answer);
-    if (answer === "unknown") notAnswering.add(rootPath);
-    else notAnswering.delete(rootPath);
+    if (answer === "unknown") markNotAnswering(rootPath);
+    else {
+      if (answer !== "present") folderGenerations.delete(pathKey(rootPath));
+      notAnswering.delete(rootPath);
+    }
   });
   folderPresence.set(rootPath, entry);
   return entry;
@@ -183,7 +396,10 @@ async function checkFolderState(rootPath: string, budgetMs: number, fresh: boole
   const now = Date.now();
   // One stat at a time per folder. One still pending past the budget is on
   // a hung mount: answer unknown at once instead of waiting it out again.
-  if (cached && cached.settledAt === null && now - cached.startedAt >= budgetMs) return "unknown";
+  if (cached && cached.settledAt === null && now - cached.startedAt >= budgetMs) {
+    markNotAnswering(rootPath);
+    return "unknown";
+  }
   const entry = cached && (cached.settledAt === null || (!fresh && entryFresh(cached, now))) ? cached : startCheck(rootPath);
   await entry.check;
   return answerWithin(entry, budgetMs);
@@ -191,7 +407,7 @@ async function checkFolderState(rootPath: string, budgetMs: number, fresh: boole
 
 /**
  * Where each project's folder stands, by index. Async stats on the thread
- * pool, all at once, under one deadline: nothing blocks the event loop.
+ * pool under one deadline: nothing blocks the event loop.
  * `fresh` re-checks folders whose answer is cached (a pending check is still
  * shared), for a caller about to act on the answer, like a prune.
  */
@@ -210,7 +426,7 @@ export async function readProjectFolderStates(
     checkFolderState(record.rootPath, budgetMs, options.fresh === true).then((value) => { states[index] = value; })));
   await withTimeout(checks, budgetMs);
   for (const { rootPath } of records) {
-    if (folderPresence.get(rootPath)?.settledAt === null) notAnswering.add(rootPath);
+    if (folderPresence.get(rootPath)?.settledAt === null) markNotAnswering(rootPath);
   }
   // A copy, so a stat that lands after the deadline can't change an answer
   // that was already sent.
@@ -227,7 +443,7 @@ export async function readProjectFolderStates(
 export function folderIsNotAnswering(rootPath: string): boolean {
   const entry = folderPresence.get(rootPath);
   const now = Date.now();
-  if (entry && entry.settledAt === null && now - entry.startedAt >= FOLDER_ANSWER_MS) return true;
+  if (entry && entry.settledAt === null && now - entry.startedAt >= FOLDER_ANSWER_MS) markNotAnswering(rootPath);
   if (!notAnswering.has(rootPath)) return false;
   if (!entry || !entryFresh(entry, now)) startCheck(rootPath);
   return true;

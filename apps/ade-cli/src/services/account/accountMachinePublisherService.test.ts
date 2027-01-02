@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -875,49 +876,47 @@ describe("account machine publisher health", () => {
     service.dispose();
   });
 
-  it("reports a sustained publish failure once per episode, five minutes in", async () => {
-    let clock = 0;
-    let succeeds = false;
-    const onSustainedFailure = vi.fn();
-    const service = createAccountMachinePublisherService({
-      getAccessToken: async () => "account-token",
-      getAccountStatus: () => ({ signedIn: true, sessionReadState: "available" as const }),
-      getSnapshot: async () => snapshot(),
-      getMachineKey: () => "machine-studio",
-      directoryBaseUrl: () => "https://directory.example",
-      fetchImpl: vi.fn(async () => succeeds
-        ? new Response(null, { status: 204 })
-        : new Response(null, { status: 503 })),
-      now: () => clock,
-      onSustainedFailure,
-    });
-
-    await service.publishNow();
-    // Four minutes of failing is a bad afternoon, not yet a broken machine.
-    clock = 240_000;
-    await service.publishNow();
-    expect(onSustainedFailure).not.toHaveBeenCalled();
-
-    clock = 301_000;
-    await service.publishNow();
-    expect(onSustainedFailure).toHaveBeenCalledTimes(1);
-    expect(onSustainedFailure).toHaveBeenCalledWith({ code: "http_error" });
-
-    // Still failing: one report per episode, never one per attempt.
-    clock = 600_000;
-    await service.publishNow();
-    expect(onSustainedFailure).toHaveBeenCalledTimes(1);
-
-    // Recovered and broken again: a genuinely new episode may report again.
-    succeeds = true;
-    clock = 700_000;
-    await service.publishNow();
-    succeeds = false;
-    clock = 800_000;
-    await service.publishNow();
-    clock = 1_101_000;
-    await service.publishNow();
-    expect(onSustainedFailure).toHaveBeenCalledTimes(2);
+  it("reports a sustained publish failure once per episode even if issue delivery throws", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      let clock = 0;
+      let status = 503;
+      const onSustainedFailure = vi.fn();
+      const service = createAccountMachinePublisherService({
+        getAccessToken: async () => "account-token",
+        getAccountStatus: () => ({ signedIn: true, sessionReadState: "available" as const }),
+        getSnapshot: async () => snapshot(),
+        getMachineKey: () => "machine-studio",
+        directoryBaseUrl: () => "https://directory.example",
+        fetchImpl: async () => new Response(null, { status }),
+        now: () => clock,
+        onSustainedFailure,
+      });
+      const publish = (at: number, response = 503) => {
+        clock = at;
+        status = response;
+        return service.publishNow();
+      };
+      try {
+        await publish(0, 403);
+        await publish(240_000, 403);
+        expect(onSustainedFailure).not.toHaveBeenCalled();
+        expect(issues).toEqual([]);
+        await publish(301_000);
+        expect(issues).toEqual([]);
+        await publish(450_000);
+        expect(onSustainedFailure).toHaveBeenCalledWith({ code: "http_error" });
+        await publish(602_000);
+        expect(onSustainedFailure).toHaveBeenCalledTimes(1);
+        expect(issues).toEqual([["brain", "account_publish", "directory_stalled_http_5xx"]]);
+        await publish(700_000, 204);
+        expect(service.getPublisherHealth().state).toBe("published");
+        await publish(800_000);
+        await publish(1_101_000);
+        expect(onSustainedFailure).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    }, { throwOnCapture: true });
   });
 
   it("captures one account-session-unreadable event per unreadable episode", async () => {
@@ -1802,8 +1801,9 @@ describe("account machine registration publisher", () => {
     expect(buildAccountMachineRegistration({
       machineKey: "machine-studio",
       snapshot: routeSnapshot(),
+      keptSeparate: true,
       install: { channel: "alpha", adeHome: "~/.ade-alpha" },
-    })).toMatchObject({ channel: "alpha", adeHome: "~/.ade-alpha" });
+    })).toMatchObject({ channel: "alpha", adeHome: "~/.ade-alpha", keptSeparate: true });
   });
 
   it("publishes health-validated routes without honoring the legacy relay toggle bit", () => {

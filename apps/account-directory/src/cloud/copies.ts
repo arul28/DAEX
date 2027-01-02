@@ -28,7 +28,8 @@ import {
 import { bindCopyLaunchStatement, launchCodeStillJoins, machineLaunchMinVersion, openCopyLaunchJoin, prepareCopyLaunch, readLaunch } from "./launches";
 import { askedSize, cloudSizeFor, cloudSizeForTier, sizeFactsOf, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
-import { deleteComputer, isPendingId, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { isPendingId, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { deleteThroughGate } from "./deleteGate";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 
 /**
@@ -402,10 +403,11 @@ async function undoCopy(env: CloudEnv, job: JobRow, ctx: JobContext, why: "faile
   }
   if (!targetId) return true;
   const target = await ownedComputer(env, job.user_id, targetId);
-  if (!target) return true;
+  if (!target || target.mac_delete_after_save_at != null) return true;
   try {
-    await deleteComputer(env, ctx.provider, target, { who: "copy", reason: why === "cancelled" ? "copy_cancelled" : "copy_failed" }, ctx.now);
-    return true;
+    const gone = await deleteThroughGate(env, ctx.provider, target, { who: "copy", reason: why === "cancelled" ? "copy_cancelled" : "copy_failed" }, { ask: { at: ctx.now, ownJob: job.job_id, save: "none" } });
+    if (!gone.ok) logCloud("cloud.copy_target_delete_failed", { jobId: job.job_id, code: gone.code });
+    return gone.ok;
   } catch (error) {
     logCloud("cloud.copy_target_delete_failed", { jobId: job.job_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return false;

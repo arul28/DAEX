@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -299,7 +300,9 @@ struct WorkSmartLink: Equatable {
     // Only ids this build's catalog knows: an unknown one stays a generic ADE
     // link, exactly as on the desktop.
     case "settings":
-      return segments.count == 2 && WorkSettingsCatalog.settings[segments[1].lowercased()] != nil ? .setting : nil
+      guard segments.count == 2 else { return nil }
+      let id = segments[1].lowercased()
+      return WorkSettingsCatalog.settings[id] != nil || WorkSettingsCatalog.pages[id] != nil ? .setting : nil
     case "open":
       return segments.count == 2 && WorkSettingsCatalog.places[segments[1].lowercased()] != nil ? .place : nil
     default:
@@ -335,7 +338,9 @@ struct WorkSmartLink: Equatable {
     case .artifact: return "Artifact \(shortId(segments[1]))"
     case .branch: return segments[4...].joined(separator: "/")
     case .linearIssue: return segments[1].uppercased()
-    case .setting: return WorkSettingsCatalog.settings[segments[1].lowercased()]?.path
+    case .setting:
+      let id = segments[1].lowercased()
+      return WorkSettingsCatalog.settings[id]?.path ?? WorkSettingsCatalog.pages[id]?.path
     case .place: return WorkSettingsCatalog.places[segments[1].lowercased()]
     default:
       return nil
@@ -430,6 +435,7 @@ struct WorkChatMention: Equatable {
     /// One of the account's machines, by machine key. Read-only by contract:
     /// the expansion tells the agent it may only read from it.
     case machine
+    case cloud
     case mcp
     /// A scout on the account, by its id (`@bot:<id>`): the mention asks it.
     case bot
@@ -443,6 +449,7 @@ struct WorkChatMention: Equatable {
       case .terminal: return "term"
       case .pullRequest: return "pr"
       case .machine: return "mac"
+      case .cloud: return "cloud"
       case .mcp: return "mcp"
       case .bot: return "bot"
       }
@@ -455,6 +462,7 @@ struct WorkChatMention: Equatable {
       case "term": return .terminal
       case "pr": return .pullRequest
       case "mac": return .machine
+      case "cloud": return .cloud
       case "mcp": return .mcp
       case "bot": return .bot
       default: return nil
@@ -483,7 +491,7 @@ struct WorkChatMention: Equatable {
       case .lane: return .lane
       case .terminal: return .terminal
       case .pullRequest: return .pullRequest
-      case .machine: return .machine
+      case .machine, .cloud: return .machine
       case .mcp: return .mcp
       case .bot: return .bot
       }
@@ -505,6 +513,7 @@ struct WorkChatMention: Equatable {
     case .lane: return "Lane \(short)"
     case .terminal: return "Terminal \(short)"
     case .pullRequest: return "PR \(short)"
+    case .cloud: return WorkCloudOffload.parts(id).joined(separator: " · ")
     case .machine: return "Machine \(short)"
     case .mcp: return "MCP \(id)"
     case .bot: return "\(Brand.botNoun.prefix(1).uppercased())\(Brand.botNoun.dropFirst()) \(short)"
@@ -523,7 +532,7 @@ enum WorkChatMentionDetector {
   // and the token must sit at a word boundary so emails and `foo@chat:bar`
   // substrings never match.
   private static let regex = try! NSRegularExpression(
-    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|mcp|bot):([A-Za-z0-9._-]+)",
+    pattern: "(?:^|[\\s(\\[{,])@(chat|lane|term|pr|mac|cloud|mcp|bot):((?:(?<=@cloud:)linux\\?size=(?:small|medium|large|xlarge|(?:c|vm)-[1-9]\\d{0,2}x[1-9]\\d{0,3})\\b)|[A-Za-z0-9._-]*[A-Za-z0-9_-])",
     options: []
   )
 
@@ -652,6 +661,402 @@ func workAccountMachinePresence(_ machine: AccountMachine, nowMs: Double) -> Str
 
 // MARK: - Model mentions
 
+/// Wire identity from shared/mentionConnection.ts. Resolve a draft only by
+/// matching a canonical token regenerated from this destination's live rows.
+/// Never decode arbitrary draft text into a label, payer or launch setting.
+enum WorkMentionConnection {
+  struct DecodedPick: Equatable {
+    let target: ConnectionTarget
+    let selection: ConnectionSelection
+    let modelId: String
+  }
+
+  enum MentionModelRefReason: String, Equatable {
+    case otherMachine = "other-machine"
+    case notSignedIn = "not-signed-in"
+  }
+
+  struct MentionModelRefMachine: Equatable, Hashable {
+    let machineKey: String?
+    let name: String
+    let online: Bool
+  }
+
+  struct MentionModelRef: Equatable {
+    let reason: MentionModelRefReason
+    let harness: String
+    let modelId: String
+    let machines: [MentionModelRefMachine]
+
+    var badgeLabel: String {
+      switch reason {
+      case .notSignedIn:
+        return "Sign in"
+      case .otherMachine:
+        return WorkMentionConnection.formatCrossMachineBadge(machines)
+      }
+    }
+  }
+
+  /// Shared cross-machine badge formatter matching TS `chips.ts` / `formatCrossMachineBadge`:
+  /// `"on <Name>"`, `"on <Name> +N"`, `"last seen on <Name>"`, or `"last seen on <Name> +N"`.
+  static func formatCrossMachineBadge(_ machines: [MentionModelRefMachine]) -> String {
+    let extra = machines.count > 1 ? " +\(machines.count - 1)" : ""
+    if let first = machines.first(where: \.online) {
+      return "on \(first.name)\(extra)"
+    }
+    if let first = machines.first {
+      return "last seen on \(first.name)\(extra)"
+    }
+    return "Other machine"
+  }
+
+  private static let pickPrefix = "pick.v1."
+  private static let refPrefix = "pick.ref.v1."
+  private static let suffix = ".end"
+  private static let maxTokenBytes = 4096
+  private static let maxRefMachines = 16
+  private static let maxRefMachineNameLength = 120
+
+  static func reserved(_ id: String) -> Bool { id.utf8.starts(with: "pick.".utf8) }
+  static func isBound(_ id: String) -> Bool { id.utf8.starts(with: pickPrefix.utf8) }
+  static func isRef(_ id: String) -> Bool { id.utf8.starts(with: refPrefix.utf8) }
+
+  private static func decodeBase64Url(_ body: Substring) -> Data? {
+    var normalized = body
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+    normalized += String(repeating: "=", count: (4 - normalized.utf8.count % 4) % 4)
+    return Data(base64Encoded: normalized)
+  }
+
+  private static func encodeBase64Url(_ value: Any) -> String? {
+    guard let data = try? JSONSerialization.data(withJSONObject: value, options: .withoutEscapingSlashes) else {
+      return nil
+    }
+    return data.base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+
+  static func decodePick(_ token: String) -> DecodedPick? {
+    guard token.utf8.count <= maxTokenBytes, token.hasPrefix(pickPrefix), token.hasSuffix(suffix) else { return nil }
+    guard let bytes = decodeBase64Url(token.dropFirst(pickPrefix.count).dropLast(suffix.count)),
+          let fields = try? JSONDecoder().decode([String?].self, from: bytes), fields.count == 6,
+          let key = fields[0], let raw = fields[1], let harness = ConnectionHarness(rawValue: raw),
+          let source = fields[2], let id = fields[3], let model = fields[5] else { return nil }
+    let target = ConnectionTarget(machineKey: key, harness: harness)
+    let selection = ConnectionSelection(source: source, id: id, keyVersion: fields[4])
+    guard encode(target: target, selection: selection, modelId: model) == token else { return nil }
+    return DecodedPick(target: target, selection: selection, modelId: model)
+  }
+
+  private static func validRawModelId(_ modelId: String) -> Bool {
+    guard !modelId.isEmpty, modelId.utf16.count <= 512, !reserved(modelId),
+          let first = modelId.unicodeScalars.first, let last = modelId.unicodeScalars.last,
+          !ApiConnectionValidation.isTrimWhitespace(first), !ApiConnectionValidation.isTrimWhitespace(last),
+          !modelId.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return false }
+    return true
+  }
+
+  private static func validRefHarness(_ value: String) -> Bool {
+    !["__proto__", "constructor", "prototype"].contains(value)
+      && value.range(of: #"\A[a-z][a-z0-9_-]{0,63}\z"#, options: .regularExpression) != nil
+  }
+
+  private static func validMachineName(_ value: String) -> Bool {
+    guard !value.isEmpty, value.utf16.count <= maxRefMachineNameLength,
+          let first = value.unicodeScalars.first, let last = value.unicodeScalars.last,
+          !ApiConnectionValidation.isTrimWhitespace(first), !ApiConnectionValidation.isTrimWhitespace(last),
+          !value.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return false }
+    return true
+  }
+
+  /// Canonical wire format matching `encodeMentionModelRef` in `shared/mentionConnection.ts`:
+  /// `pick.ref.v1.<b64url(JSON([reason, harness, modelId, [[machineKey, name, "online"|"offline"]]]))>.end`
+  static func encodeRef(_ input: MentionModelRef) -> String? {
+    guard validRefHarness(input.harness), validRawModelId(input.modelId) else { return nil }
+    switch input.reason {
+    case .notSignedIn:
+      guard input.machines.isEmpty else { return nil }
+    case .otherMachine:
+      guard !input.machines.isEmpty, input.machines.count <= maxRefMachines else { return nil }
+    }
+    var tuples: [[String]] = []
+    tuples.reserveCapacity(input.machines.count)
+    for machine in input.machines {
+      let key = machine.machineKey ?? ""
+      if !key.isEmpty, !identifier(key) { return nil }
+      guard validMachineName(machine.name) else { return nil }
+      tuples.append([key, machine.name, machine.online ? "online" : "offline"])
+    }
+    let fields: [Any] = [input.reason.rawValue, input.harness, input.modelId, tuples]
+    guard let payload = encodeBase64Url(fields) else { return nil }
+    let token = "\(refPrefix)\(payload)\(suffix)"
+    return token.utf8.count <= maxTokenBytes ? token : nil
+  }
+
+  static func decodeRef(_ token: String) -> MentionModelRef? {
+    guard token.utf8.count <= maxTokenBytes, token.hasPrefix(refPrefix), token.hasSuffix(suffix) else { return nil }
+    guard let bytes = decodeBase64Url(token.dropFirst(refPrefix.count).dropLast(suffix.count)),
+          let parsed = try? JSONSerialization.jsonObject(with: bytes, options: []) as? [Any],
+          parsed.count == 4,
+          let rawReason = parsed[0] as? String,
+          let reason = MentionModelRefReason(rawValue: rawReason),
+          let harness = parsed[1] as? String,
+          let modelId = parsed[2] as? String,
+          let rawMachines = parsed[3] as? [Any] else { return nil }
+    var machines: [MentionModelRefMachine] = []
+    machines.reserveCapacity(rawMachines.count)
+    for item in rawMachines {
+      guard let row = item as? [Any], row.count == 3,
+            let key = row[0] as? String,
+            let name = row[1] as? String,
+            let status = row[2] as? String,
+            status == "online" || status == "offline" else { return nil }
+      machines.append(MentionModelRefMachine(
+        machineKey: key.isEmpty ? nil : key,
+        name: name,
+        online: status == "online"
+      ))
+    }
+    let decoded = MentionModelRef(reason: reason, harness: harness, modelId: modelId, machines: machines)
+    return encodeRef(decoded) == token ? decoded : nil
+  }
+
+  static func refDisplayName(_ ref: MentionModelRef) -> String {
+    if let known = WorkModelMentionDirectory.shared.entry(for: ref.modelId)?.title, !known.isEmpty {
+      return known
+    }
+    if let known = workKnownModelDisplayName(ref.modelId), !known.isEmpty {
+      return known
+    }
+    if let pretty = workPrettyModelNameFromId(ref.modelId), !pretty.isEmpty {
+      return pretty
+    }
+    return ref.modelId.split(separator: "/").last.map(String.init) ?? ref.modelId
+  }
+
+  /// A sent message has no editable inventory. A canonical reference can
+  /// name its harness there without claiming the account is still available.
+  static func recordedHarness(_ token: String) -> ConnectionHarness? {
+    if let pick = decodePick(token) { return pick.target.harness }
+    if let ref = decodeRef(token) { return ConnectionHarness(rawValue: ref.harness) }
+    return nil
+  }
+
+  /// Text-only surfaces (draft snippets, row titles, VoiceOver) have no
+  /// verified inventory. Only the displayed string changes, never the draft.
+  static func preview(_ text: String) -> String {
+    guard text.contains("@model:pick.") else { return text }
+    let display = NSMutableString(string: text)
+    for mention in WorkModelMentionDetector.mentions(in: display, forPreview: true).reversed() where reserved(mention.modelId) {
+      let label: String
+      if let ref = decodeRef(mention.modelId) {
+        label = "\(refDisplayName(ref)) · \(ref.badgeLabel)"
+      } else if let pick = decodePick(mention.modelId) {
+        label = "\(pick.target.harness.label) model"
+      } else {
+        label = "Unavailable model"
+      }
+      display.replaceCharacters(in: mention.range, with: "[\(label)]")
+    }
+    return display as String
+  }
+
+  private static func identifier(_ value: String) -> Bool {
+    !["__proto__", "constructor", "prototype"].contains(value)
+      && value.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9._:#-]{0,191}\z"#, options: .regularExpression) != nil
+  }
+
+  static func encode(target: ConnectionTarget, selection: ConnectionSelection, modelId: String) -> String? {
+    let harness = target.harness
+    let id = selection.id
+    let source = selection.source
+    guard identifier(target.machineKey), identifier(source), identifier(id),
+          validRawModelId(modelId) else { return nil }
+    if id.hasPrefix("account:") {
+      guard selection.keyVersion == nil, identifier(String(id.dropFirst(8))),
+            harness == .opencode ? !target.isCloud && selection.acceptsOpenCodeModel(modelId) : source == harness.accountSource,
+            harness != .antigravity || id == "account:google",
+            harness != .copilot || id == "account:github" else { return nil }
+    } else {
+      guard let version = selection.keyVersion,
+            version.range(of: #"\A[A-Za-z0-9._:+/=~-]{1,256}\z"#, options: .regularExpression) != nil else { return nil }
+      if id.hasPrefix("api:") {
+        guard ConnectionRoute.validId(String(id.dropFirst(4))), harness != .antigravity else { return nil }
+        if source == "opencode" || source == "opencode-go" {
+          guard harness == .opencode,
+                ApiConnectionValidation.openCodeConsoleModelSource(modelId) == source else { return nil }
+        } else if ConnectionHarness.allCases.contains(where: { $0.accountSource == source }) { return nil }
+        if harness != .opencode, !ApiConnectionValidation.isValidModelId(modelId) { return nil }
+      } else {
+        guard harness.nativeKeyProvider?.rawValue == source,
+              id == "key:\(source):default",
+              harness != .antigravity || workGeminiKeySupports(modelId) else { return nil }
+      }
+    }
+    if harness == .opencode {
+      let generic = id.hasPrefix("api:") && source != "opencode" && source != "opencode-go"
+      guard openCodeRegistryParts(modelId)?.source == (generic ? "daex-\(id.dropFirst(4))" : source) else { return nil }
+    }
+    let version: Any = selection.keyVersion ?? (NSNull() as Any)
+    let fields: [Any] = [target.machineKey, harness.rawValue, source, id, version, modelId]
+    guard let payload = encodeBase64Url(fields) else { return nil }
+    let token = "\(pickPrefix)\(payload)\(suffix)"
+    return token.utf8.count <= maxTokenBytes ? token : nil
+  }
+}
+
+/// Computes which other connected DAEX machines can run a given `(harness, modelId)`
+/// strictly from cached account metadata (`AccountMachine.inventory`, `ApiConnectionItem`
+/// `whereScope`, `NativeKeySource` `whereScope`, and `CloudAccountSignIns`).
+/// Never makes network requests and never wakes sleeping or offline machines.
+enum WorkCrossMachineModelAvailability {
+  struct Snapshot {
+    let currentMachineKey: String?
+    let currentIsCloud: Bool
+    let machines: [AccountMachine]
+    let apiConnections: [ApiConnectionItem]
+    let nativeKeys: [NativeKeySource]
+    let cloudSignIns: CloudAccountSignIns?
+
+    @MainActor
+    static func current(place: WorkPayerPlace) -> Snapshot {
+      Snapshot(
+        currentMachineKey: place.machineKey,
+        currentIsCloud: place.isCloud,
+        machines: AccountService.shared.machines,
+        apiConnections: ApiConnectionsStore.shared.connections,
+        nativeKeys: ApiConnectionsStore.shared.nativeKeys,
+        cloudSignIns: AccountCloudLaunchStore.shared.currentAccountSignIns
+      )
+    }
+
+    private static func normalizeInventoryProvider(_ raw: String) -> String {
+      switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+      case "anthropic": return "claude"
+      case "openai": return "codex"
+      case "github-copilot": return "copilot"
+      case "xai": return "grok"
+      case let other: return other
+      }
+    }
+
+    /// Other DAEX machines (online first, then offline by lastSeenAt) where
+    /// `(harness, modelId)` is available according to cached metadata.
+    func machines(forHarness harness: String, modelId: String) -> [WorkMentionConnection.MentionModelRefMachine] {
+      let normalizedHarness = Self.normalizeInventoryProvider(harness)
+      guard !normalizedHarness.isEmpty else { return [] }
+      let connectionHarness = ConnectionHarness(rawValue: normalizedHarness)
+
+      struct Candidate {
+        let machine: WorkMentionConnection.MentionModelRefMachine
+        let lastSeenAt: Double
+      }
+      var byKey: [String: Candidate] = [:]
+
+      func hasConnectionAccess(machineKey: String, keptSeparate: Bool) -> Bool {
+        if normalizedHarness == "grok" {
+          return nativeKeys.contains { key in
+            key.nativeKeyRef.provider == "xai"
+              && key.whereScope.allowsMachine(machineKey, keptSeparate: keptSeparate)
+          }
+        }
+        guard let h = connectionHarness else { return false }
+        if let nativeProvider = h.nativeKeyProvider {
+          let nativeAllowed = nativeKeys.contains { key in
+            key.nativeKeyRef.provider == nativeProvider.rawValue
+              && key.whereScope.allowsMachine(machineKey, keptSeparate: keptSeparate)
+              && (h != .antigravity || workGeminiKeySupports(modelId))
+          }
+          if nativeAllowed { return true }
+        }
+        return apiConnections.contains { item in
+          guard item.effectiveHarnesses.contains(h),
+                item.whereScope.allowsMachine(machineKey, keptSeparate: keptSeparate) else { return false }
+          if let ref = item.nativeKeyRef {
+            let refAllowed = nativeKeys.contains {
+              $0.nativeKeyRef == ref && $0.whereScope.allowsMachine(machineKey, keptSeparate: keptSeparate)
+            }
+            guard refAllowed else { return false }
+          }
+          if h == .opencode, item.openCodeConsole != true, let parts = openCodeRegistryParts(modelId) {
+            return item.models.contains(parts.modelId) || item.models.contains(modelId)
+          }
+          return item.models.contains(modelId)
+        }
+      }
+
+      for machine in machines {
+        let isCloudMachine = machine.cloud != nil || machine.machineKey == IntegrationWhereScope.cloudKey
+        if currentIsCloud && isCloudMachine { continue }
+        if let currentMachineKey, !currentMachineKey.isEmpty, machine.machineKey == currentMachineKey { continue }
+        let effectiveKey = isCloudMachine ? IntegrationWhereScope.cloudKey : machine.machineKey
+        // Conservative default: an unknown `keptSeparate` on a personal computer blocks shared scopes.
+        let keptSeparate = isCloudMachine ? false : (machine.keptSeparate ?? true)
+        let hasInventory = machine.inventory?.providers.contains {
+          Self.normalizeInventoryProvider($0.provider) == normalizedHarness && ($0.accounts > 0 || $0.models > 0)
+        } ?? false
+        guard hasInventory || hasConnectionAccess(machineKey: effectiveKey, keptSeparate: keptSeparate) else { continue }
+        let online = machine.online && machine.sleepState != .asleep
+        let cleanName = machine.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else { continue }
+        let key = effectiveKey
+        let entry = Candidate(
+          machine: WorkMentionConnection.MentionModelRefMachine(
+            machineKey: key,
+            name: String(cleanName.prefix(120)),
+            online: online
+          ),
+          lastSeenAt: machine.lastSeenAt ?? 0
+        )
+        if let existing = byKey[key] {
+          if (entry.machine.online && !existing.machine.online) || entry.lastSeenAt > existing.lastSeenAt {
+            byKey[key] = entry
+          }
+        } else {
+          byKey[key] = entry
+        }
+      }
+
+      // If we are on a local machine, also check cached DAEX Cloud sign-ins/keys
+      // without waking any resting Cloud computer.
+      if !currentIsCloud {
+        var cloudHasModel = hasConnectionAccess(machineKey: IntegrationWhereScope.cloudKey, keptSeparate: false)
+        if !cloudHasModel, let signIns = cloudSignIns, !signIns.unknown {
+          let carriedEnabled = signIns.carriedOn?.enabled ?? true
+          let carried = carriedEnabled && ((signIns.carriedOn?.providers[normalizedHarness] ?? signIns.carried[normalizedHarness]) == true)
+          let keyState = signIns.launchKeyState(normalizedHarness)
+          let keyAllowed = (keyState == .automatic || keyState == .explicit)
+            && (connectionHarness != .antigravity || workGeminiKeySupports(modelId))
+          cloudHasModel = carried || keyAllowed
+        }
+        if cloudHasModel, byKey[IntegrationWhereScope.cloudKey] == nil {
+          byKey[IntegrationWhereScope.cloudKey] = Candidate(
+            machine: WorkMentionConnection.MentionModelRefMachine(
+              machineKey: IntegrationWhereScope.cloudKey,
+              name: Brand.cloudName,
+              online: false
+            ),
+            lastSeenAt: 0
+          )
+        }
+      }
+
+      return byKey.values
+        .sorted { lhs, rhs in
+          if lhs.machine.online != rhs.machine.online { return lhs.machine.online }
+          if lhs.lastSeenAt != rhs.lastSeenAt { return lhs.lastSeenAt > rhs.lastSeenAt }
+          return lhs.machine.name.localizedCaseInsensitiveCompare(rhs.machine.name) == .orderedAscending
+        }
+        .prefix(16)
+        .map(\.machine)
+    }
+  }
+}
+
 /// Swift twin of the `@model:` grammar in
 /// `apps/desktop/src/shared/modelMentions.ts`.
 ///
@@ -668,21 +1073,25 @@ struct WorkModelMention: Equatable {
   let range: NSRange
 
   /// `modelMentionChipLabel`: `DeepSeek V4.1 Flash · High · Full auto`.
-  func chipLabel(displayName: String) -> String {
+  func chipLabel(displayName: String, harness: ConnectionHarness? = nil) -> String {
     var parts = [displayName]
     if let effort, !effort.isEmpty { parts.append(WorkModelMentionDetector.effortLabel(effort)) }
-    let provider = WorkModelMentionDirectory.shared.entry(for: modelId)?.provider
+    let provider = harness?.rawValue ?? WorkModelMentionDirectory.shared.entry(for: modelId)?.provider
     parts.append(WorkModelMentionDetector.permissionLabel(permission, provider: provider))
     return parts.joined(separator: " · ")
   }
 
-  /// The catalog name when this device has seen the model, else the last
-  /// segment of the id, like `chipFromModelMention` on the desktop.
-  var displayName: String {
-    WorkModelMentionDirectory.shared.entry(for: modelId)?.title
-      ?? modelId.split(separator: "/").last.map(String.init)
-      ?? modelId
+  /// A catalog miss may show a legacy model name. A connection reference
+  /// must never become the label or be resolved as a legacy model.
+  var fallbackName: String {
+    if let ref = WorkMentionConnection.decodeRef(modelId) {
+      return WorkMentionConnection.refDisplayName(ref)
+    }
+    if WorkMentionConnection.reserved(modelId) { return "Unavailable model" }
+    return modelId.split(separator: "/").last.map(String.init) ?? modelId
   }
+
+  var displayName: String { WorkModelMentionDirectory.shared.entry(for: modelId)?.title ?? fallbackName }
 }
 
 enum WorkModelMentionDetector {
@@ -740,13 +1149,6 @@ enum WorkModelMentionDetector {
         PermissionOption("full-auto", "Full auto", short: "Full", full, .red, "No sandbox and no approval prompts."),
         PermissionOption("config-toml", "Config", config, .slate, "Uses the Codex config on the machine."),
       ]
-    case "cursor":
-      return [
-        PermissionOption("agent", "Agent", "desktopcomputer", .green, "Cursor Agent's normal approval flow."),
-        PermissionOption("ask", "Ask", manual, .green, "Read-only Q&A mode."),
-        PermissionOption("plan", "Plan", plan, .purple, "Read-only planning mode."),
-        PermissionOption("full-auto", "Full auto", short: "Full", full, .red, "Highest access mode for Cursor Agent."),
-      ]
     case "droid", "factory":
       return [
         PermissionOption("read-only", "Plan", manual, .green, "Reads and plans, builds once you approve."),
@@ -782,7 +1184,6 @@ enum WorkModelMentionDetector {
   static func defaultPermission(provider: String?) -> String {
     switch (provider ?? "").lowercased() {
     case "claude", "codex": return "default"
-    case "cursor": return "agent"
     case "droid", "factory": return "auto-low"
     case "muse": return "onRequest"
     default: return "edit"
@@ -844,10 +1245,11 @@ enum WorkModelMentionDetector {
   // encodes its provider model id, e.g. `anthropic%2Fclaude-opus-4.7`); the
   // query only simple `key=value` pairs. The word boundary keeps emails and URLs
   // out.
-  private static let regex = try! NSRegularExpression(
-    pattern: "(?:^|[\\s(\\[{,])@model:([A-Za-z0-9._/:%+-]+)(?:\\?([A-Za-z0-9=&._-]+))?",
-    options: []
-  )
+  private static let tokenPattern = "@model:([A-Za-z0-9._/:%+-]+)(?:\\?([A-Za-z0-9=&._-]+))?"
+  private static let regex = try! NSRegularExpression(pattern: "(?:^|[\\s(\\[{,])" + tokenPattern)
+  // Redact even a quoted or inline reference on text-only surfaces. The
+  // stricter boundary above still controls what can become an actual chip.
+  private static let previewRegex = try! NSRegularExpression(pattern: tokenPattern)
   /// A sentence can end right after a chip; trailing dots, colons and dashes
   /// belong to the prose (`TRAILING_PROSE_RE`).
   private static let trailingProse = try! NSRegularExpression(pattern: "[.:-]+$", options: [])
@@ -861,10 +1263,11 @@ enum WorkModelMentionDetector {
   }
 
   /// Every model token in `text`, in document order.
-  static func mentions(in text: NSString) -> [WorkModelMention] {
+  static func mentions(in text: NSString, forPreview: Bool = false) -> [WorkModelMention] {
     guard text.length > 0, text.range(of: "@model:").location != NSNotFound else { return [] }
+    let matcher = forPreview ? previewRegex : regex
     let full = NSRange(location: 0, length: text.length)
-    return regex.matches(in: text as String, range: full).compactMap { match in
+    return matcher.matches(in: text as String, range: full).compactMap { match in
       guard match.numberOfRanges == 3 else { return nil }
       var modelId = text.substring(with: match.range(at: 1))
       let queryRange = match.range(at: 2)
@@ -872,7 +1275,8 @@ enum WorkModelMentionDetector {
       if let rawQuery = query {
         query = trimProse(rawQuery)
       } else {
-        modelId = trimProse(modelId)
+        let trimmed = trimProse(modelId)
+        if !WorkMentionConnection.reserved(modelId) || trimmed != "pick" { modelId = trimmed }
         guard !modelId.isEmpty else { return nil }
       }
       var effort: String?
@@ -907,14 +1311,14 @@ enum WorkModelMentionDetector {
     "claude": "Claude Code",
     "codex": "Codex",
     "opencode": "OpenCode",
-    "cursor": "Cursor",
     "droid": "Droid",
     "pi": "Pi",
     "muse": "Muse Code",
     "qwen": "Qwen Code",
     "kimi": "Kimi",
-    "grok": "Grok",
+    "grok": "Grok Build",
     "copilot": "Copilot",
+    "antigravity": "Antigravity",
     "devin": "Devin",
   ]
 
@@ -923,6 +1327,10 @@ enum WorkModelMentionDetector {
     let harness = harnessLabels[groupKey] ?? groupKey
     let trimmed = route?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return trimmed.isEmpty || trimmed == harness ? harness : "\(harness) · \(trimmed)"
+  }
+
+  static func harnessDisplayName(_ groupKey: String) -> String {
+    harnessLabels[groupKey] ?? groupKey
   }
 
   private static func score(_ haystack: String, _ query: String, allowTrailingProse: Bool) -> (score: Int, prefix: Int)? {
@@ -941,29 +1349,78 @@ enum WorkModelMentionDetector {
 
   /// `scoreChatMentionCandidate`: a subtitle hit is weaker than any title hit.
   /// Also ranks the `@` rows this app builds itself (`WorkChatMentionMenuRanker`).
-  static func score(title: String, subtitle: String?, query: String) -> (score: Int, prefix: Int)? {
+  static func score(
+    title: String,
+    subtitle: String?,
+    query: String,
+    allowTrailingProse: Bool = true
+  ) -> (score: Int, prefix: Int)? {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if trimmed.isEmpty { return (0, 0) }
-    if let hit = score(title, trimmed, allowTrailingProse: true) { return hit }
+    if let hit = score(title, trimmed, allowTrailingProse: allowTrailingProse) { return hit }
     guard let subtitle, let hit = score(subtitle, trimmed, allowTrailingProse: false) else { return nil }
     return (hit.score + 4, 0)
   }
 
   private static let modelKeyword = try! NSRegularExpression(pattern: "^models?(?:[:\\s]+|$)", options: [.caseInsensitive])
-  private static let minQueryLength = 2
   private static let maxMatchScore = 2
   static let maxResults = 6
 
-  /// `rankComposerModelSuggestions`: a model shows only when the query names
-  /// it (word-prefix, prefix, or substring of the name, 2+ characters). A
-  /// query starting with "model" lists every model and filters by the rest.
-  /// Among equally good matches, models in `recentModelIds` (the picker's
-  /// synced recents, newest first) lead; a better match still wins.
+  /// Contiguous/word-prefix/multi-word-prefix match for a model search field,
+  /// matching TS `matchContiguousModelField`: exact (0) > prefix / word-prefix
+  /// (1) > contiguous substring or multi-word prefix (2). Never falls back to
+  /// scattered-character subsequences so queries like `@@opus` or `@@neon`
+  /// never match unrelated models across `"OpenRouter"` or opaque `pick.*` tokens.
+  private static func matchContiguousModelField(
+    _ haystack: String?,
+    lowered: String,
+    allowTrailingProse: Bool = false
+  ) -> (score: Int, prefix: Int)? {
+    guard let haystack else { return nil }
+    let target = haystack.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !target.isEmpty else { return nil }
+    if lowered.isEmpty { return (0, 0) }
+    if target == lowered { return (0, 0) }
+    if allowTrailingProse, lowered.hasPrefix(target + " ") {
+      return (1, target.count)
+    }
+    if target.hasPrefix(lowered) { return (1, 0) }
+    let words = target.split(whereSeparator: { " /._-".contains($0) || $0.isWhitespace })
+    if words.contains(where: { $0.hasPrefix(lowered) }) { return (1, 0) }
+    if target.contains(lowered) { return (2, 0) }
+    let queryWords = lowered.split(whereSeparator: \.isWhitespace)
+    if queryWords.count > 1,
+       queryWords.allSatisfy({ qWord in words.contains(where: { $0.hasPrefix(qWord) }) }) {
+      return (2, 0)
+    }
+    return nil
+  }
+
+  /// Decodable/plain model id for search — NEVER returns an opaque `pick.*` base64 token.
+  private static func searchableModelId(for model: WorkModelMentionDirectory.Entry) -> String? {
+    if let raw = model.rawModelId, !raw.isEmpty, !WorkMentionConnection.reserved(raw) {
+      return raw
+    }
+    if WorkMentionConnection.reserved(model.modelId) {
+      return WorkMentionConnection.decodePick(model.modelId)?.modelId
+        ?? WorkMentionConnection.decodeRef(model.modelId)?.modelId
+    }
+    return model.modelId.isEmpty ? nil : model.modelId
+  }
+
+  /// `rankComposerModelSuggestions`: bare `@` leads with ready & cross-machine
+  /// models (recents first); typed queries use strict contiguous/word-prefix
+  /// matching (never scattered subsequences or opaque `pick.*` base64) and rank
+  /// match quality first, then Ready here → Other machine → Sign in.
+  /// `allowEmptyOrShortQuery: true` (used by `@@`) allows empty, 1-char, and
+  /// contiguous subtitle/harness matches without requiring the `model ` prefix.
   static func rank(
     _ models: [WorkModelMentionDirectory.Entry],
     query rawQuery: String,
     recentModelIds: [String] = [],
-    limit: Int = maxResults
+    limit: Int = maxResults,
+    allowTrailingProse: Bool = true,
+    allowEmptyOrShortQuery: Bool = false
   ) -> (rows: [WorkModelMentionDirectory.Entry], bestScore: Int?) {
     let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     let ns = query as NSString
@@ -971,49 +1428,112 @@ enum WorkModelMentionDetector {
     let effective = keyword.map {
       ns.substring(from: NSMaxRange($0.range)).trimmingCharacters(in: .whitespacesAndNewlines)
     } ?? query
-    if keyword == nil && effective.count < minQueryLength { return ([], nil) }
+    let explicitModelsMode = keyword != nil || allowEmptyOrShortQuery
     let lowered = effective.lowercased()
-    var scored: [(entry: WorkModelMentionDirectory.Entry, score: Int, prefix: Int)] = []
-    for model in models {
-      // "opus" names "Claude Opus 5" as surely as "claude" does.
-      let wordPrefix = !lowered.isEmpty && model.title.lowercased()
-        .split(whereSeparator: { " /._-".contains($0) || $0.isWhitespace })
-        .contains { $0.hasPrefix(lowered) }
-      let match: (score: Int, prefix: Int)?
-      if wordPrefix {
-        match = (score: 1, prefix: 0)
-      } else {
-        match = score(title: model.title, subtitle: model.subtitle, query: effective)
-          ?? score(title: model.modelId, subtitle: nil, query: effective)
-      }
-      guard let match else { continue }
-      if keyword == nil && match.score > maxMatchScore { continue }
-      scored.append((model, match.score, match.prefix))
-    }
     var recentRank: [String: Int] = [:]
     for (index, id) in recentModelIds.enumerated() where recentRank[id] == nil { recentRank[id] = index }
+
+    // Bare `@` / `@@` (empty query, no keyword) leads with ready-here and
+    // cross-machine models, keeping unauthed Sign-in rows out unless nothing
+    // else is available or the user explicitly typed `@model`.
+    if effective.isEmpty {
+      let preferred = models.enumerated().filter { _, entry in
+        keyword != nil || entry.availability.rankTier <= 1
+      }
+      let browse = (allowEmptyOrShortQuery && preferred.isEmpty) ? Array(models.enumerated()) : preferred
+      let ordered = browse.sorted { lhs, rhs in
+        if lhs.element.availability.rankTier != rhs.element.availability.rankTier {
+          return lhs.element.availability.rankTier < rhs.element.availability.rankTier
+        }
+        let lhsRecent = recentRank[lhs.element.canonicalRawModelId] ?? recentRank.count
+        let rhsRecent = recentRank[rhs.element.canonicalRawModelId] ?? recentRank.count
+        if lhsRecent != rhsRecent { return lhsRecent < rhsRecent }
+        return lhs.offset < rhs.offset
+      }
+      return (ordered.prefix(limit).map(\.element), ordered.isEmpty ? nil : 0)
+    }
+
+    var scored: [(entry: WorkModelMentionDirectory.Entry, score: Int, prefix: Int, offset: Int)] = []
+    for (offset, model) in models.enumerated() {
+      // Unauthed Sign-in models only surface on explicit 2+ char searches, `@model`, or `@@`.
+      if !explicitModelsMode && lowered.count < 2 && model.availability.rankTier >= 2 { continue }
+      // 1. Title match (exact / prefix / word-prefix / contiguous substring / multi-word prefix).
+      var match = matchContiguousModelField(model.title, lowered: lowered, allowTrailingProse: allowTrailingProse)
+      // 2. Underlying non-reserved model id match — never opaque `pick.*` base64.
+      if match == nil, let searchableId = searchableModelId(for: model),
+         let idMatch = matchContiguousModelField(searchableId, lowered: lowered, allowTrailingProse: false) {
+        match = (score: max(2, idMatch.score), prefix: 0)
+      }
+      // 3. Contiguous subtitle / source match in explicit `@@` / `@model` mode only,
+      // ranked strictly below title & id matches.
+      if match == nil, explicitModelsMode {
+        let subtitleHit = matchContiguousModelField(model.subtitle, lowered: lowered, allowTrailingProse: false)
+          ?? matchContiguousModelField(model.sourceLabel, lowered: lowered, allowTrailingProse: false)
+        if let subtitleHit {
+          match = (score: subtitleHit.score + 4, prefix: 0)
+        }
+      }
+      guard let match else { continue }
+      if !explicitModelsMode && match.score > maxMatchScore { continue }
+      if !explicitModelsMode && lowered.count == 1 && match.score > 1 { continue }
+      scored.append((model, match.score, match.prefix, offset))
+    }
     scored.sort { lhs, rhs in
       if lhs.score != rhs.score { return lhs.score < rhs.score }
-      let lhsRecent = recentRank[lhs.entry.modelId] ?? recentRank.count
-      let rhsRecent = recentRank[rhs.entry.modelId] ?? recentRank.count
+      if lhs.entry.availability.rankTier != rhs.entry.availability.rankTier {
+        return lhs.entry.availability.rankTier < rhs.entry.availability.rankTier
+      }
+      let lhsRecent = recentRank[lhs.entry.canonicalRawModelId] ?? recentRank.count
+      let rhsRecent = recentRank[rhs.entry.canonicalRawModelId] ?? recentRank.count
       if lhsRecent != rhsRecent { return lhsRecent < rhsRecent }
       if lhs.prefix != rhs.prefix { return lhs.prefix > rhs.prefix }
+      // Preserve catalog order (newest flagship versions first, e.g. 5.6 → 5.5 → 5)
+      // rather than ascending alphabetical ID order.
+      if lhs.offset != rhs.offset { return lhs.offset < rhs.offset }
       return lhs.entry.modelId < rhs.entry.modelId
     }
     return (scored.prefix(limit).map { $0.entry }, scored.first?.score)
   }
 }
 
-/// The models this device has seen in the host's catalog (`chat.modelCatalog`,
-/// the list the model picker shows). The `@` menu lists them, and chips read
-/// their names from here. Filled whenever the catalog is fetched; a chip for a
-/// model it has not seen falls back to the id's last segment.
+/// Each composer keeps its own catalog. The shared directory retains only
+/// legacy model metadata for other surfaces that do not make a selection.
 final class WorkModelMentionDirectory: @unchecked Sendable {
+  enum Availability: Equatable {
+    case ready
+    case apiKey
+    case otherMachine([WorkMentionConnection.MentionModelRefMachine])
+    case notSignedIn
+    case needsHostUpdate
+
+    var rankTier: Int {
+      switch self {
+      case .ready, .apiKey: return 0
+      case .otherMachine: return 1
+      case .notSignedIn: return 2
+      case .needsHostUpdate: return 3
+      }
+    }
+
+    var isReadyHere: Bool { rankTier == 0 }
+
+    var badgeLabel: String? {
+      switch self {
+      case .ready: return nil
+      case .apiKey: return "API"
+      case .otherMachine(let machines):
+        return WorkMentionConnection.formatCrossMachineBadge(machines)
+      case .notSignedIn: return "Sign in"
+      case .needsHostUpdate: return "Update"
+      }
+    }
+  }
+
   struct Entry: Equatable {
     let modelId: String
     let title: String
     /// Harness and route, e.g. "OpenCode · OpenCode Go".
-    let subtitle: String
+    var subtitle: String
     /// Chat runtime provider (harness group key), so the chip's permission menu
     /// offers this provider's own modes.
     let provider: String
@@ -1024,6 +1544,120 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
     let reasoningTiers: [String]
     let defaultEffort: String?
     let isAvailable: Bool
+    /// A catalog row the computer can list but cannot bind to an exact payer.
+    var needsHostUpdate = false
+    var rawModelId: String? = nil
+    var payerLabel: String? = nil
+    var sourceId: String? = nil
+    var sourceLabel: String? = nil
+    var accountLabel: String? = nil
+    var maskedAccountLabel: String? = nil
+    var payerDetail: String? = nil
+    var availability: Availability = .ready
+    var isDefaultPayer: Bool = false
+    var alternateCount: Int = 1
+
+    var canonicalRawModelId: String { rawModelId ?? modelId }
+    var groupKey: String {
+      WorkModelMentionDirectory.normalizedGroupKey(provider: provider, rawModelId: canonicalRawModelId)
+    }
+    var chipName: String { payerLabel.map { "\(title) · \($0)" } ?? title }
+
+    static func maskStreamerHandle(_ value: String?, fallback: String = "Account") -> String? {
+      guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+      return raw.contains("@") ? fallback : raw
+    }
+
+    func displayAccountHandle(masked: Bool) -> String? {
+      if masked {
+        let candidate = maskedAccountLabel ?? sourceLabel ?? accountLabel ?? payerLabel
+        return Self.maskStreamerHandle(candidate, fallback: "Account")
+      }
+      let trimmed = (accountLabel ?? payerLabel)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func titleAlreadyMentions(_ label: String) -> Bool {
+      let needle = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard !needle.isEmpty else { return true }
+      let haystack = title.lowercased()
+      if haystack.contains(needle) { return true }
+      if needle == "claude code" && haystack.contains("claude") { return true }
+      if needle == "codex" && (haystack.contains("codex") || haystack.contains("gpt-")) { return true }
+      if needle == "chatgpt" && (haystack.contains("codex") || haystack.contains("gpt-")) { return true }
+      return false
+    }
+
+    /// Clean, non-repeating subtitle for `@` suggestion rows. Drops triple
+    /// repetition like "Claude · Claude Code · Claude".
+    func compactRowSubtitle(masked: Bool) -> String? {
+      let harnessName = WorkModelMentionDetector.harnessDisplayName(provider)
+      switch availability {
+      case .otherMachine, .notSignedIn:
+        return titleAlreadyMentions(harnessName) ? nil : harnessName
+      case .needsHostUpdate:
+        return "Update required"
+      case .ready, .apiKey:
+        let handle = displayAccountHandle(masked: masked)
+        let source = sourceLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = []
+        if let source, !source.isEmpty,
+           source.caseInsensitiveCompare(harnessName) != .orderedSame,
+           !titleAlreadyMentions(source) {
+          parts.append(source)
+        }
+        if let handle, !handle.isEmpty,
+           handle.caseInsensitiveCompare(harnessName) != .orderedSame,
+           !parts.contains(where: { $0.caseInsensitiveCompare(handle) == .orderedSame }),
+           !titleAlreadyMentions(handle) {
+          parts.append(handle)
+        }
+        if parts.isEmpty, !titleAlreadyMentions(harnessName) {
+          parts.append(harnessName)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+      }
+    }
+
+    /// Compact middle segment for inline composer chips (respects StreamerMode).
+    func compactChipPayerLabel(masked: Bool, hasMultipleOptions: Bool) -> String? {
+      switch availability {
+      case .otherMachine, .notSignedIn, .needsHostUpdate:
+        return availability.badgeLabel
+      case .apiKey:
+        return shortHandle(masked: masked) ?? sourceLabel ?? "API"
+      case .ready:
+        if hasMultipleOptions, let handle = shortHandle(masked: masked) {
+          return handle
+        }
+        let harnessName = WorkModelMentionDetector.harnessDisplayName(provider)
+        let defaultSourceForHarness: String? = {
+          switch provider.lowercased() {
+          case "antigravity": return "Google"
+          case "copilot": return "GitHub"
+          case "claude": return "Claude"
+          case "codex": return "ChatGPT"
+          default: return nil
+          }
+        }()
+        if let source = sourceLabel, !source.isEmpty,
+           source.caseInsensitiveCompare(harnessName) != .orderedSame,
+           defaultSourceForHarness.map({ source.caseInsensitiveCompare($0) != .orderedSame }) ?? true,
+           !titleAlreadyMentions(source) {
+          return source
+        }
+        return nil
+      }
+    }
+
+    private func shortHandle(masked: Bool) -> String? {
+      guard let handle = displayAccountHandle(masked: masked) else { return nil }
+      if !masked, let at = handle.firstIndex(of: "@") {
+        let user = String(handle[..<at])
+        if !user.isEmpty { return user }
+      }
+      return handle
+    }
   }
 
   static let shared = WorkModelMentionDirectory()
@@ -1056,11 +1690,12 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     if let revision, revision != recentsRevision { return }
-    recents = next
+    recents = next.filter { !WorkMentionConnection.reserved($0) }
   }
 
   /// A model picked from the `@` menu becomes the newest recent, as on desktop.
   func noteRecent(_ modelId: String) {
+    guard !WorkMentionConnection.reserved(modelId) else { return }
     lock.lock()
     recents = [modelId] + recents.filter { $0 != modelId }
     if recents.count > 10 { recents = Array(recents.prefix(10)) }
@@ -1074,11 +1709,480 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
     return byId[modelId]
   }
 
+  /// Registers a newly tagged entry immediately so its pill renders rich
+  /// metadata before the next directory refresh.
+  func registerTransient(_ entry: Entry) {
+    lock.lock()
+    defer { lock.unlock() }
+    byId[entry.modelId] = entry
+    if !entries.contains(where: { $0.modelId == entry.modelId }) {
+      entries.append(entry)
+    }
+  }
+
+  /// Normalizes `(provider, rawModelId)` so multiple OpenCode external API
+  /// connections (`opencode/daex-<connId>/<model>`) for the same underlying
+  /// model collapse into 1 deduplicated `(Model × Harness)` row and appear
+  /// together as switchable options in `WorkModelChipEditorSheet`.
+  static func normalizedGroupKey(provider: String, rawModelId: String) -> String {
+    if provider == "opencode",
+       let parts = openCodeRegistryParts(rawModelId),
+       parts.source.hasPrefix("daex-") {
+      return "opencode|\(parts.modelId.lowercased())"
+    }
+    return "\(provider)|\(rawModelId)"
+  }
+
+  /// All available payer options for a given `(rawModelId, provider)` pair,
+  /// used by the editable chip sheet to switch Source or Account in place.
+  func options(forRawModelId rawModelId: String, provider: String) -> [Entry] {
+    let targetGroupKey = Self.normalizedGroupKey(provider: provider, rawModelId: rawModelId)
+    lock.lock()
+    defer { lock.unlock() }
+    return entries.filter {
+      $0.isAvailable && $0.availability.isReadyHere && $0.groupKey == targetGroupKey
+    }
+  }
+
+  /// Resolves the underlying `(rawModelId, provider)` for any chip token —
+  /// including bound `pick.v1.*` (local or pasted foreign) and `pick.ref.v1.*`.
+  func identity(for modelId: String) -> (rawModelId: String, provider: String)? {
+    if let existing = entry(for: modelId) {
+      return (existing.canonicalRawModelId, existing.provider)
+    }
+    if let pick = WorkMentionConnection.decodePick(modelId) {
+      return (pick.modelId, pick.target.harness.rawValue)
+    }
+    if let ref = WorkMentionConnection.decodeRef(modelId) {
+      return (ref.modelId, ref.harness)
+    }
+    return nil
+  }
+
   /// Models a chip can start, once each, in catalog order.
   var availableEntries: [Entry] {
     lock.lock()
     defer { lock.unlock() }
     return entries.filter(\.isAvailable)
+  }
+
+  /// An older host's paid rows explain the missing capability in the menu.
+  /// They never belong to the set of models a chip can start.
+  var menuEntries: [Entry] {
+    lock.lock()
+    defer { lock.unlock() }
+    return entries.filter { $0.isAvailable || $0.needsHostUpdate }
+  }
+
+  /// 1 clean row per `(Model × Harness)` for the `@` menu — no duplicate rows
+  /// per email/account. Picks the default/ready representative and records how
+  /// many payer options exist behind it.
+  var deduplicatedMenuEntries: [Entry] {
+    lock.lock()
+    let raw = entries.filter { $0.isAvailable || $0.needsHostUpdate }
+    lock.unlock()
+    var order: [String] = []
+    var groups: [String: [Entry]] = [:]
+    for entry in raw {
+      if groups[entry.groupKey] == nil { order.append(entry.groupKey) }
+      groups[entry.groupKey, default: []].append(entry)
+    }
+    return order.compactMap { key in
+      guard let bucket = groups[key], !bucket.isEmpty else { return nil }
+      var best = bucket.min { lhs, rhs in
+        if lhs.availability.rankTier != rhs.availability.rankTier {
+          return lhs.availability.rankTier < rhs.availability.rankTier
+        }
+        if lhs.isDefaultPayer != rhs.isDefaultPayer { return lhs.isDefaultPayer }
+        let lhsKind = lhs.availability == .ready ? 0 : 1
+        let rhsKind = rhs.availability == .ready ? 0 : 1
+        return lhsKind < rhsKind
+      } ?? bucket[0]
+      best.alternateCount = bucket.filter(\.availability.isReadyHere).count
+      return best
+    }
+  }
+
+  /// Each composer owns one directory. A machine change replaces even a
+  /// nonempty catalog with an empty one until the new machine answers.
+  @discardableResult
+  func replace(_ next: [Entry]) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard next != entries else { return false }
+    entries = next
+    byId = Dictionary(next.map { ($0.modelId, $0) }, uniquingKeysWith: { first, _ in first })
+    return true
+  }
+
+  /// Builds a canonical `@model:` token + transient entry for a model picked
+  /// in `WorkModelPickerSheet` `Tag @` mode.
+  static func tagPick(
+    option: WorkModelOption,
+    effort: String?,
+    runtimeProvider: String,
+    place: WorkPayerPlace?,
+    crossMachine: WorkCrossMachineModelAvailability.Snapshot?,
+    cloudSignIns: CloudAccountSignIns? = nil,
+    supportsConnections: Bool = true
+  ) -> (token: String, entry: Entry)? {
+    guard !WorkMentionConnection.reserved(option.id) else { return nil }
+    let tiers = option.reasoningEfforts.map(\.effort)
+    let resolvedEffort = effort.flatMap { tiers.contains($0) ? $0 : nil }
+      ?? WorkModelMentionDetector.defaultEffort(tiers: tiers, advertised: option.defaultReasoningEffort)
+    let brandKey = runtimeProvider == "opencode" ? option.provider : runtimeProvider
+    let title = option.displayName.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    let cleanTitle = title.isEmpty ? option.id : title
+
+    let encodedId: String
+    let availability: Availability
+    var sourceId: String? = nil
+    var sourceLabel: String? = nil
+    var accountLabel: String? = nil
+    var maskedAccountLabel: String? = nil
+    var payerDetail: String? = nil
+
+    let payerAllowed: Bool = {
+      guard supportsConnections, let payer = option.payer else { return false }
+      let isCloudSub = place?.isCloud == true && payer.kind == .account
+        && (payer.harness == .claude || payer.harness == .codex)
+      let blockOk = payer.block == nil
+        || (isCloudSub && (payer.block?.kind == .mode || payer.block?.kind == .cliOnly))
+      guard blockOk else { return false }
+      if place?.isCloud == true, place?.fleetKey == nil, payer.kind == .account,
+         let signIns = cloudSignIns, !signIns.unknown, !signIns.carried.isEmpty {
+        let carriedEnabled = signIns.carriedOn?.enabled ?? true
+        let providerCarried = carriedEnabled
+          && ((signIns.carriedOn?.providers[payer.harness.rawValue] ?? signIns.carried[payer.harness.rawValue]) == true)
+        guard providerCarried else { return false }
+      }
+      return option.isAvailable || payer.kind == .key || payer.kind == .api || isCloudSub
+    }()
+
+    let isFree = workIsFreeModel(option.id) && option.apiConnectionName == nil && option.credentialId == nil
+    let requiresBoundConnection = (place?.signedIn == true || place?.isCloud == true)
+      && !isFree
+      && ConnectionHarness(rawValue: runtimeProvider) != nil
+      && runtimeProvider != "opencode"
+
+    // On an older host that does not advertise connection routes, refuse to
+    // emit a bound `pick.v1.*` or unverified local payer token (matching the
+    // `@` menu's "Update required" gate).
+    if !supportsConnections && (option.payer != nil || requiresBoundConnection || WorkConsoleInventory.requiresPayer(option.id)) {
+      return nil
+    }
+
+    if let payer = option.payer, payerAllowed, let key = place?.machineKey,
+       let pick = WorkMentionConnection.encode(
+        target: ConnectionTarget(machineKey: key, harness: payer.harness),
+        selection: payer.selection,
+        modelId: option.id
+       ) {
+      encodedId = pick
+      sourceId = payer.selection.source
+      sourceLabel = payer.selection.source.hasPrefix("custom:") ? "Custom API" : payer.sourceLabel
+      accountLabel = payer.label
+      maskedAccountLabel = payer.kind == .account
+        ? Entry.maskStreamerHandle(payer.label, fallback: "Account")
+        : sourceLabel
+      payerDetail = payer.detail
+      if payer.kind == .key || payer.kind == .api {
+        availability = .apiKey
+      } else {
+        availability = .ready
+      }
+    } else if option.isAvailable && option.payer == nil && !requiresBoundConnection && !WorkConsoleInventory.requiresPayer(option.id) {
+      encodedId = option.id
+      availability = .ready
+    } else {
+      let otherMachines = crossMachine?.machines(forHarness: runtimeProvider, modelId: option.id) ?? []
+      if !otherMachines.isEmpty,
+         let ref = WorkMentionConnection.encodeRef(.init(
+          reason: .otherMachine, harness: runtimeProvider, modelId: option.id, machines: otherMachines
+         )) {
+        encodedId = ref
+        availability = .otherMachine(otherMachines)
+      } else if let ref = WorkMentionConnection.encodeRef(.init(
+        reason: .notSignedIn, harness: runtimeProvider, modelId: option.id, machines: []
+      )) {
+        encodedId = ref
+        availability = .notSignedIn
+      } else {
+        return nil
+      }
+    }
+
+    let permission = WorkModelMentionDetector.defaultPermission(provider: runtimeProvider)
+    let token = WorkModelMentionDetector.formatToken(
+      modelId: encodedId,
+      effort: resolvedEffort,
+      permission: permission
+    )
+    let entry = Entry(
+      modelId: encodedId,
+      title: cleanTitle,
+      subtitle: WorkModelMentionDetector.subtitle(groupKey: runtimeProvider, route: sourceLabel),
+      provider: runtimeProvider,
+      brandKey: brandKey,
+      reasoningTiers: tiers,
+      defaultEffort: resolvedEffort,
+      isAvailable: true,
+      needsHostUpdate: false,
+      rawModelId: encodedId == option.id ? nil : option.id,
+      payerLabel: sourceLabel,
+      sourceId: sourceId,
+      sourceLabel: sourceLabel,
+      accountLabel: accountLabel,
+      maskedAccountLabel: maskedAccountLabel,
+      payerDetail: payerDetail,
+      availability: availability,
+      isDefaultPayer: option.payer?.isDefaultAccount == true
+    )
+    return (token, entry)
+  }
+
+  @MainActor
+  static func choices(
+    groups: [WorkModelCatalogGroup], place: WorkPayerPlace, payers: WorkPayerModel, supportsConnections: Bool,
+    consoleInventory: WorkConsoleInventory = WorkConsoleInventory(nil),
+    crossMachine: WorkCrossMachineModelAvailability.Snapshot? = nil
+  ) -> (entries: [Entry], readFailed: Bool) {
+    var result: [Entry] = []
+    var seen = Set<String>()
+    var readyGroups = Set<String>()
+    var readFailed = false
+    let masked = UserDefaults.standard.bool(forKey: StreamerMode.key)
+    let cloudSignIns = place.isCloud ? AccountCloudLaunchStore.shared.currentAccountSignIns : nil
+
+    func add(
+      _ model: WorkModelOption, harness: String, route: String?, payer: WorkPayerOption? = nil,
+      metadata: WorkModelOption? = nil, needsHostUpdate: Bool = false, availability: Availability = .ready
+    ) {
+      guard !WorkMentionConnection.reserved(model.id) else { return }
+      let id: String
+      if needsHostUpdate {
+        // Several harnesses can list the same model. This menu-only identity
+        // is outside the token grammar and cannot resolve a draft chip.
+        id = "blocked|\(harness)|\(model.id)"
+      } else if let payer {
+        guard let key = place.machineKey, let pick = WorkMentionConnection.encode(
+          target: ConnectionTarget(machineKey: key, harness: payer.harness),
+          selection: payer.selection, modelId: model.id
+        ) else { return }
+        id = pick
+      } else {
+        id = model.id
+      }
+      guard seen.insert(id).inserted else { return }
+      let tiers = (metadata ?? model).reasoningEfforts.map(\.effort)
+      let cleanRoute = route.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+      let title = model.displayName.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+      let cleanAccount = payer?.label.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+      let safeMaskedAccount: String? = payer.map { option in
+        if option.kind == .account {
+          return Entry.maskStreamerHandle(option.label, fallback: "Account") ?? "Account"
+        }
+        return cleanRoute ?? option.sourceLabel
+      }
+      let entry = Entry(
+        modelId: id, title: title.isEmpty ? "Model" : title,
+        subtitle: WorkModelMentionDetector.subtitle(groupKey: harness, route: cleanRoute),
+        provider: harness, brandKey: harness == "opencode" ? (metadata ?? model).provider : harness,
+        reasoningTiers: tiers,
+        defaultEffort: WorkModelMentionDetector.defaultEffort(tiers: tiers, advertised: (metadata ?? model).defaultReasoningEffort),
+        isAvailable: !needsHostUpdate, needsHostUpdate: needsHostUpdate,
+        rawModelId: payer == nil && !needsHostUpdate ? nil : model.id,
+        payerLabel: payer == nil ? nil : cleanRoute,
+        sourceId: payer?.selection.source,
+        sourceLabel: cleanRoute,
+        accountLabel: masked ? safeMaskedAccount : cleanAccount,
+        maskedAccountLabel: safeMaskedAccount,
+        payerDetail: masked ? nil : payer?.detail,
+        availability: needsHostUpdate ? .needsHostUpdate : availability,
+        isDefaultPayer: payer?.isDefaultAccount == true
+      )
+      result.append(entry)
+      if !needsHostUpdate {
+        readyGroups.insert(entry.groupKey)
+      }
+    }
+
+    // Old unbound models, including free models, keep their original IDs.
+    // A registry row alone is never evidence of a paid Console plan or API key.
+    let saved = ApiConnectionsStore.shared
+    let openCodePreferences = saved.preferences.targets.first { $0.harness == .opencode && $0.machineKey == place.machineKey }
+    let requiresLoginChoice = openCodePreferences?.defaultSelection != nil
+      || openCodePreferences?.disabled.contains(where: { $0.hasPrefix("account:") }) == true
+    for group in groups {
+      let harness = ConnectionHarness(rawValue: group.key)
+      for provider in group.providers {
+        for model in provider.models where model.isAvailable {
+          if harness == .opencode, WorkConsoleInventory.requiresPayer(model.id) { continue }
+          let free = harness == .opencode && model.apiConnectionName == nil
+            && model.credentialId == nil && workIsFreeModel(model.id)
+          if !free, let harness {
+            if !supportsConnections {
+              // Never substitute the host's default payer for a missing pin.
+              // A saved API row may also have its private name in the title.
+              guard model.apiConnectionName == nil else { continue }
+              add(model, harness: group.key, route: "Update required", needsHostUpdate: true, availability: .needsHostUpdate)
+              continue
+            }
+            if harness == .opencode {
+              if place.signedIn, !place.isCloud, payers.openCodeReadFailed { readFailed = true }
+              guard let parts = openCodeRegistryParts(model.id), !parts.source.hasPrefix("daex-"),
+                    parts.source != "opencode", parts.source != "opencode-go",
+                    !payers.needsOpenCodeLogin(model.id),
+                    model.apiConnectionName == nil, !place.isCloud,
+                    !place.signedIn || (saved.loaded && !place.waiting && !requiresLoginChoice) else { continue }
+            } else if place.signedIn || place.isCloud { continue }
+          }
+          let routed = group.key == "opencode" || group.key == "pi"
+          add(model, harness: group.key, route: routed ? provider.displayName : nil, availability: .ready)
+        }
+      }
+    }
+
+    let connectionsSettled = !(supportsConnections && place.signedIn)
+      || (!place.waiting && !payers.reading && saved.loaded && place == payers.place && place.machineKey != nil)
+
+    if supportsConnections, place.signedIn, !place.waiting, !payers.reading,
+       let key = place.machineKey, place == payers.place, saved.loaded {
+      for harness in ConnectionHarness.allCases {
+        // On DAEX Cloud, Claude & Codex subscriptions launch via CLI (`daex new cli`),
+        // so read their CLI payer view to unblock subscription accounts while keeping
+        // all other blocks (disabled, signed out, checking) enforced.
+        let useCliView = place.isCloud && (harness == .claude || harness == .codex)
+        guard let view = payers.harness(harness, cli: useCliView) else { continue }
+        let target = ConnectionTarget(machineKey: key, harness: harness)
+        let native = groups.filter { $0.key == harness.rawValue }.flatMap(\.providers).flatMap(\.models)
+        let byId = Dictionary(native.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for source in view.sources {
+          if source.block?.kind == .checking { readFailed = true }
+          guard source.block == nil else { continue }
+          for payer in source.options {
+            if payer.block?.kind == .checking { readFailed = true }
+            guard payer.block == nil else { continue }
+            // On resting/new DAEX Cloud without a live host account read, verify
+            // the provider sign-in is actually carried and enabled on Cloud.
+            if place.isCloud, place.fleetKey == nil, payer.kind == .account,
+               let signIns = cloudSignIns, !signIns.unknown, !signIns.carried.isEmpty {
+              let carriedEnabled = signIns.carriedOn?.enabled ?? true
+              let providerCarried = carriedEnabled && ((signIns.carriedOn?.providers[harness.rawValue] ?? signIns.carried[harness.rawValue]) == true)
+              guard providerCarried else { continue }
+            }
+            let route = payer.selection.source.hasPrefix("custom:") ? "Custom API" : payer.sourceLabel
+            let isCloudAccountSub = place.isCloud && payer.kind == .account && (harness == .claude || harness == .codex)
+            let availability: Availability = (payer.kind == .key || payer.kind == .api) ? .apiKey : .ready
+            if payer.kind == .api {
+              guard let item = payer.api else { continue }
+              if item.openCodeConsole == true && !consoleInventory.hasListing { readFailed = true }
+              for model in consoleInventory.rows(of: payer, cli: false) {
+                let raw = harness == .opencode && item.openCodeConsole != true
+                  ? openCodeRegistryParts(model.id)?.modelId : model.id
+                guard let raw, let checked = item.route(
+                  for: target, model: raw, keptSeparate: place.keptSeparate.blocksSharedScopes, nativeKeys: saved.nativeKeys
+                ), checked.modelId.utf8.elementsEqual(model.id.utf8), checked.revision == payer.selection.keyVersion else { continue }
+                let metadata = item.openCodeConsole == true ? nil : byId[model.id]
+                add(model, harness: harness.rawValue, route: route, payer: payer, metadata: metadata, availability: availability)
+              }
+            } else {
+              for model in native where !workIsFreeModel(model.id) && model.apiConnectionName == nil {
+                if harness == .opencode, WorkConsoleInventory.requiresPayer(model.id) { continue }
+                guard payer.supports(model), model.isAvailable || payer.kind == .key || isCloudAccountSub,
+                      model.credentialId == nil || (payer.kind == .key && model.credentialId == "default") else { continue }
+                add(model, harness: harness.rawValue, route: route, payer: payer, availability: availability)
+              }
+            }
+          }
+        }
+      }
+    } else if supportsConnections, place.signedIn, !place.waiting, !payers.reading,
+              (place.machineKey == nil || place != payers.place || !saved.loaded) {
+      readFailed = !saved.loading && !saved.changingPreference
+    }
+
+    // Cross-machine & not-signed-in models: read strictly from cached account
+    // metadata without waking offline/sleeping machines. Skip connection
+    // harnesses while connections are still loading so ready models never flash
+    // transient `Sign in` / `Other machine` rows.
+    let availabilitySnapshot = crossMachine ?? WorkCrossMachineModelAvailability.Snapshot.current(place: place)
+    var seenRefGroups = Set<String>()
+    for group in groups {
+      let harness = group.key
+      guard !harness.isEmpty else { continue }
+      if !connectionsSettled, ConnectionHarness(rawValue: harness) != nil { continue }
+      for provider in group.providers {
+        for model in provider.models where !WorkMentionConnection.reserved(model.id)
+          && !workIsFreeModel(model.id) && model.apiConnectionName == nil {
+          let groupKey = "\(harness)|\(model.id)"
+          guard !readyGroups.contains(groupKey), seenRefGroups.insert(groupKey).inserted else { continue }
+          let otherMachines = availabilitySnapshot.machines(forHarness: harness, modelId: model.id)
+          let ref: WorkMentionConnection.MentionModelRef
+          let availability: Availability
+          if !otherMachines.isEmpty {
+            ref = WorkMentionConnection.MentionModelRef(
+              reason: .otherMachine, harness: harness, modelId: model.id, machines: otherMachines
+            )
+            availability = .otherMachine(otherMachines)
+          } else {
+            ref = WorkMentionConnection.MentionModelRef(
+              reason: .notSignedIn, harness: harness, modelId: model.id, machines: []
+            )
+            availability = .notSignedIn
+          }
+          guard let token = WorkMentionConnection.encodeRef(ref), seen.insert(token).inserted else { continue }
+          let tiers = model.reasoningEfforts.map(\.effort)
+          let title = model.displayName.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+          let routed = harness == "opencode" || harness == "pi"
+          result.append(Entry(
+            modelId: token,
+            title: title.isEmpty ? "Model" : title,
+            subtitle: WorkModelMentionDetector.subtitle(groupKey: harness, route: routed ? provider.displayName : nil),
+            provider: harness,
+            brandKey: harness == "opencode" ? model.provider : harness,
+            reasoningTiers: tiers,
+            defaultEffort: WorkModelMentionDetector.defaultEffort(tiers: tiers, advertised: model.defaultReasoningEffort),
+            isAvailable: true,
+            needsHostUpdate: false,
+            rawModelId: model.id,
+            payerLabel: availability.badgeLabel,
+            availability: availability
+          ))
+        }
+      }
+    }
+
+    // Preserve the host catalog's group & model order (flagship harnesses like
+    // Claude / Codex / Antigravity first, newest versions before older ones) so
+    // non-connection harnesses added in the first pass (e.g. Muse / Devin) do
+    // not jump ahead of primary models in bare `@` and `@@`.
+    var catalogRank: [String: Int] = [:]
+    var groupRank: [String: Int] = [:]
+    var rankCounter = 0
+    for (gIdx, group) in groups.enumerated() {
+      if groupRank[group.key] == nil { groupRank[group.key] = gIdx }
+      for provider in group.providers {
+        for model in provider.models {
+          let key = normalizedGroupKey(provider: group.key, rawModelId: model.id)
+          if catalogRank[key] == nil {
+            catalogRank[key] = rankCounter
+            rankCounter += 1
+          }
+        }
+      }
+    }
+    let orderedResult = result.enumerated().sorted { lhs, rhs in
+      let lhsGroup = groupRank[lhs.element.provider] ?? Int.max
+      let rhsGroup = groupRank[rhs.element.provider] ?? Int.max
+      if lhsGroup != rhsGroup { return lhsGroup < rhsGroup }
+      let lhsModel = catalogRank[lhs.element.groupKey] ?? Int.max
+      let rhsModel = catalogRank[rhs.element.groupKey] ?? Int.max
+      if lhsModel != rhsModel { return lhsModel < rhsModel }
+      return lhs.offset < rhs.offset
+    }.map(\.element)
+
+    return (orderedResult, readFailed)
   }
 
   func record(catalog: AgentChatModelCatalog) {
@@ -1089,7 +2193,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
       let routed = group.key == "opencode" || group.key == "pi"
       for provider in group.providers {
         for subsection in provider.subsections {
-          for model in subsection.models {
+          for model in subsection.models where !WorkMentionConnection.reserved(model.id) {
             let existing = seen[model.id]
             // A model can appear once per key; an available row wins.
             if let existing, existing.isAvailable || !model.isAvailable { continue }
@@ -1118,7 +2222,7 @@ final class WorkModelMentionDirectory: @unchecked Sendable {
                 tiers: tiers,
                 advertised: model.defaultReasoningEffort
               ),
-              isAvailable: model.isAvailable
+              isAvailable: model.isAvailable && !(group.key == "opencode" && WorkConsoleInventory.requiresPayer(model.id))
             )
             if existing != nil {
               next.removeAll { $0.modelId == model.id }
@@ -1420,7 +2524,16 @@ struct WorkChip: Equatable {
   init(model: WorkModelMention) {
     kind = .model
     token = model.token
-    label = model.chipLabel(displayName: model.displayName)
+    if let ref = WorkMentionConnection.decodeRef(model.modelId) {
+      let base = WorkMentionConnection.refDisplayName(ref)
+      let harness = ConnectionHarness(rawValue: ref.harness)
+      label = model.chipLabel(displayName: "\(base) · \(ref.badgeLabel)", harness: harness)
+    } else if let pick = WorkMentionConnection.decodePick(model.modelId) {
+      label = model.chipLabel(displayName: "\(pick.target.harness.label) model", harness: pick.target.harness)
+    } else {
+      let harness = WorkMentionConnection.recordedHarness(model.modelId)
+      label = model.chipLabel(displayName: harness.map { "\($0.label) model" } ?? model.displayName, harness: harness)
+    }
     range = model.range
     origin = .model(model)
   }
@@ -1645,58 +2758,106 @@ enum WorkComposerTriggerKind: Equatable {
 }
 
 /// A live trigger resolved from the draft: which kind, the query typed after the
-/// trigger char, and the UTF-16 range (trigger char through cursor) that a
-/// committed suggestion replaces.
+/// trigger prefix (`/` or `@` or `@@` or `#`), and the UTF-16 range (trigger
+/// prefix through cursor) that a committed suggestion replaces.
 struct WorkComposerTriggerMatch: Equatable {
   let kind: WorkComposerTriggerKind
   let query: String
   /// Range of the trigger span in the full text, in UTF-16 units so it lines up
   /// with `UITextView.selectedRange`.
   let range: NSRange
+  /// True when opened with `@@` (dedicated models-only shortcut).
+  let modelsOnly: Bool
+
+  init(kind: WorkComposerTriggerKind, query: String, range: NSRange, modelsOnly: Bool = false) {
+    self.kind = kind
+    self.query = query
+    self.range = range
+    self.modelsOnly = modelsOnly
+  }
+
+  /// Number of leading trigger characters (`2` for `@@`, `1` for `@`, `/`, `#`).
+  var prefixLength: Int { modelsOnly ? 2 : 1 }
+
+  /// A fresh trigger needs a fresh inventory. Editing its query (or upgrading
+  /// `@` to `@@` at the same location) does not.
+  func opensAtMenu(after previous: Self?) -> Bool {
+    kind == .at && (previous?.kind != .at || previous?.range.location != range.location)
+  }
 }
 
 /// Pure, cursor-relative trigger detection shared by the composer text view.
 /// Applied to the substring before the cursor. When both match (rare), the one
 /// whose trigger char sits closest to the cursor wins.
 /// Mirrors the desktop regexes exactly:
-///   slash — `(?:^|\s)/([^\s/]*)$`
-///   at    — `(?:^|[ \t\r\n])@([^@\r\n]*)$`
-///   hash  — `(?:^|[ \t\r\n])#([^\s#]*)$`
+///   slash     — `(?:^|\s)/([^\s/]*)$`
+///   atModels  — `(?:^|[ \t\r\n])(@@([^@\r\n]*))$`
+///   at        — `(?:^|[ \t\r\n])@([^@\r\n]*)$`
+///   hash      — `(?:^|[ \t\r\n])#([^\s#]*)$`
 /// The `@` query may contain spaces for multi-word entity names, but it stops
-/// at a newline or another `@`. The `#` query takes no whitespace at all, so a
-/// markdown heading (`# Title`) closes the token on its very next character
-/// and `owner/repo#12` never triggers — that text is already a chip.
+/// at a newline or another `@`. `@@` at a word boundary is the dedicated
+/// models-only shortcut and also forbids any subsequent `@` or newline so
+/// `@@@`, `a@@b`, and emails never match. The `#` query takes no whitespace at
+/// all, so a markdown heading (`# Title`) closes the token on its very next
+/// character and `owner/repo#12` never triggers — that text is already a chip.
 enum WorkComposerTriggerDetector {
   private static let slashRegex = try! NSRegularExpression(pattern: "(?:^|\\s)/([^\\s/]*)$")
+  private static let atModelsRegex = try! NSRegularExpression(pattern: "(?:^|[ \\t\\r\\n])(@@([^@\\r\\n]*))$")
   private static let atRegex = try! NSRegularExpression(pattern: "(?:^|[ \\t\\r\\n])@([^@\\r\\n]*)$")
   private static let hashRegex = try! NSRegularExpression(pattern: "(?:^|[ \\t\\r\\n])#([^\\s#]*)$")
   private static let fileQueryRegex = try! NSRegularExpression(
     pattern: "^(.+?\\.[A-Za-z0-9_-]+)(?:[ \\t]+.*)?$"
   )
 
-  static func detect(in text: NSString, cursor: Int) -> WorkComposerTriggerMatch? {
+  static func detect(in text: NSString, cursor: Int, extendSuffix: Bool = false) -> WorkComposerTriggerMatch? {
     guard cursor >= 0, cursor <= text.length else { return nil }
     let prefix = text.substring(to: cursor) as NSString
     let searchRange = NSRange(location: 0, length: prefix.length)
 
-    func consider(_ regex: NSRegularExpression, _ kind: WorkComposerTriggerKind) -> WorkComposerTriggerMatch? {
+    func consider(
+      _ regex: NSRegularExpression,
+      _ kind: WorkComposerTriggerKind,
+      modelsOnly: Bool = false
+    ) -> WorkComposerTriggerMatch? {
       guard let match = regex.firstMatch(in: prefix as String, range: searchRange) else { return nil }
-      let group = match.range(at: 1)
+      let queryGroupIndex = modelsOnly ? 2 : 1
+      let group = match.range(at: queryGroupIndex)
       guard group.location != NSNotFound else { return nil }
-      // The trigger char (`/` or `@`) sits immediately before the capture group.
-      let triggerCharLocation = group.location - 1
+      let prefixLen = modelsOnly ? 2 : 1
+      let triggerCharLocation = group.location - prefixLen
       guard triggerCharLocation >= 0 else { return nil }
+      // Tapping inside an existing @word (without editing) searches and
+      // replaces the whole word. While typing (including `@` / `@@` right before
+      // existing text), keep the span ending at the caret so the following
+      // word is never absorbed or deleted.
       let query = prefix.substring(with: group)
+      if kind == .at, extendSuffix, cursor < text.length, !query.isEmpty, query.last?.isWhitespace != true {
+        let suffix = text.rangeOfCharacter(
+          from: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-")).inverted,
+          options: [], range: NSRange(location: cursor, length: text.length - cursor)
+        )
+        let end = suffix.location == NSNotFound ? text.length : suffix.location
+        if end > cursor {
+          let query = text.substring(with: NSRange(location: group.location, length: end - group.location))
+          return WorkComposerTriggerMatch(
+            kind: kind,
+            query: query,
+            range: NSRange(location: triggerCharLocation, length: end - triggerCharLocation),
+            modelsOnly: modelsOnly
+          )
+        }
+      }
       let span = NSRange(location: triggerCharLocation, length: cursor - triggerCharLocation)
-      return WorkComposerTriggerMatch(kind: kind, query: query, range: span)
+      return WorkComposerTriggerMatch(kind: kind, query: query, range: span, modelsOnly: modelsOnly)
     }
 
     // The trigger typed closest to the cursor wins, so the menu always answers
     // the token the user is still typing. Ties break the same way the desktop
-    // orders its comparisons: hash, then at, then slash.
+    // orders its comparisons: hash, then at (preferring `@@`), then slash.
+    let atCandidate = consider(atModelsRegex, .at, modelsOnly: true) ?? consider(atRegex, .at, modelsOnly: false)
     let candidates = [
       consider(hashRegex, .hash),
-      consider(atRegex, .at),
+      atCandidate,
       consider(slashRegex, .slash),
     ].compactMap { $0 }
     return candidates.max(by: { $0.range.location < $1.range.location })
@@ -1745,7 +2906,7 @@ enum WorkComposerTriggerDetector {
     in text: NSString,
     chipRanges: [NSRange]
   ) -> Bool {
-    guard match.kind == .at else { return false }
+    guard match.kind == .at, !match.modelsOnly else { return false }
     let matchEnd = NSMaxRange(match.range)
     for chipRange in chipRanges {
       guard chipRange.location == match.range.location,
@@ -1801,9 +2962,17 @@ enum WorkComposerTriggerDetector {
     }
     // A kind filter word (`@chat Deploy notes about this`) goes with the
     // splice, never with the title: the menu searched the words after it, so
-    // an entity's title is matched there, as on desktop.
-    let filterPrefix = isFileRow ? "" : mentionFilterPrefix(match.query)
+    // an entity's title is matched there. `@@` is models-only and has no kind filter.
+    let filterPrefix = (isFileRow || match.modelsOnly) ? "" : mentionFilterPrefix(match.query)
     let typed = (match.query as NSString).substring(from: (filterPrefix as NSString).length)
+    let trimmedTyped = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+    if suggestion.consumesEffortSuffix,
+       let effort = suggestion.modelEffort,
+       trimmedTyped.lowercased().hasSuffix(" " + effort.lowercased()) {
+      // The picker already encoded the requested tier in the chip; consume
+      // trailing whitespace consistently with tier parsing.
+      return match
+    }
     let searchableQuery = fileSearchQuery(for: typed)
     if searchableQuery != typed,
        label.lowercased().hasSuffix(searchableQuery.lowercased()),
@@ -1840,7 +3009,8 @@ enum WorkComposerTriggerDetector {
       return WorkComposerTriggerMatch(
         kind: match.kind,
         query: consumedQuery,
-        range: NSRange(location: match.range.location, length: 1 + (consumedQuery as NSString).length)
+        range: NSRange(location: match.range.location, length: match.prefixLength + (consumedQuery as NSString).length),
+        modelsOnly: match.modelsOnly
       )
     }
     return match
@@ -1863,8 +3033,15 @@ struct WorkComposerSuggestion: Identifiable, Equatable {
   var isDirectory: Bool = false
   /// Set on `@` entity rows (`chat.listMentionSuggestions`). Nil for files.
   var mentionKind: WorkChatMention.Kind? = nil
-  /// Set on `@` model rows: the registry id the inserted `@model:` token names.
+  /// The registry ID or exact connection reference the inserted model token names.
   var modelId: String? = nil
+  /// Visible for discovery only. A blocked row has no insertion token.
+  var modelBlocked = false
+  var modelEffort: String? = nil
+  /// True only when the user explicitly typed a trailing effort tier directly
+  /// completing the model query (e.g. `@neon high`), so selection consumes it
+  /// without swallowing trailing prose that merely ends in a tier word.
+  var consumesEffortSuffix = false
 
   /// Which group of the `@` menu this row belongs to.
   var section: WorkComposerSuggestionSection {
@@ -1878,7 +3055,7 @@ struct WorkComposerSuggestion: Identifiable, Equatable {
       case .lane: return .lanes
       case .terminal: return .terminals
       case .pullRequest: return .pullRequests
-      case .machine: return .machines
+      case .machine, .cloud: return .machines
       case .mcp: return .mcpServers
       case .bot: return .bots
       case nil: return .files
@@ -1900,7 +3077,8 @@ struct WorkComposerSuggestion: Identifiable, Equatable {
 
   /// SF Symbol for the row and for the pill it becomes.
   var symbolName: String {
-    kind == .slash ? "command" : pillKind.symbolName
+    if mentionKind == .cloud { return insertText == "@cloud:mac" ? "apple.logo" : "cloud.fill" }
+    return kind == .slash ? "command" : pillKind.symbolName
   }
 }
 
@@ -1918,7 +3096,14 @@ enum WorkComposerSuggestionSection: String, CaseIterable, Equatable {
   case files
   case commands
 
-  /// The desktop's `AT_SECTION_ORDER`: models lead, then the entities.
+  /// Bare `@` leads with Models + high-signal entities (Chats, Lanes,
+  /// Machines, Scouts). Noisy files, terminals, PRs and MCP servers stay behind
+  /// explicit prefixes (`@file`, `@term`, `@pr`, `@mcp`).
+  static let bareAtMenuOrder: [WorkComposerSuggestionSection] = [
+    .models, .chats, .lanes, .machines, .bots,
+  ]
+
+  /// Full section order across all `@` categories.
   static let atMenuOrder: [WorkComposerSuggestionSection] = [
     .models, .chats, .bots, .lanes, .files, .terminals, .pullRequests, .machines, .mcpServers,
   ]
@@ -2204,6 +3389,73 @@ enum WorkComposerSlashRegistry {
   }
 }
 
+/// The same machine, account and project as the enclosing picker. A missing
+/// fleet connection must not turn into an implicit workspace-owner read.
+struct WorkMentionDestination: Equatable {
+  let place: WorkPayerPlace
+  let host: ProviderAccountsHost?
+  let connected: Bool
+  let userId: String?
+  let sessionId: String?
+  let project: SyncCatalogProject?
+  let personal: Bool
+  let cloudCatalog: CloudModelCatalog?
+
+  @MainActor
+  init(
+    place: WorkPayerPlace, host: ProviderAccountsHost?, sessionId: String? = nil,
+    project: SyncCatalogProject? = nil, personal: Bool = false, cloudCatalog: CloudModelCatalog? = nil
+  ) {
+    self.place = place
+    self.host = host
+    connected = host?.providerAccountsConnected == true
+    userId = AccountService.shared.identity?.userId
+    self.sessionId = sessionId
+    self.project = project
+    self.personal = personal
+    self.cloudCatalog = cloudCatalog
+  }
+
+  // This identity owns the catalog request. Availability updates for the same
+  // destination update its payer rows without cancelling the request.
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.place.sameDestination(as: rhs.place) && lhs.host === rhs.host && lhs.connected == rhs.connected
+      && lhs.userId == rhs.userId && lhs.sessionId == rhs.sessionId && lhs.project == rhs.project
+      && lhs.personal == rhs.personal && lhs.cloudCatalog == rhs.cloudCatalog
+  }
+
+  @MainActor
+  static func chat(
+    sync: SyncService?, host: ProviderAccountsHost?, sessionId: String, project: SyncCatalogProject?,
+    personal: Bool, cloudCatalog: CloudModelCatalog?
+  ) -> Self? {
+    guard let sync else { return nil }
+    let resting = cloudCatalog != nil || sync.isRestingCloudChat(sessionId: sessionId)
+    let key = (host as? MachineConnection)?.machineKey ?? (host === sync ? sync.workspaceMachineKey : nil)
+    return Self(
+      place: .current(fleetKey: key, newCloudComputer: resting, name: "", sync: sync),
+      host: resting ? nil : host, sessionId: sessionId, project: project, personal: personal,
+      cloudCatalog: cloudCatalog
+    )
+  }
+
+  @MainActor
+  func current(on sync: SyncService) -> Bool {
+    guard userId == AccountService.shared.identity?.userId else { return false }
+    if host == nil { return place.isCloud }
+    guard place.sameDestination(as: WorkPayerPlace.current(
+      fleetKey: place.fleetKey, newCloudComputer: false, name: place.name, sync: sync
+    )) else { return false }
+    if let sessionId, sync.isRestingCloudChat(sessionId: sessionId) { return false }
+    if host === sync, place.fleetKey != sync.workspaceMachineKey { return false }
+    return connected && host?.providerAccountsConnected == true
+  }
+}
+
+extension EnvironmentValues {
+  @Entry var workMentionDestination: WorkMentionDestination? = nil
+}
+
 /// Drives the inline suggestion strip: consumes trigger matches from the text
 /// view, resolves suggestions (curated slash list locally, file quick-open over
 /// sync), and hands committed selections back to the text view for splicing.
@@ -2213,7 +3465,46 @@ enum WorkComposerSlashRegistry {
 @MainActor
 final class WorkComposerSuggestionController: ObservableObject {
   @Published private(set) var activeMatch: WorkComposerTriggerMatch?
-  @Published private(set) var suggestions: [WorkComposerSuggestion] = []
+  @Published private(set) var suggestions: [WorkComposerSuggestion] = [] {
+    didSet {
+      if let highlightedId, !suggestions.contains(where: { $0.id == highlightedId && !$0.modelBlocked }) {
+        self.highlightedId = nil
+      }
+    }
+  }
+  @Published private(set) var highlightedId: String?
+
+  /// Keep focus in the field. Return commits only after an explicit row
+  /// selection, so the first paid result never wins by default.
+  func handleKey(_ key: UIKeyboardHIDUsage) -> Bool {
+    if key == .keyboardEscape {
+      if isVisible {
+        clear()
+        return true
+      }
+      if editingSegment != nil {
+        setEditingSegment(nil)
+        return true
+      }
+    }
+    guard isVisible, suggestions.contains(where: { $0.modelId != nil && !$0.modelBlocked }) else { return false }
+    switch key {
+    case .keyboardDownArrow, .keyboardUpArrow:
+      if hiddenAtCounts[.models] != nil { expandAtSection(.models) }
+      let selectable = suggestions.filter { !$0.modelBlocked }
+      guard !selectable.isEmpty else { return false }
+      let current = selectable.firstIndex { $0.id == highlightedId }
+      let down = key == .keyboardDownArrow
+      let next = (current ?? (down ? -1 : 0)) + (down ? 1 : -1)
+      highlightedId = selectable[(next + selectable.count) % selectable.count].id
+      return true
+    case .keyboardReturnOrEnter, .keypadEnter, .keyboardTab:
+      guard let row = suggestions.first(where: { $0.id == highlightedId }) else { return false }
+      commit(row)
+      return true
+    default: return false
+    }
+  }
   @Published private(set) var isLoading = false
 
   var provider: String = "" {
@@ -2231,6 +3522,7 @@ final class WorkComposerSuggestionController: ObservableObject {
       // post-await writes could otherwise restore the old lane's workspace
       // id, re-populate the cache, and publish old-lane rows.
       if oldValue != laneId {
+        invalidateMentionSources()
         laneGeneration += 1
         fetchTask?.cancel()
         fetchTask = nil
@@ -2243,7 +3535,8 @@ final class WorkComposerSuggestionController: ObservableObject {
         if let match = activeMatch, match.kind == .at {
           // An @ trigger typed against the previous lane re-fetches against
           // the new one instead of keeping the superseded results.
-          scheduleAtFetch(query: match.query)
+          fetchModelCatalogIfNeeded()
+          scheduleAtFetch(match: match)
         } else if isLoading {
           isLoading = false
         }
@@ -2251,12 +3544,32 @@ final class WorkComposerSuggestionController: ObservableObject {
     }
   }
   weak var syncService: SyncService?
+  /// Gets a mentioned model's agent ready on the chat's own machine, which is
+  /// not always the one `syncService` is connected to. Nil: nothing to ask.
+  var prefetchAgent: ((String) -> Void)?
   /// ADE's own `/side` command leads the `/` menu when this chat can open a
   /// side chat. It is not a provider command, so no host registry lists it.
   var offersSideChat = false
   /// The chat this composer belongs to, so the @ menu never offers the chat to
   /// itself. Nil on surfaces with no session yet.
-  var sessionId: String?
+  var sessionId: String? {
+    didSet {
+      if oldValue != sessionId {
+        invalidateMentionSources()
+        clear()
+      }
+    }
+  }
+
+  private func invalidateMentionSources() {
+    cachedCatalog = nil
+    mentionCache.removeAll()
+    atGeneration += 1
+    mentionTask?.cancel()
+    mentionTask = nil
+    atMentionsPending = false
+    atMentions = []
+  }
 
   /// `@` rows arrive from two sources at different speeds: files from the
   /// lane's quick-open, entities from `chat.listMentionSuggestions`. Each lands
@@ -2271,6 +3584,8 @@ final class WorkComposerSuggestionController: ObservableObject {
   private var atMentionsPending = false
   private var mentionTask: Task<Void, Never>?
   /// Bumped per `@` query; a mention response for an older query is dropped.
+  private var mentionCache: [String: (rows: [WorkComposerSuggestion], date: Date)] = [:]
+  private var cachedCatalog: (groups: [WorkModelCatalogGroup], date: Date)?
   private var atGeneration = 0
   static let mentionSuggestionAction = "chat.listMentionSuggestions"
 
@@ -2283,8 +3598,23 @@ final class WorkComposerSuggestionController: ObservableObject {
   @Published private(set) var editingModelChip: WorkModelMention?
   /// The part of that chip whose list is open, or nil for just the summary.
   @Published private(set) var editingSegment: WorkModelChipSegment?
+  /// The model chip currently being edited in the native Source / Account /
+  /// Thinking / Permissions sheet. Independent of text-view focus so presenting
+  /// the sheet never drops the chip being edited.
+  @Published var presentedChipForSheet: WorkModelMention?
   /// Wired by the text view: replaces one model token in the live draft.
   var onRewriteModelChip: ((NSRange, String) -> Void)?
+  /// Wired by the text view: removes a model pill from the live draft.
+  var onRemoveModelChip: ((NSRange) -> Void)?
+  /// Wired by the text view: splices a model chip tagged from the Model Picker.
+  var onInsertTaggedToken: ((String, NSRange?, WorkComposerTriggerMatch?) -> Void)?
+  /// Active `@` / `@@` trigger captured when opening Model Picker via
+  /// `"Browse models…"`. Cleared on dismiss so a cancelled browse can never
+  /// overwrite a later trigger.
+  private(set) var pendingBrowseMatch: WorkComposerTriggerMatch?
+  /// Wired by the composer: opens the Model Picker sheet directly in `Tag @` mode.
+  /// Passes the active `@` trigger range so picking a model replaces `@query`.
+  var onBrowseModels: ((NSRange?) -> Void)?
   /// Wired by the text view: lights the open part on the pill at a storage
   /// location (nil location clears every pill).
   var onHighlightModelChip: ((Int?, WorkModelChipSegment?) -> Void)?
@@ -2292,8 +3622,20 @@ final class WorkComposerSuggestionController: ObservableObject {
   @Published private(set) var hiddenAtCounts: [WorkComposerSuggestionSection: Int] = [:]
   /// Sections the user opened in full for this `@` trigger.
   private var expandedAtSections: Set<WorkComposerSuggestionSection> = []
-  private var modelCatalogRequested = false
+  let modelDirectory = WorkModelMentionDirectory()
+  var onModelDirectoryChange: (() -> Void)?
+  var hasModelChips: (() -> Bool)?
+  private var destination: WorkMentionDestination?
+  private var modelPayers: WorkPayerModel?
+  private var modelChanges: AnyCancellable?
+  private var accountChanges: AnyCancellable?
+  private var modelGroups: [WorkModelCatalogGroup]?
+  private var plainComposer = false
+  private var offersCloudTargets = false
+  @Published private var modelReadFailure: String?
   private var modelCatalogTask: Task<Void, Never>?
+  private var consoleReadTask: Task<Void, Never>?
+  private var consoleReadFinished = false
   /// The host catalog fetch is in flight, so `@model` shows "Searching…"
   /// rather than nothing until it lands.
   private var modelCatalogLoading = false
@@ -2425,7 +3767,41 @@ final class WorkComposerSuggestionController: ObservableObject {
   }
 
   var isVisible: Bool {
-    activeMatch != nil && (isLoading || !suggestions.isEmpty)
+    guard let match = activeMatch else { return false }
+    if isLoading || !suggestions.isEmpty || modelNotice != nil { return true }
+    guard match.kind == .at, onBrowseModels != nil else { return false }
+    if match.modelsOnly { return true }
+    let trimmed = match.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty || WorkComposerSuggestionSection.parseAtQuery(trimmed).filter == .models
+  }
+
+  var modelNotice: String? {
+    guard let match = activeMatch, match.kind == .at else { return nil }
+    if suggestions.contains(where: \.modelBlocked) {
+      return "Update \(Brand.name) on the destination computer to choose an account or key."
+    }
+    guard let modelReadFailure, match.modelsOnly || match.query.isEmpty || suggestions.contains(where: { $0.modelId != nil })
+      || WorkComposerSuggestionSection.parseAtQuery(match.query).filter == .models else { return nil }
+    return modelReadFailure
+  }
+
+  func retryModels() {
+    guard activeMatch?.kind == .at, !modelCatalogLoading else { return }
+    fetchModelCatalogIfNeeded(retry: true)
+    recombineAt()
+  }
+
+  /// A new chat has no lane to query. Its model rows still belong to one destination.
+  func updateCloudTargets(_ match: WorkComposerTriggerMatch?) {
+    guard let match, match.kind == .at else {
+      if activeMatch != nil { clear() }
+      return
+    }
+    guard match != activeMatch else { return }
+    let opening = match.opensAtMenu(after: activeMatch)
+    activeMatch = match
+    if opening { fetchModelCatalogIfNeeded(opening: true) }
+    recombineAt()
   }
 
   func update(match: WorkComposerTriggerMatch?) {
@@ -2441,6 +3817,7 @@ final class WorkComposerSuggestionController: ObservableObject {
       expandedAtSections = []
       if !hiddenAtCounts.isEmpty { hiddenAtCounts = [:] }
     }
+    let opening = match.opensAtMenu(after: activeMatch)
     activeMatch = match
 
     switch match.kind {
@@ -2452,8 +3829,8 @@ final class WorkComposerSuggestionController: ObservableObject {
     case .at:
       // Load the model catalog alongside the files/entities, so the menu can
       // offer models before the picker was ever opened.
-      fetchModelCatalogIfNeeded()
-      scheduleAtFetch(query: match.query)
+      if opening { fetchModelCatalogIfNeeded(opening: true) }
+      scheduleAtFetch(match: match)
     case .hash:
       mentionTask?.cancel()
       schedulePrFetch(query: match.query)
@@ -2465,6 +3842,7 @@ final class WorkComposerSuggestionController: ObservableObject {
     // A rewrite of the same chip keeps its open part; another chip, or none,
     // starts closed.
     let sameChip = chip != nil && editingModelChip?.range.location == chip?.range.location
+      && editingModelChip?.modelId == chip?.modelId
     editingModelChip = chip
     if !sameChip, editingSegment != nil {
       editingSegment = nil
@@ -2482,10 +3860,71 @@ final class WorkComposerSuggestionController: ObservableObject {
     onHighlightModelChip?(chip.range.location, segment)
   }
 
+  /// The active destination place (for `Tag @` token construction).
+  var currentPlace: WorkPayerPlace? { destination?.place }
+
+  /// Opens the native Source / Account / Thinking / Permissions sheet for a
+  /// tapped model chip.
+  func openModelChipEditorSheet(for chip: WorkModelMention) {
+    editingSegment = nil
+    onHighlightModelChip?(chip.range.location, nil)
+    presentedChipForSheet = chip
+    if modelGroups == nil { fetchModelCatalogIfNeeded() }
+  }
+
+  /// Opens the Model Picker sheet in `Tag @` mode, preserving the active `@`
+  /// or `@@` trigger so the picked model replaces the full trigger span.
+  func browseModelsForTagging() {
+    let savedMatch = activeMatch?.kind == .at ? activeMatch : nil
+    pendingBrowseMatch = savedMatch
+    clear()
+    onBrowseModels?(savedMatch?.range)
+  }
+
+  /// Clears any saved browse trigger when the Model Picker closes without tagging.
+  func clearPendingBrowseMatch() {
+    pendingBrowseMatch = nil
+  }
+
+  /// Inserts a model picked from `WorkModelPickerSheet` in `Tag @` mode without
+  /// changing the chat's active model.
+  func insertTaggedModel(
+    option: WorkModelOption,
+    effort: String?,
+    runtimeProvider: String,
+    replacing range: NSRange?
+  ) {
+    let expectedMatch = pendingBrowseMatch
+    let effectiveRange = range ?? expectedMatch?.range
+    pendingBrowseMatch = nil
+    let snapshot = currentPlace.map { WorkCrossMachineModelAvailability.Snapshot.current(place: $0) }
+    let supportsConnections = destination?.host?.supportsConnectionRoutes ?? destination?.place.isCloud ?? true
+    guard let picked = WorkModelMentionDirectory.tagPick(
+      option: option,
+      effort: effort,
+      runtimeProvider: runtimeProvider,
+      place: currentPlace,
+      crossMachine: snapshot,
+      cloudSignIns: currentPlace?.isCloud == true ? AccountCloudLaunchStore.shared.currentAccountSignIns : nil,
+      supportsConnections: supportsConnections
+    ) else { return }
+    modelDirectory.registerTransient(picked.entry)
+    let rawId = picked.entry.canonicalRawModelId
+    if !WorkMentionConnection.reserved(rawId) {
+      modelDirectory.noteRecent(rawId)
+    }
+    onInsertTaggedToken?(picked.token, effectiveRange, expectedMatch)
+    clear()
+  }
+
   /// The parts of the chip being edited, in the order a pick walks them.
   private var editingSegments: [WorkModelChipSegment] {
     guard let chip = editingModelChip else { return [] }
-    let tiers = WorkModelMentionDirectory.shared.entry(for: chip.modelId)?.reasoningTiers ?? []
+    let entry = modelDirectory.entry(for: chip.modelId)
+    if entry == nil && WorkMentionConnection.reserved(chip.modelId) && WorkMentionConnection.decodeRef(chip.modelId) == nil {
+      return []
+    }
+    let tiers = entry?.reasoningTiers ?? []
     return WorkModelChipStyle.segments(tiers: tiers)
   }
 
@@ -2512,89 +3951,367 @@ final class WorkComposerSuggestionController: ObservableObject {
     recombineAt()
   }
 
-  /// Rewrite the chip being edited with a new thinking level or permission mode.
-  func rewriteEditingModelChip(effort: String?, permission: String?) {
-    guard let chip = editingModelChip else { return }
-    let token = WorkModelMentionDetector.formatToken(modelId: chip.modelId, effort: effort, permission: permission)
+  /// Rewrite the chip being edited with a new model/payer, thinking level, or
+  /// permission mode.
+  func rewriteEditingModelChip(
+    modelId: String? = nil,
+    effort: String?,
+    permission: String?
+  ) {
+    guard let chip = presentedChipForSheet ?? editingModelChip else { return }
+    let nextModelId = modelId ?? chip.modelId
+    if WorkMentionConnection.reserved(nextModelId) && modelDirectory.entry(for: nextModelId) == nil {
+      refreshModelEntries()
+    }
+    let token = WorkModelMentionDetector.formatToken(
+      modelId: nextModelId,
+      effort: effort,
+      permission: permission
+    )
     guard token != chip.token else { return }
     onRewriteModelChip?(chip.range, token)
+    if presentedChipForSheet?.range.location == chip.range.location {
+      presentedChipForSheet = WorkModelMention(
+        modelId: nextModelId,
+        effort: effort,
+        permission: permission,
+        token: token,
+        range: chip.range
+      )
+    }
+  }
+
+  /// Removes the chip currently open in the editor sheet.
+  func removePresentedModelChip() {
+    guard let chip = presentedChipForSheet else { return }
+    presentedChipForSheet = nil
+    onRemoveModelChip?(chip.range)
   }
 
   /// `@` rows for models the query names, from the catalog the model picker
   /// uses. Pure over the directory so the ranking stays the shared one.
-  static func modelSuggestions(query: String) -> (rows: [WorkComposerSuggestion], bestScore: Int?) {
-    let directory = WorkModelMentionDirectory.shared
+  /// Deduplicated to 1 clean row per `(Model × Harness)`.
+  static func modelSuggestions(
+    query: String,
+    directory: WorkModelMentionDirectory,
+    modelsOnly: Bool = false
+  ) -> (rows: [WorkComposerSuggestion], bestScore: Int?) {
+    let candidates = directory.deduplicatedMenuEntries
     // Every match: the `@` menu's Models section collapses to a few rows and
     // holds the rest behind its own "Show more".
+    // A trailing tier in "@neon high" selects models that offer it. Also check
+    // the full query so a model whose name ends in a tier word (e.g. "Qwen Max")
+    // is never hidden when another model offers that tier.
+    let words = query.split(whereSeparator: \.isWhitespace)
+    let tier = words.last?.lowercased() ?? ""
+    let acceptedTiers = Set(candidates.flatMap(\.reasoningTiers))
+    let hasTier = words.count > 1 && acceptedTiers.contains(tier)
+    let baseQuery = hasTier ? words.dropLast().joined(separator: " ") : query
     let ranked = WorkModelMentionDetector.rank(
-      directory.availableEntries,
-      query: query,
+      hasTier ? candidates.filter { $0.reasoningTiers.contains(tier) } : candidates,
+      query: baseQuery,
       recentModelIds: directory.recentModelIds,
-      limit: .max
+      limit: .max,
+      allowTrailingProse: !hasTier,
+      allowEmptyOrShortQuery: modelsOnly
     )
-    let rows = ranked.rows.map { entry in
+    func makeRow(
+      _ entry: WorkModelMentionDirectory.Entry,
+      effort: String?,
+      consumesEffortSuffix: Bool = false
+    ) -> WorkComposerSuggestion {
       WorkComposerSuggestion(
         id: "model:\(entry.modelId)",
         kind: .at,
         title: entry.title,
         subtitle: entry.subtitle,
-        insertText: WorkModelMentionDetector.formatToken(
+        insertText: entry.isAvailable ? WorkModelMentionDetector.formatToken(
           modelId: entry.modelId,
-          effort: entry.defaultEffort,
+          effort: effort,
           permission: WorkModelMentionDetector.defaultPermission(provider: entry.provider)
-        ),
-        modelId: entry.modelId
+        ) : "",
+        modelId: entry.modelId,
+        modelBlocked: !entry.isAvailable,
+        modelEffort: effort,
+        consumesEffortSuffix: consumesEffortSuffix
       )
     }
-    return (rows, ranked.bestScore)
-  }
-
-  /// Load the host model catalog once, the same call the model picker makes,
-  /// so the `@` menu can offer models before the picker was ever opened.
-  private func fetchModelCatalogIfNeeded() {
-    guard !modelCatalogRequested, let syncService else { return }
-    modelCatalogRequested = true
-    // The `@` menu can open before the picker ever loaded recents.
-    let revision = WorkModelMentionDirectory.shared.recentsRevisionSnapshot
-    Task {
-      if let recents = try? await syncService.getModelRecents() {
-        WorkModelMentionDirectory.shared.record(recents: recents, ifRevision: revision)
+    var rows = ranked.rows.map {
+      makeRow($0, effort: hasTier ? tier : $0.defaultEffort, consumesEffortSuffix: hasTier)
+    }
+    var bestScore = ranked.bestScore
+    if hasTier {
+      // Literal model names ending in a tier word (e.g. "Qwen Max") stay visible
+      // without pulling back unsupported-tier queries like "@Claude Haiku 5.5 xhigh".
+      let literalFullRanked = WorkModelMentionDetector.rank(
+        candidates,
+        query: query,
+        recentModelIds: directory.recentModelIds,
+        limit: .max,
+        allowTrailingProse: false,
+        allowEmptyOrShortQuery: modelsOnly
+      )
+      // Models whose base query directly matched without trailing prose were
+      // explicit tier requests (like "@Claude Haiku 5.5 xhigh") and must not be
+      // reintroduced via trailing-prose fallback if they lack `tier`.
+      let directBaseMatches = Set(
+        WorkModelMentionDetector.rank(
+          candidates,
+          query: baseQuery,
+          recentModelIds: directory.recentModelIds,
+          limit: .max,
+          allowTrailingProse: false,
+          allowEmptyOrShortQuery: modelsOnly
+        ).rows.map(\.modelId)
+      )
+      let proseBaseRanked = WorkModelMentionDetector.rank(
+        candidates.filter { !directBaseMatches.contains($0.modelId) },
+        query: baseQuery,
+        recentModelIds: directory.recentModelIds,
+        limit: .max,
+        allowTrailingProse: true,
+        allowEmptyOrShortQuery: modelsOnly
+      )
+      var seen = Set(rows.compactMap(\.modelId))
+      for entry in literalFullRanked.rows where seen.insert(entry.modelId).inserted {
+        rows.append(makeRow(entry, effort: entry.defaultEffort))
+      }
+      for entry in proseBaseRanked.rows where seen.insert(entry.modelId).inserted {
+        rows.append(makeRow(entry, effort: entry.defaultEffort))
+      }
+      for candidateBest in [literalFullRanked.bestScore, proseBaseRanked.bestScore].compactMap({ $0 }) {
+        bestScore = bestScore.map { min($0, candidateBest) } ?? candidateBest
       }
     }
-    if let cached = syncService.cachedChatModelCatalog() {
-      WorkModelMentionDirectory.shared.record(catalog: cached)
+    return (rows, bestScore)
+  }
+
+  func bindModels(
+    to next: WorkMentionDestination?, using sync: SyncService,
+    payers: WorkPayerModel? = nil, offersCloudTargets: Bool = false
+  ) {
+    syncService = sync
+    plainComposer = payers != nil
+    self.offersCloudTargets = offersCloudTargets
+    if destination == next {
+      if let next, destination?.place != next.place {
+        destination = next
+        modelPayers?.updatePlace(next.place)
+        refreshModelEntries()
+      }
+      return
+    }
+    destination = next
+    invalidateMentionSources()
+    modelCatalogTask?.cancel()
+    modelCatalogTask = nil
+    resetConsoleRead()
+    modelReadFailure = nil
+    modelCatalogLoading = false
+    modelChanges = nil
+    modelPayers = payers
+    accountChanges = nil
+    if let next {
+      // Keep destination metadata (including `keptSeparate`), sign-out and
+      // account switches in step on both chat and new-chat composers.
+      accountChanges = AccountService.shared.objectWillChange.sink { [weak self] _ in
+        Task { @MainActor in
+          guard let self, self.destination == next, let sync = self.syncService else { return }
+          let place = WorkPayerPlace.current(
+            fleetKey: next.place.fleetKey, newCloudComputer: next.host == nil && next.place.isCloud,
+            name: next.place.name, sync: sync
+          )
+          guard place != self.destination?.place || next.userId != AccountService.shared.identity?.userId else { return }
+          if self.plainComposer { self.modelPayers?.updatePlace(place) }
+          let updated = WorkMentionDestination(
+            place: place, host: next.host, sessionId: next.sessionId, project: next.project,
+            personal: next.personal, cloudCatalog: next.userId == AccountService.shared.identity?.userId ? next.cloudCatalog : nil
+          )
+          self.bindModels(
+            to: updated, using: sync,
+            payers: self.plainComposer ? self.modelPayers : nil,
+            offersCloudTargets: self.offersCloudTargets
+          )
+        }
+      }
+    }
+    modelGroups = nil
+    modelDirectory.record(recents: [])
+    applyModelEntries([])
+    if activeMatch?.kind == .at || hasModelChips?() == true {
+      fetchModelCatalogIfNeeded()
+      if let match = activeMatch, match.kind == .at, !plainComposer, next != nil {
+        scheduleAtFetch(match: match)
+      } else {
+        recombineAt()
+      }
+    }
+  }
+
+  private func applyModelEntries(_ entries: [WorkModelMentionDirectory.Entry]) {
+    guard modelDirectory.replace(entries) else { return }
+    if let chip = editingModelChip, WorkMentionConnection.reserved(chip.modelId),
+       modelDirectory.entry(for: chip.modelId) == nil {
+      setEditingSegment(nil)
+    }
+    onModelDirectoryChange?()
+    recombineAt()
+  }
+
+  private func resetConsoleRead() {
+    consoleReadTask?.cancel()
+    consoleReadTask = nil
+    consoleReadFinished = false
+  }
+
+  private func refreshModelEntries() {
+    guard !modelCatalogLoading else { return }
+    guard let destination, let syncService, destination.current(on: syncService), let modelPayers else {
+      modelReadFailure = "Reconnect to the destination computer to check models."
+      applyModelEntries([])
+      return
+    }
+    let supportsConnections = destination.host?.supportsConnectionRoutes ?? destination.place.isCloud
+    // The parent composer's keys can arrive after the machine's own models.
+    // Refresh once per opening, even when local OpenCode has no ambient rows.
+    if supportsConnections, destination.place == modelPayers.place, !modelPayers.reading,
+       WorkConsoleInventory.needed(by: modelPayers), consoleReadTask == nil {
+      consoleReadTask = Task { [weak self] in
+        await AccountCloudLaunchStore.shared.loadCatalogIfNeeded(using: syncService)
+        guard !Task.isCancelled, let self, self.destination == destination else { return }
+        self.consoleReadFinished = true
+        self.refreshModelEntries()
+        self.recombineAt()
+      }
+    }
+    let choices = WorkModelMentionDirectory.choices(
+      groups: modelGroups ?? [], place: destination.place, payers: modelPayers,
+      supportsConnections: supportsConnections,
+      consoleInventory: consoleReadFinished ? .current : WorkConsoleInventory(nil)
+    )
+    modelReadFailure = modelGroups == nil ? "Couldn’t load the model list."
+      : choices.readFailed && (consoleReadTask == nil || consoleReadFinished) ? "Couldn’t verify some accounts or keys." : nil
+    applyModelEntries(choices.entries)
+  }
+
+  /// Work opens a fresh new-chat inventory, independent of the parent chat's
+  /// payer. New Chat and Hub already have one for the selected computer.
+  func fetchModelCatalogIfNeeded(opening: Bool = false, retry: Bool = false) {
+    // Repainting a missing draft chip must not start a read loop. A new @
+    // or Retry always supersedes the last request, even on the same host.
+    guard opening || retry || modelCatalogTask == nil else { return }
+    modelCatalogTask?.cancel()
+    resetConsoleRead()
+    modelChanges = nil
+    modelGroups = nil
+    modelReadFailure = nil
+    modelCatalogLoading = false
+    applyModelEntries([])
+    guard let scope = destination, let sync = syncService, scope.current(on: sync) else {
+      if destination != nil { modelReadFailure = "Reconnect to the destination computer to check models." }
       return
     }
     modelCatalogLoading = true
+    // A failed account read must never reuse the previous account list.
+    let force = retry || (!plainComposer && modelPayers != nil)
+    let payers = plainComposer ? (modelPayers ?? WorkPayerModel()) : WorkPayerModel()
+    modelPayers = payers
+    let needsRead = (!plainComposer || retry) && (scope.host?.supportsConnectionRoutes ?? scope.place.isCloud)
+    let revision = modelDirectory.recentsRevisionSnapshot
     modelCatalogTask = Task { [weak self] in
-      let catalog = try? await syncService.getChatModelCatalog()
-      guard let self, !Task.isCancelled else { return }
+      guard !Task.isCancelled, self?.destination == scope else { return }
+      if needsRead, scope.current(on: sync), payers.place == nil || payers.place?.sameDestination(as: scope.place) == true {
+        await payers.refresh(scope.place, host: scope.host, using: sync, force: force)
+      } else if scope.current(on: sync), payers.place?.sameDestination(as: scope.place) == true {
+        await payers.refreshMachineMetadata(using: sync, force: retry)
+      }
+      guard !Task.isCancelled, self?.destination == scope else { return }
+      guard scope.current(on: sync) else {
+        self?.modelCatalogLoading = false
+        self?.modelReadFailure = "Reconnect to the destination computer to check models."
+        self?.applyModelEntries([])
+        self?.recombineAt()
+        return
+      }
+      let groups: [WorkModelCatalogGroup]?
+      // Only reuse model metadata. Account and key availability must still
+      // be checked against this destination every time the picker opens.
+      if !retry, scope.host != nil, let cached = self?.cachedCatalog,
+         Date().timeIntervalSince(cached.date) < 15 {
+        groups = cached.groups
+      } else if let host = scope.host {
+        let catalog: AgentChatModelCatalog?
+        if host === sync {
+          if scope.personal {
+            catalog = try? await sync.getPersonalChatModelCatalog(mode: "cached", machineKey: scope.place.fleetKey)
+          } else {
+            catalog = try? await sync.getChatModelCatalog(mode: "cached", project: scope.project)
+          }
+        } else {
+          catalog = try? await workReadModelCatalog(on: host, mode: "cached")
+        }
+        groups = catalog.map {
+          workModelCatalogGroups(
+            hostCatalog: $0,
+            currentModelId: "",
+            currentProvider: ""
+          )
+        }
+        if !Task.isCancelled, self?.destination == scope, let groups, !groups.isEmpty {
+          self?.cachedCatalog = (groups, Date())
+        }
+      } else {
+        let cloud = AccountCloudLaunchStore.shared
+        var catalog = scope.cloudCatalog
+        if catalog?.providers.isEmpty != false { catalog = cloud.catalog }
+        if let sessionId = scope.sessionId, let address = sync.restingCloudMentionAddress(sessionId: sessionId) {
+          let saved = await CloudAtRestStore.shared.heldSavedModels(machineKey: address.machineKey, projectKey: address.projectKey)
+          catalog = workRestingCloudCatalog(
+            saved: saved, cloud: catalog, signIns: cloud.accountSignIns?.signIns ?? [],
+            currentModelId: "", currentProvider: ""
+          )
+        }
+        groups = catalog.map { workModelCatalogGroups(cloudCatalog: $0) }
+      }
+      guard !Task.isCancelled, let self, self.destination == scope else { return }
       self.modelCatalogLoading = false
-      // A failed fetch must not latch the guard: the next `@` trigger retries.
-      if catalog == nil { self.modelCatalogRequested = false }
-      guard self.activeMatch?.kind == .at else { return }
-      // Route through the sectioned rebuild so the model rows land in their
-      // own section rather than flattening the menu.
+      let current = scope.current(on: sync)
+      self.modelGroups = current ? groups : nil
+      self.modelChanges = payers.objectWillChange.sink { [weak self] _ in
+        Task { @MainActor in self?.refreshModelEntries() }
+      }
+      self.refreshModelEntries()
+      self.recombineAt()
+      guard scope.host === sync, !scope.place.isCloud, scope.current(on: sync),
+            let recents = try? await sync.getModelRecents(project: scope.project), !Task.isCancelled,
+            self.destination == scope, scope.current(on: sync) else { return }
+      self.modelDirectory.record(recents: recents, ifRevision: revision)
       self.recombineAt()
     }
   }
 
   func commit(_ suggestion: WorkComposerSuggestion) {
-    guard let match = activeMatch else { return }
+    guard let match = activeMatch, !suggestion.modelBlocked else { return }
     if let modelId = suggestion.modelId {
-      // Shared with the picker's Recents, so the next `@` leads with it.
-      WorkModelMentionDirectory.shared.noteRecent(modelId)
-      // An older version chosen by name turns its newer-version pair down,
-      // as a picker pick does (ADE-300).
-      WorkModelUpgradeMemory.notePicked(
-        modelId,
-        available: WorkModelMentionDirectory.shared.availableEntries.map(\.modelId)
-      )
-      let revision = WorkModelMentionDirectory.shared.recentsRevisionSnapshot
-      if let syncService {
-        Task {
-          if let recents = try? await syncService.pushModelRecent(modelId) {
-            WorkModelMentionDirectory.shared.record(recents: recents, ifRevision: revision)
+      refreshModelEntries()
+      guard let entry = modelDirectory.entry(for: modelId), entry.isAvailable,
+            suggestions.contains(suggestion), let scope = destination else { return }
+      let recentId = entry.canonicalRawModelId
+      if !WorkMentionConnection.reserved(recentId) {
+        modelDirectory.noteRecent(recentId)
+        if !WorkMentionConnection.reserved(modelId) {
+          WorkModelUpgradeMemory.notePicked(
+            modelId, available: modelDirectory.availableEntries.filter { $0.rawModelId == nil }.map(\.modelId)
+          )
+        }
+        if scope.host != nil, entry.availability.isReadyHere { prefetchAgent?(entry.provider) }
+        if let sync = syncService, scope.host === sync, !scope.place.isCloud {
+          let revision = modelDirectory.recentsRevisionSnapshot
+          Task { [weak self] in
+            guard self?.destination == scope, scope.current(on: sync),
+                  let recents = try? await sync.pushModelRecent(recentId, project: scope.project),
+                  self?.destination == scope, scope.current(on: sync) else { return }
+            self?.modelDirectory.record(recents: recents, ifRevision: revision)
           }
         }
       }
@@ -2628,14 +4345,40 @@ final class WorkComposerSuggestionController: ObservableObject {
   /// Whether the connected host can answer `@` entity suggestions. An older
   /// brain simply omits the action, and the menu stays files-only.
   private var mentionsAvailable: Bool {
-    syncService?.supportsViewerRemoteAction(Self.mentionSuggestionAction) == true
+    guard let syncService else { return false }
+    if let sessionId {
+      return syncService.canInvokeRemoteAction(
+        Self.mentionSuggestionAction,
+        targetProjectId: syncService.chatCommandScope(for: sessionId).projectId
+      )
+    }
+    return syncService.supportsViewerRemoteAction(Self.mentionSuggestionAction)
   }
 
-  /// One `@` query: files and entities in parallel, merged by section.
-  private func scheduleAtFetch(query: String) {
+  /// One `@` or `@@` query: `@@` searches local models ONLY (0 file/entity
+  /// fetches); `@` runs files (only on `@file`) and entities in parallel.
+  private func scheduleAtFetch(match: WorkComposerTriggerMatch) {
+    if match.modelsOnly {
+      fetchTask?.cancel()
+      fetchTask = nil
+      mentionTask?.cancel()
+      mentionTask = nil
+      atGeneration += 1
+      atFilter = .models
+      atRest = match.query
+      atFiles = []
+      atMentions = []
+      atFilesPending = false
+      atMentionsPending = false
+      recombineAt()
+      return
+    }
+    let query = match.query
     let parsed = WorkComposerSuggestionSection.parseAtQuery(query)
     atFilter = parsed.filter
     atRest = parsed.rest
+    atFiles = []
+    atMentions = []
     if !BotsStore.shared.loaded, !BotsStore.shared.loading, BotsStore.shared.lastError == nil, parsed.filter == nil || parsed.filter == .bots {
       // One account read the first time the menu wants scouts.
       Task { [weak self] in
@@ -2653,7 +4396,9 @@ final class WorkComposerSuggestionController: ObservableObject {
       return
     }
 
-    if parsed.filter == nil || parsed.filter == .files {
+    // Only search files when explicitly prefixed with `@file` / `@files`,
+    // keeping bare `@` instant and uncluttered.
+    if parsed.filter == .files {
       scheduleFileFetch(query: WorkComposerTriggerDetector.fileSearchQuery(for: parsed.rest))
     } else {
       fetchTask?.cancel()
@@ -2671,6 +4416,12 @@ final class WorkComposerSuggestionController: ObservableObject {
       // narrows server-side and returns that kind's full list rather than a
       // mixed best-match list the client then thins out.
       let mentionQuery = parsed.filter?.mentionKindWord.map { "\($0) \(parsed.rest)" } ?? parsed.rest
+      if let cached = mentionCache[mentionQuery], Date().timeIntervalSince(cached.date) < 15 {
+        atMentions = cached.rows
+        atMentionsPending = false
+        recombineAt()
+        return
+      }
       let excludeSessionId = sessionId
       mentionTask = Task { [weak self] in
         // Debounced harder than files: this is a host round-trip per query.
@@ -2679,11 +4430,17 @@ final class WorkComposerSuggestionController: ObservableObject {
         let rows = (try? await sync.listChatMentionSuggestions(
           query: mentionQuery.trimmingCharacters(in: .whitespaces),
           excludeSessionId: excludeSessionId
-        )) ?? []
+        ))
         guard !Task.isCancelled else { return }
         await MainActor.run {
           guard let self, self.atGeneration == generation else { return }
-          self.atMentions = Self.mentionSuggestions(from: rows)
+          if let rows {
+            self.atMentions = Self.mentionSuggestions(from: rows)
+            if self.mentionCache.count >= 24, let oldest = self.mentionCache.min(by: { $0.value.date < $1.value.date }) {
+              self.mentionCache.removeValue(forKey: oldest.key)
+            }
+            self.mentionCache[mentionQuery] = (self.atMentions, Date())
+          }
           self.atMentionsPending = false
           self.recombineAt()
         }
@@ -2718,7 +4475,7 @@ final class WorkComposerSuggestionController: ObservableObject {
     }
     applyRestingAt(filter: filter, rest: rest, liveRows: liveRows, snapshot: held, fileLane: fileLane)
     if let address, let sync = syncService {
-      if held == nil, filter == nil || filter == .files { atFilesPending = true }
+      if held == nil, filter == .files { atFilesPending = true }
       let account = CloudAtRestStore.shared.generation
       mentionTask = Task { [weak self] in
         let snapshot = await CloudAtRestStore.shared.mentionSnapshot(
@@ -2749,7 +4506,7 @@ final class WorkComposerSuggestionController: ObservableObject {
       atMentions = []
     }
     atMentionsPending = false
-    if let snapshot, let fileLane, filter == nil || filter == .files {
+    if let snapshot, let fileLane, filter == .files {
       atFiles = CloudMentionSnapshotMenu.files(
         snapshot,
         laneId: fileLane,
@@ -2809,14 +4566,37 @@ final class WorkComposerSuggestionController: ObservableObject {
   /// stays one screen tall; a prefix filter or an opened section shows deep.
   private func recombineAt() {
     guard let match = activeMatch, match.kind == .at else { return }
-    let sections = atFilter.map { [$0] } ?? WorkComposerSuggestionSection.atMenuOrder
+    if match.modelsOnly {
+      let models = Self.modelSuggestions(query: match.query, directory: modelDirectory, modelsOnly: true).rows
+      if !hiddenAtCounts.isEmpty { hiddenAtCounts = [:] }
+      if suggestions != models { suggestions = models }
+      if isLoading != modelCatalogLoading { isLoading = modelCatalogLoading }
+      return
+    }
+    if plainComposer {
+      let models = Self.modelSuggestions(query: match.query, directory: modelDirectory, modelsOnly: false).rows
+      let targets = offersCloudTargets ? WorkCloudOffload.suggestions(query: match.query, account: AccountCloudStore.shared.account) : []
+      let cap = expandedAtSections.contains(.models) ? Int.max : Self.collapsedRowCap
+      let shownModels = Array(models.prefix(cap))
+      var hidden: [WorkComposerSuggestionSection: Int] = [:]
+      if models.count > cap { hidden[.models] = models.count - cap }
+      if hiddenAtCounts != hidden { hiddenAtCounts = hidden }
+      suggestions = shownModels + targets
+      isLoading = modelCatalogLoading
+      return
+    }
+    let sections = atFilter.map { [$0] } ?? WorkComposerSuggestionSection.bareAtMenuOrder
     var rows: [WorkComposerSuggestion] = []
     var hidden: [WorkComposerSuggestionSection: Int] = [:]
     for section in sections {
       let all: [WorkComposerSuggestion]
       switch section {
-      case .models: all = Self.modelSuggestions(query: match.query).rows
+      case .models: all = Self.modelSuggestions(query: match.query, directory: modelDirectory, modelsOnly: false).rows
       case .files: all = atFiles
+      case .machines:
+        let machines = atMentions.filter { $0.section == .machines }
+        let targets = WorkCloudOffload.suggestions(query: atRest, account: AccountCloudStore.shared.account)
+        all = atRest.isEmpty ? machines + targets : targets + machines
       case .bots:
         // The scouts are the account's: when the host lists none (an older
         // brain), the phone's own registry read answers.
@@ -2830,9 +4610,10 @@ final class WorkComposerSuggestionController: ObservableObject {
       if all.count > cap { hidden[section] = all.count - cap }
     }
     let waitsOnCatalog = modelCatalogLoading && (atFilter == nil || atFilter == .models)
-    isLoading = atFilesPending || atMentionsPending || waitsOnCatalog
+    let loading = atFilesPending || atMentionsPending || waitsOnCatalog
+    if isLoading != loading { isLoading = loading }
     if hiddenAtCounts != hidden { hiddenAtCounts = hidden }
-    suggestions = rows
+    if suggestions != rows { suggestions = rows }
   }
 
   /// Rows a section shows before its "Show more" row.
@@ -3051,6 +4832,7 @@ struct WorkComposerPillSpec {
   /// Set for an `@model:` pill, which draws as the desktop chip's parts
   /// instead of one icon and one label.
   var model: WorkModelPillParts? = nil
+  var cloudParts: [String]? = nil
 
   /// A model pill: its label is the parts read aloud, so VoiceOver and the
   /// drawing come from one source.
@@ -3059,7 +4841,7 @@ struct WorkComposerPillSpec {
   }
 
   func drawsSame(as other: WorkComposerPillSpec) -> Bool {
-    model == other.model
+    model == other.model && cloudParts == other.cloudParts
       && symbolName == other.symbolName
       && label == other.label
       && monospaced == other.monospaced
@@ -3135,7 +4917,9 @@ enum WorkComposerPillRenderer {
     traits: UITraitCollection
   ) -> (image: UIImage, bounds: CGRect) {
     let labelSize = max(11, font.pointSize - 2)
-    let labelFont: UIFont = spec.monospaced
+    let labelFont: UIFont = spec.cloudParts != nil
+      ? .systemFont(ofSize: min(12, labelSize), weight: .semibold)
+      : spec.monospaced
       ? .monospacedSystemFont(ofSize: labelSize - 1, weight: .semibold)
       : .systemFont(ofSize: labelSize, weight: .semibold)
     let isDark = traits.userInterfaceStyle == .dark
@@ -3150,7 +4934,10 @@ enum WorkComposerPillRenderer {
       .paragraphStyle: paragraph,
     ]
     let label = spec.label as NSString
-    let labelWidth = min(ceil(label.size(withAttributes: attributes).width), maxLabelWidth)
+    let segments = spec.cloudParts?.map { ($0 as NSString, ceil(($0 as NSString).size(withAttributes: attributes).width)) }
+    let labelWidth = segments.map { parts in
+      parts.reduce(CGFloat(0)) { $0 + $1.1 } + 12 * CGFloat(parts.count - 1)
+    } ?? min(ceil(label.size(withAttributes: attributes).width), maxLabelWidth)
     let horizontalPadding: CGFloat = 6
     let gap: CGFloat = 4
     let margin: CGFloat = 1.5
@@ -3214,6 +5001,19 @@ enum WorkComposerPillRenderer {
         width: labelWidth,
         height: ceil(labelFont.lineHeight)
       )
+      if let segments {
+        var x = labelRect.minX
+        for (index, part) in segments.enumerated() {
+          if index > 0 {
+            resolvedTint.withAlphaComponent(0.35).setFill()
+            context.cgContext.fill(CGRect(x: x + 5.5, y: 1, width: 0.75, height: height - 2))
+            x += 12
+          }
+          part.0.draw(at: CGPoint(x: x, y: labelRect.minY), withAttributes: attributes)
+          x += part.1
+        }
+        return
+      }
       label.draw(
         with: labelRect,
         options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
@@ -3512,6 +5312,230 @@ final class WorkComposerPillEngine {
     attachment.bounds = rendered.bounds
   }
 
+  weak var modelController: WorkComposerSuggestionController?
+  private var modelDirectory: WorkModelMentionDirectory { modelController?.modelDirectory ?? .shared }
+  var onModelLayoutChange: (() -> Void)?
+
+  func attachModels(_ controller: WorkComposerSuggestionController, to view: WorkComposerPastingTextView) {
+    modelController = controller
+    view.suggestions = controller
+    controller.hasModelChips = { [weak self] in self?.readDraft().contains("@model:") == true }
+    controller.onModelDirectoryChange = { [weak self] in
+      self?.rerenderPills(attachmentsOnly: false)
+      self?.updateModelChipEditing()
+      self?.onModelLayoutChange?()
+    }
+    controller.onRewriteModelChip = { [weak self] range, token in
+      self?.rewriteModelChip(range: range, with: token)
+    }
+    controller.onRemoveModelChip = { [weak self] range in
+      self?.removePill(at: range)
+      self?.onModelLayoutChange?()
+      self?.updateModelChipEditing()
+    }
+    controller.onInsertTaggedToken = { [weak self] token, range, expectedMatch in
+      self?.insertTaggedToken(token, replacing: range, expectedMatch: expectedMatch)
+    }
+    controller.onHighlightModelChip = { [weak self] location, segment in
+      self?.highlightModelPill(at: location, segment: segment)
+    }
+  }
+
+  // MARK: Model chips
+
+  /// The model chip the caret is on, or just past (one space after it, where
+  /// the caret lands right after a model row is picked). Typing on moves the
+  /// caret away and the menu goes with it.
+  ///
+  /// A model token is a pill — one storage character — so the mention's range
+  /// is re-anchored onto that character before it reaches the editor menu.
+  func updateModelChipEditing() {
+    guard let controller = modelController else { return }
+    guard let textView, textView.selectedRange.length == 0, textView.markedTextRange == nil else {
+      controller.setEditingModelChip(nil)
+      textView?.accessibilityCustomActions = nil
+      return
+    }
+    let storage = textView.textStorage
+    let ns = storage.string as NSString
+    let caret = textView.selectedRange.location
+    func modelMention(at index: Int) -> WorkModelMention? {
+      guard index >= 0, index < storage.length,
+            let token = storage.attribute(
+              .workComposerPillToken,
+              at: index,
+              effectiveRange: nil
+            ) as? String,
+            token.hasPrefix("@model:"),
+            let mention = WorkModelMentionDetector.mentions(in: token as NSString).first
+      else { return nil }
+      return WorkModelMention(
+        modelId: mention.modelId,
+        effort: mention.effort,
+        permission: mention.permission,
+        token: mention.token,
+        range: NSRange(location: index, length: 1)
+      )
+    }
+    var hit: WorkModelMention?
+    if let onPill = modelMention(at: caret) {
+      hit = onPill
+    } else if caret > 0, let justAfter = modelMention(at: caret - 1) {
+      hit = justAfter
+    } else if caret >= 2,
+              ns.character(at: caret - 1) == 0x20,
+              let afterSpace = modelMention(at: caret - 2) {
+      hit = afterSpace
+    }
+    controller.setEditingModelChip(hit)
+    updateModelChipAccessibilityActions(hit, on: textView)
+  }
+
+  /// VoiceOver cannot tap one part of a pill, so the chip the caret is on
+  /// offers its parts as actions on the field ("Change thinking").
+  private func updateModelChipAccessibilityActions(_ chip: WorkModelMention?, on textView: UITextView) {
+    guard let chip else {
+      textView.accessibilityCustomActions = nil
+      return
+    }
+    let entry = modelController?.modelDirectory.entry(for: chip.modelId)
+    if entry == nil && WorkMentionConnection.reserved(chip.modelId) {
+      textView.accessibilityCustomActions = nil
+      return
+    }
+    let tiers = entry?.reasoningTiers ?? []
+    textView.accessibilityCustomActions = WorkModelChipStyle.segments(tiers: tiers).map { segment in
+      UIAccessibilityCustomAction(name: "Change \(segment.title.lowercased()) for \(entry?.chipName ?? chip.fallbackName)") { [weak self] _ in
+        self?.modelController?.setEditingSegment(segment)
+        return true
+      }
+    }
+  }
+
+  /// A tap on an inserted model pill opens the native Source / Account /
+  /// Thinking / Permissions editor sheet.
+  func openModelPill(range: NSRange, token: String, segment: WorkModelChipSegment?) {
+    // After UIKit's own tap has placed the caret, so this placement wins.
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let textView = self.textView, NSMaxRange(range) <= textView.textStorage.length,
+            // The draft may have changed since the tap; only the tapped chip opens.
+            textView.textStorage.attribute(.workComposerPillToken, at: range.location, effectiveRange: nil) as? String == token
+      else { return }
+      textView.selectedRange = NSRange(location: NSMaxRange(range), length: 0)
+      self.updateModelChipEditing()
+      guard let controller = self.modelController else { return }
+      if let chip = controller.editingModelChip, chip.range.location == range.location {
+        controller.openModelChipEditorSheet(for: chip)
+      } else if let mention = WorkModelMentionDetector.mentions(in: token as NSString).first {
+        let anchored = WorkModelMention(
+          modelId: mention.modelId,
+          effort: mention.effort,
+          permission: mention.permission,
+          token: mention.token,
+          range: NSRange(location: range.location, length: 1)
+        )
+        controller.openModelChipEditorSheet(for: anchored)
+      }
+    }
+  }
+
+  /// Resolves the verified `@` / `@@` span to replace when inserting a model
+  /// tagged from `WorkModelPickerSheet`, matching Desktop `#7`:
+  /// 1. If `expectedMatch` was captured from `"Browse models…"`, verify the
+  ///    live text at that range still matches the expected trigger prefix+query.
+  /// 2. Else if an explicit valid `range` was supplied and starts with `@`, use it.
+  /// 3. Else if the caret sits right at the end of a live `@@<query>` or bare
+  ///    `@` trigger (e.g. user typed `@@opus` then tapped the model picker pill),
+  ///    replace that active trigger span cleanly so `@@opus` is never left behind.
+  static func verifiedTagReplacementRange(
+    in scan: NSString,
+    caret: Int,
+    explicitRange: NSRange?,
+    expectedMatch: WorkComposerTriggerMatch?
+  ) -> NSRange? {
+    if let match = expectedMatch, NSMaxRange(match.range) <= scan.length {
+      let expectedText = (match.modelsOnly ? "@@" : "@") + match.query
+      if scan.substring(with: match.range) == expectedText {
+        return match.range
+      }
+    }
+    if let range = explicitRange, range.length > 0, NSMaxRange(range) <= scan.length,
+       scan.character(at: range.location) == 0x40 {
+      return range
+    }
+    let safeCaret = min(max(0, caret), scan.length)
+    if let live = WorkComposerTriggerDetector.detect(in: scan, cursor: safeCaret),
+       live.kind == .at,
+       live.modelsOnly || live.query.isEmpty {
+      return live.range
+    }
+    return nil
+  }
+
+  /// Splices a model chip tagged from the Model Picker (`Tag @` mode) into the
+  /// live draft, replacing the active `@` / `@@` trigger span when opened via
+  /// `"Browse models…"` (or while a live `@@` / bare `@` sits at the caret),
+  /// or inserting at the caret with clean spacing otherwise.
+  func insertTaggedToken(
+    _ token: String,
+    replacing range: NSRange?,
+    expectedMatch: WorkComposerTriggerMatch? = nil
+  ) {
+    guard let textView else { return }
+    let storage = textView.textStorage
+    let scan = scanningString()
+    let caret = textView.isFirstResponder
+      ? min(textView.selectedRange.location, storage.length)
+      : storage.length
+    let pill = hydrate(token, includeAttachments: false)
+    if let verifiedRange = Self.verifiedTagReplacementRange(
+      in: scan,
+      caret: caret,
+      explicitRange: range,
+      expectedMatch: expectedMatch
+    ) {
+      let insertion = NSMutableAttributedString(attributedString: pill)
+      insertion.append(NSAttributedString(string: " ", attributes: baseAttributes))
+      replace(verifiedRange, with: insertion)
+      textView.selectedRange = NSRange(location: verifiedRange.location + insertion.length, length: 0)
+    } else {
+      let safe = NSRange(location: caret, length: 0)
+      let insertion = NSMutableAttributedString()
+      if safe.location > 0, !isWhitespace(scan.character(at: safe.location - 1)) {
+        insertion.append(plain(" "))
+      }
+      insertion.append(pill)
+      let end = NSMaxRange(safe)
+      if end >= scan.length || !isWhitespace(scan.character(at: end)) {
+        insertion.append(plain(" "))
+      }
+      replace(safe, with: insertion)
+      textView.selectedRange = NSRange(location: safe.location + insertion.length, length: 0)
+    }
+    publishNow()
+    onModelLayoutChange?()
+    updateModelChipEditing()
+  }
+
+  /// Replace one model token (new payer, thinking level, or permission mode). The
+  /// pill is rebuilt through the engine, so every other pill and attachment
+  /// in the draft is left alone and the caret stays put.
+  func rewriteModelChip(range: NSRange, with token: String) {
+    guard let textView = textView as? WorkComposerPastingTextView, textView.allowsEditing(),
+          NSMaxRange(range) <= textView.textStorage.length,
+          let existing = textView.textStorage.attribute(
+            .workComposerPillToken,
+            at: range.location,
+            effectiveRange: nil
+          ) as? String,
+          existing == modelController?.editingModelChip?.token
+            || existing == modelController?.presentedChipForSheet?.token else { return }
+    replace(range, with: hydrate(token))
+    publishNow()
+    onModelLayoutChange?()
+    updateModelChipEditing()
+  }
+
   /// Lights one part of the model pill at `location` (nil lights none) and
   /// clears the highlight on every other model pill, so a stale range after
   /// an edit can never leave a second pill lit.
@@ -3537,7 +5561,13 @@ final class WorkComposerPillEngine {
   func pillString(for chip: WorkChip) -> NSAttributedString {
     let label: String
     switch chip.origin {
-    case .mention:
+    case .mention(let mention):
+      if mention.kind == .cloud {
+        let parts = WorkCloudOffload.parts(mention.id)
+        return pillString(source: .token(chip.canonicalText), spec: WorkComposerPillSpec(
+          symbolName: "cloud.fill", label: parts.joined(separator: ", "), cloudParts: parts
+        ))
+      }
       label = WorkComposerMentionTitleCache.title(for: chip.canonicalText) ?? chip.label
     case .link(let link):
       label = WorkComposerMentionTitleCache.title(for: link.url) ?? link.pillLabel
@@ -3545,7 +5575,17 @@ final class WorkComposerPillEngine {
       label = chip.label
     }
     if case .model(let mention) = chip.origin {
-      return pillString(source: .token(chip.canonicalText), spec: .model(WorkModelPillParts(mention: mention)))
+      if modelController != nil, modelDirectory.entry(for: mention.modelId) == nil {
+        Task { @MainActor [weak self] in self?.modelController?.fetchModelCatalogIfNeeded() }
+      }
+      return pillString(
+        source: .token(chip.canonicalText),
+        spec: .model(WorkModelPillParts(
+          mention: mention,
+          directory: modelDirectory,
+          currentMachineKey: modelController?.currentPlace?.machineKey
+        ))
+      )
     }
     return pillString(
       source: .token(chip.canonicalText),
@@ -3553,13 +5593,29 @@ final class WorkComposerPillEngine {
     )
   }
 
+  func insertSuggestion(_ suggestion: WorkComposerSuggestion, replacing range: NSRange) {
+    guard let textView else { return }
+    guard NSMaxRange(range) <= textView.textStorage.length else { return }
+    let insertion = NSMutableAttributedString(attributedString: pillString(for: suggestion))
+    insertion.append(NSAttributedString(string: " ", attributes: baseAttributes))
+    replace(range, with: insertion)
+    textView.selectedRange = NSRange(location: range.location + insertion.length, length: 0)
+    publishNow()
+  }
+
   func pillString(for suggestion: WorkComposerSuggestion) -> NSAttributedString {
+    if suggestion.mentionKind == .cloud { return hydrate(suggestion.insertText, includeAttachments: false) }
     let label: String
     switch suggestion.kind {
     case .slash: label = suggestion.insertText
     case .hash, .at: label = suggestion.title
     }
-    if suggestion.modelId != nil, let parts = WorkModelPillParts(token: suggestion.insertText) {
+    if suggestion.modelId != nil,
+       let parts = WorkModelPillParts(
+        token: suggestion.insertText,
+        directory: modelDirectory,
+        currentMachineKey: modelController?.currentPlace?.machineKey
+       ) {
       return pillString(source: .token(suggestion.insertText), spec: .model(parts))
     }
     return pillString(
@@ -3785,9 +5841,14 @@ final class WorkComposerPillEngine {
   @discardableResult
   func chipifyCompletedTokens(requireTrailingDelimiter: Bool) -> Bool {
     guard let textView else { return false }
+    let caret = textView.selectedRange.location
+    if requireTrailingDelimiter {
+      guard caret > 0, caret <= textView.textStorage.length,
+            isWhitespace((textView.textStorage.string as NSString).character(at: caret - 1))
+      else { return false }
+    }
     let scan = scanningString()
     guard scan.length > 0 else { return false }
-    let caret = textView.selectedRange.location
     let chips = WorkChipDetector.chips(in: scan, limit: WorkChipDetector.canonicalTextChipLimit)
     var changed = false
     for chip in chips.reversed() {
@@ -3931,7 +5992,17 @@ final class WorkComposerPillEngine {
         updates.append((range, WorkComposerPillAttachment(source: pill.source, spec: next)))
       case .token:
         guard !attachmentsOnly else { return }
-        updates.append((range, WorkComposerPillAttachment(source: pill.source, spec: pill.spec)))
+        var spec = pill.spec
+        if let token = pill.modelToken,
+           let parts = WorkModelPillParts(
+            token: token,
+            active: spec.model?.active,
+            directory: modelDirectory,
+            currentMachineKey: modelController?.currentPlace?.machineKey
+           ) {
+          spec = .model(parts)
+        }
+        updates.append((range, WorkComposerPillAttachment(source: pill.source, spec: spec)))
       }
     }
     guard !updates.isEmpty else { return }
@@ -4058,6 +6129,15 @@ final class WorkComposerPillEngine {
 // MARK: - Composer text view
 
 final class WorkComposerPastingTextView: UITextView {
+  weak var suggestions: WorkComposerSuggestionController?
+
+  override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    if markedTextRange == nil, allowsEditing(), presses.count == 1, let key = presses.first?.key,
+       key.modifierFlags.intersection([.command, .control, .alternate, .shift]).isEmpty,
+       suggestions?.handleKey(key.keyCode) == true { return }
+    super.pressesBegan(presses, with: event)
+  }
+
   var onPasteImages: (([UIImage]) -> Bool)?
   /// Text paste hook. Returns true when the paste was consumed (a big paste
   /// that became a file).
@@ -4089,6 +6169,8 @@ final class WorkComposerPastingTextView: UITextView {
   override func didMoveToWindow() {
     super.didMoveToWindow()
     guard window != nil, traitRegistration == nil else { return }
+    // Restored drafts rasterize pills before the text view inherits the window's appearance.
+    onTraitsChange?()
     traitRegistration = registerForTraitChanges(
       [UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self]
     ) { (textView: WorkComposerPastingTextView, _: UITraitCollection) in
@@ -4261,7 +6343,9 @@ struct WorkComposerFoldedFieldLayout: Layout {
 
 /// Long-press menu and tap handling for pills.
 @MainActor
-private final class WorkComposerPillInteractionController: NSObject, UIContextMenuInteractionDelegate, UIGestureRecognizerDelegate {
+private final class WorkComposerPillInteractionController: NSObject, UIContextMenuInteractionDelegate, @MainActor UIEditMenuInteractionDelegate, UIGestureRecognizerDelegate {
+  private lazy var cloudMenu = UIEditMenuInteraction(delegate: self)
+  private var editingCloud: (range: NSRange, token: String)?
   weak var textView: UITextView?
   weak var engine: WorkComposerPillEngine?
   var onOpenAttachment: ((UUID) -> Void)?
@@ -4286,6 +6370,11 @@ private final class WorkComposerPillInteractionController: NSObject, UIContextMe
     else { return }
     if case .attachment(let id) = hit.pill.source {
       onOpenAttachment?(id)
+    } else if hit.pill.spec.cloudParts != nil, case .token(let token) = hit.pill.source,
+              (textView as? WorkComposerPastingTextView)?.allowsEditing() ?? true {
+      editingCloud = (hit.range, token)
+      if cloudMenu.view == nil { textView.addInteraction(cloudMenu) }
+      cloudMenu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: gesture.location(in: textView)))
     } else if let token = hit.pill.modelToken, let onTapModelPill {
       // Past either end counts as the nearest part, so the tap slop around
       // the pill still lands somewhere.
@@ -4294,6 +6383,39 @@ private final class WorkComposerPillInteractionController: NSObject, UIContextMe
         ?? (hit.localX < (spans.first?.minX ?? 0) ? spans.first : spans.last)
       onTapModelPill(hit.range, token, span?.segment)
     }
+  }
+
+  func editMenuInteraction(
+    _ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+    suggestedActions: [UIMenuElement]
+  ) -> UIMenu? {
+    guard let edit = editingCloud else { return nil }
+    let account = AccountCloudStore.shared.account
+    let sizes = cloudPhoneTiers(account?.catalog)
+    func choice(_ title: String, _ detail: String, _ symbol: String, _ token: String) -> UIAction {
+      UIAction(title: title, subtitle: detail, image: UIImage(systemName: symbol),
+               state: token == edit.token ? .on : .off) { [weak self] _ in
+        guard let engine = self?.engine, let textView = self?.textView,
+              (textView as? WorkComposerPastingTextView)?.allowsEditing() ?? true,
+              NSMaxRange(edit.range) <= textView.textStorage.length,
+              engine.serialize(range: edit.range) == edit.token else { return }
+        engine.replace(edit.range, with: engine.hydrate(token))
+        engine.publishNow()
+      }
+    }
+    var items: [UIMenuElement] = []
+    for kind in CloudSizeKind.allCases {
+      let options = sizes.filter { $0.kind == kind }.map { tier in
+        choice(tier.shortLabel, WorkCloudOffload.detail(tier, account: account), tier.symbol,
+               WorkCloudOffload.linux(size: tier.id).token)
+      }
+      if !options.isEmpty { items.append(UIMenu(title: "Linux · \(kind.label)", children: options)) }
+    }
+    if let mac = account?.macOffer {
+      items.append(choice("Mac", CloudStartWords.mac(mac, words: CloudBalanceWords(account), ad: CloudAdPriceWords(account)),
+                          "apple.logo", "@cloud:mac"))
+    }
+    return items.isEmpty ? nil : UIMenu(children: items)
   }
 
   func gestureRecognizer(
@@ -4406,13 +6528,14 @@ private func workComposerMakeTextKit1TextView() -> (WorkComposerPastingTextView,
   return (textView, textStorage, layoutManager)
 }
 
-/// Start-chat composer (new chat, hub, personal chats). No typed-trigger menu,
+/// Start-chat composer (new chat, hub, personal chats). Optional Cloud suggestions,
 /// but the same pills as the chat composer: links and mentions in the text,
 /// and — where an attachment list is passed — image and file pills.
 struct WorkPlainComposerTextView: UIViewRepresentable {
   @Binding var text: String
   @Binding var isFocused: Bool
   let placeholder: String
+  var cloudSuggestions: WorkComposerSuggestionController? = nil
   var acceptsPastedImages = true
   var onPasteImages: (([UIImage]) -> Void)? = nil
   /// Staged attachments, when this surface has a tray.
@@ -4488,6 +6611,9 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
     let engine = WorkComposerPillEngine()
     private var interactions: WorkComposerPillInteractionController?
     private var placeholderLabel: UILabel?
+    private var lastScannedText: String = ""
+    private var lastTriggerExtendedSuffix = false
+    private var selectionGeneration = 0
     private let focusScheduler = WorkComposerFocusScheduler()
     fileprivate let measure = WorkComposerFieldMeasure()
 
@@ -4498,11 +6624,30 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
       engine.writeDraft = { [weak self] value in self?.parent.text = value }
       engine.attachmentsBinding = { [weak self] in self?.parent.attachments }
       engine.acceptsPastedFiles = { [weak self] in self?.parent.acceptsPastedFiles ?? false }
+      parent.cloudSuggestions?.onCommit = { [weak self] suggestion, range in
+        guard let self, let textView = self.textView, suggestion.mentionKind == .cloud || suggestion.modelId != nil,
+              self.currentTrigger(in: textView, extendSuffix: self.lastTriggerExtendedSuffix) == self.parent.cloudSuggestions?.activeMatch else { return }
+        self.engine.insertSuggestion(suggestion, replacing: range)
+        self.engine.updateModelChipEditing()
+        if suggestion.modelId != nil { self.parent.cloudSuggestions?.openFirstSegment() }
+        self.updatePlaceholderVisibility()
+        self.updateHeight()
+      }
     }
 
     func attach(to textView: WorkComposerPastingTextView) {
       engine.textView = textView
       interactions = WorkComposerPillInteractionController(textView: textView, engine: engine)
+      if let controller = parent.cloudSuggestions {
+        engine.attachModels(controller, to: textView)
+        engine.onModelLayoutChange = { [weak self] in
+          self?.updatePlaceholderVisibility()
+          self?.updateHeight()
+        }
+        interactions?.onTapModelPill = { [weak engine] range, token, segment in
+          engine?.openModelPill(range: range, token: token, segment: segment)
+        }
+      }
       textView.serializeRange = { [weak engine] range in engine?.serialize(range: range) ?? "" }
       textView.onPasteText = { [weak engine] text in engine?.pasteText(text) ?? false }
       textView.onTraitsChange = { [weak engine] in engine?.rerenderPills(attachmentsOnly: false) }
@@ -4523,10 +6668,26 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
 
     func textViewDidEndEditing(_ textView: UITextView) {
       if parent.isFocused { parent.isFocused = false }
+      parent.cloudSuggestions?.clear()
+      parent.cloudSuggestions?.setEditingModelChip(nil)
+    }
+
+    private func currentTrigger(in textView: UITextView, extendSuffix: Bool = false) -> WorkComposerTriggerMatch? {
+      guard textView.isFirstResponder, textView.markedTextRange == nil, textView.selectedRange.length == 0 else { return nil }
+      return WorkComposerTriggerDetector.detect(
+        in: engine.scanningString(),
+        cursor: textView.selectedRange.location,
+        extendSuffix: extendSuffix
+      )
     }
 
     func textViewDidChange(_ textView: UITextView) {
       if textView.markedTextRange == nil { engine.userDidEdit() }
+      selectionGeneration &+= 1
+      lastScannedText = engine.scanningString() as String
+      lastTriggerExtendedSuffix = false
+      parent.cloudSuggestions?.updateCloudTargets(currentTrigger(in: textView, extendSuffix: false))
+      engine.updateModelChipEditing()
       engine.publishNow()
       updatePlaceholderVisibility()
       textView.invalidateIntrinsicContentSize()
@@ -4535,6 +6696,20 @@ struct WorkPlainComposerTextView: UIViewRepresentable {
 
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
+      guard parent.cloudSuggestions != nil, textView.isFirstResponder else { return }
+      // Capture edit vs caret-move synchronously before textViewDidChange can
+      // overwrite `lastScannedText`, and discard this Task if an edit lands.
+      let scanned = engine.scanningString() as String
+      let extendSuffix = scanned == lastScannedText
+      lastScannedText = scanned
+      let generation = selectionGeneration
+      // A selection change can come from SwiftUI restoring the draft.
+      Task { @MainActor [weak self] in
+        guard let self, self.selectionGeneration == generation, let textView = self.textView else { return }
+        self.lastTriggerExtendedSuffix = extendSuffix
+        self.parent.cloudSuggestions?.updateCloudTargets(self.currentTrigger(in: textView, extendSuffix: extendSuffix))
+        self.engine.updateModelChipEditing()
+      }
     }
 
     func textView(
@@ -4685,12 +6860,6 @@ struct WorkComposerTextView: UIViewRepresentable {
     controller.onCommit = { [weak coordinator = context.coordinator] suggestion, range in
       coordinator?.commit(suggestion, replacing: range)
     }
-    controller.onRewriteModelChip = { [weak coordinator = context.coordinator] range, token in
-      coordinator?.rewriteModelChip(range: range, with: token)
-    }
-    controller.onHighlightModelChip = { [weak coordinator = context.coordinator] location, segment in
-      coordinator?.engine.highlightModelPill(at: location, segment: segment)
-    }
 
     context.coordinator.duringSwiftUIUpdate { $0.engine.load(draftState.text) }
     context.coordinator.applyPlaceholder(placeholder)
@@ -4740,6 +6909,8 @@ struct WorkComposerTextView: UIViewRepresentable {
     /// not run inside the update.
     private var isInSwiftUIUpdate = false
     private var detectionScheduled = false
+    private var lastScannedText: String = ""
+    private var lastTriggerExtendedSuffix = false
     /// Whether the pan that is running started with the draft scrolled to its
     /// top. Dragging down inside a draft the reader has scrolled into is that
     /// draft scrolling, not a fold.
@@ -4760,6 +6931,14 @@ struct WorkComposerTextView: UIViewRepresentable {
     func attach(to textView: WorkComposerPastingTextView) {
       engine.textView = textView
       interactions = WorkComposerPillInteractionController(textView: textView, engine: engine)
+      engine.attachModels(parent.controller, to: textView)
+      engine.onModelLayoutChange = { [weak self] in
+        self?.updatePlaceholderVisibility()
+        self?.updateHeight()
+      }
+      interactions?.onTapModelPill = { [weak engine] range, token, segment in
+        engine?.openModelPill(range: range, token: token, segment: segment)
+      }
       textView.serializeRange = { [weak engine] range in engine?.serialize(range: range) ?? "" }
       textView.onPasteText = { [weak self] text in
         guard let self else { return false }
@@ -4796,9 +6975,6 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     func applyHooks(to textView: UITextView) {
       interactions?.onOpenAttachment = parent.onOpenAttachment
-      interactions?.onTapModelPill = { [weak self] range, token, segment in
-        self?.openModelPill(range: range, token: token, segment: segment)
-      }
       guard let textView = textView as? WorkComposerPastingTextView else { return }
       textView.onPasteImages = parent.acceptsPastedImages
         ? { [weak self] images in self?.handlePasteImages(images) ?? false }
@@ -4853,6 +7029,7 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     func textViewDidBeginEditing(_ textView: UITextView) {
       if !parent.draftState.isFocused { parent.draftState.isFocused = true }
+      parent.controller.fetchModelCatalogIfNeeded()
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
@@ -4912,14 +7089,14 @@ struct WorkComposerTextView: UIViewRepresentable {
       textView.invalidateIntrinsicContentSize()
       updateHeight()
       if textView.markedTextRange == nil, !isInSwiftUIUpdate {
-        detectTrigger()
+        detectTrigger(fromEdit: true)
       }
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
       textView.typingAttributes = engine.baseAttributes
       if textView.markedTextRange == nil, !isInSwiftUIUpdate {
-        detectTrigger()
+        detectTrigger(fromEdit: false)
       }
     }
 
@@ -4936,10 +7113,15 @@ struct WorkComposerTextView: UIViewRepresentable {
 
     // MARK: Detection + commit
 
-    func detectTrigger() {
+    func detectTrigger(fromEdit: Bool = false) {
       guard let textView else { return }
-      defer { updateModelChipEditing() }
+      defer { engine.updateModelChipEditing() }
+      let scanned = engine.scanningString()
+      let scannedString = scanned as String
+      let textChanged = scannedString != lastScannedText
+      lastScannedText = scannedString
       guard textView.isFirstResponder else {
+        lastTriggerExtendedSuffix = false
         applyPromptInputTraits(protectingTrigger: false)
         parent.controller.clear()
         return
@@ -4947,15 +7129,21 @@ struct WorkComposerTextView: UIViewRepresentable {
       let selection = textView.selectedRange
       // Only detect against a collapsed caret; a ranged selection isn't a trigger.
       guard selection.length == 0 else {
+        lastTriggerExtendedSuffix = false
         applyPromptInputTraits(protectingTrigger: false)
         parent.controller.clear()
         return
       }
+      // Extend past the caret only when the reader moved into an existing
+      // token without editing, never while typing before an existing word.
+      let extendSuffix = !fromEdit && !textChanged
+      lastTriggerExtendedSuffix = extendSuffix
       // Pills read as spaces, so a committed pill closes any trigger before it
       // and a trigger typed right after a pill still opens.
       let match = WorkComposerTriggerDetector.detect(
-        in: engine.scanningString(),
-        cursor: selection.location
+        in: scanned,
+        cursor: selection.location,
+        extendSuffix: extendSuffix
       )
       // Pills read as spaces, so a committed chip already closes the trigger;
       // there is no text-chip span left to confirm.
@@ -4964,127 +7152,24 @@ struct WorkComposerTextView: UIViewRepresentable {
     }
 
     func commit(_ suggestion: WorkComposerSuggestion, replacing range: NSRange) {
-      guard let textView, parent.canCompose else { return }
-      guard NSMaxRange(range) <= textView.textStorage.length else { return }
-      let insertion = NSMutableAttributedString(attributedString: engine.pillString(for: suggestion))
-      insertion.append(NSAttributedString(string: " ", attributes: engine.baseAttributes))
-      engine.replace(range, with: insertion)
-      textView.selectedRange = NSRange(location: range.location + insertion.length, length: 0)
-      engine.publishNow()
+      guard parent.canCompose else { return }
+      if suggestion.modelId != nil {
+        guard let textView, textView.isFirstResponder, textView.markedTextRange == nil,
+              textView.selectedRange.length == 0,
+              WorkComposerTriggerDetector.detect(
+                in: engine.scanningString(),
+                cursor: textView.selectedRange.location,
+                extendSuffix: lastTriggerExtendedSuffix
+              ) == parent.controller.activeMatch else { return }
+      }
+      engine.insertSuggestion(suggestion, replacing: range)
       updatePlaceholderVisibility()
       updateHeight()
-      updateModelChipEditing()
+      engine.updateModelChipEditing()
       // A model just picked opens straight onto its thinking choices.
       if suggestion.modelId != nil {
         parent.controller.openFirstSegment()
       }
-    }
-
-    // MARK: Model chips
-
-    /// The model chip the caret is on, or just past (one space after it, where
-    /// the caret lands right after a model row is picked). Typing on moves the
-    /// caret away and the menu goes with it.
-    ///
-    /// A model token is a pill — one storage character — so the mention's range
-    /// is re-anchored onto that character before it reaches the editor menu.
-    private func updateModelChipEditing() {
-      guard let textView, textView.selectedRange.length == 0, textView.markedTextRange == nil else {
-        parent.controller.setEditingModelChip(nil)
-        textView?.accessibilityCustomActions = nil
-        return
-      }
-      let storage = textView.textStorage
-      let ns = storage.string as NSString
-      let caret = textView.selectedRange.location
-      func modelMention(at index: Int) -> WorkModelMention? {
-        guard index >= 0, index < storage.length,
-              let token = storage.attribute(
-                .workComposerPillToken,
-                at: index,
-                effectiveRange: nil
-              ) as? String,
-              token.hasPrefix("@model:"),
-              let mention = WorkModelMentionDetector.mentions(in: token as NSString).first
-        else { return nil }
-        return WorkModelMention(
-          modelId: mention.modelId,
-          effort: mention.effort,
-          permission: mention.permission,
-          token: mention.token,
-          range: NSRange(location: index, length: 1)
-        )
-      }
-      var hit: WorkModelMention?
-      if let onPill = modelMention(at: caret) {
-        hit = onPill
-      } else if caret > 0, let justAfter = modelMention(at: caret - 1) {
-        hit = justAfter
-      } else if caret >= 2,
-                ns.character(at: caret - 1) == 0x20,
-                let afterSpace = modelMention(at: caret - 2) {
-        hit = afterSpace
-      }
-      parent.controller.setEditingModelChip(hit)
-      updateModelChipAccessibilityActions(hit, on: textView)
-    }
-
-    /// VoiceOver cannot tap one part of a pill, so the chip the caret is on
-    /// offers its parts as actions on the field ("Change thinking").
-    private func updateModelChipAccessibilityActions(_ chip: WorkModelMention?, on textView: UITextView) {
-      guard let chip else {
-        textView.accessibilityCustomActions = nil
-        return
-      }
-      let tiers = WorkModelMentionDirectory.shared.entry(for: chip.modelId)?.reasoningTiers ?? []
-      textView.accessibilityCustomActions = WorkModelChipStyle.segments(tiers: tiers).map { segment in
-        UIAccessibilityCustomAction(name: "Change \(segment.title.lowercased()) for \(chip.displayName)") { [weak self] _ in
-          self?.parent.controller.setEditingSegment(segment)
-          return true
-        }
-      }
-    }
-
-    /// A tap on one part of a model pill opens that part's list, as clicking a
-    /// desktop chip segment does; tapping the open part again closes it. The
-    /// caret moves just past the pill so the editor binds to it.
-    func openModelPill(range: NSRange, token: String, segment: WorkModelChipSegment?) {
-      // After UIKit's own tap has placed the caret, so this placement wins.
-      DispatchQueue.main.async { [weak self] in
-        guard let self, let textView = self.textView, NSMaxRange(range) <= textView.textStorage.length,
-              // The draft may have changed since the tap; only the tapped chip opens.
-              textView.textStorage.attribute(.workComposerPillToken, at: range.location, effectiveRange: nil) as? String == token
-        else { return }
-        textView.selectedRange = NSRange(location: NSMaxRange(range), length: 0)
-        self.updateModelChipEditing()
-        let controller = self.parent.controller
-        guard controller.editingModelChip?.range.location == range.location else { return }
-        guard let segment else {
-          // The name has no list of its own; it opens the first part.
-          if controller.editingSegment == nil { controller.openFirstSegment() } else { controller.setEditingSegment(nil) }
-          return
-        }
-        controller.setEditingSegment(controller.editingSegment == segment ? nil : segment)
-      }
-    }
-
-    /// Replace one model token (new thinking level or permission mode). The
-    /// pill is rebuilt through the engine, so every other pill and attachment
-    /// in the draft is left alone and the caret stays put.
-    func rewriteModelChip(range: NSRange, with token: String) {
-      guard let textView, parent.canCompose,
-            NSMaxRange(range) <= textView.textStorage.length,
-            let existing = textView.textStorage.attribute(
-              .workComposerPillToken,
-              at: range.location,
-              effectiveRange: nil
-            ) as? String,
-            existing.hasPrefix("@model:") else { return }
-      engine.replace(range, with: engine.hydrate(token))
-      engine.publishNow()
-      updatePlaceholderVisibility()
-      updateHeight()
-      updateModelChipEditing()
     }
 
     // MARK: Placeholder + height

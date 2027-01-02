@@ -161,6 +161,7 @@ function buildKeySourceEnv(args: {
       const env: Record<string, string> = {
         CLAUDE_CONFIG_DIR: configHome,
         ANTHROPIC_AUTH_TOKEN: key,
+        CLAUDE_CODE_OAUTH_TOKEN: "",
       };
       if (baseUrl) env.ANTHROPIC_BASE_URL = stripTrailingV1(baseUrl);
       // OpenRouter rejects a request that carries both an `x-api-key` and a
@@ -263,19 +264,12 @@ function buildKeySourceEnv(args: {
     case "kimi":
       return { status: "ready", env: { MOONSHOT_API_KEY: key } };
     case "grok":
-      return { status: "ready", env: { XAI_API_KEY: key } };
+      // The CLI prefers a stored login to XAI_API_KEY. Keep a key-backed
+      // chat in its own home even after the person signs in elsewhere.
+      if (writeConfig) ensurePrivateDirectory(configHome, security);
+      return { status: "ready", env: { GROK_HOME: configHome, XAI_API_KEY: key } };
     case "copilot":
       return { status: "ready", env: { GITHUB_TOKEN: key } };
-    case "cursor":
-      // Cursor's SDK signs in from its own single-slot credential, not from an
-      // env var the launcher can set per chat. A per-preset key would have to
-      // overwrite that slot, which changes every other Cursor chat on the
-      // machine — a side effect no preset is allowed to have.
-      return {
-        status: "unsupported",
-        unsupported:
-          "Cursor signs in with one key at a time from its own store, so a preset cannot give it a different key.",
-      };
     case "pi":
       // Pi reads endpoints and model ids out of its own models.json. There is
       // no env var, and rewriting that file would change every Pi chat.

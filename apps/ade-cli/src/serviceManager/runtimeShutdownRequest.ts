@@ -19,7 +19,7 @@ import net from "node:net";
  * the process, and the caller escalates to `taskkill /F` only when the brain
  * does not go away inside the grace window.
  *
- * `runtime/info` is requested first and its reported pid is compared with the
+ * After `ade/initialize`, the pid from `runtime/info` is compared with the
  * pid we intend to stop. A pid scraped out of a port diagnosis or a supervisor
  * pid record can have been recycled, and the endpoint may be served by a
  * different brain entirely -- no pid match, no shutdown request.
@@ -29,8 +29,9 @@ export type RuntimeShutdownRequestResult =
   | { requested: true }
   | { requested: false; reason: string };
 
-const RUNTIME_INFO_ID = 1;
-const SHUTDOWN_ID = 2;
+const INITIALIZE_ID = 1;
+const RUNTIME_INFO_ID = 2;
+const SHUTDOWN_ID = 3;
 
 export type RuntimeInfoProbeResult =
   | { ok: true; pid: number; version: string | null; buildHash: string | null }
@@ -63,7 +64,6 @@ async function runLocalRuntimeRpc<T>(args: {
   timeoutReason: (timeoutMs: number) => string;
   onError: (reason: string) => T;
   onClose: () => T;
-  onConnect: (send: (id: number, method: string) => void) => void;
   onMessage: (
     message: JsonRpcMessage,
     controls: { send: (id: number, method: string) => void; finish: (result: T) => void },
@@ -76,7 +76,7 @@ async function runLocalRuntimeRpc<T>(args: {
   // A `tcp://` endpoint carries an auth token in its URL and is served by a
   // remote/proxied runtime, not by a local brain on this machine.
   if (socketPath.startsWith("tcp://")) {
-    return args.onError(`runtime endpoint ${socketPath} is not a local socket`);
+    return args.onError("runtime endpoint is not a local socket");
   }
   const timeoutMs = Math.max(250, Math.floor(args.timeoutMs ?? 2_000));
   const connect = args.connect ?? ((target: string) => net.createConnection({ path: target }));
@@ -84,12 +84,13 @@ async function runLocalRuntimeRpc<T>(args: {
   let socket: net.Socket;
   try {
     socket = connect(socketPath);
-  } catch (error) {
-    return args.onError(error instanceof Error ? error.message : String(error));
+  } catch {
+    return args.onError("runtime endpoint connection failed");
   }
 
   return await new Promise<T>((resolve) => {
     let settled = false;
+    let initialized = false;
     let buffer = "";
     const finish = (result: T): void => {
       if (settled) return;
@@ -103,19 +104,23 @@ async function runLocalRuntimeRpc<T>(args: {
     const timer = setTimeout(() => {
       finish(args.onError(args.timeoutReason(timeoutMs)));
     }, timeoutMs);
-    const send = (id: number, method: string): void => {
-      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method })}\n`, "utf8");
+    const send = (id: number, method: string, params?: Record<string, unknown>): void => {
+      if (settled) return;
+      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`, "utf8");
     };
-    socket.on("error", (error: Error) => {
-      finish(args.onError(error.message));
+    socket.on("error", () => {
+      finish(args.onError("runtime endpoint socket error"));
     });
     socket.on("close", () => {
       finish(args.onClose());
     });
-    socket.on("connect", () => {
-      args.onConnect(send);
+    socket.once("connect", () => {
+      // Each local connection starts uninitialized. Keep all requests on this
+      // socket under the original deadline, without registering a desktop.
+      send(INITIALIZE_ID, "ade/initialize", { clientInfo: { name: "ade-service-manager" } });
     });
     socket.on("data", (chunk: Buffer) => {
+      if (settled) return;
       buffer += chunk.toString("utf8");
       for (;;) {
         const newline = buffer.indexOf("\n");
@@ -133,6 +138,16 @@ async function runLocalRuntimeRpc<T>(args: {
         }
         const message = asRecord(parsed) as JsonRpcMessage | null;
         if (!message) continue;
+        if (!initialized) {
+          if (message.id !== INITIALIZE_ID) continue;
+          if (message.error != null || !asRecord(message.result)) {
+            finish(args.onError("runtime initialization failed"));
+            return;
+          }
+          initialized = true;
+          send(RUNTIME_INFO_ID, "runtime/info");
+          continue;
+        }
         args.onMessage(message, { send, finish });
         if (settled) return;
       }
@@ -159,11 +174,10 @@ export async function probeAdeRuntimeInfo(args: {
     timeoutReason: (timeoutMs) => `runtime/info timed out after ${timeoutMs}ms`,
     onError: (reason) => ({ ok: false, reason }),
     onClose: () => ({ ok: false, reason: "runtime endpoint closed before answering runtime/info" }),
-    onConnect: (send) => send(RUNTIME_INFO_ID, "runtime/info"),
     onMessage: (message, { finish }) => {
       if (message.id !== RUNTIME_INFO_ID) return;
-      if (message.error) {
-        finish({ ok: false, reason: `runtime/info failed: ${JSON.stringify(message.error)}` });
+      if (message.error != null) {
+        finish({ ok: false, reason: "runtime/info failed" });
         return;
       }
       const result = asRecord(message.result);
@@ -190,9 +204,8 @@ export async function requestAdeRuntimeShutdown(args: {
   connect?: (socketPath: string) => net.Socket;
 }): Promise<RuntimeShutdownRequestResult> {
   if (!Number.isInteger(args.pid) || args.pid <= 0) {
-    return { requested: false, reason: `invalid target pid ${String(args.pid)}` };
+    return { requested: false, reason: "invalid target pid" };
   }
-  const normalizedSocket = args.socketPath?.trim() ?? "";
   let stage: "identifying" | "stopping" = "identifying";
   return await runLocalRuntimeRpc<RuntimeShutdownRequestResult>({
     socketPath: args.socketPath,
@@ -212,17 +225,18 @@ export async function requestAdeRuntimeShutdown(args: {
         ? { requested: true }
         : { requested: false, reason: "the runtime endpoint closed before it could be asked to stop" }
     ),
-    onConnect: (send) => send(RUNTIME_INFO_ID, "runtime/info"),
     onMessage: (message, { send, finish }) => {
       if (message.id === RUNTIME_INFO_ID && stage === "identifying") {
+        if (message.error != null) {
+          finish({ requested: false, reason: "runtime/info failed" });
+          return;
+        }
         const result = asRecord(message.result);
         const reportedPid = parsePositivePid(result?.pid);
         if (reportedPid === null || reportedPid !== args.pid) {
           finish({
             requested: false,
-            reason: `runtime endpoint ${normalizedSocket} is served by pid ${
-              reportedPid ?? "unknown"
-            }, not ${args.pid}`,
+            reason: reportedPid === null ? "runtime/info did not include a valid pid" : "runtime endpoint pid mismatch",
           });
           return;
         }
@@ -232,8 +246,8 @@ export async function requestAdeRuntimeShutdown(args: {
       }
       if (message.id === SHUTDOWN_ID && stage === "stopping") {
         finish(
-          message.error
-            ? { requested: false, reason: `the runtime refused the shutdown request: ${JSON.stringify(message.error)}` }
+          message.error != null
+            ? { requested: false, reason: "the runtime refused the shutdown request" }
             : { requested: true },
         );
       }

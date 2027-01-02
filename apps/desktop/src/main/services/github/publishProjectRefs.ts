@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
-import { codedError } from "../../../shared/codedError";
+import { codedError, withRefusalCode } from "../../../shared/codedError";
 import { checkGitHistory } from "../git/gitHistorySafety";
 import type { CodeHostRef } from "../../../shared/codeHost";
 import { redactGitOutput } from "../../utils/redaction";
@@ -39,7 +39,25 @@ async function callAccountPublishEndpoint(options: PublishOptions,
         ...(machineKey ? { "x-ade-machine-key": machineKey } : {}) },
       body: JSON.stringify(body),
     });
-  if (!response.ok) throw new Error(`Account publish/${step} failed (${response.status}). Refresh the project and retry.`);
+  if (!response.ok) {
+    let serverMessage: string | null = null;
+    let serverCode: string | null = null;
+    try {
+      const errBody = await response.json() as { error?: { message?: unknown; code?: unknown } | unknown; message?: unknown; code?: unknown } | null;
+      const nested = errBody?.error && typeof errBody.error === "object" ? errBody.error as { message?: unknown; code?: unknown } : null;
+      if (typeof nested?.message === "string" && nested.message.trim()) serverMessage = nested.message.trim();
+      else if (typeof errBody?.message === "string" && errBody.message.trim()) serverMessage = errBody.message.trim();
+      else if (typeof errBody?.error === "string" && errBody.error.trim()) serverMessage = errBody.error.trim();
+      if (typeof nested?.code === "string" && nested.code.trim()) serverCode = nested.code.trim();
+      else if (typeof errBody?.code === "string" && errBody.code.trim()) serverCode = errBody.code.trim();
+    } catch {
+      // Non-JSON response body.
+    }
+    if (serverMessage) {
+      throw serverCode ? codedError(withRefusalCode(serverCode, serverMessage), serverCode) : new Error(serverMessage);
+    }
+    throw new Error(`Account publish/${step} failed (${response.status}). Refresh the project and retry.`);
+  }
   const result = await response.json() as {
     moveId?: string; state?: string; ok?: boolean; targetRepoId?: number | null;
     sourceManifest?: Record<string, string>; privateSaveRefs?: string[]; retainedPrivateSaves?: string[];

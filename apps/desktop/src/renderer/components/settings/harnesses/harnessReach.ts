@@ -14,7 +14,7 @@
  *    `unreachable` entry with the route decision's reason (the wizard lists
  *    those greyed under the source, instead of silently dropping them); only a
  *    source that supplies nothing at all is absent.
- * 3. Every Claude and Codex account on this machine, in every other harness
+ * 3. Each eligible subscription on this machine, in every other harness
  *    that takes an endpoint. ADE's proxy runs it on that account's own login,
  *    lent to it (`ade-cli/src/services/proxy/borrowedLogins.ts`), so there is
  *    no second sign-in.
@@ -26,6 +26,7 @@ import {
   HARNESS_PRESET_BODIES,
   harnessAccountProviderLabel,
   harnessBodyLabel,
+  isHarnessPresetSubscriptionProvider,
   presetSourceSummary,
   type HarnessPresetAccountProvider,
   type HarnessPresetBody,
@@ -33,10 +34,8 @@ import {
 } from "../../../../shared/harnessPresets";
 import {
   encodeRoutePresetId,
-  harnessAcceptsRoutes,
   harnessRouteBlockedReason,
   launchModelIdFor,
-  resolveHarnessRoute,
   routeForListedModel,
   ROUTABLE_HARNESSES,
   type HarnessRoute,
@@ -197,7 +196,11 @@ export function buildReachableGroups(harness: HarnessPresetBody, inputs: Harness
   if (harness === "claude" || harness === "codex") {
     for (const account of inputs.accounts) {
       if (account.provider !== harness) continue;
-      const source: HarnessPresetSource = { kind: "account", provider: harness, instanceId: account.instanceId };
+      const source: HarnessPresetSource = {
+        kind: "account", provider: harness, instanceId: account.instanceId,
+        ...(account.email ? { accountEmail: account.email } : {}),
+        ...(account.accountId ? { accountId: account.accountId } : {}),
+      };
       const key = `account:${account.instanceId}`;
       // The label is already the email ("Not signed in" before sign-in); the
       // storage id is never shown.
@@ -225,7 +228,10 @@ export function buildReachableGroups(harness: HarnessPresetBody, inputs: Harness
   // its own harness.
   for (const routeSource of inputs.catalog?.sources ?? []) {
     if (routeSource.source.kind === "account") continue;
-    if (routeSource.source.kind === "subscription" && routeSource.source.provider === harness) continue;
+    if (routeSource.source.kind === "subscription") {
+      const { provider } = routeSource.source;
+      if (provider === harness || !isHarnessPresetSubscriptionProvider(provider)) continue;
+    }
     const models: ReachableModel[] = [];
     const unreachable: UnreachableModel[] = [];
     for (const model of routeSource.models) {
@@ -263,36 +269,7 @@ export function buildReachableGroups(harness: HarnessPresetBody, inputs: Harness
     });
   }
 
-  // 3 — every other provider's accounts, on their own lent login.
-  if (harnessAcceptsRoutes(harness)) {
-    for (const account of inputs.accounts) {
-      if (account.provider === harness) continue;
-      const source: HarnessPresetSource = { kind: "account", provider: account.provider, instanceId: account.instanceId };
-      const key = `account:${account.instanceId}`;
-      const models = inputs.nativeModels[account.provider].map((model) =>
-        nativeRow(key, model, resolveHarnessRoute({ harness, source, modelId: model.id })),
-      );
-      if (models.length === 0) continue;
-      const providerLabel = harnessAccountProviderLabel(account.provider);
-      groups.push({
-        key,
-        kind: "subscription",
-        label: `${providerLabel} · ${account.label}`,
-        detail: account.signedIn && !account.loginBroken
-          ? "Your sign-in, no extra login"
-          : `Signed out · sign in to ${providerLabel} under Providers to use it here`,
-        logoProvider: account.provider,
-        source,
-        models,
-        unreachable: [],
-        accountLabel: account.label,
-        plan: account.plan ?? null,
-        ...(!account.signedIn || account.loginBroken ? { signedOut: true } : {}),
-        // The launch lends an old `subscription` preset the user's default account.
-        ...(account.isDefault ? { defaultAccount: true } : {}),
-      });
-    }
-  }
+  // 3 — Claude and Codex accounts stay native only and are never lent through the proxy.
 
   return groups;
 }
@@ -316,11 +293,7 @@ export function reachableKeyFor(
   const id = model.trim();
   if (!id) return null;
   for (const group of groups) {
-    const legacySubscription = source.kind === "subscription"
-      && group.defaultAccount === true
-      && group.source.kind === "account"
-      && group.source.provider === source.provider;
-    if (!sameSource(group.source, source) && !legacySubscription) continue;
+    if (!sameSource(group.source, source)) continue;
     const row = group.models.find((entry) => entry.id === id || entry.launchModelId === id);
     if (row) return row.key;
   }

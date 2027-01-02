@@ -123,7 +123,7 @@ export function resolveLaneDeviceDirective(args: {
     ...(appLine ? [appLine] : []),
     // An app-only block replaces one that named a device, so it says plainly
     // that none is bound now; the old device lines are conversation history.
-    ...(appLine && !hasDevice ? ["This lane has no simulator or emulator bound right now; `apple plan` picks or makes one."] : []),
+    ...(appLine && !hasDevice ? ["No simulator or emulator is bound here. Check for an active session on the chosen machine before starting one."] : []),
     ...(apple?.lines ?? []),
     ...(device && android ? android : []),
   ];

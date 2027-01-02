@@ -674,6 +674,17 @@
 .ade-contrib-view { margin-left: auto; }
 .ade-contrib .kit-card-head-action { margin-left: 8px; }
 .ade-contrib-body { padding-top: 4px; }
+/* The map before its first day: blank squares, fading out at both ends. */
+.ade-contrib-ghost {
+  width: min(100%, 252px);
+  height: 54px;
+  margin-bottom: 8px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--color-fg) 12%, transparent) 11px, transparent 0) 0 0 / 14px;
+  mask: repeating-linear-gradient(black 0 11px, transparent 0 14px), linear-gradient(90deg, transparent, black 25% 75%, transparent);
+  mask-composite: intersect;
+}
+/* The Connect GitHub button takes the blank map's room. */
+.ade-home-empty-start:has(> .kit-btn) > .ade-contrib-ghost { display: none; }
 
 /* ── shipped ────────────────────────────────────────────────────── */
 

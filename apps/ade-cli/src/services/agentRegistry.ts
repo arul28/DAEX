@@ -1,4 +1,4 @@
-import { CURSOR_CLI_EXECUTABLES } from "../../../desktop/src/shared/providerCliExecutables";
+
 import { resolveProviderRemediation } from "../../../desktop/src/shared/providerRemediation";
 import type { ShippedProvider } from "../../../desktop/src/shared/providers";
 import { classifyProviderAccountRefusal, isProviderAuthRefusalText } from "../../../desktop/src/shared/providerAccountRefusal";
@@ -74,16 +74,6 @@ export const AGENT_CLI_REGISTRY: AgentCliDescriptor[] = [
     ],
   },
   {
-    agent: "cursor",
-    displayName: "Cursor Agent",
-    binaryNames: CURSOR_CLI_EXECUTABLES.recoveryMentionNames,
-    ...sharedRemediation("cursor"),
-    authRecoveryRules: CURSOR_CLI_EXECUTABLES.authRecoveryRules,
-    notAuthErrorPatterns: [
-      /\bcursor(?:-agent)?\b.*\b(not logged in|not authenticated|unauthorized|authentication failed|login required)\b/i,
-    ],
-  },
-  {
     agent: "pi",
     displayName: "Pi",
     binaryNames: ["pi"],
@@ -150,7 +140,7 @@ export const AGENT_CLI_REGISTRY: AgentCliDescriptor[] = [
   },
   {
     agent: "grok",
-    displayName: "Grok CLI",
+    displayName: "Grok Build",
     binaryNames: ["grok"],
     authCommand: "grok login",
     notAuthErrorPatterns: [
@@ -192,8 +182,9 @@ export const AGENT_CLI_REGISTRY: AgentCliDescriptor[] = [
     displayName: "Antigravity",
     // `agy` only: `antigravity` is also the Antigravity editor's launcher.
     binaryNames: ["agy"],
-    // Sign-in is Settings > Providers > Antigravity on the machine that runs
-    // the chat (`agy acp --login`, a code pasted back), not a command to run.
+    // Settings > Providers > Antigravity runs `agy login` with a browser
+    // loopback on local Desktop. Remote, Web and Cloud use `agy acp --login`
+    // with a pasted code on the machine that runs the chat.
     authCommand: "",
     notAuthErrorPatterns: [
       // agy 1.5: "You are not logged into Antigravity." 1.4: "No authentication method selected. …".
@@ -293,7 +284,7 @@ function failedSpawnExecutable(text: string): string | null {
 export function isPinnedToolNotReadyMessage(text: string): boolean {
   // The product name is BRAND.NAME (DAEX); an older brain says ADE. The step
   // after "Couldn't download" is "Try again …" now, "Retry from Settings" before.
-  return /\b(?:DAEX|ADE) is downloading .+ for this machine\b/.test(text)
+  return /\b(?:DAEX|ADE) is (?:initializing|downloading) .+ for this machine\b/.test(text)
     || /\bCouldn't download .+?: .+ (?:Try again in a couple of minutes|Use Retry on this card|Retry from Settings > Providers)\b/.test(text)
     || /\bis not available on this machine \(/.test(text)
     || /\b(?:DAEX|ADE) has not downloaded .+ for this machine\b/.test(text);

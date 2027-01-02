@@ -1171,7 +1171,7 @@ describe("Account-wide track switch and DAEX Cloud safe return to Stable", () =>
     expect(h.rows("select channel from cloud_computers where instance_id = ?", computer.instance_id)).toEqual([{ channel: "stable" }]);
   });
 
-  it("supports safe return to Stable for DAEX Cloud Macs once mac_min_version_stable catches up", async () => {
+  it("supports safe return to Stable for DAEX Cloud Macs once the Stable release catches up, with no floor raised", async () => {
     const h = makeHarness();
     const cloudEnv = { DB: h.DB } as unknown as CloudEnv;
     const mac = seedCloudComputer(h, {
@@ -1185,7 +1185,7 @@ describe("Account-wide track switch and DAEX Cloud safe return to Stable", () =>
     });
     await setAccountUpdateTrack(h.DB, FOUNDER, "stable", NOW);
 
-    h.exec("insert into cloud_settings (key, value, updated_at) values ('mac_min_version_stable', '1.2.143', ?)", NOW);
+    h.exec("insert into cloud_settings (key, value, updated_at) values ('mac_min_version_stable', '1.2.143', ?), ('mac_release_version_stable', '1.2.143', ?)", NOW, NOW);
     await followAccountTrack(cloudEnv, mac, NOW);
     expect(mac.channel).toBe("beta");
 
@@ -1193,7 +1193,7 @@ describe("Account-wide track switch and DAEX Cloud safe return to Stable", () =>
     // only mac_db_compat_stable = 2 authorizes the Mac return.
     h.exec("insert into cloud_computer_update_meta (instance_id, db_compat_level, updated_at) values (?, 2, ?)", mac.instance_id, NOW);
     h.exec("insert into cloud_settings (key, value, updated_at) values ('template_db_compat_stable', '2', ?)", NOW);
-    h.exec("update cloud_settings set value = '1.2.144' where key = 'mac_min_version_stable'");
+    h.exec("update cloud_settings set value = '1.2.144' where key = 'mac_release_version_stable'");
     await followAccountTrack(cloudEnv, mac, NOW);
     expect(mac.channel).toBe("beta");
 

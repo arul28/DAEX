@@ -11,7 +11,6 @@
 import {
   MODEL_REGISTRY_AA_ATTRIBUTION,
   type ModelRegistryAgentRow,
-  type ModelRegistryMediaRow,
   type ModelRegistryModel,
   type ModelRegistryPrice,
   type ModelRegistrySnapshot,
@@ -59,8 +58,8 @@ export type UserCatalogModel = {
   profile: ModelRegistryModel | null;
   /** Coding Agent Index rows that ran one of this model's variants, in any harness. */
   codingAgents: Array<Pick<ModelRegistryAgentRow, "agent" | "modelSlug" | "score" | "costUsdPerTask" | "minutesPerTask">>;
-  /** Speech leaderboard rows linked to one of this model's variants. */
-  media: ModelRegistryMediaRow[];
+  /** Retained for clients that iterate the original catalog JSON. */
+  media: [];
 };
 
 export type UserModelCatalog = {
@@ -90,10 +89,6 @@ function withFamilyFacts(profile: ModelRegistryModel, family: readonly ModelRegi
     if (source) Object.assign(filled, { [key]: source[key] });
   }
   return filled;
-}
-
-export function emptyUserModelCatalog(): UserModelCatalog {
-  return { attribution: MODEL_REGISTRY_AA_ATTRIBUTION, generatedAt: null, sources: null, models: [], unmatched: 0 };
 }
 
 /** Every runnable model with its profile, best Intelligence Index first, unmatched last. */
@@ -145,7 +140,7 @@ export function buildUserModelCatalog(models: readonly CatalogModel[], snapshot:
           costUsdPerTask: row.costUsdPerTask,
           minutesPerTask: row.minutesPerTask,
         })),
-      media: (snapshot.media ?? []).filter((row) => row.modelSlug && variantSlugs.has(row.modelSlug)),
+      media: [],
     });
   }
   entries.sort((a, b) => (b.profile?.intelligenceIndex ?? -1) - (a.profile?.intelligenceIndex ?? -1)

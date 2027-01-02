@@ -10,20 +10,22 @@ const READ_LIMIT_MS = 4_000;
 
 /**
  * How many chats run a turn on a computer, asked at the click: its lane's, or
- * for a borrowed one the chat that borrowed it, on whichever computer that chat
- * lives. Null when no connected computer answers for them: what runs is then
- * unknown, never none.
+ * for a borrowed one the chat (legacy) or the real lane (lane-owned runner)
+ * that borrowed it, on whichever computer that chat or lane lives. Null when
+ * no connected computer answers for them: what runs is then unknown, never none.
  */
 export async function runningChatsOf(machine: CloudLaneMachine): Promise<number | null> {
   const state = rootAppStoreApi.getState();
   const online = Object.values(state.crossMachineLanesByMachineId).filter((slice) => slice.online);
-  const { runnerChatId } = machine;
+  const { runnerChatId, runnerLaneId } = machine;
   const laneId = machine.lane?.laneId;
-  const reads = runnerChatId
-    ? bindingsOf(state.projectBinding, online).map((binding) => chatRunning(runnerChatId, binding))
-    : laneId
-      ? bindingsOf(state.projectBinding, online.filter((slice) => sameMachineKey(slice.accountMachineKey, machine.machineKey))).map((binding) => laneRunning(laneId, binding))
-      : [];
+  const reads = runnerLaneId
+    ? bindingsOf(state.projectBinding, online).map((binding) => laneRunning(runnerLaneId, binding))
+    : runnerChatId
+      ? bindingsOf(state.projectBinding, online).map((binding) => chatRunning(runnerChatId, binding))
+      : laneId
+        ? bindingsOf(state.projectBinding, online.filter((slice) => sameMachineKey(slice.accountMachineKey, machine.machineKey))).map((binding) => laneRunning(laneId, binding))
+        : [];
   const answers = await Promise.all(reads.map((read) => Promise.race([
     read.catch((error: unknown) => {
       captureError(error, { fingerprint: ["cloud-dashboard", "running-chats-read"], level: "warning", handled: true });

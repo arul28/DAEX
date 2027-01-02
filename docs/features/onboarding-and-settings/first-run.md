@@ -7,6 +7,12 @@ The default target is the main checkout on Small Linux in DAEX Cloud,
 subject to [Free access rules](../ade-cloud/README.md#free-access-without-github).
 Desktop can also start locally.
 
+With no projects, Home keeps its usual greeting and prompt box. Under them,
+half of accounts (`samplePromptsShownFor`, fixed per account) also see three
+sample prompts (`SamplePrompts.tsx`): an iPhone app, a browser game and a
+site built by a crew. Choosing one fills the prompt box and sends nothing.
+`home_landing_seen` carries the group and `home_sample_prompt_used` the sample.
+
 Use [Add project](./README.md#add-project) to choose storage for a new
 project or open a GitHub repository or local folder. Work opens
 without a setup dashboard (`/onboarding` redirects to `/work`). DAEX creates

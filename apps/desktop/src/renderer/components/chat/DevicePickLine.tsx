@@ -82,7 +82,8 @@ function ChangePanel({ kind, picks, onClose }: { kind: DevicePickKind; picks: No
       const usable = next.places.filter((place) => !place.unavailable);
       setPanel(next);
       if (keep && usable.some((place) => place.id === keep.selectedId)) return;
-      setScope(next.defaultScope);
+      // The saved scope stays; with none, this chat first, even when an older brain suggests a wider one.
+      setScope(next.current?.scope ?? (next.scopes.includes("chat") ? "chat" : next.defaultScope));
       setSelectedId((usable.find((place) => place.id === next.current?.place) ?? usable.find((place) => place.recommended) ?? usable[0])?.id ?? null);
     }, (readError: unknown) => {
       if (aliveRef.current) setError(plainErrorText(readError, `${BRAND.NAME} couldn't look up the places.`));

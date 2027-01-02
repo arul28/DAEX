@@ -1,3 +1,4 @@
+import { crashExit, reportChildExit } from "../../sentry/childExit";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { isPathInside } from "../shared/pathCompare";
 import { terminateChildProcessTree } from "../shared/utils";
@@ -182,6 +183,10 @@ export class CaptureHelper {
           superseded: !current,
         });
         if (!current) return;
+        if (this.childReady && !this.disposed && this.enabled && this.restartAttempts >= MAX_RESTART_ATTEMPTS
+          && !this.permissionDenied && !this.inputMonitoringRequired && crashExit(code, signal)) {
+          reportChildExit("capture_crash_loop");
+        }
         this.childReady = false;
         if (this.stableTimer) {
           clearTimeout(this.stableTimer);

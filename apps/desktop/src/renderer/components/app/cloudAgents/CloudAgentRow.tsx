@@ -311,19 +311,7 @@ export function CloudAgentRow({
               <div className="my-1 h-px bg-fg/[0.06]" />
             </>
           ) : null}
-          {agent.provider === "cursor" && agent.webUrl && agent.status !== "archived" ? (
-            <button
-              type="button"
-              role="menuitem"
-              className={MENU_ITEM}
-              onClick={() => {
-                setMenuOpen(false);
-                actions.onWeb(agent);
-              }}
-            >
-              <Monitor size={14} /> Take over its desktop
-            </button>
-          ) : null}
+          {(null)}
           <button
             type="button"
             role="menuitem"

@@ -34,6 +34,9 @@ import {
   type KimiLoginRegion,
 } from "../../../shared/types/agentCliLogin";
 import { isProviderLoginLive } from "../../../shared/types/providerInstances";
+import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
+import { readEnvCaseInsensitive } from "../shared/providerConfigHomes";
+import { getPathEnvValue, setPathEnvValue } from "./cliExecutableResolver";
 import { captureError } from "../../../shared/sentry/capture";
 import {
   LOGIN_FINISHED_RETENTION_MS,
@@ -155,10 +158,27 @@ type ProviderLoginSpec = {
   cliFolderOnPath?: boolean;
 };
 
+/** Browser login only when the person is at this computer. Device-auth on Cloud, SSH, headless Linux, and any remote start. */
+export function grokLoginNeedsDeviceAuth(
+  env: NodeJS.ProcessEnv = process.env,
+  deviceAuth = false,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (deviceAuth) return true;
+  if (isAdeCloudComputer(env)) return true;
+  if (
+    readEnvCaseInsensitive(env, "SSH_CONNECTION", platform)?.trim()
+    || readEnvCaseInsensitive(env, "SSH_TTY", platform)?.trim()
+    || readEnvCaseInsensitive(env, "SSH_CLIENT", platform)?.trim()
+  ) return true;
+  if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) return true;
+  return false;
+}
+
 const SPECS: Readonly<Record<AgentCliLoginProvider, ProviderLoginSpec>> = {
-  // Device flow. Not `--oauth`: that waits on a loopback callback, which a
-  // browser on another machine cannot reach.
-  grok: { label: "Grok", args: () => ["login"], hosts: ["x.ai"], deviceCode: true, pasteCode: false, opensBrowser: true },
+  // Both login flags open a chooser. The first row (Grok Build) returns
+  // a cursor.com link for unified accounts, including on remote machines.
+  grok: { label: "Grok Build", args: () => ["login", "--oauth"], hosts: ["cursor.com", "accounts.spacexsi.com", "authenticator.cursor.sh", "x.ai", "grok.com"], deviceCode: true, pasteCode: false, opensBrowser: true },
   // The manual flow skips a menu: a link, then a pasted code.
   devin: {
     label: "Devin",
@@ -234,6 +254,8 @@ type LoginRecord = {
   savedLoginRejected: boolean;
   /** To another account, so a login that works is moved aside too. */
   switchAccount: boolean;
+  /** The person is not at this computer, so Grok uses device-auth. */
+  deviceAuth: boolean;
   /** A dead login moved aside for this sign-in: dropped when it succeeds, put back otherwise. */
   setAside: LoginSetAside | null;
   pty: AgentCliLoginPty | null;
@@ -258,10 +280,10 @@ function parseKimiRegion(value: unknown): KimiLoginRegion {
 }
 
 /** Puts `folder` first on PATH. Windows spells the key `Path`, so the existing key is kept. */
-function prependPathEntry(env: NodeJS.ProcessEnv, folder: string): void {
-  const key = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-  const current = env[key] ?? "";
-  env[key] = current ? `${folder}${path.delimiter}${current}` : folder;
+function prependPathEntry(env: NodeJS.ProcessEnv, folder: string, platform: NodeJS.Platform = process.platform): void {
+  const current = getPathEnvValue(env, platform) ?? "";
+  const delimiter = platform === "win32" ? ";" : path.delimiter;
+  setPathEnvValue(env, current ? `${folder}${delimiter}${current}` : folder, platform);
 }
 
 /** The longest a start may ask for (`AgentCliLoginStartArgs.timeoutMs`): a cloud start's whole sign-in wait. */
@@ -430,6 +452,24 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
       return;
     }
     const tail = lastTextLines(text, PROMPT_TAIL_LINES);
+    if (record.status.provider === "grok") {
+      const platform = deps.platform ?? process.platform;
+      const ssoRefusal = text.match(/Device-code login isn['’]t available for your SSO provider[^\n]*/i)?.[0]?.trim();
+      if (ssoRefusal && grokLoginNeedsDeviceAuth(record.env, record.deviceAuth, platform)) {
+        finish(record, { state: "failed", message: ssoRefusal });
+        return;
+      }
+      // 2.0.31 asks which account to use, not browser vs. device code.
+      // Down selects the separate Grok login. Keep the highlighted Build row.
+      if (!record.keypressSent && /choose\s+a\s+sign-in\s+method/i.test(text)
+        && /sign\s+in\s+with\s+grok\s+build/i.test(text) && /continue\s+enter/i.test(text)) {
+        record.keypressSent = true;
+        const pty = record.pty;
+        later(record, KEYPRESS_DELAY_MS, () => {
+          if (isLive(record) && record.pty === pty && !record.status.url && !record.status.deviceCode) pty?.write("\r");
+        });
+      }
+    }
     if (spec.keypress && !record.keypressSent && spec.keypress.when.test(tail)) {
       record.keypressSent = true;
       const pty = record.pty;
@@ -498,9 +538,13 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
   function spawnLogin(record: LoginRecord, cli: AgentCliLoginCli): void {
     const provider = record.status.provider;
     const spec = SPECS[provider];
-    const args = [...cli.leadingArgs, ...spec.args({ kimiRegion: record.kimiRegion })];
+    const platform = deps.platform ?? process.platform;
+    const grokArgs = provider === "grok"
+      ? (grokLoginNeedsDeviceAuth(record.env, record.deviceAuth, platform) ? ["login", "--device-auth"] : ["login", "--oauth"])
+      : spec.args({ kimiRegion: record.kimiRegion });
+    const args = [...cli.leadingArgs, ...grokArgs];
     const env: NodeJS.ProcessEnv = { ...record.env, ...cli.env, TERM: "xterm-256color" };
-    if (spec.cliFolderOnPath) prependPathEntry(env, path.dirname(cli.command));
+    if (spec.cliFolderOnPath) prependPathEntry(env, path.dirname(cli.command), platform);
     let pty: AgentCliLoginPty;
     try {
       pty = deps.spawnPty(cli.command, args, env);
@@ -569,7 +613,9 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
         state: "running",
         url: null,
         awaitingCode: false,
-        opensBrowser: spec.opensBrowser,
+        opensBrowser: provider === "grok"
+          ? !grokLoginNeedsDeviceAuth(env, args.deviceAuth === true, deps.platform ?? process.platform)
+          : spec.opensBrowser,
         downloading: null,
         output: "",
         startedAt: now().toISOString(),
@@ -579,6 +625,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
       baseline,
       savedLoginRejected: args.savedLoginRejected === true,
       switchAccount: args.switchAccount === true,
+      deviceAuth: args.deviceAuth === true,
       setAside: null,
       pty: null,
       rawOutput: "",
@@ -615,7 +662,7 @@ export function createAgentCliLoginRunner(deps: AgentCliLoginRunnerDeps) {
     }
     // A login already there may have ended it at once (`launch`).
     if (isLive(record)) {
-      // A cloud start's wait asks for one sign-in that lasts its whole wait (at most 30 minutes).
+      // A cloud launch supplies its sign-in wait. The runner caps any caller's extension separately.
       const limitMs = typeof args.timeoutMs === "number" && args.timeoutMs > timeoutMs ? Math.min(MAX_START_TIMEOUT_MS, args.timeoutMs) : timeoutMs;
       later(record, limitMs, () => {
         if (isLive(record)) finish(record, { state: "failed", message: `The sign-in timed out after ${Math.round(limitMs / 60_000)} minutes.` });

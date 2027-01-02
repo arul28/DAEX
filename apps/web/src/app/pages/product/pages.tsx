@@ -1,6 +1,7 @@
 import type { ComponentType } from "react";
 import { CloudPage } from "./CloudPage";
 import { DesktopPage } from "./DesktopPage";
+import { FreePage } from "./FreePage";
 import { IosAppsPage } from "./IosAppsPage";
 import { ModelsPage } from "./ModelsPage";
 import { PrsPage } from "./PrsPage";
@@ -13,6 +14,7 @@ import { PRODUCT_ROUTE_META, type ProductRouteMeta, type ProductRoutePath } from
 export type ProductRoute = ProductRouteMeta & { Page: ComponentType };
 
 const PRODUCT_PAGE_COMPONENTS: Record<ProductRoutePath, ComponentType> = {
+  "/free": FreePage,
   "/cloud": CloudPage,
   "/ios-apps": IosAppsPage,
   "/scouts": ScoutsPage,

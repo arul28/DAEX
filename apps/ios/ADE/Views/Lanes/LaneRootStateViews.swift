@@ -3,7 +3,7 @@ import SwiftUI
 extension LanesTabView {
   /// True when at least one paired fleet machine for this project is currently
   /// live in `remoteLanes.machines`. Live fleet lanes remain actionable even
-  /// when the focused machine is offline, so we never show the misleading
+  /// when the workspace owner is offline, so we never show the misleading
   /// "Cached lanes shown" banner over them.
   var hasLiveFleetLaneMachines: Bool {
     remoteLanes.otherMachines.contains(where: \.isLive)
@@ -11,7 +11,7 @@ extension LanesTabView {
 
   /// The open computer is off past its window and no other one lists lanes.
   var showsNoComputerOnline: Bool {
-    !syncService.focusedMachineListsWork
+    !syncService.workspaceMachineListsWork
       && !syncService.isAccountProjectScope
       && remoteLanes.machines.isEmpty
       && inputs.keptCloudLanes.isEmpty
@@ -25,14 +25,14 @@ extension LanesTabView {
   }
 
   /// Why the open computer's lanes are gone from a list that shows others.
-  var focusedOfflineLine: String? {
-    guard !syncService.focusedMachineListsWork,
+  var workspaceOfflineLine: String? {
+    guard !syncService.workspaceMachineListsWork,
           !syncService.isAccountProjectScope,
-          !inputs.focusedIsCloud,
+          !inputs.workspaceLinkIsCloud,
           syncService.activeHostProfile != nil,
           !showsNoComputerOnline else { return nil }
     if case .machine = machineFilter { return nil }
-    return "\(focusedMachineName) is offline. Its lanes show when it is on."
+    return "\(workspaceMachineName) is offline. Its lanes show when it is on."
   }
 
   var emptyStatePresentation: LaneEmptyStatePresentation? {

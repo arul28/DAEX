@@ -55,7 +55,7 @@ const BLOCKED_COMMANDS: ReadonlyMap<string, string> = new Map([
 const FULL_ACCESS_COMMANDS: ReadonlySet<string> = new Set([
   "action", "actions", "ade-browser", "cloud", "android", "app", "app-control", "apple", "apps", "archive", "archived", "artifact", "asc",
   "artifacts", "auth", "auto-update", "automation", "automations", "browser", "built-in-browser",
-  "builtin-browser", "calendar", "chat", "chats", "computer", "computer-use", "config", "contacts", "cursor", "desk", "diff", "diffs",
+  "builtin-browser", "calendar", "chat", "chats", "computer", "computer-use", "config", "contacts", "desk", "diff", "diffs",
   "code", "codes", "device", "devices", "disk", "doctor", "drafts", "electron", "expo", "file", "files", "gh", "git", "github", "group", "groups", "harness", "harnesses",
   "health", "help", "history", "imessage", "init", "integration", "integrations", "ios", "ios-sim", "issue", "jira", "lane", "lanes", "linear", "link", "location",
   "mac-desk", "mac-desktop", "machine", "machines", "mail", "messages", "models", "new", "notes", "notify", "open", "operation",
@@ -552,9 +552,9 @@ const SERVICE_SIGN_IN_ACTIONS: ReadonlyMap<string, ReadonlySet<string> | true> =
   // Installing the ADE agent in Linear runs an OAuth consent and stores its token.
   ["linear_agent", new Set(["startInstall", "uninstall"])],
   ["ai", new Set([
-    "storeApiCredential", "removeApiCredential", "storeApiKey", "deleteApiKey",
+    "listAccountProviderApiKeys", "saveAccountProviderApiKey", "setProviderApiKeyWhere", "testProviderApiKey", "storeApiCredential", "removeApiCredential", "storeApiKey", "deleteApiKey",
     "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeOAuthStart", "opencodeCloudConnect",
-    "opencodeAccountRemove", "piLoginStart", "piLoginSubmit", "cursorAuthLogin", "cursorAuthLogout",
+    "opencodeAccountRemove", "piLoginStart", "piLoginSubmit",
     "antigravitySignInStart", "antigravitySignInComplete", "cliLoginStart", "cliLoginSubmitCode",
   ])],
 ]);

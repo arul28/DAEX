@@ -4,23 +4,23 @@ import { isAdeFreeModelId } from "../../../../shared/adeFreeModels";
 import { getModelById } from "../../../../shared/modelRegistry";
 import { extractError } from "../../../lib/format";
 import { resolveChatRuntimeProvider } from "../../../lib/nativeLaunchControls";
+import { useCloudKeyStatus } from "../useCloudChatRecovery";
+import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
+import { confirmDialog } from "../../ui/dialog/confirm";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../../state/cloudModelCatalog";
-import { askAdeFreeModelsConsentAnswer } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
+import { askAdeFreeModelsConsentAnswer, toastFreeModelsAdsOff } from "../../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
 
-/** The model a switch asked for. `declined`: they said no to DAEX Free Models on the way, so the server started another free model. */
+/** The model a switch asked for. `declined`: ads are off for the account, so the server started another free model. */
 export type CloudSignInModelChoice = { modelId: string; label: string; declined: boolean };
 
-/**
- * Allows switching a waiting DAEX Cloud sign-in launch to ANY available
- * model/provider on the same already-booted cloud computer without losing the
- * prompt or waiting 30 minutes for sign-in timeout.
- */
+/** Changing a waiting launch can immediately send its original prompt. */
 export function CloudSignInModelSwitcher({
   launchId,
   currentModelId,
+  cli = false,
   freeModelId = null,
   freeModelLabel = null,
   emphasize = false,
@@ -29,6 +29,7 @@ export function CloudSignInModelSwitcher({
 }: {
   launchId: string;
   currentModelId?: string | null;
+  cli?: boolean;
   /** Server's default free model id, used to guard legacy `/free-model` fallback so we never launch a different model than picked. */
   freeModelId?: string | null;
   /** Label of the server's default free model, used only when falling back to legacy `/free-model`. */
@@ -38,8 +39,16 @@ export function CloudSignInModelSwitcher({
   /** The server took the switch: the caller shows it in this step's place. */
   onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
-  const { catalog } = useCloudModelCatalog(true);
-  const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog), [catalog]);
+  const keys = useCloudKeyStatus(cli ? null : launchId);
+  const codexAllowedInChat = keys.codex === "saved" || keys.codex === "manual";
+  const claudeAllowedInChat = keys.claude === "saved" || keys.claude === "manual";
+  const { catalog, error: catalogError, retry } = useCloudModelCatalog(true);
+  const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog && {
+    ...catalog,
+    providers: catalog.providers.filter(
+      (provider) => cli || ((provider.provider !== "claude" || claudeAllowedInChat) && (provider.provider !== "codex" || codexAllowedInChat)),
+    ),
+  }).filter((id) => !cli || !isAdeFreeModelId(id)), [catalog, cli, claudeAllowedInChat, codexAllowedInChat]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -62,28 +71,47 @@ export function CloudSignInModelSwitcher({
 
   const handleSelectModel = async (nextModelId: string) => {
     const trimmed = nextModelId.trim();
-    if (!trimmed || trimmed === currentModelId || busy) return;
+    if (!trimmed || trimmed === currentModelId || busy || (cli && isAdeFreeModelId(trimmed))) return;
     setBusy(true);
     setError(null);
+    // These routes run the model asked for, so after a no the sign-in stays as it is.
+    const agreed = async (): Promise<boolean> => {
+      const consent = await askAdeFreeModelsConsentAnswer();
+      if (consent === "declined") toastFreeModelsAdsOff("Pick another model, or turn ads on.");
+      return consent === "granted";
+    };
     try {
       const switchCall = window.ade?.cloud?.launchSwitchModel;
       const freeCall = window.ade?.cloud?.launchFreeModel;
       const provider = providerForModel(trimmed);
+      const useKey = !cli && (provider === "claude" || provider === "codex");
+      const expectedCloudKeyVersion = useKey ? keys.versions?.[provider] : undefined;
+      if (useKey) {
+        if (!expectedCloudKeyVersion) {
+          keys.refresh();
+          setError("Check the API key again before switching.");
+          return;
+        }
+        const stamp = accountReadStamp();
+        const vendor = provider === "claude" ? "Anthropic" : "OpenAI";
+        if (!await confirmDialog({
+          title: `Use your ${vendor} API key?`,
+          message: `This sends the waiting prompt to ${labelForModel(trimmed)}. ${vendor} bills API usage separately from your subscription.`,
+          confirmLabel: "Switch and send",
+        }) || !isAccountReadCurrent(stamp)) return;
+      }
       let answer = switchCall
-        ? await switchCall({ launchId, provider, modelId: trimmed })
+        ? await switchCall({ launchId, provider, modelId: trimmed, ...(useKey ? { credentialId: "default" as const, expectedCloudKeyVersion } : {}) })
         : null;
 
       // Older server fallback: only route to `/free-model` when the user picked
       // the exact server-default free model (never silently launch a different model).
       const matchesLegacyFreeDefault = Boolean(freeModelId && trimmed === freeModelId);
       if ((!answer || (!answer.ok && answer.code === "unsupported")) && matchesLegacyFreeDefault && freeCall) {
-        let freeAnswer = await freeCall({ launchId });
-        let consent: string | null = null;
-        // After a saved no, this route moves the chat to OpenCode Zen's free model instead.
+        let freeAnswer = await freeCall({ launchId, modelId: trimmed });
         if (!freeAnswer.ok && freeAnswer.code === "free_models_consent") {
-          consent = await askAdeFreeModelsConsentAnswer();
-          if (!consent) return;
-          freeAnswer = await freeCall({ launchId });
+          if (!(await agreed())) return;
+          freeAnswer = await freeCall({ launchId, modelId: trimmed });
         }
         if (!freeAnswer.ok) {
           setError(freeAnswer.message);
@@ -92,7 +120,7 @@ export function CloudSignInModelSwitcher({
         onSwitched({
           modelId: trimmed,
           label: freeModelLabel?.trim() || labelForModel(trimmed),
-          declined: consent === "declined",
+          declined: false,
         });
         return;
       }
@@ -102,12 +130,12 @@ export function CloudSignInModelSwitcher({
       }
 
       if (!answer.ok && answer.code === "free_models_consent" && isAdeFreeModelId(trimmed)) {
-        // This route runs only the model asked for, so after a no the sign-in stays as it is.
-        if (await askAdeFreeModelsConsentAnswer() !== "granted") return;
+        if (!(await agreed())) return;
         answer = await switchCall!({ launchId, provider, modelId: trimmed });
       }
 
       if (!answer.ok) {
+        if (useKey) keys.refresh();
         setError(answer.message);
         return;
       }
@@ -121,6 +149,11 @@ export function CloudSignInModelSwitcher({
   };
 
   const catalogReady = catalog != null && availableModelIds.length > 0;
+  if (catalogError && !catalogReady) {
+    return <span role="alert" className="text-xs text-muted-fg">
+      Couldn’t load models. <button type="button" className="underline" onClick={() => void retry()}>Retry</button>
+    </span>;
+  }
   const triggerDisabled = Boolean(disabled) || busy || !catalogReady;
 
   return (
@@ -132,7 +165,8 @@ export function CloudSignInModelSwitcher({
         availableModelIds={availableModelIds}
         constrainToAvailableModelIds={true}
         skipRuntimeCatalogFilter={true}
-        offersAdeFreeModels={true}
+        offersAdeFreeModels={!cli}
+        allowCliOnlyModels={cli}
         compact={true}
         disabled={triggerDisabled}
         onChange={(nextModelId) => { void handleSelectModel(nextModelId); }}

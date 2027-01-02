@@ -29,7 +29,7 @@ import type {
   SetPrAssigneesResult,
 } from "../../../../shared/types";
 import type { PaletteKind } from "../shared/PrCommandPalettes";
-import { parsePrsRouteState, type PrDetailRouteTab } from "../prsRouteState";
+import { parsePrsRouteState, prRouteCoordinatesKey, type PrDetailRouteTab } from "../prsRouteState";
 import { PrDetailTimelineRails as TimelineRailsOverview, type PrDetailTimelineRailsRef, type PrStateAction } from "./PrDetailTimelineRails";
 import { PrDetailHeader, type PrHeaderChecksNote, type UnmappedAffordance } from "./PrDetailHeader";
 import { summarizePrChangeKinds } from "../../../../shared/prChangeKind";
@@ -548,6 +548,7 @@ function PrDetailPaneOnMachine({
     githubPollGeneration,
     markPrTerminalLocally,
     clearPrTerminalLocally,
+    optimisticTerminalStates,
   } = usePrsList();
   const {
     detailStatus: ctxDetailStatus,
@@ -628,20 +629,62 @@ function PrDetailPaneOnMachine({
   const status = polledStatus && baseStatus?.mergeabilityComputing ? polledStatus : baseStatus;
   // A coordinate route may never appear in the paginated list. Its stand-in
   // has no real title or state. Only show actions for a matching GitHub read.
+  // For unmapped/sleeping-cloud PRs (whose row may come from a frozen snapshot)
+  // and immediately after local Merge/Close actions, also prefer the live
+  // GitHub status or optimistic terminal state so the pane never stays stale.
+  const optimisticTerminal = React.useMemo(() => {
+    const key = prRouteCoordinatesKey({
+      repoOwner: row.repoOwner,
+      repoName: row.repoName,
+      prNumber: Number(row.githubPrNumber),
+    });
+    const entry = optimisticTerminalStates[key] ?? null;
+    if (!entry) return null;
+    const atMs = Date.parse(entry.at);
+    // Honor the same 5-minute TTL as the PR list so a stale local mark can
+    // never shadow a later external reopen indefinitely.
+    if (!Number.isFinite(atMs) || Date.now() - atMs > 5 * 60_000) return null;
+    return entry;
+  }, [optimisticTerminalStates, row.githubPrNumber, row.repoName, row.repoOwner]);
   const resolvedPr = React.useMemo(() => {
-    if (!provisional) return row;
     const id = row.id.toLowerCase();
-    if (detail?.prId.toLowerCase() !== id || status?.prId.toLowerCase() !== id) return null;
+    const statusMatches = status?.prId.toLowerCase() === id;
+    const effectiveOptimisticState =
+      optimisticTerminal?.state === "closed" && statusMatches && status.state === "open"
+        ? null
+        : optimisticTerminal?.state ?? null;
+    if (provisional) {
+      if (detail?.prId.toLowerCase() !== id || !statusMatches) return null;
+      return {
+        ...row,
+        title: detail.title || row.title,
+        baseBranch: detail.baseBranch ?? row.baseBranch,
+        headBranch: detail.headBranch ?? row.headBranch,
+        state: effectiveOptimisticState ?? status.state,
+        checksStatus: status.checksStatus,
+        reviewStatus: status.reviewStatus,
+      };
+    }
+    const nextState = effectiveOptimisticState ?? (unmapped && statusMatches ? status.state : row.state);
+    const nextTitle = unmapped && detail?.prId.toLowerCase() === id && detail.title ? detail.title : row.title;
+    const nextChecks = unmapped && statusMatches ? status.checksStatus : row.checksStatus;
+    const nextReview = unmapped && statusMatches ? status.reviewStatus : row.reviewStatus;
+    if (
+      nextState === row.state
+      && nextTitle === row.title
+      && nextChecks === row.checksStatus
+      && nextReview === row.reviewStatus
+    ) {
+      return row;
+    }
     return {
       ...row,
-      title: detail.title || row.title,
-      baseBranch: detail.baseBranch ?? row.baseBranch,
-      headBranch: detail.headBranch ?? row.headBranch,
-      state: status.state,
-      checksStatus: status.checksStatus,
-      reviewStatus: status.reviewStatus,
+      title: nextTitle,
+      state: nextState,
+      checksStatus: nextChecks,
+      reviewStatus: nextReview,
     };
-  }, [detail, provisional, row, status]);
+  }, [detail, optimisticTerminal, provisional, row, status, unmapped]);
   const pr = resolvedPr ?? row;
   const baseChecks = liveDetailReady ? liveChecks : (hasSnapshotDetail ? snapshotChecks : liveChecks);
   const checks = polledChecks ?? baseChecks;
@@ -1046,30 +1089,59 @@ function PrDetailPaneOnMachine({
         })
         .catch(keepOnFailure([]));
       let refreshedActionRunsPromise: Promise<unknown> = Promise.resolve(null);
-      // Unmapped GitHub-tab PRs have no DB row and no PrsContext live status, so
-      // fetch the live merge box by coords and feed it into snapshotStatus (which
-      // `status` falls back to). Mapped PRs get their live status from PrsContext.
+      // Unmapped GitHub-tab PRs (including sleeping-cloud and visiting PRs) have
+      // no DB row and no PrsContext live data, so hydrate status, checks, reviews,
+      // and comments by coordinates in parallel (on web these collapse into one
+      // `prs.getMobileGithubDetail` batch; on desktop `prService` shares the raw
+      // pull + check-runs in `readCache`).
       const statusPromise = (isUnmapped && coordsRef.current && typeof window.ade.prs.getStatusByGithub === "function")
-        ? window.ade.prs.getStatusByGithub(coordsRef.current, ...onPin)
-            .then(keepThenApplyIfCurrent((value) => (value ? { status: value } : null), (value) => {
-              if (value) {
-                liveStatusLoadedForPrRef.current = pr.id;
-                if (value.headSha) knownHeadShaRef.current = { prId: pr.id, headSha: value.headSha };
-                setSnapshotStatus(value);
-                // If the cached/snapshot headSha was stale (a new commit was pushed),
-                // immediately re-fetch action runs for the live headSha and ignore
-                // any late arrival from the stale request.
-                if (knownHeadSha && value.headSha && value.headSha !== knownHeadSha) {
-                  liveActionRunsSuperseded = true;
-                  refreshedActionRunsPromise = fetchActionRuns(value.headSha)
-                    .then(keepThenApplyIfCurrent((runs) => ({ actionRuns: runs }), (runs) => {
-                      setActionRuns(runs);
-                    }))
-                    .catch(keepOnFailure([]));
+        ? Promise.allSettled([
+            window.ade.prs.getStatusByGithub(coordsRef.current, ...onPin)
+              .then(keepThenApplyIfCurrent((value) => (value ? { status: value } : null), (value) => {
+                if (value) {
+                  liveStatusLoadedForPrRef.current = pr.id;
+                  if (value.headSha) knownHeadShaRef.current = { prId: pr.id, headSha: value.headSha };
+                  setSnapshotStatus(value);
+                  // If the cached/snapshot headSha was stale (a new commit was pushed),
+                  // immediately re-fetch action runs for the live headSha and ignore
+                  // any late arrival from the stale request.
+                  if (knownHeadSha && value.headSha && value.headSha !== knownHeadSha) {
+                    liveActionRunsSuperseded = true;
+                    refreshedActionRunsPromise = fetchActionRuns(value.headSha)
+                      .then(keepThenApplyIfCurrent((runs) => ({ actionRuns: runs }), (runs) => {
+                        setActionRuns(runs);
+                      }))
+                      .catch(keepOnFailure([]));
+                  }
                 }
-              }
-            }))
-            .catch(keepOnFailure(null))
+              }))
+              .catch(keepOnFailure(null)),
+            typeof window.ade.prs.getChecksByGithub === "function"
+              ? window.ade.prs.getChecksByGithub(coordsRef.current, ...onPin)
+                  .then(keepThenApplyIfCurrent((value) => ({ checks: value }), (value) => {
+                    liveChecksLoadedForPrRef.current = pr.id;
+                    setPolledChecks(null);
+                    setSnapshotChecks(value);
+                  }))
+                  .catch(keepOnFailure([]))
+              : Promise.resolve([]),
+            typeof window.ade.prs.getReviewsByGithub === "function"
+              ? window.ade.prs.getReviewsByGithub(coordsRef.current, ...onPin)
+                  .then(keepThenApplyIfCurrent((value) => ({ reviews: value }), (value) => {
+                    liveReviewsLoadedForPrRef.current = pr.id;
+                    setSnapshotReviews(value);
+                  }))
+                  .catch(keepOnFailure([]))
+              : Promise.resolve([]),
+            typeof window.ade.prs.getCommentsByGithub === "function"
+              ? window.ade.prs.getCommentsByGithub(coordsRef.current, ...onPin)
+                  .then(keepThenApplyIfCurrent((value) => ({ comments: value }), (value) => {
+                    liveCommentsLoadedForPrRef.current = pr.id;
+                    setSnapshotComments(value);
+                  }))
+                  .catch(keepOnFailure([]))
+              : Promise.resolve([]),
+          ])
         : hasForeignRuntimePin
           // Another machine's PR has no PrsContext live data here: its owner
           // answers status, checks, reviews and comments directly.
@@ -1332,17 +1404,30 @@ function PrDetailPaneOnMachine({
       // Second line of defence — the period above already reflects the
       // stand-down, but a pause armed between ticks lands here.
       if (isGithubPollStoodDown()) return;
-      const activityPromise = activeTab === "overview"
-        ? fetchActivity()
+      // On the 5s Checks-tab tick, poll ONLY actionRuns + checks — never burn
+      // GraphQL review-threads or activity calls every 5s when Overview isn't
+      // even visible. On the 60s tick, skip duplicate `getChecks` when
+      // `PrsContext` is already polling this mapped PR, and refresh merge-box
+      // status for unmapped/foreign PRs (which `PrsContext` does not poll).
+      const threadsPromise = checksTabOpen ? Promise.resolve(null) : fetchReviewThreadsApi();
+      const activityPromise = activeTab === "overview" ? fetchActivity() : Promise.resolve(null);
+      const checksPromise = !checksTabOpen && useContextDetail ? Promise.resolve(null) : fetchChecks();
+      const statusPollPromise = !checksTabOpen && (isUnmapped || hasForeignRuntimePin)
+        ? (isUnmapped && coordsRef.current && typeof window.ade.prs.getStatusByGithub === "function"
+            ? window.ade.prs.getStatusByGithub(coordsRef.current, ...onPin)
+            : hasForeignRuntimePin && typeof window.ade.prs.getStatus === "function"
+              ? window.ade.prs.getStatus(pr.id, ...onPin)
+              : Promise.resolve(null))
         : Promise.resolve(null);
       Promise.allSettled([
         fetchActionRuns(),
-        fetchReviewThreadsApi(),
+        threadsPromise,
         activityPromise,
-        fetchChecks(),
-      ]).then(([arResult, thrResult, actResult, checksResult]) => {
+        checksPromise,
+        statusPollPromise,
+      ]).then(([arResult, thrResult, actResult, checksResult, statusResult]) => {
         if (cancelled) return;
-        const results = [arResult, thrResult, actResult, checksResult];
+        const results = [arResult, thrResult, actResult, checksResult, statusResult];
         // ANY rejection stands the loop down. The previous message-substring
         // test matched neither the 5xx responses of a GitHub outage nor a 403
         // rate-limit body, so the brake never armed while the quota drained.
@@ -1357,7 +1442,7 @@ function PrDetailPaneOnMachine({
           setActionRuns(arResult.value);
           updateDetailPaneWarmCache({ actionRuns: arResult.value });
         }
-        if (thrResult.status === "fulfilled") {
+        if (thrResult.status === "fulfilled" && thrResult.value) {
           setReviewThreads(thrResult.value);
           updateDetailPaneWarmCache({ reviewThreads: thrResult.value });
         }
@@ -1365,9 +1450,13 @@ function PrDetailPaneOnMachine({
           setActivity(actResult.value);
           updateDetailPaneWarmCache({ activity: actResult.value });
         }
-        if (checksResult.status === "fulfilled") {
+        if (checksResult.status === "fulfilled" && checksResult.value) {
           setPolledChecks(checksResult.value);
           updateDetailPaneWarmCache({ checks: checksResult.value });
+        }
+        if (statusResult.status === "fulfilled" && statusResult.value) {
+          setSnapshotStatus(statusResult.value);
+          updateDetailPaneWarmCache({ status: statusResult.value });
         }
       });
     }, periodMs);
@@ -1377,8 +1466,9 @@ function PrDetailPaneOnMachine({
     };
   }, [
     activeTab, checksTerminal, fetchActionRuns, fetchActivity, fetchChecks, fetchReviewThreadsApi,
-    githubPollGeneration, githubPollPeriodFor, isGithubPollStoodDown, noteGithubReadFailure,
-    noteGithubReadSuccess, pageShown, pr.id, updateDetailPaneWarmCache, windowVisible,
+    githubPollGeneration, githubPollPeriodFor, hasForeignRuntimePin, isGithubPollStoodDown, isUnmapped,
+    noteGithubReadFailure, noteGithubReadSuccess, onPin, pageShown, pr.id, updateDetailPaneWarmCache,
+    useContextDetail, windowVisible,
   ]);
 
   // While GitHub is still computing mergeability for the selected PR, re-poll
@@ -1725,6 +1815,7 @@ function PrDetailPaneOnMachine({
     // Clear the draft only now: a rejected review keeps the text to retry.
     setCommentDraft("");
     await onRefresh();
+    await loadDetail({ forceLive: true });
   });
 
   const handleReopenPr = () => runAction(async () => {
@@ -1733,6 +1824,7 @@ function PrDetailPaneOnMachine({
     // and this pane both keep painting the PR as closed until it expires.
     clearPrTerminalLocally(pr);
     await onRefresh();
+    await loadDetail({ forceLive: true });
   });
 
   const handleRerunChecks = (target?: PrRerunChecksTarget) => runAction(async () => {

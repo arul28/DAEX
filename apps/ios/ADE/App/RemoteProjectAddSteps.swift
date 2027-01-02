@@ -581,7 +581,7 @@ struct RemoteProjectDirectoryBrowser: View {
   private var syncService: SyncService { syncPublishes.service }
 
   let mode: RemoteProjectDirectoryBrowserMode
-  /// The computer to browse (`onMachine`); nil = the primary.
+  /// The computer to browse (`onMachine`); nil = the workspace owner.
   var machineKey: String? = nil
   @Binding var path: String
   var isSubmitting: Bool = false

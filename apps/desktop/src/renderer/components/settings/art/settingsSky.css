@@ -110,7 +110,7 @@
 .ade-brart-tile img { width: 28px; }
 .ade-brart-pointer { position: absolute; left: 76px; top: 56px; filter: drop-shadow(0 3px 4px rgb(12 8 50 / 45%)); }
 
-/* The setting a search, Cmd-K or a link just opened: marked for three seconds.
+/* The setting a search, Cmd-K or a link just opened: marked for a moment.
    Drawn inside the card, so a panel that clips its rows never hides it. */
 .ade-settings-flash { position: relative; }
 .ade-settings-flash::after {
@@ -122,7 +122,7 @@
   background: color-mix(in srgb, var(--color-accent) 15%, transparent);
   box-shadow: inset 0 0 0 2px var(--color-accent);
   pointer-events: none;
-  animation: ade-settings-flash 3.2s ease-in forwards;
+  animation: ade-settings-flash 1.4s ease-in forwards;
 }
 @keyframes ade-settings-flash { 0%, 62% { opacity: 1; } 100% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .ade-settings-flash::after { animation: none; } }

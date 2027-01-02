@@ -3,7 +3,8 @@ import { usageLimitResumeRowStatus } from "./usageLimitResumePresentation";
 import type { AgentChatUsageLimitResume } from "./types/chat";
 import type { CloudComputerRestart } from "./cloudComputerChange";
 import type { SessionActivityReport, TerminalSessionSummary } from "./types/sessions";
-import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
+import type { SessionActivePrWatch } from "./prWatch";
+import { prWatchActivity } from "./workGroups";
 import { isReportFromTurn } from "./sessionActivity";
 import {
   backgroundWorkFromSummary,
@@ -179,7 +180,7 @@ export type SessionStatusActivityContext = {
   liveness?: SessionLiveness | null;
   /** Live background work, for the "×N" suffix. */
   backgroundWork?: SessionBackgroundWork | null;
-  /** The chat's live PR watches, for the "Shipping" label's count and hover. */
+  /** Live PR modes and counts for the resting status and hover. */
   activePrWatch?: SessionActivePrWatch | null;
   nextWakeAt?: string | null;
   /**
@@ -383,12 +384,11 @@ export function sessionStatusPresentation(
   }
 
   if (prWatchAtRest) {
-    const watch = activity.activePrWatch;
-    const hint = watch ? prWatchHint(watch) : null;
+    const watch = activity.activePrWatch && prWatchActivity(activity.activePrWatch);
     return {
-      ...REPORTED_ACTIVITY_PRESENTATION.shipping,
-      label: `Shipping${countSuffix(watch?.count ?? 0)}`,
-      ...(hint ? { hint } : {}),
+      ...REPORTED_ACTIVITY_PRESENTATION[watch?.shipping ? "shipping" : "monitoring"],
+      label: watch?.label ?? "Watching",
+      hint: watch ? `${watch.detail} · Time since the oldest active watch started` : undefined,
     };
   }
 

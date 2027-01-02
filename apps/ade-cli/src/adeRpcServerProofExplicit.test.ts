@@ -87,6 +87,8 @@ const {
   ProofDuplicateError,
 } = await import("../../desktop/src/main/services/computerUse/proofFingerprint");
 const { createSimRecordingService } = await import("../../desktop/src/main/services/ios/recording/simRecordingService");
+const { appleRecordingsDirectory } = await import("../../desktop/src/main/services/ios/recording/appleRecordingsStore");
+const { DEMO_MAX_BYTES } = await import("../../desktop/src/shared/demoVideo/demoContract");
 const { createMacDesktopRecording } = await import("../../desktop/src/main/services/macDesktop/macDesktopRecording");
 
 let projectRoot = "";
@@ -1063,6 +1065,65 @@ describe("proof dedupe, scratch separation, and unfiled Apple recordings", () =>
       existingArtifactId: "art-rec-1",
       cite: null,
     });
+  });
+
+  it.each(["active", "orphan"])("keeps an oversized %s simulator original and explains the fallback in proof", async (mode) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rec-fallback-"));
+    createdRoots.push(root);
+    const device = { laneId: "lane-1", udid: "SIM-1", chatSessionId: "chat-1" };
+    const dir = appleRecordingsDirectory(root, device.laneId);
+    fs.mkdirSync(dir, { recursive: true });
+    let rawPath = path.join(dir, "orphan.raw.mp4");
+    const filed: Array<Record<string, unknown>> = [];
+    const service = createSimRecordingService({
+      projectRoot: root,
+      transport: {
+        binaryPath: "fixture",
+        onEvent: () => () => {},
+        async send(msg) {
+          if (msg.type === "record-start") rawPath = String(msg.path);
+          return msg.type === "record-stop" ? { path: rawPath, durationMs: 3000, bytes: 1 } : {};
+        },
+      },
+      artifactFiler: { ingest({ inputs }) { filed.push(...inputs); return { artifacts: [{ id: "proof" }] }; } },
+      demoEngines: {
+        engines: () => [{
+          id: "swift",
+          canRead: () => true,
+          async analyze() {
+            if (mode === "orphan") throw new Error("private-file.mov");
+            return { version: 1, width: 640, height: 480, durationSeconds: 2.5, frames: [{ t: 0, changed: 1 }] };
+          },
+          async render() { throw new Error("private-file.mov"); },
+        }],
+      },
+    });
+    try {
+      if (mode === "active") await service.start(device);
+      // Fragmented MP4 headers leave duration to the engine or helper.
+      fs.writeFileSync(rawPath, "\x00\x00\x00\x08moov\x00\x00\x00\x08moof\x00\x00\x00\x00mdat");
+      fs.truncateSync(rawPath, DEMO_MAX_BYTES + 1);
+      const original = sha256Of(rawPath);
+      const record = await service.stop(device);
+      const seconds = mode === "active" ? 2.5 : 3;
+      expect(record).toMatchObject({
+        path: rawPath, bytes: DEMO_MAX_BYTES + 1, proof: true,
+        durationMs: seconds * 1000, wallDurationMs: seconds * 1000, idleCutMs: 0,
+        demo: {
+          plain: true, engine: null, sourceSeconds: seconds, outputSeconds: seconds,
+          cutSeconds: 0, spedUpSourceSeconds: 0, steps: [],
+          fallbackReason: expect.stringMatching(mode === "active" ? /could not be rendered/ : /could not be read/),
+        },
+      });
+      expect(sha256Of(rawPath)).toBe(original);
+      expect(filed).toMatchObject([{
+        path: rawPath, metadata: { demo: record?.demo },
+        description: expect.stringContaining(`Filed as recorded: ${record?.demo?.fallbackReason}.`),
+      }]);
+      expect(JSON.stringify(filed)).not.toContain("private-file.mov");
+    } finally {
+      service.dispose();
+    }
   });
 
   it("recovers uncollected auto-stopped recordings with true stopReason preserved across Apple and Mac Desktop", async () => {

@@ -1,3 +1,4 @@
+import { hasSavedCloudSignInKey } from "./accountSignIns";
 import { isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { readBoundedBody } from "../sinkUtils";
 import { constantTimeEqual, sha256Hex, toHex } from "../../../worker-common/src/crypto";
@@ -25,11 +26,11 @@ import { GIT_ORIGIN } from "../artifacts/contract";
 import { launchOriginOf, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
 import { cloneOriginOf, projectKeysOf } from "./repositoryAddresses";
 import { accountTokenStaleResponse } from "../machineGrants";
-import { isCloudBlocked } from "./blocks";
+import { isCloudBlocked, newWorkRefusal } from "./blocks";
+import { isFreeAccountNetworkBlocked } from "./freeNetworks";
 import { startServerLaunch, type LaunchRouteDeps, type ParsedLaunchRequest } from "./launches";
-import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
-import { claimComputerDelete, cleanupBusy } from "./jobs";
-import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
+import { deleteThroughGate } from "./deleteGate";
+import { cleanupBusy } from "./jobs";
 import { askedSize, isLegacySize, launchSizeFields } from "./plans";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure } from "./store";
@@ -163,6 +164,8 @@ export type AutomationDeps = {
   provider: CloudProvider | null;
   now: number;
   createComputer: LaunchRouteDeps["createComputer"];
+  /** Optional unverified-network / GitHub gate checked only when registering an enabled automation (disabling always stays allowed). */
+  checkRegisterGate?: () => Promise<Response | null>;
 };
 
 const notFound = () => fail("not_found", "DAEX Cloud has no such automation.", 404);
@@ -197,8 +200,22 @@ function parseTrigger(value: unknown): CloudAutomationTrigger | string {
   return "DAEX Cloud runs a rule on a schedule, a custom webhook or Run now. Other triggers run on one of your computers.";
 }
 
-/** The registration's body as one, or the sentence that says what's wrong. */
+const KEY_REQUIRED = "An automation on DAEX Cloud runs in a chat, and Claude and ChatGPT plans only work in CLI sessions there. Choose Use key for this automation or pick a different model.";
+
+function needsKeyChoice(spec: CloudAutomationSpec): boolean {
+  const { provider, credentialId } = spec.chat;
+  return (provider === "claude" || provider === "codex") && credentialId !== "default";
+}
+
 export function parseRegistration(body: Record<string, unknown>): CloudAutomationRegistration | string {
+  const registration = parseRule(body);
+  if (typeof registration === "string") return registration;
+  return registration.enabled && needsKeyChoice(registration.spec) ? KEY_REQUIRED : registration;
+}
+
+// Rules saved before Cloud required an explicit key can still be read.
+// Check permission to run separately, including for manual and queued starts.
+function parseRule(body: Record<string, unknown>): CloudAutomationRegistration | string {
   const ruleVersion = multilineShortString(body.ruleVersion, 64);
   if (!ruleVersion) return "A registration needs the rule's version.";
   if (typeof body.enabled !== "boolean") return "A registration says whether the rule is on.";
@@ -228,6 +245,9 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
   const effort = chat?.effort == null ? null : typeof chat.effort === "string" && /^[a-z][a-z0-9_-]{0,39}$/.test(chat.effort) ? chat.effort : undefined;
   const prompt = typeof chat?.prompt === "string" ? chat.prompt : null;
   if (!provider || !modelId || !permissions || effort === undefined || !prompt?.trim()) return "A rule on DAEX Cloud needs its model, permissions and prompt.";
+  if (chat?.credentialId != null && (chat.credentialId !== "default" || !["claude", "codex", "antigravity", "grok"].includes(provider))) {
+    return "Choose a supported Cloud API key for this automation.";
+  }
   // Room for the trigger's own text the server adds.
   if (prompt.length > CLOUD_LAUNCH_MAX_PROMPT_CHARS - MAX_TRIGGER_BODY_CHARS - 2_000) return "This rule's prompt is too long for DAEX Cloud.";
   const lane = spec.lane && typeof spec.lane === "object" ? spec.lane as Record<string, unknown> : null;
@@ -249,7 +269,7 @@ export function parseRegistration(body: Record<string, unknown>): CloudAutomatio
       project: { origin },
       triggers,
       ...launchSizeFields(size),
-      chat: { provider, modelId, ...(effort ? { effort } : {}), permissions, ...(chat?.fast === true ? { fast: true } : {}), prompt },
+      chat: { provider, modelId, ...(chat?.credentialId === "default" ? { credentialId: "default" as const } : {}), ...(effort ? { effort } : {}), permissions, ...(chat?.fast === true ? { fast: true } : {}), prompt },
       lane: { from },
       limits: { maxRunsPerHour: perHour, keepComputer: limits?.keepComputer === true },
       ...(typeof spec.timezone === "string" ? { timezone: spec.timezone } : {}),
@@ -275,11 +295,14 @@ function specOf(row: RuleRow): CloudAutomationSpec | null {
     return null;
   }
   const checked = parsed && typeof parsed === "object"
-    ? parseRegistration({ ruleVersion: row.rule_version, enabled: row.enabled === 1, spec: parsed })
+    ? parseRule({ ruleVersion: row.rule_version, enabled: row.enabled === 1, spec: parsed })
     : "not an object";
   if (typeof checked === "string") {
     reportCloudFailure("cloud.automation_spec_unreadable", { ruleId: row.rule_id, error: "shape" });
     return null;
+  }
+  if (checked.enabled && needsKeyChoice(checked.spec)) {
+    reportCloudFailure("cloud.automation_spec_unreadable", { ruleId: row.rule_id, code: "key_required" });
   }
   return checked.spec;
 }
@@ -494,12 +517,28 @@ async function vaultColumns(git: VaultGit, origin: string, existing: RuleRow | n
   return { git_ok: gitOk, repo_visibility: visibility };
 }
 
-async function handleRegister(request: Request, env: RelayEnv, userId: string, ruleId: string, now: number): Promise<Response> {
+async function handleRegister(
+  request: Request,
+  env: RelayEnv,
+  userId: string,
+  ruleId: string,
+  now: number,
+  checkRegisterGate?: () => Promise<Response | null>,
+): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   const registration = parseRegistration(body);
   if (typeof registration === "string") return badRequest(registration);
   if (isAdeFreeModelId(registration.spec.chat.modelId)) return badRequest(FREE_MODEL_AUTOMATION_REFUSAL);
+  if (registration.enabled && checkRegisterGate) {
+    const refusal = await checkRegisterGate();
+    if (refusal) return refusal;
+  }
+  const selected = registration.spec.chat;
+  if (registration.enabled && selected.credentialId && (selected.provider === "claude" || selected.provider === "codex" || selected.provider === "antigravity" || selected.provider === "grok")
+    && !await hasSavedCloudSignInKey(env, request.headers.get("authorization"), selected.provider, true).catch(() => false)) {
+    return fail("key_unavailable", "Make this automation’s API key available on DAEX Cloud and check it in Providers.", 400);
+  }
   const origin = new URL(request.url).origin;
   const existing = await readRule(env, userId, ruleId);
   // A brain that hasn't synced the newest rule must not put back an older one.
@@ -722,8 +761,12 @@ const TRIGGER_WORDS: Record<CloudAutomationTrigger["kind"], string> = { schedule
  */
 async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: AutomationDeps): Promise<void> {
   const { now } = deps;
+  if (await isCloudBlocked(env, rule.user_id)) {
+    return failRun(env, { rule }, run.run_id, "DAEX Cloud is turned off for this account.", now);
+  }
   const spec = specOf(rule);
   if (!spec) return failRun(env, { rule }, run.run_id, "DAEX Cloud can't read this rule. Change it and save it on one of your computers.", now);
+  if (needsKeyChoice(spec)) return failRun(env, { rule }, run.run_id, KEY_REQUIRED, now);
   if (isAdeFreeModelId(spec.chat.modelId)) return failRun(env, { rule }, run.run_id, FREE_MODEL_AUTOMATION_REFUSAL, now, { email: true });
   const origin = await cloneOriginOf(env.DB, rule.user_id, spec.project.origin) ?? spec.project.origin;
   if (!GIT_ORIGIN.test(origin) && rule.git_ok === 0 && rule.repo_visibility === "private") {
@@ -768,6 +811,7 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     chat: {
       provider: spec.chat.provider,
       modelId: spec.chat.modelId,
+      ...(spec.chat.credentialId === "default" ? { credentialId: "default" as const } : {}),
       ...(spec.chat.effort ? { effort: spec.chat.effort } : {}),
       permissions: spec.chat.permissions,
       ...(spec.chat.fast ? { fast: true } : {}),
@@ -775,13 +819,21 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
       // The first message's id is the run's (the launch id), as a client that leaves it out gets.
       messageId: run.run_id,
     },
+    // Preserve the run identity through boot so the receiving computer checks
+    // its own credentials, including for rules saved by older clients.
+    launch: { chat: { create: { automationId: rule.rule_id, automationRunId: run.run_id } } },
     madeBy: { kind: "automation", ruleId: rule.rule_id },
     // The registering ADE's track: a Beta ADE's rule runs on the Beta image, which knows the join.
     channel: spec.channel === "beta" ? "beta" : "stable",
   };
   // The lane id first: a start the Worker loses is tried again with the same lane.
   await env.DB.prepare("update cloud_automation_runs set lane_id = ?, updated_at = ? where run_id = ?").bind(laneId, now, run.run_id).run();
-  const response = await startServerLaunch(env, rule.user_id, request, { provider: deps.provider, now, createComputer: deps.createComputer });
+  const response = await startServerLaunch(env, rule.user_id, request, {
+    provider: deps.provider,
+    now,
+    createComputer: deps.createComputer,
+    refuseNewLaunch: () => newWorkRefusal(env, rule.user_id, "launch", now),
+  });
   if (response.status === 201 || response.status === 200) {
     const record = await response.json() as CloudLaunchRecord;
     await env.DB.prepare(`
@@ -797,7 +849,11 @@ async function startRunLaunch(env: RelayEnv, rule: RuleRow, run: RunRow, deps: A
     await response.body?.cancel().catch(() => {});
     return waitOrGiveUp("unavailable");
   }
-  const refusal = await response.json().catch(() => null) as { error?: { message?: unknown } } | null;
+  const refusal = await response.json().catch(() => null) as { error?: { code?: unknown; message?: unknown } } | null;
+  if (response.status === 429 && refusal?.error?.code === "rate_limited") {
+    // Hourly launch cap is temporary: let the cron retry once the window clears, while other 429s (unverified cap) still fail immediately.
+    return waitOrGiveUp("unavailable");
+  }
   const message = typeof refusal?.error?.message === "string" ? refusal.error.message : "DAEX Cloud couldn't make this run's computer.";
   await failRun(env, { rule }, run.run_id, message, now, { email: true });
 }
@@ -833,22 +889,40 @@ async function triggerRun(env: RelayEnv, rule: RuleRow, trigger: TriggerFacts, d
   await pruneRuns(env, rule.user_id, rule.rule_id, now);
 
   // The storm stop: past the rule's runs an hour, the rule pauses and the person hears once.
-  const lastHour = await env.DB.prepare("select count(*) as count from cloud_automation_runs where user_id = ? and rule_id = ? and created_at > ? and state <> 'skipped'")
-    .bind(rule.user_id, rule.rule_id, now - 60 * 60_000).first<{ count: number }>();
-  if ((lastHour?.count ?? 0) >= rule.max_runs_per_hour) {
-    const paused = await env.DB.prepare("update cloud_automations set enabled = 0, paused_reason = 'storm', paused_at = ?, updated_at = ? where user_id = ? and rule_id = ? and enabled = 1")
-      .bind(now, now, rule.user_id, rule.rule_id).run();
+  const hourAgo = now - 60 * 60_000;
+  const stormCount = async (): Promise<number> => {
+    const row = await env.DB.prepare("select count(*) as count from cloud_automation_runs where user_id = ? and rule_id = ? and created_at > ? and state <> 'skipped'")
+      .bind(rule.user_id, rule.rule_id, hourAgo).first<{ count: number }>();
+    return row?.count ?? 0;
+  };
+  const pauseOnStorm = async (): Promise<RunRow> => {
+    if (trigger.deliveryId) {
+      const seen = await readDelivery(env, rule, trigger.deliveryId);
+      if (seen) return seen;
+    }
+    const paused = await env.DB.prepare(`
+      update cloud_automations set enabled = 0, paused_reason = 'storm', paused_at = ?, updated_at = ?
+      where user_id = ? and rule_id = ? and enabled = 1
+        and (? is null or not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and delivery_id = ?))
+    `).bind(now, now, rule.user_id, rule.rule_id, trigger.deliveryId ?? null, rule.user_id, rule.rule_id, trigger.deliveryId ?? null).run();
     if ((paused.meta?.changes ?? 0) === 1) {
       logCloud("cloud.automation_storm_paused", { userId: rule.user_id, ruleId: rule.rule_id });
       await tell(env, rule, `"${rule.name}" is paused`, `It started ${rule.max_runs_per_hour} runs in an hour on DAEX Cloud, so DAEX paused it. Turn the rule off and on again to start it again.`, now, true);
+    } else if (trigger.deliveryId) {
+      const seen = await readDelivery(env, rule, trigger.deliveryId);
+      if (seen) return seen;
     }
     return await recordSkipped(env, rule, trigger, `Paused: it started ${rule.max_runs_per_hour} runs in an hour.`, now);
-  }
+  };
+  if (await stormCount() >= rule.max_runs_per_hour) return await pauseOnStorm();
 
-  // One at a time: this one starts only when no run of the rule is starting or running.
+  const stormSql = "and (select count(*) from cloud_automation_runs where user_id = ? and rule_id = ? and created_at > ? and state <> 'skipped') < ?";
+  const stormBinds = [rule.user_id, rule.rule_id, hourAgo, rule.max_runs_per_hour] as const;
+
+  // One at a time: this one starts only when no run of the rule is starting or running, and the storm cap still has room.
   if (!notBefore) {
-    const started = await insert("starting", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state in ${ACTIVE_STATES})`)
-      .bind(...values("starting"), rule.user_id, rule.rule_id).run();
+    const started = await insert("starting", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state in ${ACTIVE_STATES}) ${stormSql}`)
+      .bind(...values("starting"), rule.user_id, rule.rule_id, ...stormBinds).run();
     if ((started.meta?.changes ?? 0) === 1) {
       const run = await written();
       try {
@@ -861,9 +935,10 @@ async function triggerRun(env: RelayEnv, rule: RuleRow, trigger: TriggerFacts, d
     }
   }
   // One waits, the rest are recorded as skipped.
-  const queued = await insert("queued", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state = 'queued')`)
-    .bind(...values("queued"), rule.user_id, rule.rule_id).run();
+  const queued = await insert("queued", `where not exists (select 1 from cloud_automation_runs where user_id = ? and rule_id = ? and state = 'queued') ${stormSql}`)
+    .bind(...values("queued"), rule.user_id, rule.rule_id, ...stormBinds).run();
   if ((queued.meta?.changes ?? 0) === 1) return await written();
+  if (await stormCount() >= rule.max_runs_per_hour) return await pauseOnStorm();
   return await recordSkipped(env, rule, trigger, notBefore
     ? "Another delivery was already waiting for the rule to finish moving to DAEX Cloud."
     : "Another run of this rule was already running, and one was waiting.", now);
@@ -906,7 +981,7 @@ export async function noteAutomationLaunchProgress(env: RelayEnv, record: CloudL
 
 /**
  * After the run: its computer's chats are saved and each lane's work is
- * saved as a lane backup (`saveBeforeDelete`: no wake, nothing pushed), then
+ * saved as a lane backup (`deleteGate.ts`: no wake, nothing pushed), then
  * the computer is deleted and its lane kept as a lane without a computer.
  * Anything short of "every lane saved" keeps the computer and says why. While a
  * move, a copy, a resize or an update works on it, the run waits for its end.
@@ -934,20 +1009,11 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
   };
   try {
     if (await cleanupBusy(env, computer.instance_id)) return await wait();
-    const saved = await saveBeforeDelete(env, provider, computer, "automation_run");
-    if (!saved.ok) return end("kept", `Its computer stays: ${saved.reason}`);
-    if (saved.resting && !(await stillRestsWithBackups(env, computer.instance_id))) return end("kept", "Its computer stays: someone started it while DAEX saved it.");
-    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(saved.metadata));
-    const laneKept = namesLane(lane);
-    // As every delete: what began on it during the save is asked in the same write, and nothing starts on it from here on.
-    const now = Date.now();
-    if (await claimComputerDelete(env, computer.instance_id, now, { waits: true })) {
-      if (!saved.resting) await unfreezeComputer(env, provider, computer.instance_id);
-      return await wait();
-    }
-    await deleteClaimedComputer(env, provider, computer, { who: "automation", reason: "automation_run_done" },
-      { claimedAt: now, keepLane: laneKept ? { lane, reason: "freed" } : null, frozen: !saved.resting });
-    logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: laneKept });
+    const gone = await deleteThroughGate(env, provider, computer, { who: "automation", reason: "automation_run_done" }, { ask: { at: Date.now(), waits: true, save: "make" }, keepLane: { reason: "freed" } });
+    if (!gone.ok) return gone.code === "computer_busy" || gone.code === "computer_deleting" ? await wait() : end("kept", `Its computer stays: ${gone.reason}`);
+    // Deleted already: there is no computer to keep.
+    if (gone.proof === "gone") return end(null, null);
+    logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: gone.laneKept });
     return end("freed", null);
   } catch (error) {
     // Deleted already: there is no computer to keep, and the tick that finds it gone closes its row.
@@ -1016,7 +1082,7 @@ async function fireSchedule(env: RelayEnv, row: CronRow, deps: AutomationDeps): 
   const claimed = await env.DB.prepare("update cloud_automations set next_fire_at = ? where user_id = ? and rule_id = ? and next_fire_at = ?")
     .bind(next, rule.user_id, rule.rule_id, rule.next_fire_at).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return;
-  if (await isCloudBlocked(env, rule.user_id)) return;
+  if (await isCloudBlocked(env, rule.user_id) || await isFreeAccountNetworkBlocked(env, rule.user_id, now)) return;
   const due = rule.next_fire_at;
   if (due < rule.starts_at) return;
   if (now - due >= CATCH_UP_MS) {
@@ -1032,8 +1098,8 @@ async function moveRunOn(env: RelayEnv, row: CronRow, deps: AutomationDeps): Pro
   const run = row.run_id ? await readRun(env, row.run_id) : null;
   if (!run) return;
   const rule = await readRule(env, run.user_id, run.rule_id);
-  // A blocked account's waiting or starting run never makes a computer. No email: the account is blocked.
-  if ((run.state === "queued" || run.state === "starting") && await isCloudBlocked(env, run.user_id)) {
+  // A blocked account's (or owner-IP-blocked Free peer's) waiting or starting run never makes a computer.
+  if ((run.state === "queued" || run.state === "starting") && (await isCloudBlocked(env, run.user_id) || await isFreeAccountNetworkBlocked(env, run.user_id, now))) {
     return failRun(env, { run }, run.run_id, "DAEX Cloud is turned off for this account.", now);
   }
   if (run.state === "queued") {
@@ -1095,9 +1161,13 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
   const ruleId = decodedSegment(segments[0] ?? "");
   const userId = decodedSegment(segments[2] ?? "");
   const hookId = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.hookId)?.trim() ?? "";
-  const timestamp = Number(request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.timestamp) ?? NaN);
+  const rawTimestamp = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.timestamp)?.trim() ?? "";
+  const timestamp = rawTimestamp ? Number(rawTimestamp) : NaN;
   const signature = request.headers.get(CLOUD_AUTOMATION_HOOK_HEADERS.signature)?.trim().toLowerCase() ?? "";
   if (!ruleId || !RULE_ID.test(ruleId) || !userId || userId.length > 200 || !HOOK_ID.test(hookId) || !/^[0-9a-f]{64}$/.test(signature) || !Number.isFinite(timestamp)) return refused();
+  const { now } = deps;
+  // Reject stale timestamps before buffering up to 2 MB or querying D1.
+  if (Math.abs(now - timestamp) > HOOK_MAX_SKEW_MS) return fail("stale_signature", "This delivery's signature is too old. Send it again.", 401);
   const read = await readBoundedBody(request, 2_000_000);
   if (!read.ok) return fail("payload_too_large", "That delivery is too large.", 413);
   const text = read.text;
@@ -1112,9 +1182,7 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
     logCloud("cloud.automation_delivery_refused", { ruleId });
     return refused();
   }
-  const { now } = deps;
-  if (Math.abs(now - timestamp) > HOOK_MAX_SKEW_MS) return fail("stale_signature", "This delivery's signature is too old. Send it again.", 401);
-  if (await isCloudBlocked(env, rule.user_id)) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
+  if (await isCloudBlocked(env, rule.user_id) || await isFreeAccountNetworkBlocked(env, rule.user_id, now)) return fail("gone", "This webhook doesn't run on DAEX Cloud any more.", 410);
   let delivery: Record<string, unknown>;
   try {
     const parsed = JSON.parse(text) as unknown;
@@ -1137,17 +1205,19 @@ export async function handleAutomationDelivery(request: Request, env: RelayEnv, 
     summary: `${method} delivery`,
     body,
     method,
-    fields: spec ? bodyFieldsFor(spec.chat.prompt, fullBody) : {},
     firedAt: Number.isFinite(receivedAt) ? receivedAt : now,
     deliveryId,
   };
   const answer = (run: RunRow) => json({ runId: run.run_id, state: run.state }, 202);
-  if (rule.enabled !== 1 || !webhook) {
+  if (rule.enabled !== 1 || !spec || !webhook) {
     return answer(await recordSkipped(env, rule, facts, rule.paused_reason === "storm" ? "The rule is paused." : "The rule is off.", now));
   }
   if (webhook.maxAgeMinutes && now - facts.firedAt > webhook.maxAgeMinutes * 60_000) {
     return answer(await recordSkipped(env, rule, facts, `The relay held it longer than the rule's ${webhook.maxAgeMinutes} minutes.`, now));
   }
+  // Skip before queuing so an unapproved delivery never stores its body.
+  if (needsKeyChoice(spec)) return answer(await recordSkipped(env, rule, facts, KEY_REQUIRED, now));
+  facts.fields = bodyFieldsFor(spec.chat.prompt, fullBody);
   // While the rule is still moving here from a computer, the delivery waits for the handover's end.
   return answer(await triggerRun(env, rule, facts, deps, rule.starts_at > now ? { notBefore: rule.starts_at } : {}));
 }
@@ -1184,7 +1254,7 @@ export async function routeAutomations(request: Request, url: URL, path: string,
   const ruleId = decodedSegment(rawId);
   if (!ruleId || !RULE_ID.test(ruleId) || rest.length) return notFound();
   if (action === undefined) {
-    if (request.method === "PUT") return await handleRegister(request, env, userId, ruleId, deps.now);
+    if (request.method === "PUT") return await handleRegister(request, env, userId, ruleId, deps.now, deps.checkRegisterGate);
     if (request.method === "DELETE") {
       // `through`: a brain releasing what it saw (a rule deleted, or homed on a computer) never takes a newer save with it.
       const through = multilineShortString(url.searchParams.get("through"), 64);

@@ -3,6 +3,7 @@ import type { AgentChatFileRef } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { accountReadStamp, isAccountReadCurrent, type AccountReadStamp } from "../../state/accountScopedStorage";
 import { base64ToBytes } from "../../lib/base64";
 import { stripDataUrlPrefix } from "../../lib/visualContextFormatting";
 import type { AgentChatApi } from "./agentChatApi";
@@ -49,6 +50,7 @@ export type DraftAttachmentAnnotationArgs = {
   setAttachmentsWithIds: (next: AgentChatFileRef[], ids: readonly string[]) => void;
   /** The attachment at `oldPath` now lives at `newPath`: selections that point at it follow. */
   onAttachmentPathMoved: (oldPath: string, newPath: string) => void;
+  canStage: (binding: OpenProjectBinding | null) => boolean;
   stagingTarget: () => DraftAnnotationStagingTarget;
   /** A personal chat's own image reader (`useChatImageReader`), else null. */
   reader: ((path: string) => Promise<{ dataUrl: string }>) | null;
@@ -60,6 +62,7 @@ export type DraftAttachmentAnnotationArgs = {
 
 /** The chat a save or revert started in, taken before its first wait and used to the end. */
 type AnnotationOrigin = DraftAnnotationStagingTarget & {
+  account: AccountReadStamp;
   scopeKey: string;
   reader: DraftAttachmentAnnotationArgs["reader"];
 };
@@ -114,9 +117,16 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
       return attachment?.type === "image" && id ? { attachment, id } : null;
     };
 
+    const checkOwner = (binding: OpenProjectBinding | null, stagedPath?: string) => {
+      if (argsRef.current.canStage(binding)) return;
+      if (stagedPath) dropStaged(stagedPath);
+      throw new Error("Finish moving the draft’s attachments before saving this edit.");
+    };
     const captureOrigin = (): AnnotationOrigin => {
       const { stagingTarget, scopeKey, reader } = argsRef.current;
-      return { ...stagingTarget(), scopeKey, reader };
+      const target = stagingTarget();
+      checkOwner(target.binding);
+      return { ...target, scopeKey, reader, account: accountReadStamp() };
     };
     /** A picture staged for a draft that is no longer shown: its held bytes go. */
     const dropStaged = (path: string) => {
@@ -130,7 +140,7 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
      */
     const stillOnOrigin = (origin: AnnotationOrigin, stagedPath?: string): boolean => {
       const { mountedRef, scopeKey, stagingTarget } = argsRef.current;
-      if (!mountedRef.current || scopeKey !== origin.scopeKey) {
+      if (!mountedRef.current || scopeKey !== origin.scopeKey || !isAccountReadCurrent(origin.account)) {
         if (stagedPath) dropStaged(stagedPath);
         return false;
       }
@@ -138,6 +148,7 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
         if (stagedPath) dropStaged(stagedPath);
         throw new Error("The chat's machine changed while saving; annotate again.");
       }
+      checkOwner(origin.binding, stagedPath);
       return true;
     };
 
@@ -173,13 +184,14 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
     const stageBytes = async (
       bytesToStage: { data: string; filename: string; mimeType: string },
       origin: AnnotationOrigin,
-    ): Promise<string> => {
+    ): Promise<string | null> => {
       const { binding, pin, holdOnDevice, api } = origin;
       const bytes = base64ToBytes(bytesToStage.data);
       // The probe is a read of the chat's machine: a resting computer is not asked.
       const mode = holdOnDevice
         ? CONSERVATIVE_ATTACHMENT_STAGING_MODE
         : await readAttachmentStagingMode(pin, api);
+      if (!stillOnOrigin(origin)) return null;
       const plan = planAttachmentStaging({ mode, sourcePath: null, requiresByteConversion: false });
       const rejection = attachmentPlanRejection(plan, bytesToStage.filename, bytes.byteLength);
       if (rejection) throw new Error(rejection);
@@ -190,10 +202,18 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
         pin,
         api,
         holdOnDevice,
+        canRetry: () => stillOnOrigin(origin),
+        cancelled: () => !stillOnOrigin(origin),
+      }).catch((error) => {
+        // Staging rejects if the pane went away while reading the file.
+        // Only the original draft should receive a save error.
+        if (!stillOnOrigin(origin)) return null;
+        throw error;
       });
+      if (!staged || !stillOnOrigin(origin, staged.path)) return null;
       // The bytes go with the draft on a machine switch, and draw its preview.
-      rememberDraftAttachmentSource(staged.path, { kind: "bytes", data: bytesToStage.data, filename: bytesToStage.filename });
       rememberAttachmentMachine(staged.path, binding);
+      rememberDraftAttachmentSource(staged.path, { kind: "bytes", data: bytesToStage.data, filename: bytesToStage.filename });
       return staged.path;
     };
 
@@ -227,7 +247,7 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
         const original = draftAttachmentOriginal(found.id) ? null : await readOriginal(found.attachment, result, origin);
         if (!stillOnOrigin(origin)) return;
         const newPath = await stageBytes(result, origin);
-        if (!stillOnOrigin(origin, newPath)) return;
+        if (!newPath || !stillOnOrigin(origin, newPath)) return;
         if (original) rememberDraftAttachmentOriginal(found.id, original);
         putPath(found.id, newPath);
       },
@@ -242,7 +262,7 @@ export function useDraftAttachmentAnnotation(args: DraftAttachmentAnnotationArgs
           filename: original.filename,
           mimeType: draftAttachmentImageMimeType(original.filename),
         }, origin);
-        if (!stillOnOrigin(origin, newPath)) return;
+        if (!newPath || !stillOnOrigin(origin, newPath)) return;
         // Back to where it started: the next annotation reads this picture
         // again. Cleared before the path moves, so the render the move
         // brings already hides "Revert to original".

@@ -269,7 +269,6 @@ Append appends to **DAEX's personal-chat prompt**, not to Claude Code's own pres
 | codex | applied | `developerInstructions` on `thread/start` |
 | opencode | applied | the wire `system` field |
 | pi | applied | `systemPromptOverride` |
-| cursor | best-effort | merged into the system text DAEX already prefixes to the first turn |
 | droid | best-effort | merged into the harness prompt DAEX prefixes on every turn |
 
 `best-effort` means DAEX reuses a channel it already owns rather than a first-class one the provider offers. The text reaches the model; it shares a prompt with DAEX's own.
@@ -322,7 +321,6 @@ Which on-disk configuration the provider loads. `"none"` is the default and is w
 |---|---|
 | claude | Applied. The value is set explicitly in all four cases, so the behavior is DAEX's rather than a dependency's default. |
 | codex | Best-effort for `"project"` and `"all"`: Codex reads `AGENTS.md` from `cwd`, and always also reads `~/.codex/AGENTS.md`. Ignored for `"none"` and `"user"`: Codex has no switch to stop reading `AGENTS.md`. |
-| cursor | Ignored. DAEX pins the Cursor SDK's own `settingSources` from the session permission policy, because dropping the user layer would also drop DAEX's tool-gate hook. |
 | droid | Ignored. The Factory SDK resolves `~/.factory/settings.json` itself and offers no per-session override. |
 | opencode | Ignored. DAEX runs a dedicated OpenCode server with a DAEX-authored config and project config disabled. There is no per-session switch. |
 | pi | Ignored. The Pi SDK exposes no configuration-layer switch. |
@@ -471,7 +469,7 @@ The file must still be readable when you send. Copy a file yourself only when it
 | Codex, `type: "image"` or `"file"` | No size cap. Codex copies the whole file to a staging directory before the turn, unless `hydrate: false`. |
 | Claude, `type: "file"` | No read. The model gets a path hint. |
 | OpenCode | DAEX sets no cap. OpenCode gets a file URL and reads the file itself, unless `hydrate: false`. |
-| Droid, Pi, Cursor, ACP providers, text inline | 512 KB. A larger file goes as a path hint. |
+| Droid, Pi, ACP providers, text inline | 512 KB. A larger file goes as a path hint. |
 | Any provider, `hydrate: false` | No read. The model gets a path hint. |
 
 Over the [Electron bridge](/sdk/electron#attachments-are-paths-not-bytes), attachments cross as paths only.

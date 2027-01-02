@@ -135,7 +135,6 @@ describe("permissionLevelForFamily reads the level a family's own controls hold"
     codexSandbox: "workspace-write",
     opencodePermissionMode: "edit",
     droidPermissionMode: "auto-low",
-    cursorModeId: "agent",
   };
   const cases: Array<[PermissionLadderFamily, Partial<PermissionLadderControls>, PermissionLevel]> = [
     ["claude", { claudePermissionMode: "bypassPermissions" }, "full-auto"],
@@ -145,8 +144,6 @@ describe("permissionLevelForFamily reads the level a family's own controls hold"
     // Codex's two axes are independent: never-ask in a sandbox is not full autonomy.
     ["codex", { codexSandbox: "workspace-write", codexApprovalPolicy: "never" }, "auto-edit"],
     ["droid", { droidPermissionMode: "agi" }, "full-auto"],
-    ["cursor", { cursorModeId: "ask" }, "plan"],
-    ["cursor", { cursorModeId: "full-auto" }, "full-auto"],
     ["opencode", { opencodePermissionMode: "full-auto" }, "full-auto"],
     // ACP has no control of its own; it rides the OpenCode in-process mode.
     ["acp", { opencodePermissionMode: "plan" }, "plan"],
@@ -162,7 +159,6 @@ describe("permission ceiling", () => {
   const fullAuto: Array<[string, SessionPermissionFields]> = [
     ["claude", { provider: "claude", claudePermissionMode: "bypassPermissions", permissionMode: "full-auto" }],
     ["codex", { provider: "codex", codexSandbox: "danger-full-access", codexApprovalPolicy: "never" }],
-    ["cursor", { provider: "cursor", cursorModeId: "full-auto" }],
     ["droid", { provider: "droid", droidPermissionMode: "agi" }],
     ["opencode", { provider: "opencode", opencodePermissionMode: "full-auto" }],
     ["qwen", { provider: "qwen", acpPermissionMode: "yolo" }],
@@ -217,8 +213,6 @@ describe("permission ceiling", () => {
   // person's chat may start Auto workers. An agent's child in the same mode
   // was capped there and must not climb back.
   it.each<[string, SessionPermissionFields, PermissionLevel, PermissionLevel]>([
-    ["cursor agent", { provider: "cursor", cursorModeId: "agent" }, "auto", "ask"],
-    ["cursor ask", { provider: "cursor", cursorModeId: "ask" }, "plan", "plan"],
     ["muse onRequest", { provider: "muse", musePermissionMode: "onRequest" }, "auto", "auto-edit"],
     ["muse promptUnmatched", { provider: "muse", musePermissionMode: "promptUnmatched" }, "ask", "ask"],
     ["claude acceptEdits", { provider: "claude", claudePermissionMode: "acceptEdits" }, "auto-edit", "auto-edit"],

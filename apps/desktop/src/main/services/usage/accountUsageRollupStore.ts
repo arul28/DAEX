@@ -308,18 +308,22 @@ export function createAccountUsageRollupStore({ db, logger }: { db?: AdeDb | nul
     }
   }
 
-  /** Every machine's stored rollup, including this one's. Never throws. */
-  function readAll(): AdeUsageRollup[] {
+  /** Omit the live machine when its contribution is already built in memory. */
+  function readAll(excludeMachineKey?: string): AdeUsageRollup[] {
     if (!db) return [];
     try {
+      const filter = excludeMachineKey == null ? "" : " where machine_key <> ?";
+      const params = excludeMachineKey == null ? [] : [excludeMachineKey];
       const meta = db.all<RollupMetaRecord>(
-        `select ${META_COLUMNS} from usage_machine_rollup_meta`,
+        `select ${META_COLUMNS} from usage_machine_rollup_meta${filter}`,
+        params,
       );
       if (meta.length === 0) return [];
       const rowsByMachine = new Map<string, AdeUsageRollupRow[]>();
       const rows = db.all<RollupRowRecord>(
         `select machine_key, day, provider, model, input_tokens, output_tokens, cached_tokens, total_tokens, cost_usd, calls
-           from usage_machine_rollups`,
+           from usage_machine_rollups${filter}`,
+        params,
       );
       for (const record of rows) {
         let bucket = rowsByMachine.get(record.machine_key);

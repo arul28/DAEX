@@ -506,7 +506,7 @@ private struct ProjectHostRecoveryStepRowView: View {
 
 /// Over the project tabs while the only computer that has the project is off
 /// (`MachineRowState.off`): no repository and no cloud copy can show it.
-struct FocusedProjectOfflineGate: View {
+struct WorkspaceProjectOfflineGate: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   // Another computer or the account can turn out to have the project.
   @EnvironmentObject private var machineFleet: MachineFleet
@@ -516,9 +516,9 @@ struct FocusedProjectOfflineGate: View {
   private var isShown: Bool {
     let sync = syncService
     // Checked first: this runs on every publish, and a computer is mostly on.
-    guard sync.focusedRowState == .off, let machineKey = sync.focusedMachineKey,
+    guard sync.workspaceRowState == .off, let machineKey = sync.workspaceMachineKey,
           sync.activeProjectId != nil, let project = sync.activeProject,
-          !sync.isCloudFleetKey(machineKey), !sync.focusedIsDeletedCloudComputer else { return false }
+          !sync.isCloudFleetKey(machineKey), !sync.workspaceIsDeletedCloudComputer else { return false }
     // Work says what a refused pairing needs.
     guard sync.lastPairingFailure == nil, sync.relayAuthorizationRequirement == nil else { return false }
     guard workRepoIdentity(owner: project.repoOwner, name: project.repoName) == nil,
@@ -531,13 +531,13 @@ struct FocusedProjectOfflineGate: View {
 
   var body: some View {
     if isShown {
-      ProjectOfflineScreen(machineName: syncService.focusedMachineDisplayName, syncService: syncService)
+      ProjectOfflineScreen(machineName: syncService.workspaceMachineDisplayName, syncService: syncService)
     }
   }
 }
 
 extension SyncService {
-  /// Dials the focused computer for a tap. A tapped dial that fails ends the
+  /// Dials the workspace owner for a tap. A tapped dial that fails ends the
   /// automatic ones, so they start again after it.
   func reconnectForTap() async -> Bool {
     await reconnectIfPossible(userInitiated: true)

@@ -30,7 +30,6 @@ import {
 } from "../../../../desktop/src/shared/types";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
-import type { createCursorCloudFleetService } from "../../../../desktop/src/main/services/chat/cursorCloudFleetService";
 import type { CloudAgentsService } from "../../../../desktop/src/main/services/chat/cloudAgentsService";
 import type { createAiIntegrationService } from "../../../../desktop/src/main/services/ai/aiIntegrationService";
 import type { createCtoStateService } from "../../../../desktop/src/main/services/cto/ctoStateService";
@@ -188,7 +187,6 @@ type SyncServiceArgs = {
   /** The tools each session uses now: the phone's and the web client's row marks. */
   sessionToolUse?: Pick<SessionToolUseRecord, "withToolUse"> | null;
   chatLaunchService?: ChatLaunchService | null;
-  cursorCloudFleetService?: ReturnType<typeof createCursorCloudFleetService> | null;
   /** The `cloud` action domain (the phone's ADE Cloud page); null with no project runtime yet. */
   cloudActions?: () => Record<string, unknown> | null;
   /** The `cloud_phone` action domain (the account's ADE Cloud iPhone), read lazily from the runtime's registry. */
@@ -293,7 +291,7 @@ type SyncServiceArgs = {
    * Approve on a request push reaches the project the phone has open; a
    * request for another project's lane is answered there.
    */
-  otherLaneShareServices?: () => Promise<LaneShareHostService[]>;
+  otherLaneShareServices?: (until: AbortSignal) => Promise<LaneShareHostService[]>;
   rosterProvider?: SyncRosterProvider;
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   remoteCommandExecutor?: SyncHostRemoteCommandExecutor;
@@ -842,6 +840,8 @@ export function createSyncService(args: SyncServiceArgs) {
     }
   };
   let hostSingletonLease: SyncHostSingletonLease | null = null;
+  let pendingHostStart: AbortController | null = null;
+  let viewerJoinsInFlight = 0;
   let listenerValidationHistory: Pick<SyncLoopbackValidationStatus, "lastFailureAt" | "lastSuccessAt"> = {
     lastFailureAt: null,
     lastSuccessAt: null,
@@ -1082,7 +1082,6 @@ export function createSyncService(args: SyncServiceArgs) {
     agentChatService: args.agentChatService,
     sessionToolUse: args.sessionToolUse ?? null,
     chatLaunchService: args.chatLaunchService,
-    cursorCloudFleetService: args.cursorCloudFleetService,
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     laneShareService,
@@ -1294,7 +1293,6 @@ export function createSyncService(args: SyncServiceArgs) {
     agentChatService: args.agentChatService,
     sessionToolUse: args.sessionToolUse ?? null,
     chatLaunchService: args.chatLaunchService,
-    cursorCloudFleetService: args.cursorCloudFleetService,
     cloudActions: args.cloudActions,
     cloudPhoneActions: args.cloudPhoneActions,
     cloudAgentsService: args.cloudAgentsService,
@@ -1378,27 +1376,23 @@ export function createSyncService(args: SyncServiceArgs) {
     },
   });
   const startHostIfNeeded = async (): Promise<void> => {
+    if (disposed || viewerJoinsInFlight) return;
     if (!hostStartupEnabled || !isCrdtSyncAvailable()) {
       if (hostService) {
         await stopHostIfRunning();
       } else {
         releaseHostSingletonLease();
       }
-      const currentLocalDevice = deviceRegistryService.ensureLocalDevice();
-      deviceRegistryService.touchLocalDevice({
-        lastSeenAt: nowIso(),
-        lastHost: currentLocalDevice.ipAddresses[0] ?? currentLocalDevice.tailscaleIp ?? currentLocalDevice.lastHost,
-      });
+      deviceRegistryService.ensureLocalDevice();
       return;
     }
     if (hostService) {
       const currentLocalDevice = deviceRegistryService.ensureLocalDevice();
       const activePort = hostService.getPort();
-      deviceRegistryService.touchLocalDevice({
-        lastSeenAt: nowIso(),
-        lastHost: currentLocalDevice.ipAddresses[0] ?? currentLocalDevice.tailscaleIp ?? currentLocalDevice.lastHost,
-        lastPort: activePort,
-      });
+      // The registry already refreshes addresses and the heartbeat. Only port drift needs a write.
+      if (activePort != null && activePort !== currentLocalDevice.lastPort) {
+        deviceRegistryService.touchLocalDevice({ lastPort: activePort });
+      }
       hostService.refreshLanDiscovery?.();
       if (activePort != null && activePort !== DEFAULT_SYNC_HOST_PORT) {
         scheduleCanonicalPortMigrate(CANONICAL_SYNC_PORT_MIGRATE_FIRST_MS);
@@ -1410,17 +1404,12 @@ export function createSyncService(args: SyncServiceArgs) {
     const localDevice = deviceRegistryService.ensureLocalDevice();
     const preferredPort = localDevice.lastPort ?? DEFAULT_SYNC_HOST_PORT;
     let lastError: unknown = null;
-    if (!hostSingletonLease) {
-      const lease = await acquireSyncHostSingletonAsync({ projectRoot: args.projectRoot });
-      // On Windows the acquire waits on PowerShell probes. A dispose that ran
-      // meanwhile already released nothing, so this lease is released here.
-      if (disposed) {
-        lease.dispose();
-        return;
-      }
-      hostSingletonLease = lease;
-    }
+    // Role refreshes are serialized, but a viewer join or a shutdown can stop
+    // this attempt while it is waiting for the lease or a listening socket.
+    pendingHostStart = new AbortController();
+    const { signal } = pendingHostStart;
     const finishHostStartup = (started: SyncHostService, resolvedPort: number): void => {
+      signal.throwIfAborted();
       const validation = started.getLoopbackValidationStatus();
       listenerValidationHistory = {
         lastFailureAt: validation.lastFailureAt ?? listenerValidationHistory.lastFailureAt,
@@ -1450,6 +1439,8 @@ export function createSyncService(args: SyncServiceArgs) {
       }
     };
     try {
+      hostSingletonLease ??= await acquireSyncHostSingletonAsync({ projectRoot: args.projectRoot }, {}, { signal });
+      signal.throwIfAborted();
       const portCandidates = buildSyncHostPortCandidates(preferredPort);
       if (args.sharedSyncListener) {
         // The brain-level shared listener binds once and is handed between
@@ -1457,6 +1448,7 @@ export function createSyncService(args: SyncServiceArgs) {
         // disconnect. ensureListening is idempotent: the first start binds a
         // candidate port, every later start reuses it.
         const listenerPort = await args.sharedSyncListener.ensureListening(portCandidates);
+        signal.throwIfAborted();
         const candidateHostService = createSyncHostService({
           ...buildHostServiceArgs(listenerPort),
           sharedListener: args.sharedSyncListener,
@@ -1494,6 +1486,7 @@ export function createSyncService(args: SyncServiceArgs) {
         // re-bind gets a fresh port immediately, so skip the delay for port 0.
         if (previousAttemptedPort === attemptedPort && attemptedPort !== 0) {
           await new Promise((resolve) => setTimeout(resolve, PREFERRED_PORT_BIND_RETRY_DELAY_MS));
+          signal.throwIfAborted();
         }
         previousAttemptedPort = attemptedPort;
         const candidateHostService = createSyncHostService(buildHostServiceArgs(attemptedPort));
@@ -1502,6 +1495,8 @@ export function createSyncService(args: SyncServiceArgs) {
           finishHostStartup(candidateHostService, resolvedPort);
           return;
         } catch (error) {
+          await candidateHostService.dispose().catch(() => {});
+          signal.throwIfAborted();
           lastError = error;
           if (isLoopbackShadowedError(error)) {
             shadowedPorts.add(attemptedPort === 0 ? error.port : attemptedPort);
@@ -1510,7 +1505,6 @@ export function createSyncService(args: SyncServiceArgs) {
               lastFailureAt: error.failedAt,
             };
           }
-          await candidateHostService.dispose().catch(() => {});
           const retryable = isRetryableListenerBindError(error)
             && (attemptedPort !== 0 || isLoopbackShadowedError(error));
           args.logger.warn(
@@ -1534,11 +1528,16 @@ export function createSyncService(args: SyncServiceArgs) {
         : new Error("Unable to start the sync host.");
     } catch (error) {
       if (!hostService) releaseHostSingletonLease();
+      // A cancelled attempt must not reject the queued role refresh.
+      if (signal.aborted) return;
       throw error;
+    } finally {
+      pendingHostStart = null;
     }
   };
 
   const stopHostIfRunning = async (): Promise<void> => {
+    pendingHostStart?.abort();
     if (!hostService) {
       releaseHostSingletonLease();
       return;
@@ -1699,6 +1698,9 @@ export function createSyncService(args: SyncServiceArgs) {
       try {
       do {
         refreshQueued = false;
+        // A queued refresh can still see the old local role until the viewer
+        // handshake completes. The join refreshes the role on either outcome.
+        if (viewerJoinsInFlight || disposed) continue;
         try {
           const savedDraft = readSavedDraft();
           syncPeerService.setSavedDraft(savedDraft);
@@ -1796,18 +1798,15 @@ export function createSyncService(args: SyncServiceArgs) {
     return work;
   };
 
-  /**
-   * A role refresh nobody awaits: a peer or host event asked for it. Its
-   * failure must not become an unhandled rejection, and one that a dispose
-   * caused (the database closed under it) is not worth a warning.
-   */
-  const refreshRoleStateInBackground = (): void => {
-    refreshRoleState().catch((error: unknown) => {
-      if (disposed) return;
-      args.logger.warn("sync.role_refresh_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+  const reportRoleRefreshFailure = (error: unknown): void => {
+    if (disposed) return;
+    args.logger.warn("sync.role_refresh_failed", {
+      error: error instanceof Error ? error.message : String(error),
     });
+  };
+
+  const refreshRoleStateInBackground = (): void => {
+    void refreshRoleState().catch(reportRoleRefreshFailure);
   };
 
   const listRuntimeDevices = async (): Promise<SyncDeviceRuntimeState[]> => {
@@ -1863,9 +1862,9 @@ export function createSyncService(args: SyncServiceArgs) {
         blockers.push({
           kind: "chat_runtime",
           id: session.id,
-          label: chat?.title || (isCto ? "CTO thread" : session.title),
+          label: chat?.title || (isCto ? "CTO chat" : session.title),
           detail: isCto
-            ? "A running CTO turn must stop before handoff. CTO history and idle threads still transfer."
+            ? "A running CTO turn must stop before handoff. CTO history and idle chats still transfer."
             : "Live chat sessions do not hot-transfer. Let the turn finish or interrupt it first.",
         });
         continue;
@@ -1883,7 +1882,7 @@ export function createSyncService(args: SyncServiceArgs) {
       ready: blockers.length === 0,
       blockers,
       survivableState: [
-        "CTO history and idle threads remain available on the new host.",
+        "CTO history and idle chats remain available on the new host.",
         "Idle and ended agent chats remain available and resumable on the new host.",
       ],
     };
@@ -1934,6 +1933,7 @@ export function createSyncService(args: SyncServiceArgs) {
    */
   const getLightweightTransferReadiness = async (
     awaitReadiness: boolean,
+    holdUntil?: (work: Promise<unknown>) => void,
   ): Promise<SyncTransferReadiness> => {
     if (transferReadinessCache) return transferReadinessCache.value;
     if (!awaitReadiness) {
@@ -1953,10 +1953,10 @@ export function createSyncService(args: SyncServiceArgs) {
       );
     });
     try {
-      return await Promise.race([
-        getTransferReadiness().catch(() => buildSkippedTransferReadiness()),
-        bound,
-      ]);
+      const readiness = getTransferReadiness().catch(() => buildSkippedTransferReadiness());
+      // Chat enumeration can outlive the reply and still query the project database.
+      holdUntil?.(readiness);
+      return await Promise.race([readiness, bound]);
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
@@ -1976,7 +1976,7 @@ export function createSyncService(args: SyncServiceArgs) {
       return initializingPromise;
     },
 
-    async getStatus(options?: SyncGetStatusArgs): Promise<SyncRoleSnapshot> {
+    async getStatus(options?: SyncGetStatusArgs, holdUntil?: (work: Promise<unknown>) => void): Promise<SyncRoleSnapshot> {
       let localDevice = deviceRegistryService.ensureLocalDevice();
       const activeHostPort = hostService?.getPort() ?? null;
       if (activeHostPort != null && localDevice.lastPort !== activeHostPort) {
@@ -2161,7 +2161,7 @@ export function createSyncService(args: SyncServiceArgs) {
         routeHealth,
         client,
         transferReadiness: options?.includeTransferReadiness === false
-          ? await getLightweightTransferReadiness(options?.awaitTransferReadiness === true)
+          ? await getLightweightTransferReadiness(options?.awaitTransferReadiness === true, holdUntil)
           : await getTransferReadiness({ force: options?.forceTransferReadiness === true }),
         crdtSyncAvailable,
         survivableStateText:
@@ -2212,6 +2212,7 @@ export function createSyncService(args: SyncServiceArgs) {
     async setHostStartupEnabled(enabled: boolean): Promise<void> {
       if (hostStartupEnabled === enabled) return;
       hostStartupEnabled = enabled;
+      if (!enabled) pendingHostStart?.abort();
       await refreshRoleState();
     },
 
@@ -2231,12 +2232,19 @@ export function createSyncService(args: SyncServiceArgs) {
       if (!isCrdtSyncAvailable()) {
         throw new Error("Machine sync is unavailable because the CRDT database extension is not loaded.");
       }
-      await stopHostIfRunning();
-      writeSavedDraft(draft);
-      syncPeerService.setSavedDraft(draft);
+      let draftSaved = false;
+      viewerJoinsInFlight++;
       try {
-        await syncPeerService.connect(draft);
-        deviceRegistryService.clearClusterRegistryForViewerJoin();
+        try {
+          await stopHostIfRunning();
+          writeSavedDraft(draft);
+          draftSaved = true;
+          syncPeerService.setSavedDraft(draft);
+          await syncPeerService.connect(draft);
+          deviceRegistryService.clearClusterRegistryForViewerJoin();
+        } finally {
+          viewerJoinsInFlight--;
+        }
         syncPeerService.acknowledgeLocalDbVersion();
         deviceRegistryService.touchLocalDevice({ lastSeenAt: nowIso() });
         syncPeerService.flushLocalChanges();
@@ -2244,9 +2252,13 @@ export function createSyncService(args: SyncServiceArgs) {
         await refreshRoleState();
         return await this.getStatus();
       } catch (error) {
-        writeSavedDraft(null);
-        syncPeerService.setSavedDraft(null);
-        await refreshRoleState();
+        if (draftSaved) {
+          writeSavedDraft(null);
+          syncPeerService.setSavedDraft(null);
+        }
+        // Even a failed stop or draft write can leave the host detached.
+        // Reconcile the role without masking the original join failure.
+        await refreshRoleState().catch(reportRoleRefreshFailure);
         throw error;
       }
     },

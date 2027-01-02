@@ -1,3 +1,4 @@
+import { isLocalMachineKeptSeparate } from "../../../../desktop/src/main/services/account/localMachineIdentity";
 import { recordAccountChangeMarks } from "../account/accountChangeMarks";
 import {
   accountMachineKeyHeaders,
@@ -402,6 +403,25 @@ export class PushRelayMachineRevokedError extends PushRelayRequestError {
 }
 
 /**
+ * The account owner removed this computer and signed it out. Distinct from
+ * generic 403 errors because callers must stop background polling/presence and
+ * surface an expected sign-out instead of creating Sentry issues (`ADE-DESKTOP-43`).
+ */
+export class PushRelayMachineSignedOutError extends PushRelayRequestError {
+  readonly code = "machine_signed_out" as const;
+
+  constructor(action: string, readonly revokedAt: string | null, detail?: string) {
+    super(
+      action,
+      403,
+      detail || `This computer was removed from your ${BRAND.NAME} account and signed out. Sign in again to use it.`,
+    );
+    this.name = "PushRelayMachineSignedOutError";
+    markExpected(this, "environment");
+  }
+}
+
+/**
  * Recognise the relay's revocation response. Shape-checked rather than
  * status-only: a plain 403 from a proxy is not a revocation.
  */
@@ -548,6 +568,7 @@ export function createPushRelayClient(args: {
         // The vault answers by computer: it knows this app reads "not for this computer", and a DAEX Cloud computer.
         if (pathSuffix.startsWith("/attention/account/vault")) {
           headers["x-ade-vault-where"] = "1";
+          if (isLocalMachineKeptSeparate()) headers["x-ade-machine-kept-separate"] = "1";
           if (isAdeCloudComputer()) headers["x-ade-machine-kind"] = "cloud";
         }
       }
@@ -644,8 +665,15 @@ export function createPushRelayClient(args: {
       // de-authorization on every flush, forever.
       const revoked = readMachineRevokedResponse(response.status, response.body);
       if (revoked) throw new PushRelayMachineRevokedError(action, revoked.revokedAt);
-      const message = typeof response.body?.error === "string" ? response.body.error : `HTTP ${response.status}`;
-      throw new PushRelayRequestError(action, response.status, message);
+      const detail = typeof response.body?.error === "string" && response.body.error.trim()
+        ? response.body.error.trim()
+        : undefined;
+      const signedOut = readMachineSignOutAnswer(response.status, response.body);
+      if (signedOut) {
+        reportMachineSignedOut({ revokedAt: signedOut.revokedAt, source: "push_relay" });
+        throw new PushRelayMachineSignedOutError(action, signedOut.revokedAt, detail);
+      }
+      throw new PushRelayRequestError(action, response.status, detail ?? `HTTP ${response.status}`);
     }
     return response.body ?? {};
   };

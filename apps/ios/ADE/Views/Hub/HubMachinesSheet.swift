@@ -290,7 +290,7 @@ struct HubMachinePickerPreview: View {
   static let fleet: [SettingsMachine] = [
     SettingsMachine(
       id: "mbp", name: "MacBook", symbol: "laptopcomputer", machineKey: "machine:mbp",
-      account: nil, link: .primary(live: true, connecting: false), online: true, isAsleep: false,
+      account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false,
       lastSeenAt: nil, hiddenIdentity: "mbp", detail: "Local network · 55% battery",
       projects: [
         RemoteRosterProject(projectId: "daex", displayName: Brand.name, booted: true, runningCount: 2, attentionCount: 0, lanes: [], chats: [])

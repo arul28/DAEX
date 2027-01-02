@@ -14,8 +14,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
  * retry runs. A retry that arrives while the first copy is still running waits
  * for it and then follows the same rule.
  *
- * In memory, per brain: a brain restart forgets the ids (the window it guards
- * is a few seconds to minutes of client retries).
+ * The host can also recognize durable steer ids when the in-memory result
+ * has expired or the brain restarted.
  */
 /** The longest client send id ADE keeps; a longer one is cut to this. */
 export const CLIENT_SEND_ID_MAX_LENGTH = 128;
@@ -146,6 +146,7 @@ export function createClientSendLedger(options: {
   ttlMs: number;
   maxEntries?: number;
   now?: () => number;
+  wasSteerTaken?: (sessionId: string, clientSendId: string, guestId: string | null) => boolean;
   onDuplicate?: (info: { sessionId: string; clientSendId: string }) => void;
 }): ClientSendLedger {
   const now = options.now ?? Date.now;
@@ -203,6 +204,10 @@ export function createClientSendLedger(options: {
         }
         options.onDuplicate?.({ sessionId, clientSendId: id });
         return entry.result ? entry.result.value as T : whenTakenWithoutResult();
+      }
+      if (extras?.namesSteer && options.wasSteerTaken?.(sessionId, id, extras.guestId ?? null)) {
+        options.onDuplicate?.({ sessionId, clientSendId: id });
+        return whenTakenWithoutResult();
       }
       let settle = (): void => {};
       const scope: SendScope = { key, sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false, steerDelivered: false, steerFailed: false };

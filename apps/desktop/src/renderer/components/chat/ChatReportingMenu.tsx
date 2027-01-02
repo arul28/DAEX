@@ -1,12 +1,20 @@
+import { BotAvatar, type BotAvatarLook } from "../bots/avatar/BotAvatar";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { ArrowBendDownRight, ArrowBendUpLeft, CaretDown, HandPalm } from "@phosphor-icons/react";
 import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_SEPARATOR_CLASS } from "../ui/paneMenuTokens";
 
+export function ReportingParentIcon({ look }: { look?: BotAvatarLook }) {
+  return look
+    ? <BotAvatar look={look} size={16} className="shrink-0" />
+    : <ArrowBendUpLeft size={12} weight="bold" aria-hidden className="shrink-0" />;
+}
+
 /** Keep the parent link one click away, even after the takeover prompt is gone. */
 export function ChatReportingMenu({
-  parentName, chatName, reporting, label, title, onOpen, onChange, handBackBlocked,
+  parentName, parentLook, chatName, reporting, label, title, onOpen, onChange, handBackBlocked,
 }: {
   parentName: string;
+  parentLook?: BotAvatarLook;
   chatName: string;
   reporting: boolean;
   label: string;
@@ -25,7 +33,7 @@ export function ChatReportingMenu({
         disabled={!onOpen}
         title={title}
       >
-        <ArrowBendUpLeft size={12} weight="bold" aria-hidden className="shrink-0" />
+        <ReportingParentIcon look={parentLook} />
         <span className="truncate">{label}</span>
       </button>
       <DropdownMenu.Root modal={false}>

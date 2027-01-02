@@ -6,9 +6,8 @@
  * seventh provider be an entry rather than another four hundred lines of JSX.
  */
 import React from "react";
-import { ClaudeLogo, CodexLogo, CursorAgentLogo, OpenCodeLogo } from "../../terminals/ToolLogos";
+import { ClaudeLogo, CodexLogo, OpenCodeLogo } from "../../terminals/ToolLogos";
 import { MuseLogo, PiLogo, ProviderLogo } from "../../shared/ProviderLogos";
-import { cursorProviderAvailable } from "../../../lib/platform";
 import { buildPiMessage } from "../PiProvidersPanel";
 import {
   buildClaudeAvailabilityMessage,
@@ -19,7 +18,6 @@ import {
 } from "./cliTools";
 import { ClaudeAuthActions, CodexAuthActions, DroidAuthActions, CopilotAuthActions } from "./bodies/CliAuthActions";
 import { CodexBody } from "./bodies/CodexBody";
-import { CursorAuthActions, cursorOauthSignedIn } from "./bodies/CursorBody";
 import { PiBody, PiSignIn } from "./bodies/PiBody";
 import { MuseAuthActions } from "./bodies/MuseAuthActions";
 import { MuseBody } from "./bodies/MuseBody";
@@ -39,6 +37,7 @@ import type {
 import { statusProbeFailed } from "./types";
 import { providerSignedIn, providerStatusConnected } from "./providerConnected";
 import { SIGNED_IN_LABEL, signInStatusView } from "./providerSignInView";
+import { isOpenCodeApiConnectionProviderId } from "../../../../shared/apiConnections";
 import { BRAND } from "../../../../shared/brand";
 import { THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
 
@@ -55,7 +54,7 @@ function pathFacts(path: string | null | undefined, label = "Path"): ProviderFac
   return path ? [{ label, value: path, mono: true }] : [];
 }
 
-function credentialFacts(ctx: ProvidersViewContext, cli: "claude" | "codex" | "cursor" | "droid"): ProviderFact[] {
+function credentialFacts(ctx: ProvidersViewContext, cli: "claude" | "codex" | "droid"): ProviderFact[] {
   const connection = ctx.status?.providerConnections?.[cli] ?? null;
   const description = describeProviderCredentialLine(connection);
   if (!description || connection?.runtimeAvailable || ctx.isInitialCheckInFlight) return [];
@@ -63,7 +62,7 @@ function credentialFacts(ctx: ProvidersViewContext, cli: "claude" | "codex" | "c
 }
 
 /** The tile's one-line credential, read from the same source as the fact row. */
-function credentialLine(ctx: ProvidersViewContext, cli: "claude" | "codex" | "cursor" | "droid" | "pi" | "muse"): string | null {
+function credentialLine(ctx: ProvidersViewContext, cli: "claude" | "codex" | "droid" | "pi" | "muse"): string | null {
   if (ctx.isInitialCheckInFlight) return null;
   return shortCredentialSource(ctx.status?.providerConnections?.[cli] ?? null);
 }
@@ -94,7 +93,7 @@ function probeFailedView(ctx: ProvidersViewContext, who: string): ProviderStatus
 }
 
 /** Status for the CLI-backed providers ADE runs from its own pinned copy. */
-function cliStatus(ctx: ProvidersViewContext, cli: "codex" | "droid" | "cursor" | "copilot"): ProviderStatusView {
+function cliStatus(ctx: ProvidersViewContext, cli: "codex" | "droid" | "copilot"): ProviderStatusView {
   if (statusProbeFailed(ctx)) return probeFailedView(ctx, cliTool(cli).label);
   if (ctx.isInitialCheckInFlight) return CHECKING;
   const tool = cliTool(cli);
@@ -167,60 +166,6 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     credentialLine: (ctx) => credentialLine(ctx, "codex"),
     AuthActions: CodexAuthActions,
     Body: CodexBody,
-  },
-  {
-    id: "cursor",
-    label: "Cursor",
-    tagline: cliTool("cursor").authStory,
-    logo: (size) => <CursorAgentLogo size={size} />,
-    // Hidden entirely on Windows on ARM: @cursor/sdk has no win32-arm64 build,
-    // so the card could only ever offer a provider that cannot start.
-    // See shared/providerPlatformSupport.ts.
-    isAvailable: () => cursorProviderAvailable(),
-    permissions: { family: "cursor", isCliWrapped: true, key: "cursor" },
-    signOut: (ctx) => ctx.actions.logoutCursor(),
-    status: (ctx) => {
-      if (statusProbeFailed(ctx)) return probeFailedView(ctx, "Cursor");
-      const verification = ctx.verificationByProvider.cursor;
-      if (ctx.verifyingProvider === "cursor") {
-        return { state: "checking", label: "Checking…", message: "Verifying Cursor API key with the Cursor SDK." };
-      }
-      if (verification?.ok) {
-        return {
-          state: "connected",
-          label: SIGNED_IN_LABEL,
-          message: `Signed in. ${BRAND.NAME} uses this key for Cursor chat and Cursor Cloud agents.`,
-          account: (ctx.cursorAuth?.email ?? ctx.status?.providerConnections?.cursor?.accountEmail)?.trim() || null,
-        };
-      }
-      if (verification && !verification.ok) {
-        return {
-          state: "attention",
-          label: "Needs attention",
-          message: verification.message,
-          errorLine: verification.message,
-        };
-      }
-      if (ctx.isInitialCheckInFlight) {
-        return { ...CHECKING, message: "Checking Cursor SDK API key." };
-      }
-      const base = cliStatus(ctx, "cursor");
-      const message = ctx.status?.providerConnections?.cursor?.blocker
-        ?? (base.state === "connected" ? base.message : "Sign in with Cursor or enter a Cursor API key.");
-      // OAuth can show an email on the detail page while ADE still needs a
-      // verified Cursor API key for chat. Do not label that "Not signed in".
-      if (base.state === "sign-in" && cursorOauthSignedIn(ctx)) {
-        return { state: "attention", label: "Needs attention", message };
-      }
-      return { ...base, message };
-    },
-    models: (ctx) => descriptorModels(ctx.status?.models?.cursor ?? []),
-    facts: (ctx) => [
-      ...pathFacts(ctx.status?.providerConnections?.cursor?.path, "SDK"),
-      ...credentialFacts(ctx, "cursor"),
-    ],
-    credentialLine: (ctx) => credentialLine(ctx, "cursor"),
-    AuthActions: CursorAuthActions,
   },
   {
     id: "droid",
@@ -352,7 +297,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
   {
     id: "opencode",
     label: "OpenCode",
-    tagline: "SuperGrok OAuth, ChatGPT, Copilot, or API keys — the same providers OpenCode connects.",
+    tagline: "Use a subscription, API key or OpenAI-compatible connection.",
     logo: (size) => <OpenCodeLogo size={size} />,
     permissions: { family: "opencode", isCliWrapped: true, key: "opencode" },
     status: (ctx) => {
@@ -384,7 +329,8 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
           errorLine: ctx.status.opencodeInventoryError,
         };
       }
-      const connected = ctx.connectedOpenCodeProviders.length;
+      const connected = ctx.connectedOpenCodeProviders.length +
+        (ctx.status?.opencodeProviders?.filter(provider => provider.connected && isOpenCodeApiConnectionProviderId(provider.id)).length ?? 0);
       // OpenCode holds no login of its own; it is signed in when one of its
       // providers is. With none, it still runs (free models), so "Ready".
       // The same rule as `daex providers status`: a login, or a key OpenCode
@@ -408,7 +354,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     // arbitrary. The count of connected providers is already in the message.
     credentialLine: () => null,
     SignIn: OpenCodeSignIn,
-    signInTitle: "Sign in to a model provider",
+    signInTitle: "Other providers",
     Body: OpenCodeBody,
   },
   // The four ACP providers. They are built from one shared table rather than

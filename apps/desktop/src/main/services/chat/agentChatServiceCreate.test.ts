@@ -1117,20 +1117,6 @@ describe("createAgentChatService", () => {
         });
       });
 
-      it("refuses to continue a provider whose own session an ADE chat cannot reopen", async () => {
-        const { service, sessionService } = createService();
-
-        await expect(service.importExternalChatSession({
-          provider: "cursor",
-          externalSessionId: "cursor-session-1",
-          laneId: "lane-1",
-          cwd: tmpRoot,
-          fork: false,
-        })).rejects.toThrow("Cursor sessions can't be continued as a DAEX chat. Open a copy instead.");
-
-        expect(vi.mocked(loadExternalSessionEvents)).not.toHaveBeenCalled();
-        expect(sessionService.get("test-uuid-1")).toBeNull();
-      });
 
       it("refuses to continue a session from another folder or on another family's model", async () => {
         const { service, sessionService } = createService();
@@ -2175,22 +2161,6 @@ describe("createAgentChatService", () => {
   // getSessionCapabilities
   // --------------------------------------------------------------------------
 
-  describe("getSessionCapabilities", () => {
-
-    it("returns a cursor capability that lists subagents but cannot take over a transcript", async () => {
-      const { service } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "",
-        modelId: "cursor/auto",
-      });
-
-      const caps = service.getSessionCapabilities({ sessionId: session.id });
-      expect(caps.subagent.canList).toBe(true);
-      expect(caps.subagent.canViewFullTranscript).toBe(false);
-    });
-  });
 
   // --------------------------------------------------------------------------
   // warmupModel
@@ -2284,19 +2254,16 @@ describe("createAgentChatService", () => {
     // An account is named by its email, and `ade usage limits` lists logins
     // from other machines too. An email this computer does not hold must not
     // quietly start the chat on whatever the default account is.
-    it("refuses an account email this computer does not hold, and keeps the old fallback for an unknown id", async () => {
+    it("refuses missing account emails and stale ids without substituting a default", async () => {
       const { service } = createService();
 
-      await expect(service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        instanceId: "elsewhere@example.com",
-      })).rejects.toThrow(/No Claude account elsewhere@example\.com/);
+      const args = { laneId: "lane-1", provider: "claude", model: "sonnet" } as const;
+      await expect(service.createSession({ ...args, instanceId: "elsewhere@example.com" }))
+        .rejects.toThrow(/No Claude account elsewhere@example\.com/);
+      await expect(service.createSession({ ...args, instanceId: "removed-account" })).rejects.toThrow(/account is no longer available/);
       expect(await service.listSessions()).toHaveLength(0);
-
-      const byId = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet", instanceId: "removed-account" });
-      expect((await service.getSessionSummary(byId.id))?.instanceId).toBe("claude");
+      const implicit = await service.createSession(args);
+      expect((await service.getSessionSummary(implicit.id))?.instanceId).toBe("claude");
     });
 
     it("starts a Claude chat with its own account's subagent cache choice, and no other account's", async () => {

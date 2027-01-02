@@ -521,7 +521,7 @@ export function WorkGroupHeaderContextMenu({
       {
         kind: "item",
         key: "dissolve",
-        label: "Ungroup all threads",
+        label: "Ungroup all chats",
         icon: Trash,
         danger: true,
         onSelect: () => onDissolve(menu.group),

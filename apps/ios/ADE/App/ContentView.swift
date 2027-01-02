@@ -84,7 +84,6 @@ private struct RootSyncInputs: Equatable {
   let settingsPresented: Bool
   let attentionDrawerPresented: Bool
   let linearPanePresented: Bool
-  let cursorCloudPanePresented: Bool
   let cloudPanePresented: Bool
   let githubIssuesPanePresented: Bool
   let machineWakePresented: Bool
@@ -109,7 +108,6 @@ private struct RootSyncInputs: Equatable {
     settingsPresented = sync.settingsPresented
     attentionDrawerPresented = sync.attentionDrawerPresented
     linearPanePresented = sync.linearPanePresented
-    cursorCloudPanePresented = sync.cursorCloudPanePresented
     cloudPanePresented = sync.cloudPanePresented
     githubIssuesPanePresented = sync.githubIssuesPanePresented
     machineWakePresented = sync.pendingMachineWake != nil
@@ -398,11 +396,34 @@ private struct RootContentView: View, Equatable {
     ADEColorSchemeChoice(rawValue: colorSchemeRaw) ?? .system
   }
 
-  // Split the root into explicit `some View` stages. As one expression this
-  // chain exceeds the Swift type-checker's budget; each stage stays bounded.
+  // Each part ends a chain of modifiers at a concrete View type. With
+  // computed properties alone, Swift still decoded the entire nested type
+  // on the main thread during the first render (ADE-IOS-49).
+  private struct ChromePart: View {
+    let root: () -> RootContentView
+    var body: some View { root().rootWithChrome }
+  }
+
+  private struct ObservedPart: View {
+    let root: () -> RootContentView
+    var body: some View { root().observedRootContent }
+  }
+
+  private struct PresentedPart: View {
+    let root: () -> RootContentView
+    var body: some View { root().presentedRootContent }
+  }
+
   var body: some View {
     let _ = ScrollDiagnostics.shared.count(.rootBody)
-    rootWithChrome
+    // The parts capture this render of the root. Keep their dynamic inputs
+    // observed here so a change gives every part the updated root.
+    let _ = mobileLaunchAccess.hasAccess
+    let _ = selectedTab
+    let _ = colorSchemeRaw
+    let _ = reduceMotion
+    let _ = appUpdateAdvisor
+    ChromePart { self }
       // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in,
       // and tried again each time the app comes back to the front while one is still held (no answer before).
       .activeSceneTask(id: inputs.accountPhase == .signedIn) {
@@ -492,7 +513,7 @@ private struct RootContentView: View, Equatable {
   }
 
   private var rootWithChrome: some View {
-    observedRootContent
+    ObservedPart { self }
       // Settings, Activity and Linear: the phone's sheets, or on the Duo's
       // inner display a two-column window, an inspector column and a
       // three-pane window (Views/Duo/DuoWindows.swift).
@@ -504,12 +525,6 @@ private struct RootContentView: View, Equatable {
       // A share link or invite opened as a guest, the open shared lane, and
       // "<Owner> let you in"; reads the sharing directory on sign-in and foreground.
       .laneShareGuestHost()
-      .sheet(isPresented: syncService.bindings.cursorCloudPanePresented, onDismiss: { Self.rootSheetDismissed("cursor-cloud") }) {
-        CursorCloudPaneSheet(syncService: syncService)
-          .environmentObject(syncService)
-          .voiceCallPillOnTop()
-          .laneShareRootSheet("cursor-cloud")
-      }
       .sheet(isPresented: syncService.bindings.cloudPanePresented, onDismiss: { Self.rootSheetDismissed("cloud") }) {
         // Its cards read the service (an invite link opened while it shows,
         // a requested section, what the computer allows) without observing it.
@@ -607,7 +622,7 @@ private struct RootContentView: View, Equatable {
   }
 
   private var observedRootContent: some View {
-    presentedRootContent
+    PresentedPart { self }
       .onAppear {
         mobileLaunchAccess.observeInitialAccountPhase(inputs.accountPhase)
         captureCurrentRootScreen()
@@ -677,7 +692,7 @@ private struct RootContentView: View, Equatable {
       if !visible && selectedTab == .prs { selectedTab = .work }
     }
     .overlay {
-      FocusedProjectOfflineGate()
+      WorkspaceProjectOfflineGate()
     }
     .overlay {
       if syncService.shouldShowProjectHostRecovery {
@@ -688,7 +703,7 @@ private struct RootContentView: View, Equatable {
     // Over everything on this machine's tabs while its ADE is below its
     // track's minimum. Other machines, the Hub and Settings stay reachable.
     .overlay {
-      FocusedMachineUpdateGate()
+      WorkspaceMachineUpdateGate()
     }
   }
 
@@ -857,7 +872,7 @@ struct AccountConnectStatusToast: View {
 /// `PRIVACY_POLICY_VERSION` (`apps/desktop/src/shared/legalLinks.ts`) so the
 /// notice shows once again. Per device: a notice, not a consent.
 enum PrivacyPolicyNotice {
-  static let version = "2026-12-25.3"
+  static let version = "2026-12-29"
   static let changesURL = URL(string: "https://daex.dev/privacy#changes")!
   static let seenVersionKey = "ade.privacyPolicyNotice.seenVersion"
 
@@ -880,7 +895,7 @@ private struct PrivacyPolicyNoticeBanner: View {
     TopPromptBanner(
       systemImage: "checkmark.shield.fill",
       title: "We updated our Privacy Policy",
-      detail: "It now lists everything \(Brand.name) collects and where it goes, and adds sponsored cards on the \(Brand.cloudName) Free plan.",
+      detail: "\(Brand.name) Free Models now start on in most of the US, and Antigravity sign-ins stay on each computer. See all changes.",
       secondary: .init(title: "OK", accessibilityLabel: "Close the privacy policy notice", identifier: "privacy-notice-ok", action: onClose),
       primary: .init(title: "Read", accessibilityLabel: "Read what changed in the Privacy Policy", identifier: "privacy-notice-read", action: onRead)
     )
@@ -1194,7 +1209,7 @@ private struct WorkSessionNavigationModifier: ViewModifier {
         syncService.chatThreadRegistry.model(for: key)
       }
       // A chat another live machine already streams opens in the Hub through
-      // that machine's roster connection: no focus switch, no socket teardown.
+      // that machine's roster connection: no workspace change, no socket teardown.
       if request.origin == .external, syncService.fleetChatTarget(for: request) != nil {
         adeWithoutAnimation { syncService.showProjectHub() }
         return

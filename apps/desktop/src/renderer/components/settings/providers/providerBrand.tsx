@@ -9,7 +9,7 @@
  * text color, so it stays readable on light and dark themes alike.
  */
 import type { CSSProperties, ReactNode } from "react";
-import { Antigravity, Claude, Codex, Cursor, GithubCopilot, Grok, Kimi, Qwen } from "../../../lib/lobeIcons";
+import { Antigravity, Claude, Codex, Cursor, GithubCopilot, Kimi, Qwen } from "../../../lib/lobeIcons";
 import { DevinMark, MuseLogo } from "../../shared/ProviderLogos";
 import claudeArt from "./banners/claude-art.webp";
 import codexBanner from "./banners/codex.webp";
@@ -17,7 +17,6 @@ import copilotBanner from "./banners/copilot.webp";
 import devinBanner from "./banners/devin.webp";
 import droidBanner from "./banners/droid.webp";
 import museBanner from "./banners/muse.webp";
-import openCodeWordmark from "./banners/opencode-wordmark.webp";
 
 export type ProviderBrand = {
   /** The maker's main color. */
@@ -80,19 +79,6 @@ const BRANDS: Record<string, ProviderBrand> = {
     banner: image(codexBanner, "#4A57E8"),
     logo: solid((size) => <Codex size={size} />, "#FFFFFF", "#1F2A9C"),
   },
-  cursor: {
-    accent: "#9A9AA4",
-    neutral: true,
-    banner: {
-      background: [
-        "radial-gradient(120% 140% at 85% 10%, rgba(255,255,255,0.16), transparent 55%)",
-        "repeating-linear-gradient(60deg, rgba(255,255,255,0.035) 0 1px, transparent 1px 28px)",
-        "repeating-linear-gradient(-60deg, rgba(255,255,255,0.035) 0 1px, transparent 1px 28px)",
-        "linear-gradient(135deg, #1B1B1F, #0B0B0D 60%, #26262B)",
-      ].join(", "),
-    },
-    logo: solid((size) => <Cursor size={size} />, "#F4F4F5", "#3A3A42"),
-  },
   droid: {
     accent: "#F98A07",
     banner: image(droidBanner, "#FFB300"),
@@ -132,7 +118,6 @@ const BRANDS: Record<string, ProviderBrand> = {
         "linear-gradient(135deg, #1A1717, #0F0D0D)",
       ].join(", "),
     },
-    bannerArt: { src: openCodeWordmark, width: 200, opacity: 0.22 },
     logo: tile("linear-gradient(145deg, #2A2626, #131010)", "#F1ECEC"),
   },
   qwen: {
@@ -168,7 +153,7 @@ const BRANDS: Record<string, ProviderBrand> = {
         "linear-gradient(135deg, #0A0A0A, #000000)",
       ].join(", "),
     },
-    logo: solid((size) => <Grok size={size} />, "#FFFFFF", "#45454A"),
+    logo: solid((size) => <Cursor size={size} />, "#FFFFFF", "#45454A"),
   },
   devin: {
     accent: "#B4B4B4",

@@ -24,6 +24,7 @@ import { showToast } from "../app/toast/toastStore";
 import { ChatSubagentGlyph, chatSubagentColor, resolveKnownSubagentProvider } from "../chat/chatSubagentIdentity";
 import type { ChatSubagentSnapshot } from "../chat/chatExecutionSummary";
 import { resolveSubagentDisplayStatus } from "../chat/chatPaneSelfHeal";
+import { askWordsOf } from "./leadApi";
 import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
 import { useChatActionsAvailabilityContext } from "../chat/chatActionsCloudState";
 import type { ChildChat } from "../chat/chatSubagentRoster";
@@ -129,7 +130,8 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
     };
   }, [child.machineDisconnected, child.machineRests, child.session.cloudSavedCopy, childBinding, cloudComputers, session.laneId]);
 
-  const statusNote = session.statusNote?.trim() || null;
+  // "needs you" never stands alone: the agent's own words say what for.
+  const statusNote = needsYou ? askWordsOf(session) : session.statusNote?.trim() || null;
 
   // Read as the menu opens: a row per thread must not follow the whole session list.
   const leadTitle = useMemo(() => {

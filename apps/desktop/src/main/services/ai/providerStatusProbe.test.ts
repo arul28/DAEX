@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   PROVIDER_OUTPUT_CAP_BYTES,
   PROVIDER_STATUS_DETAILS,
-  cursorSdkPackageDir,
   PROVIDER_STATUS_CACHE_TTL_MS,
   probeProviderStatuses,
   resetProviderStatusProbeForTests,
@@ -16,15 +15,14 @@ import {
   type SpawnLike,
 } from "./providerStatusProbe";
 import { PROVIDER_REMEDIATION, REMEDIATION_PROVIDERS } from "../../../shared/providerRemediation";
-import { CURSOR_WINDOWS_ARM_BLOCKER } from "../../../shared/providerPlatformSupport";
 import type { ShippedProvider } from "../../../shared/providers";
 
-const readClaudeCredentials = vi.fn(async (): Promise<unknown> => null);
+const readClaudeFileLogin = vi.fn(async (): Promise<unknown> => null);
 const readCodexCredentials = vi.fn(async (): Promise<unknown> => null);
 const getCachedCliAuthStatuses = vi.fn((): { cli: string; authenticated: boolean }[] => []);
 
 vi.mock("./providerCredentialSources", () => ({
-  readClaudeCredentials: (...args: unknown[]) => readClaudeCredentials(...(args as [])),
+  readClaudeFileLogin: (...args: unknown[]) => readClaudeFileLogin(...(args as [])),
   readCodexCredentials: (...args: unknown[]) => readCodexCredentials(...(args as [])),
 }));
 
@@ -162,8 +160,8 @@ function realAuthFor(
 
 beforeEach(() => {
   resetProviderStatusProbeForTests();
-  readClaudeCredentials.mockReset();
-  readClaudeCredentials.mockResolvedValue(null);
+  readClaudeFileLogin.mockReset();
+  readClaudeFileLogin.mockResolvedValue(null);
   readCodexCredentials.mockReset();
   readCodexCredentials.mockResolvedValue(null);
   getCachedCliAuthStatuses.mockReset();
@@ -324,47 +322,6 @@ describe("probeProviderStatuses — bounded output", () => {
   });
 });
 
-describe("cursor SDK detection", () => {
-  it("resolves @cursor/sdk from this module rather than from process.cwd()", () => {
-    // A packaged runtime's cwd is whatever the brain was started in — a user
-    // project, `/`, a lane worktree. Anchoring there reported Cursor as absent
-    // on machines where Cursor chat works, and reported a user project's own
-    // node_modules as Cursor's install path whenever that project depended on
-    // the package.
-    const fromRealCwd = cursorSdkPackageDir();
-    const cwd = vi.spyOn(process, "cwd").mockReturnValue("/nonexistent-cwd-for-this-test");
-    try {
-      const resolved = cursorSdkPackageDir();
-      expect(resolved).toBe(fromRealCwd);
-      expect(resolved).not.toBeNull();
-      expect(resolved).toContain(`@cursor${path.sep}sdk`);
-      expect(resolved).not.toContain("nonexistent-cwd-for-this-test");
-    } finally {
-      cwd.mockRestore();
-    }
-  });
-
-  it("walks up through the injected filesystem seam, not node:fs", () => {
-    // Cursor was the one provider whose install verdict
-    // `ProviderStatusProbeOptions.fs` could not steer, because the walk up to
-    // the owning directory used its own `node:fs` import.
-    expect(cursorSdkPackageDir(createFs({}))).toBeNull();
-  });
-
-  it("stops at the first directory the seam says owns a package.json", () => {
-    const real = cursorSdkPackageDir();
-    expect(real).not.toBeNull();
-    const asked: string[] = [];
-    const seam = {
-      existsSync(target: string) {
-        asked.push(target);
-        return target === path.join(real!, "package.json");
-      },
-    };
-    expect(cursorSdkPackageDir(seam)).toBe(real);
-    expect(asked).toContain(path.join(real!, "package.json"));
-  });
-});
 
 describe("probeProviderStatuses — Windows", () => {
   it("runs a .cmd shim through the cmd.exe wrapper", async () => {
@@ -384,36 +341,6 @@ describe("probeProviderStatuses — Windows", () => {
     expect(calls[0].options.windowsVerbatimArguments).toBe(true);
     expect(calls[0].options.windowsHide).toBe(true);
   });
-
-  it("reports Cursor as unavailable on win32/arm64, with the blocker as the reason", async () => {
-    // ADE refuses to load Cursor there — `@cursor/sdk` has no win32-arm64
-    // build, so a user-installed CLI does not make the provider available.
-    const report = await probeProviderStatuses(baseOptions({
-      platform: "win32",
-      arch: "arm64",
-      resolvers: { cursor: () => ({ path: "C:\\cursor-agent.exe" }) },
-    }));
-    expect(report.providers.cursor).toMatchObject({
-      installed: false,
-      binaryPath: null,
-      authenticated: false,
-      detail: CURSOR_WINDOWS_ARM_BLOCKER,
-    });
-    // The docs URL is the whole remediation that is left.
-    expect(report.providers.cursor.docsUrl).toBe("https://cursor.com/dashboard/api");
-    // Every other provider is untouched by the gate.
-  });
-
-  it("leaves Cursor alone on win32/x64, where it runs natively", async () => {
-    const report = await probeProviderStatuses(baseOptions({
-      platform: "win32",
-      arch: "x64",
-      fs: createFs({ "C:\\cursor-agent.exe": { mode: 0o644 } }),
-      resolvers: { cursor: () => ({ path: "C:\\cursor-agent.exe", skipVersionProbe: true }) },
-    }));
-    expect(report.providers.cursor.installed).toBe(true);
-    expect(report.providers.cursor.detail).not.toBe(CURSOR_WINDOWS_ARM_BLOCKER);
-  });
 });
 
 describe("probeProviderStatuses — credentials", () => {
@@ -427,7 +354,6 @@ describe("probeProviderStatuses — credentials", () => {
 
     expect(report.providers.claude).toMatchObject({ authenticated: true, authMethod: "subscription" });
     expect(report.providers.codex).toMatchObject({ authenticated: true, authMethod: "oauth" });
-    expect(report.providers.cursor).toMatchObject({ authenticated: false, authMethod: null });
   });
 
   it("separates an installed CLI from a signed-in one", async () => {
@@ -470,12 +396,12 @@ describe("probeProviderStatuses — Claude credential ladder", () => {
   } satisfies ProviderStatusProbeOptions;
 
   it("rung 1: reports a subscription from the credentials file without spawning", async () => {
-    readClaudeCredentials.mockResolvedValue({ accessToken: "t", source: "claude-credentials-file" });
+    readClaudeFileLogin.mockResolvedValue({ source: "claude-credentials-file" });
     const { spawn, calls } = createSpawn({ stdout: "" });
     const report = await probeProviderStatuses(realAuthFor("claude", { ...installedClaude, spawn }));
 
     expect(report.providers.claude).toMatchObject({ authenticated: true, authMethod: "subscription" });
-    expect(readClaudeCredentials).toHaveBeenCalledWith({ allowKeychain: false });
+    expect(readClaudeFileLogin).toHaveBeenCalledWith(undefined);
     expect(calls).toHaveLength(0);
   });
 
@@ -756,7 +682,8 @@ describe("probeProviderStatuses — report shape", () => {
       expect(record.provider).toBe(provider);
       expect(record.source).toBe("probed");
       expect(record.docsUrl).toMatch(/^https:\/\//);
-      expect(record.loginCommand).toBeTruthy();
+      if (provider === "opencode") expect(record.loginCommand).toBeNull();
+      else expect(record.loginCommand).toBeTruthy();
     }
   });
 

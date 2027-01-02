@@ -1,10 +1,12 @@
 import { useMemo } from "react";
-import { Brain, ClockCounterClockwise, CloudArrowDown, Play, Trash, Warning } from "@phosphor-icons/react";
+import { useBot } from "../../../state/botsStore";
+import { BotAvatar } from "../../bots/avatar/BotAvatar";
+import { PencilSimple, ClockCounterClockwise, CloudArrowDown, Play, Trash, Warning } from "@phosphor-icons/react";
 import type { AutomationIngressDelivery, AutomationRule, AutomationRuleSummary, AutomationTriggerDeliveryStatus } from "../../../../shared/types";
 import { triggerDeliveryKeyForType } from "../../../../shared/types";
 import { cn } from "../../ui/cn";
 import { SettingsToggle } from "../../settings/settingsSectionUi";
-import { SmartTooltip, type SmartTooltipContent } from "../../ui/SmartTooltip";
+import { SmartTooltip } from "../../ui/SmartTooltip";
 import { formatDate } from "../../../lib/format";
 import { buildRuleSentence } from "../automationCopy";
 import { compactRelativeTime } from "../shared";
@@ -18,22 +20,6 @@ import { BRAND } from "../../../../shared/brand";
 /** Rules written before `origin` existed read as the user's own. */
 export function ruleOrigin(rule: Pick<AutomationRule, "origin">): AutomationRule["origin"] {
   return rule.origin ?? "user";
-}
-
-/**
- * What the CTO badge says on hover. `originRequest` is the sentence that
- * created the rule; older CTO rules never recorded one, so the fallback still
- * answers the question the hover asks ("where did this come from?") rather
- * than opening an empty tooltip.
- */
-export function ctoBadgeTooltip(rule: Pick<AutomationRule, "originRequest">): SmartTooltipContent {
-  const request = rule.originRequest?.trim();
-  return {
-    label: "Written by the CTO",
-    description: request
-      ? `From your request: "${request}"`
-      : "The CTO wrote this rule for you. It didn't record the request behind it.",
-  };
 }
 
 /**
@@ -116,8 +102,8 @@ export function RuleRow({
   const primaryTrigger = rule.triggers[0] ?? rule.trigger;
   const primarySource = sourceForTriggerType(primaryTrigger?.type ?? "manual");
   const SourceIcon = sourceDef(primarySource).icon;
-  const isCto = ruleOrigin(rule) === "cto";
-  const ctoTooltip = useMemo(() => ctoBadgeTooltip(rule), [rule]);
+  const scout = useBot(rule.botId);
+  const author = scout?.name ?? `a ${BRAND.BOT_NOUN}`;
   // A rule can outlive its chat, and an older rule may carry a blank title.
   // Both still deserve a readable label rather than a dangling "Handoff:".
   const scopeTitle = rule.scope ? rule.scope.sessionTitle?.trim() || "Untitled chat" : null;
@@ -152,7 +138,7 @@ export function RuleRow({
       title={offlineMessage ?? undefined}
     >
       {/* Header: the title owns the line; only the status dot, a warning, the
-          CTO mark and the toggle sit beside it, all fixed-width. */}
+          Scout mark and the toggle sit beside it, all fixed-width. */}
       <div className="flex min-w-0 items-center gap-2">
         <span className={cn("h-2 w-2 shrink-0 rounded-full", statusDotColor(lastRun, rule.running))} />
         <span
@@ -181,18 +167,15 @@ export function RuleRow({
             </span>
           </SmartTooltip>
         ) : null}
-        {/* Same neutral pill + Brain glyph the Work tab uses for a CTO chat,
-            so the CTO reads as one thing across the app. */}
-        {isCto ? (
-          <SmartTooltip content={ctoTooltip} wrapperClassName="shrink-0">
-            <span
-              data-testid="rule-origin-cto"
-              tabIndex={0}
-              aria-label="Written by the CTO"
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-fg/10 bg-fg/[0.05] px-1.5 py-px text-[10px] font-medium leading-none text-muted-fg/70"
-            >
-              <Brain size={10} weight="duotone" aria-hidden />
-              <span>CTO</span>
+        {rule.botId || ruleOrigin(rule) === "cto" ? (
+          <SmartTooltip
+            content={{ label: `Written by ${author}`, description: rule.originRequest?.trim() || "The original request wasn’t recorded." }}
+            wrapperClassName="shrink-0"
+          >
+            <span tabIndex={0} aria-label={`Written by ${author}`} className="inline-flex shrink-0 items-center">
+              {scout
+                ? <BotAvatar look={scout.look} size={15} className="shrink-0" />
+                : <PencilSimple size={13} className="text-muted-fg/65" aria-hidden />}
             </span>
           </SmartTooltip>
         ) : null}

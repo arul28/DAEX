@@ -1082,7 +1082,7 @@ describe("bootShim", () => {
     const root = makeTempDir("ade-boot-exports-");
     const layersRootDir = path.join(root, "layers");
     const shellNodeModules = path.join(root, "app.asar", "node_modules");
-    // Shaped like @cursor/sdk: Node cannot read named exports out of its webpack CommonJS bundle.
+    // Node cannot read named exports out of its webpack CommonJS bundle.
     const webpackBundle = (exported: string) => `(()=>{var a={};a.Client=${JSON.stringify(exported)};module.exports=a})();\n`;
     for (const [file, text] of Object.entries({
       "package.json": JSON.stringify({

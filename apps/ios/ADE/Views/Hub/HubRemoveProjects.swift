@@ -103,7 +103,7 @@ struct HubRemovalCopy: Hashable, Identifiable {
   /// phone's key for it.
   let computerKey: String
   let computerName: String
-  /// The phone's key for the computer (the focused machine's key or a fleet
+  /// The phone's key for the computer (the workspace owner's key or a fleet
   /// key): the link a removal is sent on. Nil when the phone has no link.
   let phoneKey: String?
   /// That computer's registry id of the folder.
@@ -210,7 +210,7 @@ struct HubHiddenEntry: Codable, Identifiable, Equatable {
 
 // MARK: - Sending a removal
 
-/// Removes one folder's entry on its own computer: the focused machine's
+/// Removes one folder's entry on its own computer: the workspace owner's
 /// link when it is that computer, else that computer's fleet link. The pin
 /// is the copy's `phoneKey`; the call never falls back to another machine.
 @MainActor
@@ -218,8 +218,8 @@ func hubRemoveCopy(_ copy: HubRemovalCopy, sync: SyncService, fleet: MachineFlee
   guard let phoneKey = copy.phoneKey else {
     throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: machineConnectionUnreachableMessage])
   }
-  if phoneKey == sync.focusedMachineKey {
-    try await sync.removeProjectFromFocusedMachine(projectId: copy.projectId, rootPath: copy.rootPath)
+  if phoneKey == sync.workspaceMachineKey {
+    try await sync.removeProjectFromWorkspaceMachine(projectId: copy.projectId, rootPath: copy.rootPath)
     return
   }
   guard let connection = fleet?.connection(for: phoneKey), connection.presentedLink.showsLive else {
@@ -421,9 +421,14 @@ struct HubRemoveProjectsSheet: View {
     var tone: ADEKitTone = .neutral
     switch step {
     case .idle:
-      lines = [single
-        ? "Your project list forgets it. Lanes and chats come back if you add it again."
-        : "Your project list forgets \(project.name). Lanes and chats come back if you add it again."]
+      if project.storageKind == "daex" {
+        tone = .warn
+        lines = ["Your private project on \(Brand.name) becomes read-only immediately. Restore it within 30 days or \(Brand.name) deletes it automatically."]
+      } else {
+        lines = [single
+          ? "Your project list forgets it. Lanes and chats come back if you add it again."
+          : "Your project list forgets \(project.name). Lanes and chats come back if you add it again."]
+      }
       let projectTargets = targets.filter { $0.item.accountProject?.id == project.id }
       // One computer can hold two folders of a project: count computers.
       let offline = Set(projectTargets.filter { !isReachable($0.copy.phoneKey) }.map(\.copy.computerKey)).count
@@ -655,7 +660,7 @@ struct HubRemoveProjectsSheet: View {
         }
         accountSteps[project.id] = .running
         do {
-          try await AccountProjectStore.shared.remove(projectId: project.id)
+          try await AccountProjectStore.shared.remove(projectId: project.id, confirmHostedDeletion: project.storageKind == "daex")
           accountSteps[project.id] = .done
           accountRemoved += 1
         } catch let error as AccountProjectsClient.ChangeError where error.unconfirmed {

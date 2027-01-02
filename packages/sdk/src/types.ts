@@ -27,20 +27,7 @@ import type {
 
 /** Known provider ids for autocomplete; provider strings remain open for newer runtimes. */
 export type DaexProvider =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "qwen"
-  | "kimi"
-  | "grok"
-  | "copilot"
-  | "devin"
-  | "antigravity"
-  | (string & {});
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "qwen" | "kimi" | "grok" | "copilot" | "devin" | "antigravity" | (string & {});
 
 export type AgentChatSessionStatus = "active" | "idle" | "ended";
 
@@ -299,26 +286,11 @@ export type AgentChatEvent = {
 };
 
 /**
- * Which provider raised a pending input request.
- *
- * `"acp"` covers all four ACP dialects, because the permission round trip is
- * one method there. `"ade"` is a request DAEX staged itself.
- */
-/**
- * Who raised a pending input. The ACP harnesses (Qwen, Kimi, Grok, Copilot,
- * Devin, Antigravity) all report `"acp"`, not their own name.
+ * Who raised a pending input. Qwen, Kimi, Grok Build, Devin and Antigravity
+ * report "acp". DAEX reports "ade" for requests it stages itself.
  */
 export type PendingInputSource =
-  | "claude"
-  | "codex"
-  | "cursor"
-  | "droid"
-  | "opencode"
-  | "pi"
-  | "muse"
-  | "acp"
-  | "copilot"
-  | "ade";
+  "claude" | "codex" | "droid" | "opencode" | "pi" | "muse" | "acp" | "copilot" | "ade";
 
 /**
  * What the provider is asking for.

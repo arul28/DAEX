@@ -1,5 +1,7 @@
 import { isErrnoLikeCode, withRefusalCode } from "./codedError";
 import { markExpectedFromWire } from "./expectedError";
+import { markReportedToSentry } from "./sentry/capture";
+import { markUsageStatsPhase, readUsageStatsPhase } from "./usageStatsTimeout";
 
 /**
  * The error a caller throws for a brain's `{ ok: false, error }` action reply.
@@ -17,6 +19,8 @@ import { markExpectedFromWire } from "./expectedError";
  *   (`brainActionErrorCode` names it), never as `.code`, which is a string
  *   everywhere else.
  * - `expected`: the brain's expected-failure mark (`markExpectedFromWire`).
+ * - `reported`: true when the brain already captured this error to Sentry, so
+ *   the caller marks it with `markReportedToSentry` and skips a second issue.
  * - `frames`: up to three of the brain's own stack frames, `function:line`
  *   with no paths (`brainStackFrames`), as `.brainFrames`, which the desktop's
  *   Sentry report carries as `extra.brainFrames` because a rebuilt error has
@@ -42,6 +46,12 @@ export function runtimeActionReplyError(errorRecord: unknown, fallbackMessage: s
   else if (typeof code === "number" && Number.isInteger(code)) error.rpcCode = code;
   const frames = wireBrainFrames(record.frames);
   if (frames.length) error.brainFrames = frames;
+  // JsonRpcErrorCode.toolFailed. Check the wire message before any fallback.
+  if (code === -32011 && record.expected === undefined && record.reported === undefined) {
+    const phase = readUsageStatsPhase(record);
+    if (phase) markUsageStatsPhase(error, phase);
+  }
+  if (record.reported === true) markReportedToSentry(error);
   return markExpectedFromWire(error, record.expected);
 }
 

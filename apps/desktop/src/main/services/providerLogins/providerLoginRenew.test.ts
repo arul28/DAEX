@@ -17,13 +17,17 @@ describe("owner renewal timers", () => {
     const renews: number[] = [];
     const outcomes: string[] = [];
     const planner = createOwnerRenewal({
-      renewer: { aheadMs: { opencode: AHEAD }, renew: async () => (renews.push(Date.now()), true) },
+      renewer: { aheadMs: { grok: AHEAD, opencode: AHEAD }, renew: async () => (renews.push(Date.now()), true) },
       now: () => Date.now(),
       logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never,
       onRenewed: (_target, outcome) => outcomes.push(outcome),
     });
     const expiresAt = Date.now() + 30 * DAY;
-    planner.plan([{ key: "opencode/a.base", provider: "opencode", expiresAt }]);
+    planner.plan([
+      { key: "grok/0123456789ab.base", provider: "grok", expiresAt },
+      // A stale renewal plan must never contact OpenCode, even with a configured renewer.
+      { key: "opencode/0123456789ab.base", provider: "opencode", expiresAt: Date.now() },
+    ]);
 
     // Past 2^31-1 ms (24.8 days) a timer wakes early; that wake is not a renewal.
     await vi.advanceTimersByTimeAsync(29 * DAY);

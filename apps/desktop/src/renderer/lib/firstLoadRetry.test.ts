@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { captureProblem } from "../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
+import { markExpected } from "../../shared/expectedError";
 import { runtimeActionReplyError } from "../../shared/runtimeActionReplyError";
 import {
   classifyFirstLoadError,
   runFirstLoadWithRetry,
+  SessionListReadDeadlineError,
   type FirstLoadFailureStatus,
 } from "./firstLoadRetry";
 
@@ -57,6 +59,35 @@ describe("firstLoadRetry", () => {
     expect(classifyFirstLoadError(new Error("SQLITE_CORRUPT: database disk image is malformed"))).toBe("database_io");
     expect(classifyFirstLoadError(new Error("Request timed out after 10000ms"))).toBe("timeout");
     expect(classifyFirstLoadError(new Error("Unexpected internal failure"))).toBe("other");
+    expect(classifyFirstLoadError(markExpected(new Error("The machine is not connected."), "network"))).toBe("network");
+    expect(classifyFirstLoadError(new Error("This machine didn't send this project's lanes. Reconnect, or open the project again."))).toBe("network");
+  });
+
+  it.each([
+    ["a marked network error", markExpected(new Error("The machine is not connected."), "network")],
+    ["a marked lanes fallback", markExpected(new Error("This machine didn't send this project's lanes. Reconnect, or open the project again."), "network")],
+    ["a legacy unmarked lanes fallback", new Error("This machine didn't send this project's lanes. Reconnect, or open the project again.")],
+  ])("keeps %s waiting without filing an issue", async (_name, failure) => {
+    const statuses: Array<FirstLoadFailureStatus | null> = [];
+    const stop = runFirstLoadWithRetry({
+      surface: "lanes",
+      targetId: null,
+      load: async () => { throw failure; },
+      onStatusChange: (status) => statuses.push(status),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(statuses[0]).toMatchObject({ kind: "waiting", errorClass: "network" });
+      expect(captureProblem).not.toHaveBeenCalled();
+      expect(forwardSignalToSentry).toHaveBeenCalledTimes(1);
+      expect(forwardSignalToSentry).toHaveBeenCalledWith(
+        "work.first_load_waiting",
+        expect.objectContaining({ errorClass: "network" }),
+        "lanes",
+      );
+    } finally {
+      stop();
+    }
   });
 
   it("surfaces deterministic backend errors as error (not waiting) and reports to Sentry on retry 2", async () => {
@@ -261,6 +292,152 @@ describe("firstLoadRetry", () => {
       expect(captureProblem).toHaveBeenCalledTimes(1);
     } finally {
       stop();
+    }
+  });
+
+  it.each([
+    ["renderer_deadline", () => new SessionListReadDeadlineError("The session list read timed out.")],
+    ["transport_timeout", () => new Error("Remote DAEX service timed out waiting for method ade/actions/call")],
+    ["transport_timeout", () => new Error("IPC handler for ade.localRuntime.callAction timed out after 30000ms")],
+    ["other", () => new Error("Request timed out after 10000ms")],
+  ] as const)("tags local session timeout issues with sessionListTimeoutSource=%s and keeps it off other reports", async (expectedSource, makeError) => {
+    const sample = makeError();
+    if (expectedSource === "renderer_deadline") {
+      expect(sample.message).toBe("The session list read timed out.");
+    }
+    const stop = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => { throw makeError(); },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(captureProblem).toHaveBeenCalledTimes(1);
+      expect(captureProblem).toHaveBeenCalledWith(
+        "Work sessions list could not load",
+        expect.objectContaining({
+          fingerprint: ["work", "first_load_failed", "sessions", "local", "timeout"],
+          extra: expect.objectContaining({
+            errorClass: "timeout",
+            sessionListTimeoutSource: expectedSource,
+          }),
+        }),
+      );
+      expect(forwardSignalToSentry).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it("derives sessionListTimeoutSource from the reported error snapshot and omits it from lanes, remote, waiting, and recovery signals", async () => {
+    // Mixed failures: attempt 1 hits transport timeout, later attempts hit renderer deadline.
+    let attempts = 0;
+    const stopMixed = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("Remote DAEX service timed out waiting for method ade/actions/call");
+        throw new SessionListReadDeadlineError("The session list read timed out.");
+      },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(captureProblem).toHaveBeenCalledTimes(1);
+      const [, reported] = vi.mocked(captureProblem).mock.calls[0]!;
+      expect((reported?.extra as Record<string, unknown>)?.sessionListTimeoutSource).toBe("renderer_deadline");
+    } finally {
+      stopMixed();
+    }
+
+    vi.clearAllMocks();
+    // Omitted on local lanes timeout issues.
+    const stopLanes = runFirstLoadWithRetry({
+      surface: "lanes",
+      targetId: null,
+      load: async () => { throw new SessionListReadDeadlineError(); },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(captureProblem).toHaveBeenCalledTimes(1);
+      const [, lanesReport] = vi.mocked(captureProblem).mock.calls[0]!;
+      expect(lanesReport?.extra).not.toHaveProperty("sessionListTimeoutSource");
+    } finally {
+      stopLanes();
+    }
+
+    vi.clearAllMocks();
+    // Omitted on remote session timeout issues.
+    (globalThis as unknown as { window: unknown }).window = {
+      ade: {
+        analytics: { capture: vi.fn(async () => {}) },
+        remoteRuntime: {
+          getConnectionSnapshot: vi.fn(async () => ({ connections: [{ target: { id: "remote-1" }, state: "connected" }] })),
+        },
+      },
+    };
+    const stopRemote = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: "remote-1",
+      load: async () => { throw new SessionListReadDeadlineError(); },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(captureProblem).toHaveBeenCalledTimes(1);
+      const [, remoteReport] = vi.mocked(captureProblem).mock.calls[0]!;
+      expect(remoteReport?.extra).not.toHaveProperty("sessionListTimeoutSource");
+    } finally {
+      stopRemote();
+    }
+
+    vi.clearAllMocks();
+    // Omitted from waiting (local repair active) and recovery signals.
+    let shouldRecover = false;
+    (globalThis as unknown as { window: unknown }).window = {
+      ade: {
+        analytics: { capture: vi.fn(async () => {}) },
+        app: {
+          getInfo: vi.fn(async () => ({
+            localRuntime: {
+              connectionState: "connecting",
+              repairing: {
+                startedAt: new Date(Date.now()).toISOString(),
+                deadlineAt: new Date(Date.now() + 120_000).toISOString(),
+                reason: "missing",
+              },
+              serviceInstall: { state: "not_attempted" },
+              serviceHealth: { state: "unknown" },
+            },
+          })),
+        },
+      },
+    };
+    const stopRepair = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => {
+        if (shouldRecover) return { ok: true };
+        throw new SessionListReadDeadlineError();
+      },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(captureProblem).not.toHaveBeenCalled();
+      expect(forwardSignalToSentry).toHaveBeenCalledWith(
+        "work.first_load_waiting",
+        expect.not.objectContaining({ sessionListTimeoutSource: expect.anything() }),
+        "sessions",
+      );
+      shouldRecover = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(forwardSignalToSentry).toHaveBeenCalledWith(
+        "work.first_load_recovered",
+        expect.not.objectContaining({ sessionListTimeoutSource: expect.anything() }),
+        "sessions",
+        "info",
+      );
+    } finally {
+      stopRepair();
     }
   });
 });

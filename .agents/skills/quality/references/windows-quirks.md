@@ -2,7 +2,7 @@
 
 The Windows failure modes DAEX has actually hit, with the in-repo fix for each.
 Referenced by `/quality`, `/test`, `/ship`, `/audit`, `/plan`, `/finalize`, and
-`/optimize` so the list lives in one place.
+`/perf-pass` so the list lives in one place.
 
 Use it two ways: while writing new code, to pick the right primitive the first
 time; while reviewing, to check the diff against the class. Every entry is
@@ -180,10 +180,8 @@ the service install lock) accepts `EEXIST` and `EBUSY` for the whole wait, and
 `EPERM`/`EACCES` only for the first second: a delete-pending name clears in a
 moment, and a longer wait would hide a real permission error behind a timeout.
 Measure on Windows before widening either one.
-Directory removal needs bounded retries (`removeCursorSdkRuntimePath()` in
-`apps/desktop/src/main/services/chat/cursorSdkPool.ts` retries `fs.rmSync` 40×
-at 250 ms). Anything that opens a file another process may delete needs the
-handle closed on every path, including error paths.
+Use bounded retries when removing a directory. Close file handles on every
+path, including errors, before another process removes a file.
 
 ## 7. No Keychain — DPAPI and `safeStorage`
 
@@ -257,8 +255,7 @@ stay available and tested. Renderer gates are equally narrow
 `renderer/lib/platform.ts`); the iOS Simulator pane is *hidden* on Windows and a
 test pins that. Note the arch trap in the same file: `navigator.platform`
 reports `Win32` on Windows-on-ARM too, so architecture must come from the
-preload bridge (`rendererRuntimeTarget()`), which is what
-`isCursorProviderSupported` depends on.
+preload bridge (`rendererRuntimeTarget()`).
 
 When a capability genuinely cannot work on Windows, that is not a silent gate —
 it is the parity decision described in `/quality`'s Windows parity rules: state
@@ -296,15 +293,14 @@ or `compareTextNatural` from `apps/desktop/src/shared/formatting.ts`.
 
 **Failure.** An installer adds its folder to the *persisted* user PATH in the
 registry. DAEX and its long-lived brain keep the PATH they started with, so the
-Cursor, Copilot or Codex CLI the user just installed reads as "not installed"
+Copilot or Codex CLI the user just installed reads as "not installed"
 until DAEX restarts, and its models never load.
 
 **Do instead.** Resolve CLIs through `resolveExecutableFromKnownLocations` in
 `apps/desktop/src/main/services/ai/cliExecutableResolver.ts`. On Windows it
 also searches the persisted machine and user PATH
 (`refreshWindowsPersistedPathDirs`: two `reg.exe` reads off the event loop,
-cached 30 s) and the known install folders, including
-`%LOCALAPPDATA%\cursor-agent`. Never add a per-tool PATH hack next to it.
+cached 30 s) and the known install folders. Never add a per-tool PATH hack next to it.
 
 ## 14. `spawnAsync` keeps 10 KB of output and hides why a spawn failed
 

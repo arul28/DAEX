@@ -13,6 +13,7 @@
  * annotations are erased and are fine at module scope. The flag list is
  * local, so it can be built at module scope.
  */
+import path from "node:path";
 import {
   MAC_DESKTOP_PROOF_BACKEND_NAME,
   MAC_DESKTOP_RESOLUTION_PRESETS,
@@ -325,7 +326,7 @@ export function macDesktopLeaseGranted(result: unknown): boolean {
   return isRecord(value) && (value.granted === true || value.notRequired === true);
 }
 
-export function buildMacDesktopPlan(args: string[]): CliPlan {
+export function buildMacDesktopPlan(args: string[], target: { remote?: boolean } = {}): CliPlan {
   const socketWarning = macDesktopSocketPlacementWarning(args);
   if (socketWarning) process.stderr.write(`${socketWarning}\n`);
   const tail = takeArgsAfterTerminator(args, MAC_DESKTOP_VALUE_CARRIER_FLAGS) ?? [];
@@ -352,7 +353,20 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   // carries `callerRoot`, and the runtime binds a call with no chat identity
   // made from inside a lane worktree to that lane (an OpenCode agent's shell
   // has no ADE_LANE_ID). Anywhere else the runtime refuses and asks for --lane.
-  const claimArgs = readToolClaimArgs(args);
+  const rawExplicitLane = readValue(args, ["--lane", "--lane-id"]);
+  const explicitLane = asString(rawExplicitLane);
+  const baseClaimArgs = readToolClaimArgs(args);
+  const claimArgs: ToolClaimArgs = rawExplicitLane !== null
+    ? {
+        ...(baseClaimArgs.chatSessionId ? { chatSessionId: baseClaimArgs.chatSessionId } : {}),
+        ...(explicitLane ? { laneId: explicitLane } : {}),
+      }
+    : baseClaimArgs;
+  const resolveOutPath = (rawOut: string | null): string | null => {
+    if (!rawOut) return null;
+    if (target.remote || explicitLane) return rawOut;
+    return path.resolve(process.cwd(), rawOut);
+  };
   const diff = ["click", "tap", "press", "key", "type", "observe", "snapshot"].includes(sub) && readFlag(args, ["--diff"]);
   const callerRootArgs = proofCallerRootArgs();
   const laneClaim = (): JsonObject => ({ ...claimArgs, ...(diff ? { diff } : {}) });
@@ -399,14 +413,16 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
     label: string,
     method: string,
     payload: JsonObject,
-    formatter: FormatterId,
+    formatter: FormatterId | undefined,
     adjust: (payload: JsonObject, status: unknown) => JsonObject,
+    exitCodeFromResult?: (result: unknown) => number,
   ): CliPlan => {
     const base = collectGenericObjectArgs(args, payload);
     return {
       kind: "execute" as const,
       label,
       formatter,
+      exitCodeFromResult,
       steps: [
         macDesktopStep("status", "getStatus", { ...claimArgs }),
         {
@@ -415,7 +431,9 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
             macDesktopStep("result", method, adjust(base, values.status)).params as JsonObject,
         },
       ],
-      shapeResult: (values: JsonObject) => values.result,
+      // Keep the single-step wait/batch output shape after the preflight.
+      shapeResult: (values: JsonObject) =>
+        method === "batch" || method === "wait" ? unwrapActionEnvelope(values.result) : values.result,
     };
   };
   const desktopAction = (
@@ -440,8 +458,34 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
 
   if (sub === "do") return desktopAction("screen do", "do",
     { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), ...readCuaGoal(args) }, undefined, { exitCodeFromResult: batchExitCode });
-  if (sub === "batch") return desktopAction("screen batch", "batch",
-    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args), ...(localPoints() ? { local: true } : {}) }, undefined, { exitCodeFromResult: batchExitCode });
+  // The local fast path already requires an identical brain build. Check
+  // before sending any steps to a remote or independently updated brain.
+  const requireWindowWait = (payload: JsonObject, status: unknown): JsonObject => {
+    requireMacDesktopBrainCapability(status, "wait.windowId", "--window on waits", "a different window could satisfy the wait");
+    return payload;
+  };
+  const waitPayload = (fields: JsonObject) => {
+    const requested = windowId();
+    const payload = collectGenericObjectArgs(args, {
+      ...laneClaim(), ...(requested == null ? {} : { windowId: requested }), ...fields,
+    });
+    if (requested != null && requested !== payload.windowId) {
+      throw new CliUsageError("The window ID conflicts with --window.");
+    }
+    if (payload.windowId != null && (typeof payload.windowId !== "number"
+      || !Number.isSafeInteger(payload.windowId) || payload.windowId <= 0)) {
+      throw new CliUsageError("Expected a positive window ID.");
+    }
+    return payload;
+  };
+  if (sub === "batch") {
+    const payload = waitPayload({ steps: readCuaSteps(args), ...(localPoints() ? { local: true } : {}) });
+    if (payload.windowId != null && Array.isArray(payload.steps)
+        && payload.steps.some((s) => isRecord(s) && s.action === "wait" && s.ms == null && s.durationMs == null)) {
+      return desktopActionAfterStatus("screen batch", "batch", payload, undefined, requireWindowWait, batchExitCode);
+    }
+    return desktopAction("screen batch", "batch", payload, undefined, { exitCodeFromResult: batchExitCode });
+  }
   if (sub === "status")
     return desktopAction("screen status", "getStatus", { ...claimArgs }, "mac-desktop-status");
   if (sub === "show" || sub === "reveal") {
@@ -641,7 +685,16 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
       readValue(args, ["--value", "--input-text"]) ?? positionals(args)[0] ?? null,
       "text",
     );
-    const target = macDesktopTargetFromToken(readValue(args, ["--target", "--handle"]));
+    const explicitHandle = readValue(args, ["--handle"]);
+    const explicitLabel = readValue(args, ["--label"]);
+    const targetToken = readValue(args, ["--target"]);
+    const target: JsonObject = explicitHandle
+      ? { handle: explicitHandle }
+      : explicitLabel
+        ? { text: explicitLabel }
+        : macDesktopTargetFromToken(targetToken);
+    const targetWindowId = windowId();
+    if (targetWindowId != null) target.windowId = targetWindowId;
     return desktopAction("screen type", "type", {
       ...laneClaim(),
       text,
@@ -780,13 +833,15 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
         "screen wait requires --text \"<t>\", --gone \"<t>\", or --window-title \"<t>\".",
       );
     }
-    return desktopAction("screen wait", "wait", {
-      ...laneClaim(),
+    const payload = waitPayload({
       ...(text ? { text } : {}),
       ...(gone ? { gone } : {}),
       ...(windowTitle ? { windowTitle } : {}),
       timeoutMs: readNumberOption(args, ["--timeout-ms", "--timeout"]),
-    }, "mac-desktop-action");
+    });
+    return payload.windowId != null
+      ? desktopActionAfterStatus("screen wait", "wait", payload, "mac-desktop-action", requireWindowWait, batchExitCode)
+      : desktopAction("screen wait", "wait", payload, "mac-desktop-action");
   }
   if (sub === "watch") {
     const pattern = readValue(args, ["--pattern", "--text-regex", "--text", "--label"]);
@@ -838,12 +893,15 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
       ...(ignoreOscillating ? { ignoreOscillating: true } : {}),
     });
   }
-  if (sub === "screenshot" || sub === "capture")
+  if (sub === "screenshot" || sub === "capture") {
+    const rawOut = readValue(args, ["--out", "--out-path", "--output"]);
+    const out = resolveOutPath(rawOut);
     return desktopAction("screen screenshot", "screenshot", {
       ...laneClaim(),
       ...(windowId() == null ? {} : { windowId: windowId() }),
-      out: readValue(args, ["--out", "--out-path", "--output"]),
+      out,
     }, "mac-desktop-screenshot");
+  }
   if (sub === "record" || sub === "recording") {
     const mode = (positionals(args)[0] ?? "start").toLowerCase();
     if (mode === "start") {
@@ -959,10 +1017,11 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
     const title = readValue(args, ["--title", "--name"]) ?? caption;
     const ownerBase = readProofOwnerBase(args);
     const laneArgs = laneClaim();
+    const rawOut = readValue(args, ["--out", "--out-path", "--output"]);
     const captureArgs = collectGenericObjectArgs(args, {
       ...laneArgs,
       ...(windowId() == null ? {} : { windowId: windowId() }),
-      out: readValue(args, ["--out", "--out-path", "--output"]),
+      out: resolveOutPath(rawOut),
     });
     return {
       kind: "execute",

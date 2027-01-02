@@ -2,6 +2,7 @@ import SwiftUI
 import ImageIO
 import PhotosUI
 import UIKit
+import UniformTypeIdentifiers
 
 private let workChatRemoteImageMaxBytes = 5 * 1024 * 1024
 private let workChatRemoteImageTimeoutSeconds: TimeInterval = 12
@@ -627,8 +628,8 @@ func workChatSaveInputAttachments(
   return refs
 }
 
-/// All-or-nothing restore of a ref list (a claimed shared draft wants exactly
-/// that). The composer's own draft restores slot by slot instead
+/// All-or-nothing restore of a ref list (a shared draft wants exactly that
+/// before it is claimed). The composer's own draft restores slot by slot instead
 /// (`workChatRestoreDraftAttachments`), so one lost ref costs one tile.
 @MainActor
 func workChatInputAttachments(
@@ -695,22 +696,39 @@ func workChatInputAttachment(
       state: .ready
     )
   }
-  let dataUrl: String
-  if let chatSessionId, !chatSessionId.isEmpty {
-    dataUrl = try await syncService.chatImageDataUrlForChat(sessionId: chatSessionId, path: ref.path)
-  } else if syncService.canInvokeRemoteAction("chat.getImageDataUrl") {
-    dataUrl = try await syncService.chatImageDataUrl(
-      path: ref.path,
-      targetProjectId: projectId,
-      targetProjectRootPath: projectRootPath
-    )
-  } else {
-    throw workChatDraftImageRestoreError
+  let source: (data: Data, mimeType: String)
+  let owner = MissingParentReadScope(syncService)
+  let chat = chatSessionId.flatMap { $0.isEmpty ? nil : syncService.chatCommandScope(for: $0) }
+  do {
+    let dataUrl: String
+    if let chatSessionId, !chatSessionId.isEmpty {
+      dataUrl = try await syncService.chatImageDataUrlForChat(sessionId: chatSessionId, path: ref.path)
+    } else {
+      dataUrl = try await syncService.chatImageDataUrl(
+        path: ref.path,
+        targetProjectId: projectId,
+        targetProjectRootPath: projectRootPath
+      )
+    }
+    guard let decoded = WorkChatAttachmentImagePreview.decodedDataUrl(
+      dataUrl, maxBytes: workChatInputAttachmentMaxBytes
+    ) else { throw workChatDraftImageRestoreError }
+    source = decoded
+  } catch where isSyncResultTooLargeError(error) {
+    // A 10 MB image fits the composer but its data URL exceeds the 12 MB
+    // sync reply budget. Only staged project attachments support slices.
+    if let chatSessionId, syncService.isPersonalChatScope(sessionId: chatSessionId)
+      || syncService.botChatId(for: chatSessionId) != nil { throw error }
+    source = try await workChatStagedDraftImage { offset in
+      guard owner.isCurrent(in: syncService) else { throw workChatDraftImageRestoreError }
+      return try await syncService.chatAttachmentChunk(
+        path: ref.path, offset: offset, length: nil, chatSessionId: nil,
+        targetProjectId: chat?.projectId ?? projectId,
+        targetProjectRootPath: chat?.rootPath ?? projectRootPath
+      )
+    }
   }
-  guard let source = WorkChatAttachmentImagePreview.decodedDataUrl(
-          dataUrl,
-          maxBytes: workChatInputAttachmentMaxBytes
-        ),
+  guard owner.isCurrent(in: syncService),
         let display = WorkChatAttachmentImagePreview.downsampledImage(
           data: source.data,
           maxPixelSize: 2400
@@ -741,6 +759,39 @@ func workChatInputAttachment(
   }
   attachment.hostRef = ref
   return attachment
+}
+
+/// A partial reply must never count as a restored image, even if ImageIO
+/// could render a thumbnail from the prefix.
+@MainActor
+func workChatStagedDraftImage(
+  read: (Int) async throws -> ChatAttachmentChunk
+) async throws -> (data: Data, mimeType: String) {
+  var data = Data()
+  var total: Int?
+  while true {
+    try Task.checkCancellation()
+    let chunk = try await read(data.count)
+    guard chunk.offset == data.count,
+          chunk.totalBytes <= workChatInputAttachmentMaxBytes,
+          chunk.totalBytes > data.count,
+          total == nil || total == chunk.totalBytes,
+          chunk.byteLength > 0, chunk.byteLength <= chunk.totalBytes - data.count,
+          let bytes = Data(base64Encoded: chunk.base64), bytes.count == chunk.byteLength else {
+      throw workChatDraftImageRestoreError
+    }
+    total = chunk.totalBytes
+    data.append(bytes)
+    guard chunk.eof == (data.count == chunk.totalBytes) else { throw workChatDraftImageRestoreError }
+    if chunk.eof { break }
+  }
+  guard let image = CGImageSourceCreateWithData(data as CFData, nil),
+        CGImageSourceGetStatus(image) == .statusComplete,
+        let type = CGImageSourceGetType(image),
+        let mime = UTType(type as String)?.preferredMIMEType, mime.hasPrefix("image/") else {
+    throw workChatDraftImageRestoreError
+  }
+  return (data, mime)
 }
 
 private let workChatDraftImageRestoreError = NSError(
@@ -1740,7 +1791,7 @@ private struct WorkChatAttachmentChip: View {
     }
 
     // The chat's own machine first: a chat on an ADE Cloud computer or a
-    // second computer keeps its files there, not on the focused machine.
+    // second computer keeps its files there, not on the workspace owner.
     if let chatSessionId, !chatSessionId.isEmpty,
        let dataUrl = try? await syncService.chatScopedImageDataUrl(sessionId: chatSessionId, path: attachment.path),
        let image = WorkChatAttachmentImagePreview.image(fromDataUrl: dataUrl, maxPixelSize: maxPixelSize) {

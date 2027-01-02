@@ -65,6 +65,8 @@ export type GitSyncArgs = {
   laneId: string;
   mode?: GitSyncMode;
   baseRef?: string;
+  /** When true (CLI `daex git sync`), reject with a conflict error instead of returning silently for UI conflict banners. */
+  failOnConflict?: boolean;
 };
 
 export type GitPullArgs = {
@@ -625,6 +627,8 @@ export type GitHubAccountAppSetupAction = GithubAppSetupAction;
 export type GitHubAccountAppSignInStartArgs = {
   /** `install`: GitHub's Install & Authorize page. `authorize`: sign in only. `auto`: the server picks. Left out: sign in only (an older client's flow). */
   mode?: "auto" | "install" | "authorize";
+  /** True when switching GitHub accounts so GitHub shows its account chooser (`prompt=select_account`). */
+  pickAccount?: boolean;
 };
 
 export type GitHubAccountAppSignInStartResult =

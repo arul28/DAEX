@@ -1,25 +1,14 @@
 /**
- * "Is this provider signed in on ADE Cloud for this account?", for a caller
- * outside Settings (the pre-send sign-in card of a cloud chat, B14-15): the
- * same answer the ADE Cloud tiles give (`adeCloudTile`), from the account's
- * sign-ins, its saved ADE Cloud keys and its Claude passes.
- *
- * Account-level: the reads take no pin. The account's sign-ins, keys and
- * passes are the same from every computer of the account, so the answer
- * does not depend on which machine the tab is bound to. On a tab bound to
- * ADE Cloud, which has no computer to ask, the desktop reads the sign-ins on
- * this computer (`callProviderLogins` in the preload); ADE Web has no computer
- * there and answers "not known", so no card. Two reads per call, on demand;
- * no timer and no poll.
- *
- *   const parts = await readAdeCloudSignInParts();
- *   const answer = adeCloudProviderSignIn("codex", parts);
- *   if (answer.state === "not_signed_in") showSignInCard(answer.line, answer.action);
+ * Pre-send check for sign-ins shared by the account. Only a definite missing
+ * sign-in holds Send. A per-computer login is checked on the target after launch.
  */
 import type { CloudSignInStatus } from "../../../../../shared/cloudSignIns";
 import { expectedErrorKind } from "../../../../../shared/expectedError";
 import { isProviderLoginProvider, type ProviderLoginProvider, type ProviderLoginStatus } from "../../../../../shared/types/providerLogins";
 import {
+  ANTIGRAVITY_CLOUD_SIGN_IN,
+  CLAUDE_CLOUD_SIGN_IN,
+  CODEX_CLOUD_SIGN_IN,
   adeCloudTile,
   type AdeCloudAccountPart,
   type AdeCloudCloudPart,
@@ -29,17 +18,15 @@ import { BRAND } from "../../../../../shared/brand";
 
 export type AdeCloudProviderSignIn =
   /** ADE Cloud can run this provider now. `via` says with what. */
-  | { state: "signed_in"; provider: ProviderLoginProvider; via: "sign_in" | "saved_key" | "claude_pass" | "cloud_computer"; line: string }
+  | { state: "signed_in"; provider: ProviderLoginProvider; via: "sign_in" | "saved_key" | "cloud_computer"; line: string }
   /** It can't: `line` says why in plain words, `action` the way out (null: nothing to press here). */
   | { state: "not_signed_in"; provider: ProviderLoginProvider; line: string; action: AdeCloudTileAction | null }
   /** The account could not be read, or this is not a provider ADE Cloud signs in. Don't hold Send on it. */
   | { state: "unknown"; provider: string; line: string };
 
 /**
- * The pure answer from reads the caller already has. `cloud` is what one
- * cloud computer reported, when the caller has it; without it a provider
- * that needs a sign-in on the cloud computer itself reads as not signed in
- * there yet.
+ * `cloud` is the status reported by a specific cloud computer, when available.
+ * Claude uses native sign-in on the target, so the account cannot gate Send.
  */
 export function adeCloudProviderSignIn(
   provider: string,
@@ -50,6 +37,19 @@ export function adeCloudProviderSignIn(
     now?: number;
   },
 ): AdeCloudProviderSignIn {
+  if (provider === "claude") return { state: "unknown", provider, line: CLAUDE_CLOUD_SIGN_IN };
+  if (provider === "codex") {
+    const hasKey = parts.saved?.some((entry) => entry.id === "codex" && entry.saved) === true;
+    return hasKey
+      ? { state: "signed_in", provider: "codex", via: "saved_key", line: "Copied key" }
+      : { state: "unknown", provider, line: CODEX_CLOUD_SIGN_IN };
+  }
+  if (provider === "antigravity") {
+    const hasKey = parts.saved?.some((entry) => entry.id === "antigravity" && entry.saved) === true;
+    return hasKey
+      ? { state: "signed_in", provider: "antigravity", via: "saved_key", line: "Copied key" }
+      : { state: "unknown", provider, line: ANTIGRAVITY_CLOUD_SIGN_IN };
+  }
   if (!isProviderLoginProvider(provider)) {
     return { state: "unknown", provider, line: `${BRAND.CLOUD_NAME} doesn't keep a sign-in for this provider.` };
   }
@@ -58,15 +58,13 @@ export function adeCloudProviderSignIn(
     account: parts.account,
     cloud: parts.cloud ?? { state: "no_computer" },
     saved: parts.saved,
-    keyringIsThisComputer: false,
     now: parts.now ?? Date.now(),
   });
   const line = tile.facts[0]?.text ?? tile.chipLabel;
   if (tile.state === "connected") {
     const via = tile.source === "saved-key" ? "saved_key"
-      : provider === "claude" ? "claude_pass"
-        : tile.row === "F1" || tile.row === "T5" ? "cloud_computer"
-          : "sign_in";
+      : tile.row === "F1" || tile.row === "T5" ? "cloud_computer"
+        : "sign_in";
     return { state: "signed_in", provider, via, line };
   }
   if (tile.state === "sign-in") return { state: "not_signed_in", provider, line, action: tile.action };

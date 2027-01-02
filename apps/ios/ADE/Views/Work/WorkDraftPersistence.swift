@@ -632,12 +632,9 @@ enum WorkActiveSendModeStore {
   }
 }
 
-/// In-progress answers for a still-open question request, persisted per request
-/// id. The card's selections and freeform text were plain `@State`, so backing
-/// out of a chat to check something in the transcript — the exact reason a user
-/// minimizes the card — silently discarded everything they had picked or typed.
-/// Same storage shape as `WorkComposerDraftStore`: one JSON dictionary under a
-/// versioned key, bounded and evicted oldest-first.
+/// Work chat saves answers per session, request and occurrence so minimizing
+/// a card preserves its draft. Callers without an occurrence use the request ID.
+/// The versioned dictionary is bounded and evicts the oldest entries first.
 enum WorkQuestionDraftStore {
   struct Snapshot: Codable, Equatable {
     var selections: [String: Set<String>] = [:]
@@ -680,9 +677,15 @@ enum WorkQuestionDraftStore {
   /// subsequent keystroke into a visible stall.
   private static let maxValueLength = 20_000
 
-  static func load(_ requestId: String) -> Snapshot? {
+  /// Scope the entry itself, including empty autosaves and late clears. Never
+  /// attribute an older, unscoped draft to a session we cannot verify.
+  private static func key(_ requestId: String, occurrence: String?) -> String {
+    occurrence.map { "occurrence:\($0)" } ?? requestId
+  }
+
+  static func load(_ requestId: String, occurrence: String? = nil) -> Snapshot? {
     guard !requestId.isEmpty else { return nil }
-    return loadAll()[requestId]?.snapshot
+    return loadAll()[key(requestId, occurrence: occurrence)]?.snapshot
   }
 
   /// An account left this phone: every unsent answer to its chats' questions goes.
@@ -705,26 +708,27 @@ enum WorkQuestionDraftStore {
     return bounded
   }
 
-  static func save(_ rawSnapshot: Snapshot, for requestId: String) {
+  static func save(_ rawSnapshot: Snapshot, for requestId: String, occurrence: String? = nil) {
     guard !requestId.isEmpty else { return }
     guard !rawSnapshot.isEmpty else {
-      clear(requestId)
+      clear(requestId, occurrence: occurrence)
       return
     }
+    let id = key(requestId, occurrence: occurrence)
     let snapshot = bounded(rawSnapshot)
     var map = loadAll()
     // Autosave runs on a keystroke debounce; skip the write when the answer is
     // unchanged so idle typing pauses cost nothing.
-    if map[requestId]?.snapshot == snapshot { return }
-    map[requestId] = Stored(snapshot: snapshot, updatedAt: Date().timeIntervalSince1970)
+    if map[id]?.snapshot == snapshot { return }
+    map[id] = Stored(snapshot: snapshot, updatedAt: Date().timeIntervalSince1970)
     map = WorkDefaultsJSONMap.evictingOldest(map, keeping: maxEntries, updatedAt: \.updatedAt)
     WorkDefaultsJSONMap.persist(map, under: storageKey)
   }
 
-  static func clear(_ requestId: String) {
+  static func clear(_ requestId: String, occurrence: String? = nil) {
     guard !requestId.isEmpty else { return }
     var map = loadAll()
-    guard map.removeValue(forKey: requestId) != nil else { return }
+    guard map.removeValue(forKey: key(requestId, occurrence: occurrence)) != nil else { return }
     WorkDefaultsJSONMap.persist(map, under: storageKey)
   }
 

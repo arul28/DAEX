@@ -339,7 +339,7 @@ describe("simHelperClient protocol", () => {
       await vi.waitFor(() => expect(child.lines()).toHaveLength(1));
       child.emit("exit", null, "SIGKILL");
 
-      expect(seen).toContainEqual({ type: SIM_HELPER_EXITED_EVENT, pid: 5150, code: null, signal: "SIGKILL" });
+      expect(seen).toContainEqual({ type: SIM_HELPER_EXITED_EVENT, hadPending: true, pid: 5150, code: null, signal: "SIGKILL" });
     } finally {
       client.dispose();
     }

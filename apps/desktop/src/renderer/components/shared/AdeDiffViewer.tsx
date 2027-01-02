@@ -185,7 +185,8 @@ function ViewerState({
 /** Pierre's line-count options: unchanged runs longer than the threshold collapse, and each expand click reveals this many lines. */
 const COLLAPSED_CONTEXT_THRESHOLD = 12;
 const EXPANSION_LINE_COUNT = 20;
-const IGNORE_WHITESPACE_PARSE_OPTIONS = { ignoreWhitespace: true } as const;
+const DEFAULT_PARSE_DIFF_OPTIONS = { preferredDiffLib: "@pierre/patches" } as const;
+const IGNORE_WHITESPACE_PARSE_OPTIONS = { preferredDiffLib: "@pierre/patches", ignoreWhitespace: true } as const;
 const COMPACT_VIRTUAL_METRICS: VirtualFileMetrics = { ...DEFAULT_VIRTUAL_FILE_METRICS, lineHeight: 18 };
 const DEFAULT_VIRTUAL_METRICS: VirtualFileMetrics = { ...DEFAULT_VIRTUAL_FILE_METRICS, lineHeight: 20 };
 
@@ -477,7 +478,9 @@ export const AdeDiffViewer = forwardRef<AdeDiffViewerHandle, AdeDiffViewerProps>
       unsafeCSS: DIFF_UNSAFE_CSS,
       // Applies only when Pierre computes the diff from oldFile/newFile (the
       // chat turn diff panel); pre-parsed patches are filtered below.
-      ...(ignoreWhitespace ? { parseDiffOptions: IGNORE_WHITESPACE_PARSE_OPTIONS } : {}),
+      // `@pierre/patches` (WASM) avoids jsdiff's O(N*M) UI freezes on large
+      // rewritten files and falls back to jsdiff automatically if WASM fails.
+      parseDiffOptions: ignoreWhitespace ? IGNORE_WHITESPACE_PARSE_OPTIONS : DEFAULT_PARSE_DIFF_OPTIONS,
     }) as const,
     [find.expandAll, ignoreWhitespace, layout, lineNumbers, overflow, theme],
   );

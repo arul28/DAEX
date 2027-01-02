@@ -1,9 +1,12 @@
+import OSLog
 import SwiftUI
 import UIKit
 
+private let cloudDeleteRunLog = Logger(subsystem: "com.ade.ios", category: "cloud-delete")
+
 // The computer actions both the lane status sheet and the computer page run
-// (Clear caches, Free computer): one in-flight guard per computer across every
-// screen, a background task so a long free finishes when the app leaves the
+// (Clear caches, sign in again): one in-flight guard per computer across every
+// screen, a background task so a long one finishes when the app leaves the
 // front, and the words their confirms say.
 
 @MainActor
@@ -101,21 +104,149 @@ func cloudScoutDeleteRefusal(instanceId: String, machineKey: String?, botId: Str
     : "This is a \(Brand.botNoun)'s computer. To remove it, move or delete the \(Brand.botNoun) in its settings."
 }
 
-/// Deletes one computer on the account and waits until the server says it is gone.
+/// Deletes one computer that holds no lane, and waits until the server says it
+/// is gone. Its work is saved first; when it can't be, the person is asked.
 @MainActor
-func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bool, client: CloudServerClient) async throws -> CloudComputerOutcome {
-  guard try await client.deleteInstanceConfirmed(instanceId) else {
-    return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if the computer is still there, delete it again.")
+func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bool, laneOwned: Bool = false, client: CloudServerClient) async -> CloudComputerOutcome {
+  switch await CloudComputerDeletion.run(client: client, instanceId: instanceId, name: isBorrowed ? "the borrowed computer" : "this computer") {
+  case .gone: break
+  case .kept: return CloudComputerOutcome(ok: false, message: "You kept it.")
+  case .stays(let why, _): return CloudComputerOutcome(ok: false, message: why)
   }
   // The account server takes a deleted computer off the account's
   // machines itself; drop this phone's copy of the row to match.
   if let machineKey { AccountService.shared.dropMachineLocally(machineKey: machineKey) }
+  let stays = laneOwned ? CloudBorrowedDeleteWords.laneBorrowerStays : CloudBorrowedDeleteWords.borrowerStays
   return CloudComputerOutcome(
     ok: true,
     message: isBorrowed
-      ? CloudBorrowedDeleteWords.borrowerStays
+      ? stays
       : "Deleted on \(Brand.cloudName) and removed from \(Brand.name)."
   )
+}
+
+// MARK: - The account's delete of one computer
+
+/// The controller on top of the app's screen. Nil while one appears, goes away, or is a menu.
+@MainActor
+func adeFrontMostController() -> UIViewController? {
+  let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+  let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+  guard var front = scene?.keyWindow?.rootViewController else { return nil }
+  while let next = front.presentedViewController { front = next }
+  let isMenu = String(describing: type(of: front)).contains("ContextMenu")
+  return isMenu || front.isBeingPresented || front.isBeingDismissed ? nil : front
+}
+
+/// Deletes a computer on the account. The server saves its work first; when it
+/// can't, nothing goes and the person is asked once more.
+@MainActor
+enum CloudComputerDeletion {
+  enum End: Equatable {
+    case gone(withoutCopy: Bool)
+    /// The person kept it at the last question.
+    case kept
+    /// `later`: nothing broke, it can't go yet.
+    case stays(String, later: Bool)
+  }
+
+  private static var underWay: Set<String> = []
+
+  static func run(
+    client: CloudServerClient,
+    instanceId: String,
+    name: String,
+    keepChats: Bool = false,
+    /// Chats of it stay, so the question names what of them can be lost.
+    chatsMayStay: Bool = false,
+    onlyIfRestedAt: Double? = nil,
+    /// The check that this delete counts on is good until then.
+    onlyBefore: Date? = nil,
+    ask: (_ title: String, _ message: String) async -> Bool? = { await CloudDeleteAsk.confirm(title: $0, message: $1, confirm: "Delete without a copy") }
+  ) async -> End {
+    guard underWay.insert(instanceId).inserted else { return .stays("It is being deleted already.", later: true) }
+    defer { underWay.remove(instanceId) }
+    var withoutCopy = false
+    while true {
+      if let onlyBefore, Date() >= onlyBefore {
+        return .stays("The check of this computer is too old to delete it now, so \(Brand.name) kept it.", later: true)
+      }
+      do {
+        // Both tries count on the same rest: a start since then refuses each of them.
+        guard try await client.deleteInstanceConfirmed(instanceId, keepChats: keepChats, onlyIfRestedAt: onlyIfRestedAt, withoutCopy: withoutCopy) else {
+          return .stays("\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if the computer is still there, delete it again.", later: true)
+        }
+        return .gone(withoutCopy: withoutCopy)
+      } catch CloudServerClient.Failure.refused(let code, let message, _) where code == CloudRefusalCode.workNotSaved && !withoutCopy {
+        let why = cloudPhoneWords(message) ?? "\(Brand.name) couldn't save its work."
+        let chats = keepChats || chatsMayStay ? " Unsaved chats and recent messages may be lost." : ""
+        switch await ask("\(Brand.name) couldn't save a copy of \(name)", "\(why) If you delete it now, work that isn't on GitHub is gone.\(chats)") {
+        case true?: withoutCopy = true
+        case false?: return .kept
+        case nil: return .stays("\(why) Nothing was deleted.", later: false)
+        }
+      } catch CloudServerClient.Failure.refused(let code, let message, _)
+        where CloudRefusalCode.deleteWaits.contains(code) || code == CloudRefusalCode.tryAgain || code == CloudRefusalCode.deleting {
+        return .stays(cloudPhoneWords(message) ?? "It changed since the check. Delete it again to see what.", later: true)
+      } catch CloudServerClient.Failure.transport {
+        // The answer was lost, not the delete: the server finishes one it took.
+        if await client.isGoneSoon(instanceId) { return .gone(withoutCopy: withoutCopy) }
+        return .stays("\(Brand.name) didn't get an answer. The delete can still finish: look again in a minute.", later: true)
+      } catch {
+        cloudDeleteRunLog.notice("delete failed place=cloud error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
+        return .stays(cloudServerFailureMessage(error), later: false)
+      }
+    }
+  }
+}
+
+/// The last question about a computer whose work couldn't be saved. Its delete
+/// has no sheet of its own any more, so it shows over what is on screen.
+@MainActor
+final class CloudDeleteAsk: UIAlertController {
+  private var answer: ((Bool?) -> Void)?
+  private static var last: Task<Bool?, Never>?
+
+  /// One question at a time. Nil: it couldn't be shown, or went with no answer.
+  static func confirm(title: String, message: String, confirm: String) async -> Bool? {
+    let before = last
+    let mine = Task { @MainActor () -> Bool? in
+      _ = await before?.value
+      return await show(title: title, message: message, confirm: confirm)
+    }
+    last = mine
+    return await mine.value
+  }
+
+  private static func show(title: String, message: String, confirm: String) async -> Bool? {
+    // A sheet that closes now, or an app in the background: a question there would be lost.
+    var found: UIViewController?
+    while found == nil {
+      if UIApplication.shared.applicationState == .active { found = adeFrontMostController() }
+      if found == nil {
+        guard (try? await Task.sleep(for: .milliseconds(200))) != nil else { return nil }
+      }
+    }
+    guard let front = found else { return nil }
+    return await withCheckedContinuation { continuation in
+      let alert = CloudDeleteAsk(title: title, message: message, preferredStyle: .alert)
+      alert.answer = { continuation.resume(returning: $0) }
+      alert.addAction(UIAlertAction(title: "Keep it", style: .cancel) { _ in alert.finish(false) })
+      alert.addAction(UIAlertAction(title: confirm, style: .destructive) { _ in alert.finish(true) })
+      front.present(alert, animated: true)
+    }
+  }
+
+  private func finish(_ value: Bool?) {
+    answer?(value)
+    answer = nil
+  }
+
+  override func viewDidDisappear(_ animated: Bool) {
+    super.viewDidDisappear(animated)
+    // A tap answers right after this. With none, what it was over closed it.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.finish(nil) }
+  }
 }
 
 /// "Sign in again" on a computer that lost its DAEX sign-in, from any screen:
@@ -154,31 +285,11 @@ func cloudHeldDeleteBody(_ words: CloudIdleHeldWords, instanceId: String, sync: 
   return cloudPrependingBorrowedDelete(sync.cloudBorrowedInstances(onComputer: instanceId), subject: .computer, to: words.confirmBody)
 }
 
-/// What the Clear caches and Free computer confirms say, on every screen.
+/// What the Clear caches confirm says, on every screen.
 enum CloudComputerActionWords {
   static func clearTitle(_ name: String) -> String { "Clear caches on \(name)?" }
 
   static func clearBody(awake: Bool) -> String {
     "\(awake ? "\(Brand.name) deletes" : "\(Brand.name) wakes the computer, then deletes") package and build caches. Repositories, dependencies, images and emulators stay."
-  }
-
-  static func freeTitle(_ name: String, mac: Bool) -> String {
-    mac ? "Delete the Mac of \(name) and its drive?" : "Free the computer of \(name)?"
-  }
-
-  static func freeButton(mac: Bool) -> String { mac ? "Delete the Mac" : "Free the computer" }
-
-  static func freeBody(mac: Bool, awake: Bool) -> String {
-    if mac {
-      // What costs credits and what is lost (desktop's Mac confirm).
-      return "\(awake ? "" : "Starts the Mac first, which uses credits for a few minutes. ")The lane's work is pushed to GitHub; anything else on the drive is gone. The lane and its chats stay."
-    }
-    return "\(Brand.name) pushes its work to GitHub, then removes the computer. The lane and its chats stay."
-  }
-
-  static func freed(_ name: String, mac: Bool) -> String { mac ? "Deleted \(name)'s Mac" : "Freed \(name)'s computer" }
-  static func kept(_ name: String, mac: Bool) -> String { mac ? "Kept \(name)'s Mac" : "Kept \(name)'s computer" }
-  static func freedDetail(mac: Bool) -> String {
-    mac ? "The lane and its chats stay. Your next message starts a new Mac." : "The lane and its chats stay. Your next message makes a new computer."
   }
 }

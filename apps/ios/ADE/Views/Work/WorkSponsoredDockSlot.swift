@@ -1,16 +1,28 @@
 import SwiftUI
 
+#if DEBUG
+extension EnvironmentValues {
+  @Entry var previewCliAd: CloudSponsoredAd? = nil
+}
+#endif
+
 // MARK: - The dock above the prompt box
 
 private let workSponsoredCardStops: Set<String> = ["off", "plan", "country", "consent", "not_cloud", "notice", "unverified"]
 private let workSponsoredRoutedNotCloudTries = 3
+
+private struct WorkSponsoredTimedPoll: Equatable {
+  let turnKey: String
+  let everyMinutes: Int
+  let activeMinutes: Int
+}
 
 /// Reference box kept up to date with the latest `WorkSponsoredDockSlot` inputs so long-running
 /// timed/routed polling tasks always read fresh transcript/turn/card state without restarting on every token.
 @MainActor
 private final class WorkSponsoredDockLiveContext {
   var instanceId: String?
-  var events: [WorkChatEnvelope] = []
+  weak var thread: ChatThreadModel?
   var turn: CloudSponsoredTurn?
   var sentTurn: CloudSponsoredSentTurn?
   var turnActive = false
@@ -23,8 +35,8 @@ private final class WorkSponsoredDockLiveContext {
 
 /// Directly above the prompt box: shows
 /// 1. a running turn's mid-turn timed card (`phase: "timed"`), OR
-/// 2. the latest finished reply's docked card (`above_prompt`, hydrated on Frame 1 from `readyAds`), OR
-/// 3. a parent chat's routed card (`phase: "routed"`, yielding to any primary card) when its agent spun up a DAEX Cloud lane.
+/// 2. a card claimed at Send or the latest finished reply’s docked card, OR
+/// 3. a parent chat's routed card (`phase: "routed"`, yielding to any workspace card) when its agent spun up a DAEX Cloud lane.
 struct WorkSponsoredDockSlot: View {
   /// The ADE Cloud lane computer of a chat that may show cards; nil elsewhere.
   let instanceId: String?
@@ -42,10 +54,16 @@ struct WorkSponsoredDockSlot: View {
   var holdsPhone = false
   /// Human-readable title for the "Why am I seeing this?" sheet.
   var chatTitle: String? = nil
-  /// Transcript events for `phase: "timed"` / `phase: "routed"` context messages.
-  var events: [WorkChatEnvelope] = []
+  /// Reference to the chat thread model, read lazily via `untrackedFrame` in
+  /// `phase: "timed"` / `phase: "routed"` tasks without storing `[WorkChatEnvelope]`
+  /// on the SwiftUI `View` struct (prevents AttributeGraph deep array diffs).
+  var thread: ChatThreadModel? = nil
   /// Running turn with `turnId` for `phase: "timed"`.
   var sentTurn: CloudSponsoredSentTurn? = nil
+  var cli = false
+  #if DEBUG
+  @Environment(\.previewCliAd) private var previewCliAd
+  #endif
   @ObservedObject private var store = CloudSponsoredStore.shared
   @ObservedObject private var accountStore = AccountCloudStore.shared
   /// The latest finished reply's card, kept while the next turn runs.
@@ -63,18 +81,39 @@ struct WorkSponsoredDockSlot: View {
   private var routedPlaceId: String { "\(sessionId)#routed" }
   private var turnKey: String? { turn.map { CloudSponsoredStore.turnKey(chatId: sessionId, turnId: $0.turnId) } }
   private var cardRules: CloudSponsoredCardRules? { accountStore.account?.sponsoredCards }
-  private var hasPrimaryTarget: Bool { instanceId != nil || holdsPhone || freeModels != nil }
+  private var hasPrimaryTarget: Bool {
+    #if DEBUG
+    // The fixture has no live computer. Keep presence and warm-up requests off the network.
+    if previewCliAd != nil { return true }
+    #endif
+    return instanceId != nil || holdsPhone || freeModels != nil
+  }
+
+  private var timedPoll: WorkSponsoredTimedPoll? {
+    guard turnActive, !waitingOnPerson, hasPrimaryTarget, store.appActive, slot.chatVisible,
+          let sentTurn, store.stoppedTimedTurnByChat[sessionId] != sentTurn.turnId,
+          freeModels?.granted ?? cloudChatAdsOn() else { return nil }
+    let key = CloudSponsoredStore.turnKey(chatId: sessionId, turnId: sentTurn.turnId)
+    if let rules = cardRules, let timed = rules.timed {
+      return WorkSponsoredTimedPoll(turnKey: key, everyMinutes: timed.everyMinutes, activeMinutes: rules.activeMinutes)
+    }
+    // Free Models can receive timed cards even outside the general rollout.
+    guard freeModels != nil else { return nil }
+    return WorkSponsoredTimedPoll(turnKey: key, everyMinutes: 15, activeMinutes: 5)
+  }
 
   /// The account shows docked reply cards here: its yes, in the docked format.
   private var docked: Bool {
-    if let freeModels { return freeModels.granted && freeModels.format == .abovePrompt }
-    guard instanceId != nil || holdsPhone else { return false }
-    return cloudChatAdsOn() && cloudChatAdsFormat() == .abovePrompt
+    guard hasPrimaryTarget, freeModels?.granted ?? cloudChatAdsOn() else { return false }
+    let format = freeModels?.format ?? cloudChatAdsFormat()
+    // A Send that claimed the dock stays there through reply-end, including its proof after X.
+    return cli || format == .abovePrompt || (format != .inline && turnKey.map { store.displayedAtSend.contains($0) } == true)
   }
 
   private var wanted: Bool {
-    guard docked, let turn, let turnKey, store.noticeTurns[turnKey] == nil else { return false }
-    return turn.isFresh() && !store.hiddenTurns.contains(turnKey) && store.appActive && slot.chatVisible
+    guard !waitingOnPerson, docked, let turn, let turnKey, store.noticeTurns[turnKey] == nil else { return false }
+    guard turn.isFresh(), !store.sendInFlight.contains(turnKey), store.appActive, slot.chatVisible else { return false }
+    return store.displayedAtSend.contains(turnKey) || (!store.hiddenTurns.contains(turnKey) && store.placeFree(forChat: sessionId))
   }
 
   private var replyWhyContext: WorkSponsoredWhyContext {
@@ -82,6 +121,7 @@ struct WorkSponsoredDockSlot: View {
       freeModels: freeModels,
       holdsPhone: holdsPhone,
       instanceId: instanceId,
+      chatId: sessionId,
       chatTitle: chatTitle,
       timed: false
     )
@@ -92,6 +132,7 @@ struct WorkSponsoredDockSlot: View {
       freeModels: freeModels,
       holdsPhone: holdsPhone,
       instanceId: instanceId,
+      chatId: sessionId,
       chatTitle: chatTitle,
       timed: true
     )
@@ -106,17 +147,16 @@ struct WorkSponsoredDockSlot: View {
 
   private var shownReply: WorkSponsoredPlacedAd? {
     guard !waitingOnPerson, hasPrimaryTarget, shownTimed == nil else { return nil }
-    // Hydrate synchronously on Frame 1 from readyAds if `kept` hasn't been populated yet.
-    let candidate: WorkSponsoredPlacedAd?
-    if let kept, kept.turnId == turn?.turnId || turnActive {
+    let candidate: WorkSponsoredPlacedAd
+    if let id = sentTurn?.turnId ?? turn?.turnId,
+       let ad = store.displayAd(for: CloudSponsoredStore.turnKey(chatId: sessionId, turnId: id), format: .abovePrompt) {
+      candidate = WorkSponsoredPlacedAd(turnKey: CloudSponsoredStore.turnKey(chatId: sessionId, turnId: id), turnId: id, ad: ad, format: .abovePrompt)
+    } else if let kept, turnActive {
       candidate = kept
-    } else if docked, let turn, let turnKey, let ad = store.displayAd(for: turnKey, format: .abovePrompt) {
-      candidate = WorkSponsoredPlacedAd(turnKey: turnKey, turnId: turn.turnId, ad: ad, format: .abovePrompt)
     } else {
-      candidate = nil
+      return nil
     }
-    guard let candidate,
-          workSponsoredPlacedAllowed(candidate, slot: slot, store: store, account: accountStore, freeModels: freeModels) else { return nil }
+    guard workSponsoredPlacedAllowed(candidate, slot: slot, store: store, account: accountStore, freeModels: freeModels, cli: cli) else { return nil }
     return candidate
   }
 
@@ -124,6 +164,16 @@ struct WorkSponsoredDockSlot: View {
   private var isRoutedParent: Bool {
     guard let routed = cardRules?.routed else { return false }
     return routed.parentChats.contains(sessionId)
+  }
+
+  // A local routed parent has no own reply slot. The account answer runs
+  // through the normal consent card, without an own-computer ad request.
+  private var routedNotice: Bool? {
+    guard cli, !hasPrimaryTarget, isRoutedParent, !waitingOnPerson,
+          store.appActive, slot.chatVisible, !store.adsNoticeAnswered,
+          let ads = accountStore.account?.pricing?.ads, ads.available, !ads.noticeSeen,
+          !ads.serverDeliversNotice || ads.noticeDue == true else { return nil }
+    return ads.startsOn
   }
 
   private var shownRouted: (key: String, ad: CloudSponsoredAd, routed: CloudSponsoredRouted, proved: Bool)? {
@@ -143,29 +193,25 @@ struct WorkSponsoredDockSlot: View {
     return nil
   }
 
-  /// Shown only when the server confirmed the routed proof counted (`proved == true`).
-  private var routedLabel: String? {
-    guard let shown = shownRouted, shown.proved else { return nil }
-    if let name = cloudSponsoredLaneDisplayName(shown.routed.laneName) {
-      return "For \(name) on \(Brand.cloudName)"
-    }
-    return "For your \(Brand.cloudName) lane"
-  }
-
   var body: some View {
     let timed = shownTimed
+    let timedPoll = timedPoll
     let reply = shownReply
     let routed = shownRouted
     let wanted = wanted
     let testFlag = workSponsoredTest(freeModels: freeModels, account: accountStore)
     let _ = syncLiveContext(hasPrimaryCard: timed != nil || reply != nil, primaryReplyPending: primaryAskInFlight)
     VStack(spacing: 0) {
-      if let timed, store.placeFree(forChat: sessionId) {
+      if let notice = routedNotice, store.holder == routedPlaceId {
+        WorkSponsoredConsentCard(
+          confirmYes: accountStore.account?.sponsored?.confirmYes == true, format: .abovePrompt,
+          words: CloudBalanceWords(accountStore.account), notice: notice, adWords: CloudAdPriceWords(accountStore.account)
+        )
+      } else if let timed, store.placeFree(forChat: sessionId) {
         dockCardView(
           ad: timed.ad,
           test: testFlag,
           whyContext: timedWhyContext,
-          caption: nil,
           feedback: CloudSponsoredFeedbackTarget(chatId: sessionId, turnId: timed.key),
           onHide: {
             timedCard = nil
@@ -177,16 +223,21 @@ struct WorkSponsoredDockSlot: View {
           ad: reply.ad,
           test: testFlag,
           whyContext: replyWhyContext,
-          caption: nil,
           feedback: CloudSponsoredFeedbackTarget(chatId: sessionId, turnId: reply.turnId),
           onHide: { store.hide(chatId: sessionId, turnId: reply.turnId) }
         )
+        .id(reply.turnKey)
       } else if let routed, store.placeFree(forChat: sessionId, yields: true), store.holder == routedPlaceId || store.holder == nil {
         dockCardView(
           ad: routed.ad,
           test: testFlag,
-          whyContext: .routed(routed.routed, proved: routed.proved),
-          caption: routedLabel,
+          whyContext: WorkSponsoredWhyContext(
+            kind: .routed,
+            chatId: routed.routed.chatId,
+            chatTitle: cloudSponsoredLaneDisplayName(routed.routed.laneName),
+            isCurrentChat: routed.routed.chatId == sessionId,
+            proved: routed.proved
+          ),
           feedback: CloudSponsoredFeedbackTarget(chatId: routed.routed.chatId.isEmpty ? sessionId : routed.routed.chatId, turnId: routed.key),
           onHide: {
             routedCard = nil
@@ -197,11 +248,18 @@ struct WorkSponsoredDockSlot: View {
     }
     .frame(maxWidth: .infinity)
     .animation(.easeInOut(duration: 0.18), value: activeCardId)
-    .task(id: "\(activeCardId ?? "")|\(store.holder ?? "")") {
+    #if DEBUG
+    .onAppear {
+      if isRoutedParent, let previewCliAd {
+        routedCard = ("preview-routed", previewCliAd, CloudSponsoredRouted(instanceId: "child", laneName: "Checkout", chatId: "child-cli"), true, Date())
+      }
+    }
+    #endif
+    .task(id: "\(activeCardId ?? "")|\(routedNotice != nil)|\(store.holder ?? "")") {
       if timed != nil || reply != nil {
         store.release(routedPlaceId)
         store.hold(placeId, yields: false)
-      } else if routed != nil {
+      } else if routed != nil || routedNotice != nil {
         store.release(placeId)
         store.hold(routedPlaceId, yields: true)
       } else {
@@ -213,33 +271,29 @@ struct WorkSponsoredDockSlot: View {
     .onChange(of: turnActive) { _, active in
       if !active { timedCard = nil }
     }
-    // A newly finished reply replaces the kept card with its own, or with none.
-    .task(id: "\(turnKey ?? "")|\(turnKey.flatMap { store.displayAd(for: $0, format: .abovePrompt)?.id } ?? "")") {
-      guard let turn, let turnKey else { return }
-      if let ad = store.displayAd(for: turnKey, format: .abovePrompt) {
-        kept = WorkSponsoredPlacedAd(turnKey: turnKey, turnId: turn.turnId, ad: ad, format: .abovePrompt)
-      } else if kept?.turnKey != turnKey {
-        kept = nil
-      }
+    // Replace the previous card as soon as Send fills. X must not uncover an older card.
+    .onChange(of: reply?.key, initial: true) { _, _ in
+      if let reply { kept = reply }
+      else if !turnActive { kept = nil }
     }
     // Confirm the reply-end docked card on screen (writes proof & marks `shown_by`, 0 ms paint if pre-fetched).
-    .task(id: "\(turnKey ?? "")|\(wanted)|\(store.placeFree(forChat: sessionId))") {
-      guard wanted, let turn, let turnKey, store.placeFree(forChat: sessionId), !store.hasConfirmedTurn(turnKey) else { return }
+    .task(id: "\(turnKey ?? "")|\(wanted)") {
+      guard wanted, let turn, let turnKey, !store.hasConfirmedTurn(turnKey) else { return }
       primaryAskInFlight = true
       liveContext.primaryReplyPending = true
       defer {
         primaryAskInFlight = false
         liveContext.primaryReplyPending = false
       }
-      await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: .abovePrompt, freeModels: freeModels, store: store)
+      await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: .abovePrompt, freeModels: freeModels, store: store, cli: cli)
     }
     // Mid-turn timed card polling while a long cloud / Cloud iPhone / Free Models turn runs.
-    .task(id: "\(sessionId)|\(turnActive)|\(sentTurn?.turnId ?? "")|\(cardRules?.timed?.everyMinutes ?? 0)|\(waitingOnPerson)|\(slot.chatVisible)|\(store.appActive)") {
-      await pollTimedCards()
+    .task(id: timedPoll) {
+      if let timedPoll, let sentTurn { await pollTimedCards(timedPoll, turn: sentTurn) }
     }
     // Routed card polling for a parent chat (local or cloud) whose agent started a DAEX Cloud lane.
-    .task(id: "\(sessionId)|\(instanceId ?? "")|\(isRoutedParent)|\(cardRules?.routed?.gapMinutes ?? 0)|\(waitingOnPerson)|\(slot.chatVisible)|\(store.appActive)") {
-      await pollRoutedCards()
+    .task(id: "\(sessionId)|\(instanceId ?? "")|\(isRoutedParent)|\(routedNotice != nil)|\(cloudChatAdsOn())|\(cardRules?.routed?.gapMinutes ?? 0)|\(waitingOnPerson)|\(slot.chatVisible)|\(store.appActive)") {
+      if routedNotice == nil { await pollRoutedCards() }
     }
     .onDisappear {
       store.release(placeId)
@@ -252,21 +306,22 @@ struct WorkSponsoredDockSlot: View {
     ad: CloudSponsoredAd,
     test: Bool,
     whyContext: WorkSponsoredWhyContext,
-    caption: String?,
     feedback: CloudSponsoredFeedbackTarget?,
     onHide: @escaping () -> Void
   ) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      if let caption {
-        Text(caption)
-          .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(ADEColor.textMuted)
-          .padding(.horizontal, 6)
-      }
+    Group {
       if let gravity = ad.gravity {
         WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId, place: .dock, whyContext: whyContext, feedback: feedback, onHide: onHide)
       } else {
         WorkSponsoredDockCard(ad: ad, test: test, whyContext: whyContext, onHide: onHide)
+      }
+    }
+    // Keep the shared glass card readable above moving terminal text.
+    .background {
+      if cli {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .fill(ADEColor.cardBackground)
+          .allowsHitTesting(false)
       }
     }
     .padding(.bottom, 8)
@@ -275,7 +330,7 @@ struct WorkSponsoredDockSlot: View {
 
   private func syncLiveContext(hasPrimaryCard: Bool, primaryReplyPending: Bool) {
     liveContext.instanceId = instanceId
-    liveContext.events = events
+    liveContext.thread = thread
     liveContext.turn = turn
     liveContext.sentTurn = sentTurn
     liveContext.turnActive = turnActive
@@ -286,23 +341,18 @@ struct WorkSponsoredDockSlot: View {
     liveContext.freeModels = freeModels
   }
 
-  private func pollTimedCards() async {
-    guard liveContext.turnActive, !liveContext.waitingOnPerson, hasPrimaryTarget, store.appActive, slot.chatVisible,
-          let rules = cardRules, let timed = rules.timed, let initialSent = liveContext.sentTurn,
-          liveContext.freeModels?.granted == true || cloudChatAdsOn() else { return }
-    let targetTurnId = initialSent.turnId
-    let sentKey = CloudSponsoredStore.turnKey(chatId: sessionId, turnId: targetTurnId)
-    let everySec = Double(max(1, timed.everyMinutes)) * 60
-    let activeSec = Double(max(1, rules.activeMinutes)) * 60
+  private func pollTimedCards(_ poll: WorkSponsoredTimedPoll, turn: CloudSponsoredSentTurn) async {
+    let everySec = Double(max(1, poll.everyMinutes)) * 60
+    let activeSec = Double(max(1, poll.activeMinutes)) * 60
     // Wait until `everyMinutes` have elapsed since the turn started.
-    let elapsed = initialSent.startedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+    let elapsed = turn.startedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
     var waitSec = max(5, everySec - elapsed)
     var noTurnCount = 0
     while !Task.isCancelled {
       try? await Task.sleep(for: .seconds(waitSec))
       guard !Task.isCancelled, liveContext.turnActive, !liveContext.waitingOnPerson, store.appActive, slot.chatVisible else { return }
       // Wait for the turn's `phase: "send"` ask to finish before asking for a timed card (`ask:<turn>` mark).
-      await store.waitForSend(turnKey: sentKey)
+      await store.waitForSend(turnKey: poll.turnKey)
       guard !Task.isCancelled, liveContext.turnActive, !liveContext.waitingOnPerson, store.appActive, slot.chatVisible else { return }
       guard store.personActiveWithin(seconds: activeSec) else {
         waitSec = 30
@@ -316,24 +366,28 @@ struct WorkSponsoredDockSlot: View {
         waitSec = 60
         continue
       }
-      let currentTurnId = liveContext.sentTurn?.turnId ?? targetTurnId
-      let messages = cloudSponsoredRunningTurnMessages(liveContext.events, turnId: currentTurnId)
-      guard !messages.isEmpty else {
+      let messages = cloudSponsoredRunningTurnMessages(
+        liveContext.thread?.untrackedFrame?.transcript ?? [],
+        turnId: turn.turnId
+      )
+      guard cli || !messages.isEmpty else {
         waitSec = 30
         continue
       }
       let phoneId = await cloudPhoneIdForAd(sessionId: sessionId)
+      guard !Task.isCancelled, liveContext.sentTurn?.turnId == turn.turnId else { return }
       let answer: CloudSponsoredAdAnswer
       do {
         answer = try await client.sponsoredAd(
           instanceId: liveContext.instanceId,
           phoneId: phoneId,
           chatId: sessionId,
-          turnId: currentTurnId,
+          turnId: turn.turnId,
           phase: "timed",
           messages: messages,
           device: .current,
-          format: .abovePrompt
+          format: .abovePrompt,
+          cli: cli
         )
       } catch {
         cloudSponsoredLog.notice("sponsored timed ask failed error=\(CrashReporting.redactedErrorDescription(error), privacy: .public)")
@@ -343,7 +397,9 @@ struct WorkSponsoredDockSlot: View {
       guard !Task.isCancelled else { return }
       if let ad = answer.shownAd, let key = answer.key {
         timedCard = (key, ad)
-        if liveContext.freeModels != nil, AccountCloudStore.shared.account?.freeModels?.throttle != nil {
+        if liveContext.freeModels != nil,
+           let accountFree = AccountCloudStore.shared.account?.freeModels,
+           accountFree.throttle != nil || accountFree.hold != nil {
           SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
         }
         waitSec = max(everySec, (answer.retryInMs ?? 0) / 1000)
@@ -352,6 +408,11 @@ struct WorkSponsoredDockSlot: View {
         if noTurnCount >= 3 { return }
         waitSec = 60
       } else if let reason = answer.reason, workSponsoredCardStops.contains(reason) {
+        // `unverified` and `country` are network/location-scoped and recoverable when eligibility changes or the chat reopens.
+        if reason != "unverified" && reason != "country" {
+          store.stoppedTimedTurnByChat[sessionId] = turn.turnId
+        }
+        timedCard = nil
         return
       } else {
         waitSec = max(60, (answer.retryInMs ?? 0) / 1000)
@@ -362,10 +423,13 @@ struct WorkSponsoredDockSlot: View {
   private func routedContextMessages() -> [CloudSponsoredMessage] {
     if let turn = liveContext.turn, !turn.messages.isEmpty { return turn.messages }
     if let sent = liveContext.sentTurn, !sent.messages.isEmpty { return sent.messages }
-    return cloudSponsoredLastContextMessages(liveContext.events)
+    return cloudSponsoredLastContextMessages(liveContext.thread?.untrackedFrame?.transcript ?? [])
   }
 
   private func pollRoutedCards() async {
+    #if DEBUG
+    if previewCliAd != nil { return }
+    #endif
     guard liveContext.isRoutedParent, !liveContext.waitingOnPerson, store.appActive, slot.chatVisible, cloudChatAdsOn(),
           let rules = cardRules, let routed = rules.routed else { return }
     let gapSec = Double(max(1, routed.gapMinutes)) * 60
@@ -379,7 +443,7 @@ struct WorkSponsoredDockSlot: View {
         waitSec = 30
         continue
       }
-      // Match the exact renderer gate so we never request/prove a routed card while a primary card holds or is pending for this chat's dock.
+      // Match the exact renderer gate so we never request/prove a routed card while a workspace card holds or is pending for this chat's dock.
       guard !liveContext.hasPrimaryCard,
             !liveContext.primaryReplyPending,
             store.placeFree(forChat: sessionId, yields: true),
@@ -404,7 +468,7 @@ struct WorkSponsoredDockSlot: View {
           format: .abovePrompt
         )
         if answer.reason == "needs_text" {
-          // Re-check primary card gate before the proof-writing context request.
+          // Re-check workspace card gate before the proof-writing context request.
           guard !liveContext.hasPrimaryCard,
                 !liveContext.primaryReplyPending,
                 store.placeFree(forChat: sessionId, yields: true),
@@ -413,7 +477,7 @@ struct WorkSponsoredDockSlot: View {
             continue
           }
           let context = routedContextMessages()
-          guard !context.isEmpty else {
+          guard cli || !context.isEmpty else {
             waitSec = 60
             continue
           }
@@ -426,7 +490,8 @@ struct WorkSponsoredDockSlot: View {
             phase: "routed",
             messages: context,
             device: .current,
-            format: .abovePrompt
+            format: .abovePrompt,
+            cli: cli
           )
         }
         guard !Task.isCancelled else { return }
@@ -436,7 +501,13 @@ struct WorkSponsoredDockSlot: View {
           waitSec = max(gapSec, (answer.retryInMs ?? 0) / 1000)
         } else if answer.reason == "not_cloud" {
           notCloudCount += 1
-          if notCloudCount <= workSponsoredRoutedNotCloudTries || cloudSponsoredInFirstTurn(liveContext.events) {
+          let inFirstTurn = cloudSponsoredInFirstTurn(
+            liveContext.thread?.untrackedFrame?.transcript ?? [],
+            cli: cli,
+            sentTurn: liveContext.sentTurn,
+            turn: liveContext.turn
+          )
+          if notCloudCount <= workSponsoredRoutedNotCloudTries || inFirstTurn {
             waitSec = 60
           } else {
             return

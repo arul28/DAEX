@@ -13,7 +13,7 @@ import {
   totalBackgroundWork,
   type SessionBackgroundWork,
 } from "../../../shared/sessionCanonicalState";
-import { prWatchHint } from "../../../shared/prWatch";
+import { prWatchActivity } from "../../../shared/workGroups";
 import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { canonicalInputFromSummary, sessionCanonicalUiState } from "../../lib/terminalAttention";
 import { listSessionsCached } from "../../lib/sessionListCache";
@@ -110,7 +110,6 @@ function chatActivity(summary: AgentChatSessionSummary): LaneAgentActivity {
 const PROVIDER_LABELS: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
-  cursor: "Cursor",
   droid: "Droid",
   muse: PROVIDER_DISPLAY_NAME.muse,
   opencode: "OpenCode",
@@ -162,12 +161,12 @@ function liveWorkHint(
   // A live turn's own output is the better story than a job count.
   if (turnActive) return null;
   const work = backgroundWorkFromSummary(summary);
-  const total = totalBackgroundWork(work);
-  if (total <= 0) {
-    if (!summary.activePrWatch) return null;
-    const hint = prWatchHint(summary.activePrWatch);
-    return hint ? `Shipping ${hint}` : "Shipping";
+  // Match the Work row: real jobs take precedence, passive monitors do not.
+  if (summary.activePrWatch && !work?.workingCount) {
+    return prWatchActivity(summary.activePrWatch).detail;
   }
+  const total = totalBackgroundWork(work);
+  if (total <= 0) return null;
   const noun = (work?.workingCount ?? 0) > 0 ? "background job" : "monitor";
   return `${total} ${noun}${total === 1 ? "" : "s"} still running`;
 }

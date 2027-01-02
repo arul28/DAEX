@@ -21,7 +21,7 @@ import { isWebClientMode } from "../../../lib/webClientMode";
 import { Button } from "../../ui/Button";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
-import { ModernRow, ModernRows } from "../primitives";
+import { ModernRow, ModernRows, SettingsSubPageHeader } from "../primitives";
 import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
 import { ActionTierControl, ReadTierControl } from "./TierControls";
 import type { IntegrationStatusTone } from "./integrationAppShared";
@@ -265,25 +265,18 @@ export function MacAppDetailPage({
 
   return (
     <div className="ade-ig-page ade-app-page">
-      <header className="ade-app-hero">
-        <MacAppIcon id={id} size={56} />
-        <div className="ade-app-hero-text">
-          <h2>{meta.name}</h2>
-          <p>{meta.description}</p>
-        </div>
-        <div className="ade-app-hero-actions">
-          <Button
-            size="md"
-            variant="ghost"
-            casing="sentence"
-            aria-label="Refresh"
-            title="Refresh"
-            onClick={state.reload}
-          >
+      <SettingsSubPageHeader
+        icon={<MacAppIcon id={id} size={28} />}
+        iconKey={id}
+        title={meta.name}
+        subtitle={meta.description}
+        backLabel="Back to Integrations"
+        actions={(
+          <Button size="sm" variant="ghost" casing="sentence" aria-label="Refresh" title="Refresh" onClick={state.reload}>
             <ArrowsClockwise size={14} />
           </Button>
-        </div>
-      </header>
+        )}
+      />
 
       {state.hosts.length === 0 ? (
         <Banner

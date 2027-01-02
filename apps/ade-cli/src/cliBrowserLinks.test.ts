@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { formatBrowserObservation, formatAppControlObservation } from "./cliObservationFormat";
+import { formatBrowserObservation, formatAppControlObservation, renderKeyValues } from "./cliObservationFormat";
 import { formatCuaChanges, formatLocalCuaText, localCuaCall } from "./lib/cliCua";
 
 it("shows later link destinations without disclosing URL credentials, tokens or fragments", () => {
@@ -42,11 +42,12 @@ it("preserves non-secret query params and hashes in linkHint while redacting sec
       center: { x: 100, y: 80 },
     },
   ];
-  const rendered = formatBrowserObservation({ dom: { elements } });
+  const rendered = formatBrowserObservation({ dom: { elements, focusKey: "input||email|Email|#email" } });
   expect(rendered).toContain("app.example/docs?view=drafts&tab=2#pricing");
   expect(rendered).not.toMatch(/leak1|leak2|leak3/);
   expect(rendered).toContain("Invoice #1042");
   expect(rendered).toContain("Invoice #1043");
+  expect(rendered).toContain("input||email|Email|#email");
 });
 
 it("formats Apple tapElement as tap (N-01), allows 64 pure drags in batch fast path (N-02), and prints escalation detail", () => {
@@ -173,4 +174,20 @@ it("broadens localCuaCall across surfaces with flexible --text/--json placement 
   expect(compactDelta).toContain("gen 5 · +1 ~0 -1 · 40 unchanged");
   expect(compactDelta).toContain('[Order #7]');
   expect(compactDelta).toContain("- obs-1:e:9");
+});
+
+it("never truncates proof cite/cites lines in renderKeyValues --text output", () => {
+  const longCite = "![Lead activity and bare-icon filled-shape avatar morph across dark and light themes](ade-proof://f2a8e072-8b65-4359-adda-346a1105cb87)";
+  const secondCite = "![Recovered sidebar parity check with zero red badge](ade-proof://49245d07-c552-434f-97d7-79f739584168)";
+  const rendered = renderKeyValues("DAEX result", [
+    ["ok", true],
+    ["cite", longCite],
+    ["cites", [longCite, secondCite]],
+    ["summary", "x".repeat(140)],
+  ]);
+  expect(rendered).toContain(longCite);
+  expect(rendered).toContain(secondCite);
+  // Ordinary long values still truncate cleanly at 96 columns.
+  expect(rendered).toContain("...");
+  expect(rendered).not.toContain("x".repeat(120));
 });

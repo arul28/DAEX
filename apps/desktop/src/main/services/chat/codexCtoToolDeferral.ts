@@ -9,7 +9,7 @@ import type { CtoToolPack } from "../ai/tools/ctoToolPacks";
  * They live here rather than in `agentChatService` because nothing about them
  * needs the chat runtime: given a tool map and a set of loaded packs they are
  * a total function. Kept in their own module, a unit test for the defer rule
- * costs a zod import instead of the Cursor SDK pool, the Droid worker, the
+ * costs a zod import instead of the Droid worker, the
  * model registry and the whole chat graph. Every service-side type below is
  * imported `type`-only for the same reason.
  */

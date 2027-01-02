@@ -842,10 +842,9 @@ describe("mobile v2 machine targeting: apple build verbs, link, asc, and expo sk
     expect(refusal).not.toMatch(/fixture-secret|evil\.test/);
   });
 
-  it("preserves asc flags when targeting one machine", () => {
-    const targeted = extractMachineTargeting(parseCliArgs(["asc", "apps", "list", "--output", "json", "--machine", "Mac"]));
-    expect(targeted.options.machine).toBe("Mac");
-    expect(targeted.command).toEqual(["asc", "apps", "list", "--output", "json"]);
+  it("preserves asc flags and accepts proof commands when targeting one machine", () => {
+    expect(extractMachineTargeting(parseCliArgs(["asc", "apps", "list", "--output", "json", "--machine", "Mac"]))).toMatchObject({ options: { machine: "Mac" }, command: ["asc", "apps", "list", "--output", "json"] });
+    expect(extractMachineTargeting(parseCliArgs(["proof", "list", "--machine", "Studio"]))).toMatchObject({ options: { machine: "Studio" }, command: ["proof", "list"] });
   });
 
   it("daex link --machine forwards actions to the remote machine and mints its real ownership + envelope", async () => {
@@ -1195,10 +1194,10 @@ describe("borrowed DAEX Cloud runner CLI wire contract and flag safety", () => {
     expect(peekCloudRunnerOs(["apple", "window", "--size", "600x800"])).toBeNull();
     expect(peekCloudRunnerOs(["apple", "launch", "--os", "mac", "--", "--os", "linux"])).toBe("mac");
     expect(peekCloudRunnerOs(["shell", "start", "--title", "--os=mac", "--", "echo", "ok"])).toBeNull();
-    const win = extractCloudRunnerFlags(["apple", "window", "--size", "600x800", "--os", "mac"]);
-    expect(win).toEqual({ command: ["apple", "window", "--size", "600x800"], os: "mac", size: null });
-    const titled = extractCloudRunnerFlags(["shell", "start", "--title", "--os=mac", "--size", "auto", "--", "echo", "ok"]);
-    expect(titled).toEqual({ command: ["shell", "start", "--title", "--os=mac", "--", "echo", "ok"], os: null, size: "auto" });
+    expect(extractCloudRunnerFlags(["shell", "start", "--size", "c-4x16"])).toMatchObject({ size: "c-4x16" });
+    expect(extractCloudRunnerFlags(["app-control", "launch", "--size=vm-8x32"])).toMatchObject({ size: "vm-8x32" });
+    expect(extractCloudRunnerFlags(["apple", "window", "--size", "600x800", "--os", "mac"])).toEqual({ command: ["apple", "window", "--size", "600x800"], os: "mac", size: null });
+    expect(extractCloudRunnerFlags(["shell", "start", "--title", "--os=mac", "--size", "auto", "--", "echo", "ok"])).toEqual({ command: ["shell", "start", "--title", "--os=mac", "--", "echo", "ok"], os: null, size: "auto" });
     expect(() => extractCloudRunnerFlags(["app-control", "launch", "--size", "huge"])).toThrow(/--size takes/);
     // Full CLI plan for `daex apple window --size 600x800` must succeed cleanly.
     const parsedWin = extractMachineTargeting(parseCliArgs(["apple", "window", "--size", "600x800"]));
@@ -1372,7 +1371,7 @@ describe("daex new chat --machine cloud", () => {
           } else if (message.params?.arguments?.domain === "cloud") {
             const { action, args } = message.params.arguments;
             sent.push({ action, args });
-            const launch = { launchId: args.launch?.launchId, kind: "chat", phase: "running", stages: [], laneId: "lane-1", laneName: "Fix it", sessionId: args.launch?.launchId, queuedMessages: [], agentStarted: false };
+            const launch = { ...args.launch, phase: "running", stages: [], laneId: "lane-1", laneName: "Fix it", queuedMessages: [], agentStarted: false };
             result = { structuredContent: { domain: "cloud", action, result: action === "lane_launch" ? { launch, machine: { name: "Fix it" }, approvalUrl: null, madeByChat: "lead-1" } : null } };
           }
           socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
@@ -1391,25 +1390,28 @@ describe("daex new chat --machine cloud", () => {
   const chat = ["--provider", "codex", "--model", "openai/gpt-5.6-sol", "--prompt", "Fix it"];
 
   it.each([
+    ["new cli", ["new", "cli"], {}],
+    ["new chat in CLI mode", ["new", "chat", "--mode", "cli"], {}],
+    ["shell start-cli", ["shell", "start-cli", "--size", "medium"], { sizeId: "medium" }],
     ["new chat", ["new", "chat", "--mode", "chat", "--size", "medium"], { sizeId: "medium" }],
     ["new chat, with a reason that starts with dashes", ["new", "chat", "--size", "medium", "--why", "--machine=mac-mini can't run the tests"], { sizeId: "medium" }],
     ["new chat, on a Mac", ["new", "chat", "--os", "mac"], { os: "mac" }],
     ["chat create", ["chat", "create", "--size", "medium"], { sizeId: "medium" }],
     ["new chat, by kind and memory", ["new", "chat", "--type", "container", "--memory", "16"], { sizeId: "standard-16gb" }],
     ["chat create, by its own id beside the chat's own --type", ["chat", "create", "--type", "subagent", "--shape", "c-4x16"], { sizeId: "c-4x16" }],
-  ])("%s keeps the chat that ran it as the parent, and --no-wait returns once the launch started", async (_label, command, cloud) => {
+  ])("%s returns with --no-wait once the Cloud launch started", async (_label, command, cloud) => {
     const { socketPath, repo, sent } = await startCloudBrain();
     process.env.ADE_CHAT_SESSION_ID = "lead-1";
-    const run = await runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, "--machine", "cloud", "--no-wait", "--launch-id", LAUNCH, ...chat]);
-
+    const run = await runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, "--machine", "cloud", "--no-wait", "--launch-id", LAUNCH, ...(command.includes("start-cli") ? chat.slice(2) : chat)]);
     expect(sent.map((call) => call.action)).toEqual(["lane_launch_status", "lane_launch"]);
     const { launch, why } = sent[1]!.args;
     expect(launch).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it" });
     expect(why).toBe(command.includes("--why") ? command.at(-1) : undefined);
-    expect(launch.chat.create).toMatchObject({ orchestrationParentSessionId: "lead-1", spawnKind: "subagent" });
-    // Started, not finished; and the file no push carried there is named.
+    const cli = command.includes("cli") || command.includes("start-cli");
+    if (cli) expect(launch).toMatchObject({ kind: "cli", provider: "codex", modelId: chat[3], cli: { orchestrationParentSessionId: "lead-1", spawnKind: "subagent" } });
+    else expect(launch.chat.create).toMatchObject({ orchestrationParentSessionId: "lead-1", spawnKind: "subagent" });
     expect(run.exitCode).toBe(0);
-    expect(JSON.parse(run.output)).toMatchObject({ ok: true, launchId: LAUNCH, sessionId: LAUNCH, phase: "running", warning: expect.stringMatching(/1 uncommitted file/) });
+    expect(JSON.parse(run.output)).toMatchObject({ ok: true, launchId: LAUNCH, sessionId: cli ? null : LAUNCH, phase: "running", warning: expect.stringMatching(/1 uncommitted file/) });
   });
 
   // A tier's name goes as `size`. The older spellings of a resize go as `shape`, which the brain reads as they always
@@ -1454,11 +1456,10 @@ describe("daex new chat --machine cloud", () => {
     expect(sent).toEqual([]);
   });
 
-  it("makes its own launch id, and refuses a CLI session, a lane here and another chat's child before anything starts", async () => {
+  it("makes its own launch id, and refuses a lane here and another chat's child before anything starts", async () => {
     const { socketPath, repo, sent } = await startCloudBrain();
     process.env.ADE_CHAT_SESSION_ID = "lead-1";
     const run = (...args: string[]) => runCli(["--socket", socketPath, "--project-root", repo, "--json", "new", "chat", "--machine", "cloud", "--no-wait", ...args, ...chat]);
-    await expect(run("--mode", "cli")).rejects.toThrow(/starts from the DAEX app/);
     await expect(run("--lane", "lane-here")).rejects.toThrow(/leave out --lane/);
     await expect(run("--parent", "someone-else")).rejects.toThrow(/only to the chat that starts it/);
     expect(sent).toEqual([]);

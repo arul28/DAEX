@@ -106,8 +106,10 @@ export function isSameTurnProviderRetrySteer(event: AgentChatEvent): boolean {
   switch (event.deliveryState) {
     case "queued":
     case "inline":
+    case "submitted":
     case "accepted":
     case "processed":
+    case "unconfirmed":
     case "unprocessed":
       return true;
     case "delivered":
@@ -136,7 +138,7 @@ export function isProviderRetryTurnBoundary(event: AgentChatEvent): boolean {
 
 function providerFromRetryText(message: string): string {
   const lower = message.toLowerCase();
-  for (const provider of ["claude", "codex", "muse", "opencode", "cursor", "droid", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity"]) {
+  for (const provider of ["claude", "codex", "muse", "opencode", "droid", "pi", "qwen", "kimi", "grok", "copilot", "devin", "antigravity"]) {
     if (lower.includes(provider)) return provider;
   }
   return "provider";

@@ -21,7 +21,7 @@ import {
   type CloudMachine,
 } from "./adeCloud";
 import { cloudKnownSize, cloudTierUsesHours } from "./cloudTiers";
-import { cloudAdsViewOf, cloudPricingOf } from "./cloudAdPriceWords";
+import { cloudAdsViewOf, cloudComputerPriceOf, cloudPricingOf } from "./cloudAdPriceWords";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot } from "./types/chatLaunch";
 import type { AgentChatFileRef } from "./types/chat";
@@ -35,6 +35,7 @@ import {
 } from "../../../account-directory/src/cloud/contract";
 import { basenameCrossPlatform } from "./pathDisplay";
 import { allocateLaneColor } from "./laneColorPalette";
+import { ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, isAdeFreeModelId } from "./adeFreeModels";
 import { BRAND } from "./brand";
 
 export type { CloudLaneWithoutComputer } from "../../../account-directory/src/cloud/contract";
@@ -352,10 +353,10 @@ export function cloudLaneStartBlock(
     /** The size it starts at: a tier or a size's own id. */
     sizeId?: string | null;
     /**
-     * Pricing v3: the start carries a person's first chat message, which the
+     * Pricing v3: the start carries a person's first chat or CLI message, which the
      * server counts as the new computer's ad proof. A size free with ads (ads
      * on here, its ad price 0: Free's Small) then uses no credits, so it is
-     * not refused here. Never for a CLI, an agent or an automation.
+     * not refused here. Never for an agent or an automation.
      */
     personMessage?: boolean;
     /** A DAEX Cloud Mac start (`mac`): it always uses credits. */
@@ -392,6 +393,43 @@ export function cloudLaneStartBlock(
     return { code: "computer_limit", message: computerLimitSentence(detail), short: `You're using all ${detail.limit} cloud computers.` };
   }
   return null;
+}
+
+/**
+ * Whether an automatic event wake (such as a scout text wake, which carries no
+ * fresh interactive ad proof) is refused for lack of credits right now.
+ * Mirrors the account server's `eventWakeComputer` -> `wakeBlocker` ->
+ * `wakeRateMilli`: a paid Small (0 full rate) or a Free Small with a live
+ * 0-credit ad proof still wakes, while a Free Small without a live proof is
+ * refused at its full rate.
+ */
+export function cloudEventWakeOutOfCredits(
+  account: CloudAccountState | null | undefined,
+  options: {
+    instanceId?: string | null;
+    sizeId?: string | null;
+    os?: "linux" | "mac" | null;
+    nowMs?: number;
+  } = {},
+): boolean {
+  if (!account) return false;
+  const { extraHours } = account as Partial<CloudAccountState>;
+  if (!cloudOutOfHours(account) || extraHours?.enabled) return false;
+  const freePlan = (account as Partial<CloudAccountState>).rules === "free" ? cloudFreePlanOf(account) : null;
+  if (freePlan && (freePlan.state === "refused" || (freePlan.github && freePlan.github.state !== "ok"))) {
+    return true;
+  }
+  if (options.os === "mac") return true;
+  const nowMs = options.nowMs ?? Date.now();
+  const price = cloudComputerPriceOf(account, options.instanceId);
+  if (price) {
+    const liveAd = price.now === "ad" && (price.adUntil == null || price.adUntil > nowMs);
+    const effectiveRateMilli = liveAd ? price.rateMilli : (price.now === "ad" ? price.otherRateMilli : price.rateMilli);
+    return effectiveRateMilli > 0;
+  }
+  const catalog = cloudCatalogOf(account);
+  const size = options.sizeId ? cloudKnownSize(catalog, options.sizeId) : null;
+  return size != null && cloudTierUsesHours(size);
 }
 
 /** `--machine cloud`: a new lane on its own new ADE Cloud computer (the CLI and the ADE MCP policy). */
@@ -481,6 +519,9 @@ export type CloudLaneLaunchRefusal = { message: string; short: string; /** `no_g
  */
 export function cloudLaneLaunchStartRefusal(input: { args: ChatLaunchArgs; originUrl: string | null }): CloudLaneLaunchRefusal | null {
   const args = input.args;
+  if (args?.kind === "cli" && (isAdeFreeModelId(args.modelId) || isAdeFreeModelId(args.cli?.model))) {
+    return { message: ADE_FREE_MODELS_CHAT_ONLY_MESSAGE, short: ADE_FREE_MODELS_CHAT_ONLY_MESSAGE };
+  }
   // A chat, a tracked CLI session, or the lane alone can start a new ADE Cloud lane.
   if (args?.kind !== "cli" && args?.kind !== "lane" && !args?.chat) {
     return { message: "A chat launch needs its first message.", short: "Add a message first." };
@@ -507,6 +548,7 @@ export type CloudLaneLaunchMethod =
   | "get"
   | "list"
   | "cancel"
+  | "resumeCloudCliSignIn"
   | "retry"
   | "startNow"
   | "queueMessage"
@@ -594,6 +636,7 @@ export function parseCloudLaneLaunchAttachmentSources(
 
 export type CloudLaneLaunchCallRequest = {
   method: CloudLaneLaunchMethod;
+  resumePin?: import("./types/core").OpenProjectBinding;
   args?: unknown;
   /**
    * The project the call comes from: `start` clones its origin on the new
@@ -658,7 +701,7 @@ export function parseCloudLaneLaunchStatus(value: unknown): CloudLaneLaunchStatu
     machine: { name: text(machine.name) ?? "", instanceId: text(machine.instanceId), machineKey: text(machine.machineKey) },
     approvalUrl: text(value.approvalUrl),
     madeByChat: text(value.madeByChat),
-    madeByAgent: value.madeByAgent === "chat" || value.madeByAgent === "automation" || value.madeByAgent === "mcp" ? value.madeByAgent : null,
+    madeByAgent: value.madeByAgent === "chat" || value.madeByAgent === "cli" || value.madeByAgent === "automation" || value.madeByAgent === "mcp" ? value.madeByAgent : null,
   };
 }
 

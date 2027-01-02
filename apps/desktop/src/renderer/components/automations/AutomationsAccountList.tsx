@@ -30,7 +30,7 @@ type SettingsRead =
   /** No settings store here (an older ADE) or no repository: nothing to read. */
   | { status: "unavailable" }
   /** The account answered but did not give the rows (signed out, refused). */
-  | { status: "refused"; message: string }
+  | { status: "refused"; code: string; message: string }
   | { status: "failed"; message: string };
 
 /** The repository's account settings rows, read once per open (and on Retry). */
@@ -48,7 +48,14 @@ function useRepositorySettings(scope: string | null, attempt: number): SettingsR
       (answer) => {
         if (cancelled) return;
         if (answer.ok) setRead({ status: "ready", rows: answer.value });
-        else setRead({ status: "refused", message: answer.message });
+        else {
+          const inferredCode = "rejected" in answer && answer.rejected
+            ? (/sign in|signed out/i.test(answer.message) ? "signed_out"
+              : /too many requests|rate limit|try again in a minute/i.test(answer.message) ? "rate_limited"
+                : "account_blocked")
+            : "unavailable";
+          setRead({ status: "refused", code: inferredCode, message: answer.message });
+        }
       },
       (error: unknown) => {
         if (!cancelled) setRead({ status: "failed", message: error instanceof Error ? error.message : `${BRAND.NAME} couldn't read your account settings.` });
@@ -175,7 +182,7 @@ export function AutomationsAccountList({ origin, active }: { origin: string | nu
           <AccountReadFailed
             id="automations-account"
             what="this repository's automations"
-            code={cloud.status === "failed" ? cloud.code : "unavailable"}
+            code={cloud.status === "failed" ? cloud.code : settings.status === "refused" ? settings.code : "unavailable"}
             message={cloud.status === "failed"
               ? cloud.message
               : settingsFailed ? settings.message : `Your ${BRAND.NAME} account didn't answer. Try again.`}
@@ -186,7 +193,7 @@ export function AutomationsAccountList({ origin, active }: { origin: string | nu
           <AccountReadFailed
             id="automations-account-part"
             what={cloud.status === "failed" ? `the runs on ${BRAND.CLOUD_NAME}` : "every rule"}
-            code={cloud.status === "failed" ? cloud.code : "unavailable"}
+            code={cloud.status === "failed" ? cloud.code : settings.status === "refused" ? settings.code : "unavailable"}
             message={cloud.status === "failed" ? cloud.message : settingsFailed ? settings.message : ""}
             onRetry={retry}
           />
@@ -246,7 +253,7 @@ function AccountRuleItem({ row }: { row: AccountRuleRow }): JSX.Element {
           {runs.map((run) => (
             <li key={run.runId} className="flex min-w-0 items-center gap-2 text-[11px]">
               <span className={cn("shrink-0 font-medium", runTone(run.state))}>{RUN_WORD[run.state]}</span>
-              <span className="min-w-0 flex-1 truncate text-muted-fg/70">{run.reason ?? run.trigger.summary ?? ""}</span>
+              <span className="min-w-0 flex-1 truncate text-muted-fg/70" title={run.reason ?? run.trigger.summary ?? ""}>{run.reason ?? run.trigger.summary ?? ""}</span>
               <span className="shrink-0 text-muted-fg/55">{savedAgoLabel(run.startedAt ?? run.createdAt, "Started")}</span>
             </li>
           ))}

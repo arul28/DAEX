@@ -48,7 +48,7 @@ Debian 12, and its main process is the ADE brain.
   `node`. A box has no `/dev/kvm` and never uses it.
 - The agents the baked ADE pins, read-only in `/opt/ade-tools` (the tools
   cache's own layout), installed by that ADE's `ade tools ensure`: by default
-  `codex claude-code opencode copilot cursor-cli droid` (build arg
+  `codex claude-code opencode copilot grok droid` (build arg
   `ADE_BAKED_TOOLS`, or the `ADE_BAKED_TOOLS` env of `build-template.sh`). Each installs alone first;
   one that would take the image's files past `ADE_IMAGE_MAX_BYTES` (13.5 GB,
   under the provider's 15 GB image cap) or fails to download is left out with
@@ -171,17 +171,22 @@ AGENT37_API_KEY=sk_live_... node infra/ade-cloud/promote-template.mjs --move-bac
 `wrangler d1 execute` (`--env` is `production`, `development` or `local`):
 
 - `--channel beta`: `template_version_beta`, `auto_update_beta`, and (when
-  `--expect-version` or the checked build's version is known) `mac_min_version_beta`.
+  `--expect-version` or the checked build's version is known) `mac_release_version_beta`.
 - `--channel stable`: `template_version_stable`, `template_version`,
-  `auto_update_stable`, and `mac_min_version_stable`. It refuses a prerelease build.
+  `auto_update_stable`, and `mac_release_version_stable`. It refuses a prerelease build.
+
+It never raises `mac_min_version_<channel>`, the floor a DAEX Cloud Mac waits
+for before its brain starts ("Min version" in
+[`../ade-cloud-mac/README.md`](../ade-cloud-mac/README.md)).
 
 `auto_update_<channel>` is the image a passed test lets that channel's
 computers update to on their own; a person's "Update this computer" goes to
 the channel's image whatever it says. `--move-back` is the same step for a
 previous build and runs no test: the channel's computers then move back to
-that build on their next wake or when idle (and `mac_min_version_<channel>` is
-updated to `--expect-version` if given, or cleared otherwise so Macs aren't
-pinned to the rolled-back release). Add `--min-version vX.Y.Z` to time the
+that build on their next wake or when idle (and `mac_min_version_<channel>` is cleared, so no
+Mac is forced onto the release you take back; `mac_release_version_<channel>`
+becomes `--expect-version`, or is cleared without it). If a breaking change
+still needs a floor, set it again with `cloud-owner.mjs mac-template`. Add `--min-version vX.Y.Z` to time the
 first-start install of a newer ADE.
 
 To stop automatic updates for a channel (new computers and a person's update

@@ -1,4 +1,5 @@
 import React from "react";
+import type { ChatLaunchMilestone } from "../../../../shared/chatLaunch";
 import type { ChatLaunchStageStatus } from "../../../../shared/types";
 import { cn } from "../../ui/cn";
 import "../../remoteTargets/cloudBrand.css";
@@ -14,13 +15,29 @@ import "../../remoteTargets/cloudBrand.css";
  * index.css). Nothing animates width, left or background-position, and no
  * JavaScript runs per frame; `prefers-reduced-motion` stops the sheen.
  *
- * Memoized on the stage array: the store keeps unchanged stage objects (and
- * the array) across snapshots, so the rail re-renders only when a stage it
- * draws actually moved.
+ * Memoized on what it draws: the setup card and the slide-out derive their
+ * segments (`launchRailStages`) on each render, so the arrays are compared by
+ * id, status and percent, and the rail re-renders only when one of them moved.
  */
 
 /** What the rail reads of a step: a launch's stage or an ADE Cloud job's step. */
 export type LaunchRailStage = { id: string; status: ChatLaunchStageStatus; percent?: number | null };
+
+/**
+ * A launch's segments: one per milestone, so the rail matches the rows. An
+ * environment that goes on in the background reads as over: nothing waits for it.
+ */
+export function launchRailStages(milestones: readonly ChatLaunchMilestone[]): LaunchRailStage[] {
+  return milestones.map(({ id, status, progress, background }) => ({ id, status: background ? "done" : status, percent: progress }));
+}
+
+function sameRail(a: LaunchProgressRailProps, b: LaunchProgressRailProps): boolean {
+  return a.className === b.className && a.cloud === b.cloud
+    && (a.stages === b.stages || (a.stages.length === b.stages.length && a.stages.every((stage, index) => {
+      const other = b.stages[index]!;
+      return stage.id === other.id && stage.status === other.status && fillScale(stage) === fillScale(other);
+    })));
+}
 
 function fillScale(stage: LaunchRailStage): number {
   switch (stage.status) {
@@ -54,16 +71,18 @@ const TRACK_TONE: Record<ChatLaunchStageStatus, string> = {
   pending: "bg-fg/[0.07]",
 };
 
-export const LaunchProgressRail = React.memo(function LaunchProgressRail({
-  stages,
-  className,
-  cloud = false,
-}: {
+type LaunchProgressRailProps = {
   stages: readonly LaunchRailStage[];
   className?: string;
   /** An ADE Cloud launch: the running step is the Night sky blue (cloudBrand.css). */
   cloud?: boolean;
-}) {
+};
+
+export const LaunchProgressRail = React.memo(function LaunchProgressRail({
+  stages,
+  className,
+  cloud = false,
+}: LaunchProgressRailProps) {
   return (
     <div className={cn("flex w-full gap-[3px]", className)} aria-hidden data-testid="launch-rail">
       {stages.map((stage) => (
@@ -87,4 +106,4 @@ export const LaunchProgressRail = React.memo(function LaunchProgressRail({
       ))}
     </div>
   );
-});
+}, sameRail);

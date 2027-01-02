@@ -10,7 +10,7 @@ import {
   createIosSimulatorService,
 } from "./iosSimulatorService";
 import { __testResetSharedSimHelperClients } from "./simHelperClient";
-import { __testResetXcodeBuildGate } from "./xcodeBuildGate";
+import { __testResetXcodeBuildGate, createXcodeBuildGate } from "./xcodeBuildGate";
 import { processTreeCpuMs, runStreamedCommand, XCODEBUILD_STALL_MS } from "./xcodebuildProcess";
 import { APPLE_TEST_RUN_BUSY_CODE } from "../../../shared/types/iosSimulator";
 import type { IosSimulatorEventPayload } from "../../../shared/types";
@@ -214,7 +214,52 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
     }
   });
 
-  it("serializes runTests behind active builds, enforces process-wide APPLE_TEST_RUN_BUSY across projects, and aborts tests on dispose", async () => {
+  it("queues claimTestRun FIFO with bounded timeout, noWait, and AbortSignal cancellation", async () => {
+    const gate = createXcodeBuildGate();
+    const first = await gate.claimTestRun("lane-1");
+    expect(first).not.toBeNull();
+    expect(gate.activeTestRun()).toEqual({ label: "lane-1" });
+
+    // `noWait: true` returns null immediately when another run holds the lock.
+    expect(await gate.claimTestRun("lane-nowait", { noWait: true })).toBeNull();
+
+    // Bounded waitTimeoutMs returns null when the active run does not finish in time.
+    expect(await gate.claimTestRun("lane-timeout", { waitTimeoutMs: 25 })).toBeNull();
+
+    // Queued waiters are granted in strict FIFO order, and aborted waiters leave the queue.
+    const order: string[] = [];
+    const onWaiting = vi.fn();
+    const queuedA = gate.claimTestRun("lane-a", { onWaiting }).then((claim) => {
+      order.push("lane-a");
+      return claim;
+    });
+    const abortB = new AbortController();
+    const queuedB = gate.claimTestRun("lane-b", { signal: abortB.signal });
+    const queuedC = gate.claimTestRun("lane-c").then((claim) => {
+      order.push("lane-c");
+      return claim;
+    });
+
+    expect(onWaiting).toHaveBeenCalledWith({ label: "lane-1" });
+    abortB.abort("cancelled");
+    await expect(queuedB).rejects.toMatchObject({ name: "AbortError", message: "cancelled" });
+
+    first!.release();
+    const claimA = await queuedA;
+    expect(claimA).not.toBeNull();
+    expect(gate.activeTestRun()).toEqual({ label: "lane-a" });
+    expect(order).toEqual(["lane-a"]);
+
+    claimA!.release();
+    const claimC = await queuedC;
+    expect(claimC).not.toBeNull();
+    expect(gate.activeTestRun()).toEqual({ label: "lane-c" });
+    expect(order).toEqual(["lane-a", "lane-c"]);
+    claimC!.release();
+    expect(gate.activeTestRun()).toBeNull();
+  });
+
+  it("serializes runTests behind active builds, queues concurrent runTests FIFO across projects, rejects invalid schemes before waiting, and aborts tests on dispose", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-testgate-a-"));
     const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-testgate-b-"));
@@ -233,17 +278,19 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       await buildRelease;
       timeline.push("build:end");
     });
-    const fakeTestChild = Object.assign(new EventEmitter(), {
-      stdout: new PassThrough(),
-      stderr: new PassThrough(),
-      pid: undefined as number | undefined,
-      exitCode: null as number | null,
-      signalCode: null as NodeJS.Signals | null,
-      kill: vi.fn(() => true),
-    }) as unknown as ChildProcess;
-    const spawnSpy = vi.fn(() => {
-      timeline.push("test:spawn");
-      return fakeTestChild;
+    const spawnedChildren: ChildProcess[] = [];
+    const spawnSpy = vi.fn((_cmd: string, args: readonly string[] = []) => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        pid: undefined as number | undefined,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill: vi.fn(() => true),
+      }) as unknown as ChildProcess;
+      spawnedChildren.push(child);
+      timeline.push(`test:spawn:${args.includes("build-for-testing") ? "build-only" : spawnedChildren.length}`);
+      return child;
     }) as unknown as typeof spawn;
 
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run, spawn: spawnSpy, commandExists: () => true });
@@ -254,19 +301,38 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       await buildStarted;
 
       const testsB = serviceB.runTests({ laneId: "lane-b", scheme: "Prox" });
-      await vi.waitFor(async () => {
-        await expect(serviceA.runTests({ laneId: "lane-a", scheme: "Prox" })).rejects.toThrow(APPLE_TEST_RUN_BUSY_CODE);
+      await vi.waitFor(() => {
+        expect(timeline).toEqual(["build:start"]);
       });
+
+      // Invalid project/scheme fails immediately without waiting behind testsB.
+      await expect(
+        serviceA.runTests({ laneId: "lane-a", projectPath: "Missing.xcodeproj" }),
+      ).rejects.toThrow(/No \.xcodeproj or \.xcworkspace/);
+
+      // A concurrent valid run queues FIFO behind testsB instead of failing immediately.
+      const testsA = serviceA.runTests({ laneId: "lane-a", scheme: "Prox" });
       expect(spawnSpy).not.toHaveBeenCalled();
 
       releaseBuild();
       await expect(launchA).resolves.toMatchObject({ bundleId: "com.prox.app" });
       await vi.waitFor(() => expect(spawnSpy).toHaveBeenCalledTimes(1));
-      expect(timeline).toEqual(["build:start", "build:end", "test:spawn"]);
+      expect(timeline).toEqual(["build:start", "build:end", "test:spawn:1"]);
 
+      // Aborting testsB hands the FIFO test lock to queued testsA.
       serviceB.dispose();
       await expect(testsB).rejects.toMatchObject({ name: "AbortError" });
-      expect(fakeTestChild.kill).toHaveBeenCalledWith("SIGTERM");
+      expect(spawnedChildren[0]!.kill).toHaveBeenCalledWith("SIGTERM");
+
+      await vi.waitFor(() => expect(spawnSpy).toHaveBeenCalledTimes(2));
+      expect(timeline).toEqual(["build:start", "build:end", "test:spawn:1", "test:spawn:2"]);
+
+      // Finish testsA cleanly.
+      const childA = spawnedChildren[1]!;
+      (childA.stdout as PassThrough).end("Test Suite 'All tests' passed.\nExecuted 1 test, with 0 failures\n** TEST SUCCEEDED **\n");
+      (childA.stderr as PassThrough).end();
+      childA.emit("close", 0);
+      await expect(testsA).resolves.toMatchObject({ passed: true, testsExecuted: 1 });
     } finally {
       releaseBuild();
       serviceA.dispose();
@@ -275,6 +341,77 @@ describe("xcodeBuildGate & abortable xcodebuild teardown", () => {
       platformSpy.mockRestore();
       fs.rmSync(rootA, { recursive: true, force: true });
       fs.rmSync(rootB, { recursive: true, force: true });
+    }
+  });
+
+  it("skips simulator boot on runTests --build-only and uses 180s first-boot timeout with daex apple stop hint", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-buildonly-"));
+    writeMinimalXcodeProject(root);
+
+    const shutdownDevicesJson = JSON.stringify({
+      devices: {
+        "com.apple.CoreSimulator.SimRuntime.iOS-26-3": [
+          {
+            name: "iPhone 17 Pro",
+            udid: "device-fresh",
+            state: "Shutdown",
+            isAvailable: true,
+            deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+          },
+        ],
+      },
+    });
+    const simctlCalls: Array<{ args: string[]; timeoutMs?: number }> = [];
+    const run = vi.fn(async (command: string, commandArgs: string[], runOptions?: { timeoutMs?: number }) => {
+      if (command === "xcrun" && commandArgs[0] === "simctl") {
+        simctlCalls.push({ args: commandArgs, timeoutMs: runOptions?.timeoutMs });
+        if (commandArgs.join(" ") === "simctl list devices available --json") return { stdout: shutdownDevicesJson, stderr: "" };
+        if (commandArgs.join(" ") === "simctl list runtimes available --json") return { stdout: simulatorRuntimesJson, stderr: "" };
+        if (commandArgs[1] === "create") return { stdout: "device-fresh\n", stderr: "" };
+        if (commandArgs[1] === "bootstatus") {
+          const err = Object.assign(new Error("timed out"), { killed: true, signal: "SIGTERM", stderr: "" });
+          throw err;
+        }
+      }
+      return { stdout: "", stderr: "" };
+    });
+    const spawnSpy = vi.fn(() => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        pid: undefined as number | undefined,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        kill: vi.fn(() => true),
+      }) as unknown as ChildProcess;
+      queueMicrotask(() => {
+        (child.stdout as PassThrough).end("** TEST BUILD SUCCEEDED **\n");
+        (child.stderr as PassThrough).end();
+        child.emit("close", 0);
+      });
+      return child;
+    }) as unknown as typeof spawn;
+
+    const restoreHooks = __testSetIosSimulatorProcessHooks({ run, spawn: spawnSpy, commandExists: () => true });
+    const service = createIosSimulatorService({ projectRoot: root, logger: noopLogger, resolveLaneWorktreePath: () => root });
+    try {
+      const result = await service.runTests({ laneId: "lane-buildonly", scheme: "Prox", buildOnly: true });
+      expect(result.passed).toBe(true);
+      expect((result as { buildOnly?: boolean }).buildOnly).toBe(true);
+      // Must NOT boot or wait on bootstatus for --build-only.
+      expect(simctlCalls.some((c) => c.args[1] === "boot" || c.args[1] === "bootstatus")).toBe(false);
+
+      // Now run a full test on that freshly created simulator: bootstatus gets 180s timeout and names `daex apple stop`.
+      await expect(service.runTests({ laneId: "lane-buildonly", scheme: "Prox" }))
+        .rejects.toThrow(/180s.*daex apple stop/);
+      const bootstatusCall = simctlCalls.find((c) => c.args[1] === "bootstatus");
+      expect(bootstatusCall?.timeoutMs).toBe(180_000);
+    } finally {
+      service.dispose();
+      restoreHooks();
+      platformSpy.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

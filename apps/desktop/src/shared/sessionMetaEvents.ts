@@ -18,7 +18,7 @@ export function isBareSessionMetaNudge(event: { type: string }): boolean {
 }
 
 /** The keys of the `session_meta_updated` that names a chat's model. */
-const SESSION_MODEL_META_KEYS = ["provider", "modelId", "presetId", "reasoningEffort"] as const;
+const SESSION_MODEL_META_KEYS = ["provider", "modelId", "presetId", "reasoningEffort", "fellBackToModelId", "openCodeRecovery"] as const;
 
 /**
  * True for a `session_meta_updated` that only names the chat's model, preset
@@ -28,6 +28,27 @@ const SESSION_MODEL_META_KEYS = ["provider", "modelId", "presetId", "reasoningEf
  */
 export function isSessionModelOnlyMetaEvent(event: { type: string }): boolean {
   return isSessionMetaOnly(event, "model", SESSION_MODEL_META_KEYS);
+}
+
+/** The keys of the `session_meta_updated` that updates a chat's active or queued account/connection. */
+const ACCOUNT_CONNECTION_META_KEYS: readonly string[] = [
+  "instanceId",
+  "credentialId",
+  "presetId",
+  "antigravityGoogle",
+  "connectionKeyVersion",
+  "openCodeSelection",
+  "pendingAccountSwitch",
+];
+
+/**
+ * True for a `session_meta_updated` that only updates the chat's active or
+ * queued account/connection. Not chat activity, so it moves no chat up a list.
+ */
+export function isAccountConnectionOnlyMetaEvent(event: { type: string }): boolean {
+  if (event.type !== "session_meta_updated") return false;
+  const keys = Object.keys(event).filter((key) => key !== "type");
+  return keys.length > 0 && keys.every((key) => ACCOUNT_CONNECTION_META_KEYS.includes(key));
 }
 
 /** The keys of the `session_meta_updated` that says how a chat's side chat is doing. */

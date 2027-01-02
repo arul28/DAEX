@@ -11,6 +11,8 @@ import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { CloudProvider } from "./cloudProvider";
 import { cloudServerFor, getCloudProvider, readCloudAccess, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
 import { cloudInstanceForMachine, wakeCloudMachineForUse } from "./cloudSleep";
+import { withPendingWake } from "./cloudPendingWakes";
+import { resolveCloudRunnerOwner, runnerOwnedBy, type CloudRunnerLaneResolver } from "./cloudRunnerOwner";
 
 /** How long a call waits on the account's computers to tell "asleep" from "offline". */
 const ASLEEP_READ_TIMEOUT_MS = 5_000;
@@ -85,7 +87,17 @@ async function readWithBoundedRetry<T>(
   return null;
 }
 
-export function createCloudBrainAccess(credentials: CloudAccessDeps) {
+export type CloudBrainAccessDeps = CloudAccessDeps & {
+  /** Trusted host resolver from a chat to its lane; null for a confirmed personal chat, throws when unknown. */
+  resolveRunnerLaneId?: CloudRunnerLaneResolver | null;
+};
+
+export type CloudBrainAccessOptions = {
+  resolveRunnerLaneId?: CloudRunnerLaneResolver | null;
+};
+
+export function createCloudBrainAccess(credentials: CloudBrainAccessDeps, options: CloudBrainAccessOptions = {}) {
+  const resolveRunnerLaneId = options.resolveRunnerLaneId ?? credentials.resolveRunnerLaneId ?? null;
   // The brain owns this account here, so its chats' skill listings follow it.
   watchCloudAccessForSkills(credentials);
   const client = (): Promise<CloudProvider | null> => getCloudProvider(credentials);
@@ -95,15 +107,20 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
     credentials,
     client,
     server,
+    readAccess: () => readCloudAccess(credentials),
     /**
      * Wakes the cloud box behind an account machine a call names. False for
      * any other machine, or with no access to ADE Cloud; throws when out of hours.
      */
     async wakeForUse(machine: Pick<AdeAccountMachine, "machineKey" | "name">): Promise<boolean> {
-      const cloud = await client().catch(() => null);
-      if (!cloud) return false;
-      // A `--machine` call's start: the server logs it as the call's, not as the person's own Start.
-      const result = await wakeCloudMachineForUse(cloud, { machineKey: machine.machineKey, hostname: machine.name }, { logger: credentials.logger, cause: "machine_call", reason: "agent_work" });
+      const result = await withPendingWake(credentials.accountId()?.trim() || credentials, async (beforeWake) => {
+        const cloud = await client().catch(() => null);
+        if (!cloud) return null;
+        return wakeCloudMachineForUse(cloud, { machineKey: machine.machineKey, hostname: machine.name }, {
+          logger: credentials.logger, cause: "machine_call", reason: "agent_work", beforeWake,
+        });
+      });
+      if (!result) return false;
       // The server's sentence for any refusal (hours, a block, too many awake): an answer, not a failure.
       if (result.state === "refused") throw Object.assign(new AdeExpectedError(result.message, "user"), { code: result.code ?? null });
       return result.state === "woken";
@@ -141,7 +158,7 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
         "user",
       );
       const privateLaneError = (instanceName?: string | null) => new AdeExpectedError(
-        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the computer this chat borrows).`,
+        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane or personal chat. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the borrowed runner for this lane or personal chat).`,
         "user",
       );
       const access = await readCloudAccess(credentials).catch((error: unknown) => {
@@ -217,12 +234,23 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
       }
       if (!instance) return { allowAutoClone: false, verifiedOwn: machine.cloud == null };
       // Require the authoritative server-side runner link (`cloud_chat_runners`),
-      // never untrusted provider metadata.
-      const runnerChat = instance.runnerChatId?.trim() || null;
-      if (runnerChat && callerChatSessionId && runnerChat === callerChatSessionId) {
-        // Borrowed runner wakes must go through approval-gated `cloud.runner_ensure`,
-        // never silently via the generic `machines.call` wake fallback.
-        return { allowAutoClone: true, forbidWake: true, verifiedOwn: false };
+      // never untrusted provider metadata. Lane-owned runners belong to the
+      // resolved lane; legacy rows stay per chat.
+      const runnerLinked = Boolean(instance.runnerLaneId?.trim() || instance.runnerChatId?.trim());
+      if (runnerLinked) {
+        const owner = callerChatSessionId
+          ? await resolveCloudRunnerOwner(callerChatSessionId, resolveRunnerLaneId, (error) => {
+              credentials.logger?.warn("cloud.remote_work_runner_lane_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            })
+          : null;
+        if (owner && runnerOwnedBy(owner, instance)) {
+          if (instance.runnerBusy) throw new Error("This runner is changing size. Try again when it finishes.");
+          // Borrowed runner wakes must go through approval-gated `cloud.runner_ensure`,
+          // never silently via the generic `machines.call` wake fallback.
+          return { allowAutoClone: true, forbidWake: true, verifiedOwn: false };
+        }
       }
       throw privateLaneError(instance.name);
     },

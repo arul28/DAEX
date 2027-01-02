@@ -19,14 +19,13 @@ import type { CloudWaitUntil } from "./analytics";
 import { savedChatTitle } from "./chats";
 import { CLOUD_CHATS_ENDED_QUERY, CLOUD_RUNNER_METADATA, type CloudComputerOs, type CloudRunnerChatMoveResponse } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
-import { isMacRow, type MacDeleteAfterSave } from "./macProvider";
-import { tryOwedDelete, type DeleteOwed } from "./owedDeletes";
+import { isMacRow } from "./macProvider";
 import { isRestingStatus, type CloudSize } from "./plans";
 import type { CloudProvider } from "./provider";
+import { runnerNotFencedSql } from "./runnerMoveFence";
+import { resolveVerifiedRunnerTarget } from "./runnerMembership";
 import {
   PENDING_TIMEOUT_MS,
-  deleteOwedMeterStatements,
-  endLaunchOfComputerStatement,
   logCloud,
   replacedAt,
   reportCloudFailure,
@@ -37,11 +36,19 @@ import {
 } from "./store";
 
 export type CloudRunnerFacts = {
+  /** The requesting chat (the original actor for a lane-owned runner; the owner for a legacy chat runner). */
   chatId: string;
   projectOrigin: string | null;
+  /** The lane that owns this runner, or null/absent for a legacy chat-owned runner. */
+  laneId?: string | null;
+  /** Workspace generation on the borrowed computer; bumped when a move or replacement takes over. */
+  generation?: number;
 };
 
-/** 409 `runner_has_computer`: a second live runner computer for the same chat and OS. */
+/** Who owns a borrowed runner: a lane, or the chat itself for legacy rows (`laneId` null/absent). */
+export type RunnerOwner = { chatId: string; laneId?: string | null };
+
+/** 409 `runner_has_computer`: a second live runner computer for the same owner and OS. */
 export const RUNNER_HAS_COMPUTER_MESSAGE = `This chat already has a ${BRAND.CLOUD_NAME} runner for that OS.`;
 
 /**
@@ -53,17 +60,22 @@ const leftByEndedLaunchSql = (c: string): string => `(${c}.machine_key is null a
   where fl.launch_id = ${c}.request_id and fl.user_id = ${c}.user_id and fl.kind = 'runner' and fl.state in ('failed', 'cancelled') and fl.join_used_at is null))`;
 
 /**
- * `exists (a live runner computer owned by this chat for this OS)`: not deleted,
- * not failed/deleting, not a launch's Mac waiting only for its delete nor what a
- * failed or cancelled launch left, and made or an active reservation. Binds: userId, chatId, except (or ""), os, os, cutoff.
+ * `exists (a live runner computer owned by the given owner scope for this OS)`:
+ * not deleted, not failed/deleting, not a launch's Mac waiting only for its
+ * delete nor what a failed or cancelled launch left, and made or an active
+ * reservation. `ownerSql` is `rr.lane_id = ?` for a lane, or
+ * `rr.lane_id is null and rr.chat_id = ?` for a legacy chat runner. Binds:
+ * userId, owner key(s) in `ownerSql`, except (or ""), os, os, cutoff.
  */
-const liveRunnerSql = (chatIdSql: string): string => `exists (select 1 from cloud_chat_runners rr join cloud_computers cr on cr.instance_id = rr.instance_id
-  where rr.user_id = ? and rr.chat_id = ${chatIdSql} and cr.instance_id <> ? and cr.user_id = rr.user_id
+const liveRunnerSql = (ownerSql: string): string => `exists (select 1 from cloud_chat_runners rr join cloud_computers cr on cr.instance_id = rr.instance_id
+  where rr.user_id = ? and ${ownerSql} and cr.instance_id <> ? and cr.user_id = rr.user_id
   and cr.deleted_at is null and cr.mac_delete_after_save_at is null
   and coalesce(cr.status, '') not in ('failed', 'error', 'deleting', 'deleted') and not ${leftByEndedLaunchSql("cr")}
   and ((? = 'mac' and cr.type = 'mac') or (? = 'linux' and cr.type <> 'mac'))
   and (cr.instance_id not like 'pending:%' or cr.created_at > ?))`;
-export const LIVE_RUNNER_COMPUTER_SQL = liveRunnerSql("?");
+
+/** A live chat-owned runner (migration 0144 rows, `lane_id is null`). */
+export const LIVE_RUNNER_COMPUTER_SQL = liveRunnerSql("rr.lane_id is null and rr.chat_id = ?");
 export const liveRunnerComputerBinds = (
   userId: string,
   chatId: string,
@@ -72,13 +84,29 @@ export const liveRunnerComputerBinds = (
   now: number,
 ): unknown[] => [userId, chatId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
 
+/** A live lane-owned runner (migration 0167 rows). */
+export const LIVE_LANE_RUNNER_COMPUTER_SQL = liveRunnerSql("rr.lane_id is not null and rr.lane_id = ?");
+export const liveLaneRunnerComputerBinds = (
+  userId: string,
+  laneId: string,
+  os: CloudComputerOs,
+  except: string | null,
+  now: number,
+): unknown[] => [userId, laneId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
+
 /**
- * The chat a runner launch is for as its row says now: the chat can have moved to a new id since the launch was
- * claimed (`handleRunnerChatMove`). Binds: launchId, userId, the chat it was claimed for.
+ * The chat actor a runner launch names, as its row says now: the chat can have
+ * moved to a new id since the launch was claimed (`handleRunnerChatMove`). For
+ * a lane runner the column stays the original actor; lane ownership is never
+ * read from it. Binds: launchId, userId, the chat fallback.
  */
-export const LAUNCH_RUNNER_CHAT_SQL = "coalesce((select runner_chat_id from cloud_launches where launch_id = ? and user_id = ? and kind = 'runner'), ?)";
-/** `LIVE_RUNNER_COMPUTER_SQL` for that chat: what a launch's reservation is refused by. */
-export const LIVE_RUNNER_OF_LAUNCH_SQL = liveRunnerSql(LAUNCH_RUNNER_CHAT_SQL);
+export const LAUNCH_RUNNER_CHAT_ACTOR_SQL = "coalesce((select runner_chat_id from cloud_launches where launch_id = ? and user_id = ? and kind = 'runner'), ?)";
+/** The chat owner of a legacy launch (`runner_lane_id is null`), after chat moves. Binds: launchId, userId, fallback. */
+export const LAUNCH_RUNNER_CHAT_SQL = "coalesce((select runner_chat_id from cloud_launches where launch_id = ? and user_id = ? and kind = 'runner' and runner_lane_id is null), ?)";
+/** The lane owner of a lane launch. Binds: launchId, userId, fallback. */
+export const LAUNCH_RUNNER_LANE_SQL = "coalesce((select runner_lane_id from cloud_launches where launch_id = ? and user_id = ? and kind = 'runner' and runner_lane_id is not null), ?)";
+/** `LIVE_RUNNER_COMPUTER_SQL` for that chat launch: what a chat runner reservation is refused by. */
+export const LIVE_RUNNER_OF_LAUNCH_SQL = liveRunnerSql(`rr.lane_id is null and rr.chat_id = ${LAUNCH_RUNNER_CHAT_SQL}`);
 export const liveRunnerOfLaunchBinds = (
   launchId: string,
   userId: string,
@@ -87,6 +115,16 @@ export const liveRunnerOfLaunchBinds = (
   except: string | null,
   now: number,
 ): unknown[] => [userId, launchId, userId, chatId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
+/** `LIVE_LANE_RUNNER_COMPUTER_SQL` for that lane launch. */
+export const LIVE_LANE_RUNNER_OF_LAUNCH_SQL = liveRunnerSql(`rr.lane_id is not null and rr.lane_id = ${LAUNCH_RUNNER_LANE_SQL}`);
+export const liveLaneRunnerOfLaunchBinds = (
+  launchId: string,
+  userId: string,
+  laneId: string,
+  os: CloudComputerOs,
+  except: string | null,
+  now: number,
+): unknown[] => [userId, launchId, userId, laneId, except ?? "", os, os, now - PENDING_TIMEOUT_MS];
 
 /** A runner's size inside a sentence: its tier, or its shape's name. */
 export const runnerSizeName = (size: CloudSize): string => size.tier ?? size.label;
@@ -110,41 +148,90 @@ export function borrowerPhrase(title: string | null | undefined, projectOrigin?:
   return project ? `a chat in ${project}` : "a chat";
 }
 
-/** Server metadata entries written onto a borrowed runner computer. */
+/** Server metadata entries written onto a borrowed runner computer. A lane runner never carries a chat-owner tag. */
 export function runnerMetadataOf(runner: CloudRunnerFacts | null | undefined): Record<string, string> {
-  if (!runner?.chatId) return {};
+  if (!runner?.chatId || runner.laneId) {
+    return runner?.projectOrigin ? { [CLOUD_RUNNER_METADATA.projectOrigin]: runner.projectOrigin } : {};
+  }
   return {
     [CLOUD_RUNNER_METADATA.chatId]: runner.chatId,
     ...(runner.projectOrigin ? { [CLOUD_RUNNER_METADATA.projectOrigin]: runner.projectOrigin } : {}),
   };
 }
 
-/**
- * Finds an existing live (non-deleted, non-failed, non-pending) runner computer
- * owned by `chatId` for the requested OS, preferring running/starting over sleeping.
- */
-export async function liveRunnerComputerForChat(
+/** The runner ownership a hydrated computer row carries, or null for any other computer. */
+export function runnerFactsOfComputer(
+  computer: Pick<ComputerRow, "runner_chat_id" | "runner_lane_id" | "runner_project_origin" | "runner_generation">,
+): CloudRunnerFacts | null {
+  if (!computer.runner_chat_id && !computer.runner_lane_id) return null;
+  return {
+    chatId: computer.runner_chat_id ?? "",
+    laneId: computer.runner_lane_id ?? null,
+    projectOrigin: computer.runner_project_origin ?? null,
+    generation: computer.runner_generation ?? 1,
+  };
+}
+
+/** A runner computer's link ownership (`cloud_chat_runners`), internal use (moves, release hooks). */
+export async function runnerLinkOf(
   env: CloudDb,
   userId: string,
-  chatId: string,
+  instanceId: string,
+): Promise<{ chatId: string; laneId: string | null; generation: number; projectOrigin: string | null } | null> {
+  const row = await env.DB.prepare(
+    "select chat_id, lane_id, generation, project_origin from cloud_chat_runners where user_id = ? and instance_id = ?",
+  ).bind(userId, instanceId).first<{ chat_id: string; lane_id: string | null; generation: number | null; project_origin: string | null }>();
+  if (!row) return null;
+  return {
+    chatId: row.chat_id,
+    laneId: row.lane_id,
+    generation: typeof row.generation === "number" ? row.generation : 1,
+    projectOrigin: row.project_origin,
+  };
+}
+
+/**
+ * Finds an existing live (non-deleted, non-failed, non-pending) runner computer
+ * owned by `owner` for the requested OS, preferring running/starting over
+ * sleeping. A lane owner matches its lane link only; a chat owner matches
+ * legacy `lane_id is null` chat links only.
+ */
+export async function liveRunnerComputerForOwner(
+  env: CloudDb,
+  userId: string,
+  owner: RunnerOwner,
   match: { os: CloudComputerOs },
 ): Promise<ComputerRow | null> {
+  const laneId = owner.laneId ?? null;
+  const ownerSql = (alias: string) => (laneId ? `${alias}.lane_id = ?` : `${alias}.lane_id is null and ${alias}.chat_id = ?`);
+  const ownerKey = laneId ?? owner.chatId;
   const rows = await withBotLinks(
     env,
     (await env.DB.prepare(`
-      select * from cloud_computers
-      where instance_id in (select instance_id from cloud_chat_runners where user_id = ? and chat_id = ?)
-        and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
-        and coalesce(status, '') not in ('failed', 'error', 'deleting', 'deleted')
-        and instance_id not like 'pending:%' and not ${leftByEndedLaunchSql("cloud_computers")}
+      select c.* from cloud_computers c
+      join cloud_chat_runners rr on rr.instance_id = c.instance_id and rr.user_id = c.user_id
+      where rr.user_id = ? and ${ownerSql("rr")}
+        and c.user_id = ? and c.deleted_at is null and c.mac_delete_after_save_at is null
+        and coalesce(c.status, '') not in ('failed', 'error', 'deleting', 'deleted')
+        and c.instance_id not like 'pending:%' and not ${leftByEndedLaunchSql("c")}
+        and ${runnerNotFencedSql("c")}
+        and coalesce(rr.generation, 1) = (
+          select max(coalesce(r2.generation, 1)) from cloud_chat_runners r2
+          join cloud_computers c2 on c2.instance_id = r2.instance_id and c2.user_id = r2.user_id
+          where r2.user_id = ? and ${ownerSql("r2")}
+            and c2.user_id = ? and c2.deleted_at is null and c2.mac_delete_after_save_at is null
+            and coalesce(c2.status, '') not in ('failed', 'error', 'deleting', 'deleted')
+            and c2.instance_id not like 'pending:%' and not ${leftByEndedLaunchSql("c2")}
+            and ((? = 'mac' and c2.type = 'mac') or (? = 'linux' and c2.type <> 'mac'))
+        )
       order by
         case
-          when status = 'running' then 0
-          when status in ('starting', 'waking', 'provisioning', 'restarting', 'updating') then 1
+          when c.status = 'running' then 0
+          when c.status in ('starting', 'waking', 'provisioning', 'restarting', 'updating') then 1
           else 2
         end,
-        created_at desc
-    `).bind(userId, chatId, userId).all<ComputerRow>()).results ?? [],
+        c.created_at desc
+    `).bind(userId, ownerKey, userId, userId, ownerKey, userId, match.os, match.os).all<ComputerRow>()).results ?? [],
   );
   for (const row of rows) {
     const rowOs: CloudComputerOs = isMacRow(row) ? "mac" : "linux";
@@ -152,6 +239,16 @@ export async function liveRunnerComputerForChat(
     return row;
   }
   return null;
+}
+
+/** Legacy chat-owned lookup (lane links excluded). */
+export async function liveRunnerComputerForChat(
+  env: CloudDb,
+  userId: string,
+  chatId: string,
+  match: { os: CloudComputerOs },
+): Promise<ComputerRow | null> {
+  return await liveRunnerComputerForOwner(env, userId, { chatId }, match);
 }
 
 /**
@@ -169,18 +266,19 @@ export async function handleRunnerChatMove(request: Request, env: CloudDb, userI
     return badRequest(UNREADABLE_REQUEST_MESSAGE);
   }
   // Per system, the launch before the link: once the link moved, the new chat holds a computer of that system.
+  // Lane-owned runners are never a chat's property: their links and launches stay with the lane.
   const results = await env.DB.batch((["linux", "mac"] as const).flatMap((os) => {
     const held = liveRunnerComputerBinds(userId, toChatId, os, null, now);
     const isMac = os === "mac" ? 1 : 0;
     return [
       env.DB.prepare(`
         update cloud_launches set runner_chat_id = ?
-        where user_id = ? and runner_chat_id = ? and kind = 'runner' and state not in ('done', 'cancelled', 'failed')
+        where user_id = ? and runner_chat_id = ? and runner_lane_id is null and kind = 'runner' and state not in ('done', 'cancelled', 'failed')
           and (size_id is null) = ? and not ${LIVE_RUNNER_COMPUTER_SQL}
       `).bind(toChatId, userId, fromChatId, isMac, ...held),
       env.DB.prepare(`
         update cloud_chat_runners set chat_id = ?
-        where user_id = ? and chat_id = ?
+        where user_id = ? and chat_id = ? and lane_id is null
           and instance_id in (
             select instance_id from cloud_computers
             where user_id = ? and deleted_at is null and mac_delete_after_save_at is null and (type = 'mac') = ?
@@ -301,12 +399,22 @@ export async function borrowedComputerAdPlace(
   chatId: string,
 ): Promise<"here" | "elsewhere" | null> {
   const row = await env.DB.prepare(`
-    select r.chat_id, c.status from cloud_chat_runners r
+    select r.chat_id, r.lane_id, c.status from cloud_chat_runners r
     join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
     where r.user_id = ? and r.instance_id = ? and c.deleted_at is null
     limit 1
-  `).bind(userId, instanceId).first<{ chat_id: string; status: string | null }>();
+  `).bind(userId, instanceId).first<{ chat_id: string; lane_id: string | null; status: string | null }>();
   if (!row) return null;
+  if (row.lane_id) {
+    // A lane-owned runner needs a verified requester membership to this lane, a current-generation active
+    // computer, no Cloud parent for the sending chat, and the exact requested instance. Never trust UI lane ids.
+    const target = await resolveVerifiedRunnerTarget(env, userId, chatId, Date.now(), {
+      requestedInstanceId: instanceId,
+      purpose: "card",
+      requireRequested: true,
+    });
+    return target?.instanceId === instanceId ? "here" : "elsewhere";
+  }
   if (row.chat_id !== chatId || !isActiveRunnerStatus(row.status)) return "elsewhere";
   return await chatHasOwnCloudComputer(env, userId, chatId) ? "elsewhere" : "here";
 }
@@ -417,65 +525,47 @@ export async function chatsOnOwnMachines(env: CloudDb, userId: string, chatIds: 
   return rows.map((row) => row.chat_id);
 }
 
-/** Whether this computer is still the one `chatId` borrowed: a chat that moved on took it along (`handleRunnerChatMove`). */
+/** Whether a chat whose borrowed computer goes is deleted now: its delete waits for its own computer, or it lives nowhere any more, a lane without a computer included. */
+export async function chatDeletedNow(env: CloudEnv, userId: string, chatId: string): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select exists (select 1 from cloud_session_edits where user_id = ?1 and session_id = ?2 and deleted_at is not null) as waits,
+      exists (select 1 from ${SAVED_RUNNER_OWNERS_SQL} k join cloud_lanes_without_computer w on w.user_id = k.user_id and w.lane_id = k.lane_id where k.user_id = ?1 and k.chat_id = ?2) as kept
+  `).bind(userId, chatId).first<{ waits: number; kept: number }>();
+  return row?.waits === 1 || (row?.kept !== 1 && (await chatsLivingElsewhere(env, userId, [chatId], undefined)).size === 0);
+}
+
+/** Whether this computer is still the one legacy chat `chatId` borrowed: a chat that moved on took it along (`handleRunnerChatMove`). Lane rows never match. */
 export async function isBorrowedBy(env: CloudDb, computer: Pick<ComputerRow, "instance_id" | "user_id">, chatId: string): Promise<boolean> {
-  return await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ? and user_id = ? and chat_id = ?")
+  return await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ? and user_id = ? and chat_id = ? and lane_id is null")
     .bind(computer.instance_id, computer.user_id, chatId).first() != null;
 }
 
-/**
- * Marks a borrowed computer's delete owed (`owedDeletes.ts`), before the
- * provider is asked: from this write it charges nothing and is gone for the
- * person, its unfinished launch ended, and the sweep deletes it whatever the
- * provider says to the first try. `asked`: the computer itself was deleted, so
- * it goes whichever chat holds it; without it, it goes only while the chat it
- * was read with still holds it. Null when another delete took it meanwhile, or
- * that chat moved on. Throws when it can't be written: nothing changed then.
- */
-export async function markBorrowedComputerOwed(env: CloudEnv, computer: ComputerRow, why: MacDeleteAfterSave, now: number, { asked }: { asked: boolean }): Promise<DeleteOwed | null> {
-  const owed: DeleteOwed = {
-    ...why,
-    owed: true,
-    launchId: null,
-    ...(computer.runner_chat_id ? { runnerChatId: computer.runner_chat_id } : {}),
-    ...(asked ? { asked: true } : {}),
-    tries: 0,
-    code: "pending",
-    triedAt: now,
-  };
-  const mark = JSON.stringify(owed);
-  // The mark first and alone: from it on the computer can't move to another chat (`handleRunnerChatMove`), and one that
-  // moved before it keeps its meter and its launch.
-  const marked = await env.DB.prepare(`
-    update cloud_computers set mac_delete_after_save_at = ?, mac_delete_after_save_json = ?
-    where instance_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null
-      and (? = 1 or exists (select 1 from cloud_chat_runners r where r.instance_id = cloud_computers.instance_id and r.user_id = cloud_computers.user_id and r.chat_id = ?))
-  `).bind(now, mark, computer.instance_id, computer.user_id, asked ? 1 : 0, computer.runner_chat_id ?? null).run();
-  if ((marked.meta?.changes ?? 0) !== 1) return null;
-  computer.mac_delete_after_save_at = now;
-  computer.mac_delete_after_save_json = mark;
-  try {
-    await env.DB.batch([...deleteOwedMeterStatements(env, computer, now), endLaunchOfComputerStatement(env, computer.instance_id, now)]);
-  } catch (error) {
-    // Marked all the same: the sweep's next try frees its time (`tryOwedDelete`), and its close ends the launch.
-    reportCloudFailure("cloud.delete_owed_update_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
-    return null;
-  }
-  return owed;
+/** Whether this computer is still the owner's (`laneId` set: lane-owned; null/absent: legacy chat-owned) at `generation` when given. */
+export async function isBorrowedByOwner(
+  env: CloudDb,
+  computer: Pick<ComputerRow, "instance_id" | "user_id">,
+  owner: RunnerOwner,
+  generation?: number | null,
+): Promise<boolean> {
+  const laneId = owner.laneId ?? null;
+  const row = laneId
+    ? await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ? and user_id = ? and lane_id = ? and (? is null or generation = ?)")
+      .bind(computer.instance_id, computer.user_id, laneId, generation ?? null, generation ?? null).first()
+    : await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ? and user_id = ? and lane_id is null and chat_id = ? and (? is null or generation = ?)")
+      .bind(computer.instance_id, computer.user_id, owner.chatId, generation ?? null, generation ?? null).first();
+  return row != null;
 }
 
 /**
- * Cancels in-flight runner launches and deletes live borrowed computers owned
- * by `chatIds` for `userId`, skipping any chat that still lives on another live
- * cloud computer or on the person's own machine.
- *
- * Marks every live borrowed computer owed in D1 first so billing stops now, it
- * disappears immediately, and `deleteOwedComputers` retries any provider
- * refusal or interrupted background task. Runs provider deletes in `waitUntil`
- * when given so the caller's own delete response never waits on or fails for a
- * borrowed computer. Never throws. False when the chats could not be read or
- * their computers not marked: then keep the saved chats, which are how the next
- * try finds the borrowed computers.
+ * Ends what `chatIds`, which are going, borrowed: cancels their runner
+ * launches, and asks for the delete of their computers
+ * (`cloud_delete_asks`), skipping any chat that still lives on another live
+ * cloud computer or on the person's own machine. The chat's delete is no word
+ * on the work on the computer it borrowed, so the minute cron saves that first
+ * and then deletes it (`runDeleteAsks`); one that can't be saved stays, and
+ * the person can delete it itself. Never throws. False when the chats could not
+ * be read or the ask not written: then keep the saved chats, which are how the
+ * next try finds the borrowed computers.
  */
 export async function releaseBorrowedComputersForChats(
   env: CloudEnv,
@@ -492,12 +582,12 @@ export async function releaseBorrowedComputersForChats(
     const activeRows = (await env.DB.prepare(`
       select r.chat_id from cloud_chat_runners r
       join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
-      where r.user_id = ?1 and r.chat_id in (select value from json_each(?2))
+      where r.user_id = ?1 and r.chat_id in (select value from json_each(?2)) and r.lane_id is null
         and c.deleted_at is null and c.mac_delete_after_save_at is null
         and c.instance_id <> ?3
       union
       select l.runner_chat_id as chat_id from cloud_launches l
-      where l.user_id = ?1 and l.kind = 'runner'
+      where l.user_id = ?1 and l.kind = 'runner' and l.runner_lane_id is null
         and l.runner_chat_id in (select value from json_each(?2))
         and l.state not in ('done', 'cancelled', 'failed')
     `).bind(userId, idsJson, excludeInstance).all<{ chat_id: string }>()).results ?? [];
@@ -513,7 +603,7 @@ export async function releaseBorrowedComputersForChats(
     // (`handleRunnerStart`), and an adopted orphan goes on the next sweep (`leftByCancel`).
     const cancelled = (await env.DB.prepare(`
       update cloud_launches set state = 'cancelled', approval_url = null, sign_in_json = null, updated_at = ?1
-      where user_id = ?2 and kind = 'runner'
+      where user_id = ?2 and kind = 'runner' and runner_lane_id is null
         and runner_chat_id in (select value from json_each(?3))
         and state not in ('done', 'cancelled', 'failed')
       returning launch_id, instance_id
@@ -524,33 +614,17 @@ export async function releaseBorrowedComputersForChats(
 
     // The link is all it takes to find them, those of the launches above as well: a reservation and its link are one
     // batch (`reserveComputer`), and the adoption that gives both the real id is one too (`adoptionStatements`).
-    // `cloud_computers` is at D1's 99-column cap, so hydrate `runner_chat_id` via `withBotLinks` instead of joining columns onto `c.*`.
-    const runnerRows = await withBotLinks(
-      env,
-      (await env.DB.prepare(`
-        select * from cloud_computers
-        where instance_id in (select instance_id from cloud_chat_runners where user_id = ?1 and chat_id in (select value from json_each(?2)))
-          and user_id = ?1 and deleted_at is null and mac_delete_after_save_at is null
-          and instance_id not like 'pending:%'
-          and instance_id <> ?3
-      `).bind(userId, releasableJson, excludeInstance).all<ComputerRow>()).results ?? [],
-    );
-
-    const claimed: Array<{ runner: ComputerRow; owed: DeleteOwed }> = [];
-    for (const runner of runnerRows) {
-      // Its chat moved on since the read above: another chat's now.
-      if (!runner.runner_chat_id || !releasable.includes(runner.runner_chat_id)) continue;
-      // What its own brain saved at rest (backups, shells, Git summaries, `@` menus) goes with it: the next tick runs `after`.
-      const after = { personDeletedLane: false, laneId: runner.lane_id ?? null, machineKey: runner.machine_key ?? null };
-      const owed = await markBorrowedComputerOwed(env, runner, { ...OWNER_DELETED, after }, now, { asked: false });
-      if (owed) claimed.push({ runner, owed });
-    }
-
-    if (claimed.length > 0 && provider) {
-      const finish = Promise.all(claimed.map(({ runner, owed }) => tryOwedDelete(env, provider, runner, owed, now)));
-      if (waitUntil) waitUntil(finish);
-      else await finish;
-    }
+    // With the chat's own computer still there, the delete can be undone (`takeBackDelete`): then it must wait still.
+    await env.DB.prepare(`
+      insert into cloud_delete_asks (instance_id, user_id, chat_id, next_at)
+      select r.instance_id, r.user_id, r.chat_id, ?1 from cloud_chat_runners r
+        join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
+      where r.user_id = ?2 and r.chat_id in (select value from json_each(?3)) and r.lane_id is null
+        and c.deleted_at is null and c.mac_delete_after_save_at is null and c.instance_id not like 'pending:%' and c.instance_id <> ?4
+        and (exists (select 1 from cloud_session_edits e where e.user_id = r.user_id and e.session_id = r.chat_id and e.deleted_at is not null)
+          or not exists (select 1 from cloud_computers own where own.instance_id = ?4 and own.deleted_at is null and own.mac_delete_after_save_at is null))
+      on conflict (instance_id) do update set chat_id = excluded.chat_id, next_at = case when cloud_delete_asks.asked_at is null then excluded.next_at else cloud_delete_asks.next_at end
+    `).bind(now, userId, releasableJson, excludeInstance).run();
     return true;
   } catch (error) {
     reportCloudFailure("cloud.runner_release_failed", {

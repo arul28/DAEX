@@ -51,12 +51,14 @@ export function openStartChatDraft(
   laneId: string,
   machineId: string | null,
   modelRequest?: WorkDraftModelRequest | null,
+  draftKind: "chat" | "cli" = "chat",
 ): void {
   // A new draft asked for: a send still on its way must not open over it.
   noteNewDraftRequested(projectStateKey);
   setWorkViewState(projectStateKey, (prev) => ({
     ...prev,
     ...startChatDraftPatch(laneId, machineId),
+    draftKind,
   }));
   if (laneId) noteWorkDraftLaneRequested(projectStateKey, modelRequest);
 }

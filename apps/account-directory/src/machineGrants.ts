@@ -365,6 +365,11 @@ async function signOutMachineIfNoActiveGrant(
          and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1)
     `).bind(userId, machineKey, nowMs),
     db.prepare(`
+      delete from cloud_runner_memberships
+       where user_id = ?1 and lower(machine_key) = lower(?2)
+         and exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1)
+    `).bind(userId, machineKey),
+    db.prepare(`
       insert into pending_relay_sign_outs (user_id, machine_key, revoked_at)
       select ?1, ?2, ?3
        where exists (select 1 from revoked_machines where user_id = ?1 and machine_key = ?2 and sign_out = 1)

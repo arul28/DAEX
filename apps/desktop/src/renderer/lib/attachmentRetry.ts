@@ -14,10 +14,20 @@ export function isAttachmentConnectionError(error: unknown): boolean {
     || /socket hang up|failed to fetch|network ?error|network request failed|ETIMEDOUT|^timeout$/i.test(reason);
 }
 
-/** Only retry the save, leaving clipboard reads, conversion, chips and sends alone. */
+/** Let a brief disconnect settle. */
+async function oneSecond(): Promise<boolean> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+  return true;
+}
+
+/**
+ * Only retry the save, leaving clipboard reads, conversion, chips and sends alone.
+ * `settle` waits until a retry can work, and resolves false when none can.
+ */
 export async function withAttachmentRetry<T>(
   save: () => Promise<T>,
   canRetry?: () => boolean,
+  settle: () => Promise<boolean> = oneSecond,
 ): Promise<T> {
   try {
     return await save();
@@ -25,10 +35,9 @@ export async function withAttachmentRetry<T>(
     if (!canRetry || !isAttachmentConnectionError(error)
       || isRemoteConnectStoppedError(error) || isRuntimeUpdateInProgressError(error)
       || /manually disconnected/i.test(String(error))) throw error;
-    // Let a brief disconnect settle. A removed image or a switched draft
-    // must not start another request when the timer fires.
-    await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
-    if (!canRetry()) throw error;
+    // A removed image or a switched draft must not start another request
+    // when the wait ends.
+    if (!await settle() || !canRetry()) throw error;
     return await save();
   }
 }

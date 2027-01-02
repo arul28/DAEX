@@ -7,6 +7,7 @@ import type { CloudKeptLaneRestoreRecord } from "../../../shared/cloudKeptLaneRe
 import { isUnavailableOnConnectedHostMessage, isUnknownAdeActionMessage, isUnsupportedAdeActionError } from "../../../shared/codedError";
 import { ADE_CLOUD_NAME } from "../../../shared/adeCloudMachine";
 import { CLOUD_LANE_CHECK_TOO_OLD } from "../../../shared/cloudLaneLife";
+import { showDeleteRow, type DeleteRowHandle } from "../app/toast/deleteRow";
 import { READABLE_TOAST_DURATION_MS, showToast } from "../app/toast/toastStore";
 import { deleteCloudLane, pushCloudLaneWork } from "../cloudLane/cloudLaneActions";
 import { deleteCloudLaneWithCheck } from "../cloudLane/deleteCloudLane";
@@ -316,6 +317,7 @@ async function deleteComputer(id: string): Promise<void> {
     // the work check would only find what already arrived, so it is skipped.
     // Only the saved copies of the chats that arrived go; a chat the move
     // left (Done, archived, another surface) stays readable from ADE Cloud.
+    // The server still saves what the computer holds first: the files git ignores don't move.
     const movedChatIds = run.kind === "live" ? run.movedChatIds ?? null : null;
     const done = await deleteCloudLane(
       run.cloudInstanceId,
@@ -555,8 +557,8 @@ export async function pushAndDeleteLaneMoveComputer(id: string): Promise<void> {
   const instanceId = run.cloudInstanceId;
   const keep = (message: string) => update(id, (entry) => ({ ...entry, phase: "pushFirst", error: message }));
   update(id, (entry) => ({ ...entry, phase: "deleting", error: null }));
-  // The delete flow's own toast id, so its progress and result replace this one.
-  const toastId = `cloud-lane-delete:${instanceId}`;
+  // The delete flow's own id, so its progress and result replace this row.
+  let pushing: DeleteRowHandle | null = null;
   try {
     const left = await chatsLeftOnSource(run);
     if (left > 0) {
@@ -567,26 +569,25 @@ export async function pushAndDeleteLaneMoveComputer(id: string): Promise<void> {
       showToast({ tone: "warning", title: `Kept ${run.laneName}'s ${ADE_CLOUD_NAME} computer`, message, durationMs: READABLE_TOAST_DURATION_MS });
       return;
     }
-    showToast({
-      id: toastId,
-      tone: "info",
-      busy: true,
+    pushing = showDeleteRow({
+      id: `cloud-lane-delete:${instanceId}`,
       title: `Pushing ${run.laneName}`,
-      message: "Committing its files and pushing them to GitHub…",
-      durationMs: 0,
-      dismissible: false,
+      row: { kind: "lane", name: run.laneName },
+      parts: [{ key: instanceId, name: run.laneName, kind: "lane" }],
+      step: "Pushing its files to GitHub",
     });
     await pushCloudLaneWork(instanceId);
   } catch (error) {
     const message = errorText(error);
     keep(message);
-    showToast({
-      id: toastId,
+    const result = {
       tone: "error",
       title: `Kept ${run.laneName}'s ${ADE_CLOUD_NAME} computer`,
       message: `${message} Nothing was deleted.`,
       durationMs: READABLE_TOAST_DURATION_MS,
-    });
+    } as const;
+    if (pushing) pushing.finish(result, "stays");
+    else showToast(result);
     return;
   }
   // The checked delete reads the computer's work again and asks before it

@@ -1,7 +1,8 @@
+import { runnerNotFencedSql } from "./runnerMoveFence";
 import * as Sentry from "@sentry/cloudflare";
-import { phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
+import { buildCreditMilliAtSql, phoneCreditMilliAtSql, unsettledPhoneMilli } from "./credits";
 import type { CallerTokenEnv } from "../callerToken";
-import { cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
+import { cloudflareTransientKind, cloudflareTransientKindOfText } from "../../../worker-common/src/cloudflareTransient";
 import { CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY, CLOUD_INTEGRATION_REQUESTS_PER_MINUTE, CLOUD_LAUNCH_JOIN_TTL_MS, CLOUD_MAC_QUEUE_JOIN_GRACE_MS, CLOUD_REPO_SNAPSHOT_METADATA, CLOUD_SCOUT_TEXTS_PER_DAY, CLOUD_UPSTREAM_INCLUDED_MILLI, snapshotInfoFor, type CloudExtraDiskState, type CloudHoursState, type CloudInstance, type CloudPlanId, type CloudUpstreamCredits } from "./contract";
 import { readClerkUser, type CloudEmailEnv } from "./email";
 import {
@@ -24,10 +25,13 @@ import {
   type CloudPaidPlanId,
 } from "./plans";
 import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
+import type { DeletePass } from "./deleteGate";
 import { deletedAccountKey } from "./deletedAccount";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
+import { LAUNCH_AGENT_STAGE } from "./launchComputerUse";
 import { machineCopiesGoneStatements } from "../accountProjects/store";
 import { usedStatement, wakeSeenStatements } from "./timerIdle";
+import { withMacWaits, type MacWait } from "./macWaits";
 
 /**
  * The computers and accounts in D1, and the one place that moves hours. Live
@@ -141,6 +145,8 @@ export type CloudEnv = import("../artifacts/binding").ArtifactsEnv & CallerToken
   POSTHOG_HOST?: string;
   /** Saved chats: sealed transcript parts. Created at rollout; missing answers 503. */
   CLOUD_CHATS?: R2Bucket;
+  /** Expo Go for cloud iPhones (`phoneExpoGo.ts`), and no account's data. Created at rollout; missing means the server offers none. */
+  EXPO_GO?: R2Bucket;
   /** 32 random bytes, base64. Seals each user's chat key. Required for saved chats. */
   CLOUD_CHAT_MASTER_KEY?: string;
   /** `production` only in the deployed config (`sentry.ts`). */
@@ -270,10 +276,16 @@ export type ComputerRow = {
   /** That bot's project note when the computer was made (a `github-repo` event topic may name only it). */
   bot_project_origin?: string | null;
   /**
-   * The local chat this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
-   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`.
+   * The local chat actor this computer is a borrowed DAEX Cloud runner for (migration 0135, `runnerComputers.ts`).
+   * Kept in `cloud_chat_runners`, not on the row: hydrated alongside `bot_id` by `withBotLinks`. For a lane-owned
+   * runner this stays the original actor internally; public projections omit `runnerChatId` and send `runnerLaneId`.
    */
   runner_chat_id?: string | null;
+  /** The lane that owns this borrowed runner (migration 0167); null for a chat-owned runner. Hydrated by `withBotLinks`. */
+  runner_lane_id?: string | null;
+  /** Workspace generation of the runner link, bumped by a move/replacement. Hydrated by `withBotLinks`. */
+  runner_generation?: number | null;
+  runner_busy?: boolean;
   runner_project_origin?: string | null;
   /** The title of that chat, read just before an email names it (`idleCleanup.ts`); never a column. */
   runner_chat_title?: string | null;
@@ -353,6 +365,8 @@ export type ComputerRow = {
   mac_state?: string | null;
   mac_state_at?: number | null;
   mac_start_failed?: string | null;
+  /** Why its start waits. Kept in `cloud_macs` (migration 0169), not on the row: set by `withBotLinks` while it is queued or starting. */
+  mac_wait?: MacWait | null;
   mac_booted_session?: string | null;
   mac_hard_deadline_at?: number | null;
   mac_drive_used_bytes?: number | null;
@@ -520,15 +534,16 @@ const REQUESTS_PER_MINUTE = {
   sponsored: 30,
   /** A brain's report of which chat drove a phone (`POST /cloud/phone/chat`): once per pair, so this only stops a loop. */
   phone_chat: 60,
+  api_connections: 60,
+  api_connection_checks: 12,
   /** Pricing v3's message proofs (`/cloud/sponsored/sent`, `adProof.ts`): one per message a person sends, on every device. */
   sponsored_sent: 60,
   /** Pricing v3's start proofs (`/cloud/sponsored/started`, `adProof.ts`): one per Start, Wake or Try again a person presses. */
   sponsored_started: 20,
   /**
-   * ADE Free Models' model calls (`freeModels.ts`), per account: under
-   * the partner's limit for one person, with room for a tool loop.
+   * DAEX Free Models' model calls per account, with room for a tool loop.
    */
-  free_models: 50,
+  free_models: 100,
   /** Every account's ADE Free Models calls together (counted under `*`): under the partner's limit for DAEX. */
   free_models_all: 550,
   /**
@@ -536,10 +551,12 @@ const REQUESTS_PER_MINUTE = {
    * (`askFreeModelCoverage`), per account: one renews a chat's cover, so this only stops a loop.
    */
   free_models_cover: 6,
-  /** A slowed account's ADE Free Models calls (`freeModelsMeter.ts`): no cards asked for in too long. */
+  /** A slowed account's ADE Free Models calls while in the background or missing card requests. */
   free_models_slowed: 2,
   /** ADE Free Models' answer and "this chat is open" notes: a few per open chat and minute. */
   free_models_seen: 60,
+  /** At most one Gravity ad recovery probe per minute while an account is in a sustained no-fill cooldown (`no_fill_streak > 10`). */
+  free_models_no_fill_probe: 1,
   /** A bot's copy and the shared shelf (`GET /cloud/bots/...`): each is up to 51 vault reads at the push relay. */
   bot_reads: 60,
   /** Opt-in agent feedback ledger batch uploads (`POST /account/ledger/entries`). */
@@ -548,6 +565,48 @@ const REQUESTS_PER_MINUTE = {
   upstream_reads: 90,
   /** Issues one account starts in DAEX Upstream. */
   upstream_starts: 20,
+  /** Billing portal, checkout, free unlock, cleanup, and extra-hours routes (`routes.ts`). */
+  billing: 20,
+  /** Cloud iPhone reads (`GET /cloud/phone/*`), lifecycle writes (`POST`/`DELETE`), and high-frequency Revyl driver calls (`POST /cloud/phone/call`). */
+  phone_read: 180,
+  phone_write: 120,
+  phone_call: 360,
+  /** First-agent-run Gravity conversion reports (`POST /cloud/first-agent-run`). */
+  first_agent_run: 30,
+  /** Referral and promo code redemption attempts (`POST /cloud/referrals/redeem`), durable across isolates. */
+  referral_redeem: 10,
+  /** Timed wake writes (`PUT`/`DELETE /cloud/wake`) before provider ownership checks. */
+  cloud_wake: 60,
+  /** Launch start writes (`POST /cloud/launches`) ahead of launch validation and hourly launch caps. */
+  launch_write: 60,
+  /** Per-computer reads/brain telemetry callbacks and user-triggered Agent37 actions (`routes.ts` `routeInstance`). */
+  instance_read: 300,
+  instance_action: 60,
+  /** Account vault proxy reads (`sign-ins`, `account-secrets`, `cto`). */
+  vault_reads: 120,
+  /** Composio Platform routes (`composio/routes.ts`): reads, writes, and MCP tool gateway. */
+  composio_read: 120,
+  composio_write: 60,
+  composio_mcp: 120,
+  /** Per-minute burst cap for Jev bonus (`POST /jev/systemone`) alongside daily account/fleet caps. */
+  jev_bonus: 60,
+  /** Per-minute burst cap for DAEX Voice session/sample mints (`POST /voice/session`, `/voice/sample`). */
+  voice_calls: 20,
+  /** Per-minute burst cap for DAEX Voice status and WebRTC signaling routes. */
+  voice_aux: 60,
+  /** Separate per-minute burst cap for DAEX Voice cleanup routes (`/voice/revoke`, `/voice/usage`) so status/signaling traffic cannot starve hang-up cleanup. */
+  voice_cleanup: 60,
+  /** Account project list writes (`POST /account/projects`, `/copies`, `/metadata`, `/remove`). */
+  account_projects_write: 120,
+  /** Hosted git proxy requests (`gitProxy.ts`): normal operations vs blocked 30-day read-only recovery grace. */
+  hosted_git_ops: 120,
+  hosted_git_grace: 20,
+  /** Launch attachment downloads (`GET /cloud/launches/:id/files/:file`, up to 25 MiB each). */
+  launch_file_reads: 120,
+  /** In-app survey offer and event POSTs (`surveys/routes.ts`). */
+  surveys: 30,
+  /** Traffic Cop update health check-ins (`POST /updates/health`) alongside the 50/hour row cap. */
+  updates_health: 60,
 } as const;
 
 /** Requests one account may make in an hour, per bucket (`takeRequest`). */
@@ -568,6 +627,8 @@ const REQUESTS_PER_HOUR = {
   credit_warnings: 4,
   /** Setting up texting with a scout (`scoutTexts.ts`): each new phone takes one of a few seats at Photon. */
   scout_texts_setup: 10,
+  /** Direct GitHub publication of hosted DAEX repositories (`artifacts/hostedRepos.ts`). */
+  hosted_publish: 20,
 } as const;
 
 /** Counts one account may run in a UTC day, per bucket (`takeRequest`). */
@@ -579,6 +640,12 @@ const REQUESTS_PER_DAY = {
   /** Texts a person sends their scout, and texts it sends back (`scoutTexts.ts`). */
   scout_texts_in: CLOUD_SCOUT_TEXTS_PER_DAY,
   scout_texts_out: CLOUD_SCOUT_TEXTS_PER_DAY,
+  /** Pending setup code verification texts (`scoutTexts.ts`), separate from `scout_texts_in` so a spent day still lets setup finish. */
+  scout_texts_verify: 20,
+  /** Contact card bursts sent by `scoutTexts.ts` on same-phone updates (3 messages + vCard per send). */
+  scout_texts_cards: 5,
+  /** Manual repo-snapshot refreshes (`repoSnapshots.ts`) so client-triggered forceRefresh cannot spin up unbounded unbilled forks. */
+  repo_snapshot_refresh: 20,
 } as const;
 
 export type CloudRequestBucket = keyof typeof REQUESTS_PER_MINUTE | keyof typeof REQUESTS_PER_HOUR | keyof typeof REQUESTS_PER_DAY;
@@ -596,6 +663,14 @@ const requestLimitOf = (bucket: CloudRequestBucket): { limit: number; windowMs: 
  * is within the bucket's limit. One row per account and bucket
  * (`cloud_request_windows`); a new window resets it.
  */
+/** Optional hook registered by `analytics.ts` (keeps `store.ts` free of circular imports) to emit 1/user/bucket/hour PostHog telemetry on rate-limit crossings. */
+let onRateLimitExceeded: ((env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number) => void) | null = null;
+export function registerRateLimitTelemetry(
+  handler: (env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number) => void,
+): void {
+  onRateLimitExceeded = handler;
+}
+
 export async function takeRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<boolean> {
   const { limit, windowMs } = requestLimitOf(bucket);
   const add = Math.max(1, Math.floor(amount));
@@ -610,8 +685,56 @@ export async function takeRequest(env: CloudDb, userId: string, bucket: CloudReq
   const count = row?.count ?? add;
   if (count <= limit) return true;
   // Once a window per bucket, at the first refused request.
-  if (count - add < limit + 1) logCloud("cloud.rate_limited", { bucket });
+  if (count - add < limit + 1) {
+    logCloud("cloud.rate_limited", { bucket });
+    onRateLimitExceeded?.(env, userId, bucket, now);
+  }
   return false;
+}
+
+/**
+ * Like `takeRequest`, but increments the counter only when admitted so a
+ * subsequent `refundRequest` restores the exact slot even when concurrent
+ * callers hit the ceiling and are refused.
+ */
+export async function takeCappedRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<boolean> {
+  const { limit, windowMs } = requestLimitOf(bucket);
+  const add = Math.max(1, Math.floor(amount));
+  if (add > limit) return false;
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const row = await env.DB.prepare(`
+    insert into cloud_request_windows (user_id, bucket, window_start, count) values (?1, ?2, ?3, ?4)
+    on conflict (user_id, bucket) do update set
+      count = case when cloud_request_windows.window_start = excluded.window_start then cloud_request_windows.count + excluded.count else excluded.count end,
+      window_start = excluded.window_start
+    where cloud_request_windows.window_start <> excluded.window_start
+       or cloud_request_windows.count + excluded.count <= ?5
+    returning count
+  `).bind(userId, bucket, windowStart, add, limit).first<{ count: number }>();
+  if (row) return true;
+  logCloud("cloud.rate_limited", { bucket });
+  onRateLimitExceeded?.(env, userId, bucket, now);
+  return false;
+}
+
+/** Gives back `amount` requests in the current window when a checked action failed before taking effect. */
+export async function refundRequest(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number, amount = 1): Promise<void> {
+  const { windowMs } = requestLimitOf(bucket);
+  const sub = Math.max(1, Math.floor(amount));
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  await env.DB.prepare(
+    "update cloud_request_windows set count = max(0, count - ?) where user_id = ? and bucket = ? and window_start = ?",
+  ).bind(sub, userId, bucket, windowStart).run();
+}
+
+/** Read-only check for whether the account still has room in `bucket` for the current window. */
+export async function hasRequestRoom(env: CloudDb, userId: string, bucket: CloudRequestBucket, now: number): Promise<boolean> {
+  const { limit, windowMs } = requestLimitOf(bucket);
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const row = await env.DB.prepare(
+    "select count from cloud_request_windows where user_id = ? and bucket = ? and window_start = ?",
+  ).bind(userId, bucket, windowStart).first<{ count: number }>();
+  return (row?.count ?? 0) < limit;
 }
 
 /** One Sentry issue per failure kind and isolate an hour: these repeat each tick while the cause lasts. */
@@ -937,12 +1060,13 @@ export async function isSignedOut(env: CloudDb, instanceId: string): Promise<boo
 
 /**
  * Puts what side tables keep about each computer on its row: its bot (`cloud_bot_computers`, `botComputers.ts`),
- * the chat it is a runner of (`cloud_chat_runners`), and a lost sign-in (`cloud_computer_sign_ins`,
- * `computerSignIn.ts`). One read each. Never as columns of a whole-row read: `cloud_computers` is
+ * the chat it is a runner of (`cloud_chat_runners`), a lost sign-in (`cloud_computer_sign_ins`,
+ * `computerSignIn.ts`), and why a Mac's start waits (`cloud_macs`, `macWaits.ts`, read only for one that
+ * does). One read each. Never as columns of a whole-row read: `cloud_computers` is
  * at 99 columns, and D1 refuses a result past 100 (`too many columns in result set`).
  */
 export async function withBotLinks<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream" | "mac_state" | "mac_wait">>,
 >(
   env: CloudDb,
   rows: T[],
@@ -956,36 +1080,94 @@ export async function withBotLinks<
       .flatMap((row) => [row.lane_id, row.request_id])
       .filter((id): id is string => typeof id === "string" && id.length > 0),
   )];
-  const [botRes, runnerRes, signedOutById, upstreamRes] = await Promise.all([
-    env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))")
-      .bind(idsJson).all<{ instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null }>(),
-    env.DB.prepare("select instance_id, chat_id, project_origin from cloud_chat_runners where instance_id in (select value from json_each(?))")
-      .bind(idsJson).all<{ instance_id: string; chat_id: string; project_origin: string | null }>()
-      .catch((error: unknown) => {
+  const waitingMacs = rows.filter((row) => row.mac_state === "queued" || row.mac_state === "starting");
+  const botStmt = env.DB.prepare("select instance_id, bot_id, launched, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id in (select value from json_each(?))").bind(idsJson);
+  const runnerStmt = env.DB.prepare(`
+    select r.instance_id, r.chat_id, r.lane_id, r.generation, r.project_origin,
+      not ${runnerNotFencedSql("c")} as busy
+    from cloud_chat_runners r join cloud_computers c on c.instance_id = r.instance_id and c.user_id = r.user_id
+    where r.instance_id in (select value from json_each(?))
+  `).bind(idsJson);
+  const signedOutStmt = env.DB.prepare(`select c.instance_id, ${SIGNED_OUT_AT_SQL} as signed_out_at from cloud_computers c where c.instance_id in (select value from json_each(?))`).bind(idsJson);
+  const upstreamStmt = upstreamCandidateIds.length > 0
+    ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))").bind(JSON.stringify(upstreamCandidateIds))
+    : null;
+  const macWaitStmt = waitingMacs.length > 0
+    ? env.DB.prepare(`
+        select computer_id, wait_since, queue_reason, drive_saving_until, queue_expires_at from cloud_macs
+        where queue_reason is not null and computer_id in (select value from json_each(?))
+      `).bind(JSON.stringify(waitingMacs.map((row) => row.instance_id)))
+    : null;
+
+  type BotLinkRow = { instance_id: string; bot_id: string; launched: number; bot_project_origin: string | null };
+  type RunnerLinkRow = { instance_id: string; chat_id: string; lane_id: string | null; generation: number | null; busy: number; project_origin: string | null };
+  type SignedOutRow = { instance_id: string; signed_out_at: number | null };
+  type UpstreamRow = { user_id: string; launch_id: string };
+  type MacWaitQueryRow = { computer_id: string; wait_since: number; queue_reason: string; drive_saving_until: number | null; queue_expires_at: number | null };
+
+  let botRows: BotLinkRow[];
+  let runnerRows: RunnerLinkRow[];
+  let signedOutById: Map<string, number | null>;
+  let upstreamRows: UpstreamRow[];
+  try {
+    // Batch all side-table hydration queries into 1 single D1 RTT (instead of 4-5 separate RPCs).
+    const stmts: D1PreparedStatement[] = [botStmt, runnerStmt, signedOutStmt];
+    if (upstreamStmt) stmts.push(upstreamStmt);
+    if (macWaitStmt) stmts.push(macWaitStmt);
+    const batch = await env.DB.batch(stmts);
+    let idx = 0;
+    botRows = (batch[idx++]?.results ?? []) as BotLinkRow[];
+    runnerRows = (batch[idx++]?.results ?? []) as RunnerLinkRow[];
+    const signedRows = (batch[idx++]?.results ?? []) as SignedOutRow[];
+    signedOutById = new Map(signedRows.map((row) => [row.instance_id, row.signed_out_at]));
+    upstreamRows = upstreamStmt ? ((batch[idx++]?.results ?? []) as UpstreamRow[]) : [];
+    if (macWaitStmt) {
+      const waitRows = (batch[idx++]?.results ?? []) as MacWaitQueryRow[];
+      const waitById = new Map(waitRows.map((wait) => [wait.computer_id, wait]));
+      for (const row of waitingMacs) {
+        const wait = waitById.get(row.instance_id);
+        row.mac_wait = wait ? { since: wait.wait_since, reason: wait.queue_reason, savingUntil: wait.drive_saving_until, expiresAt: wait.queue_expires_at } : null;
+      }
+    }
+  } catch (batchError) {
+    // Never fan out 4-5× into an overloaded/resetting D1 database; fail fast on transient Cloudflare errors.
+    // For deterministic secondary-table or schema errors (e.g. partial-migration tests or `readSignedOutAt`),
+    // report any unclassified batch error before falling back to isolated per-table reads.
+    if (cloudflareTransientKind(batchError)) {
+      throw batchError;
+    }
+    const batchMessage = batchError instanceof Error ? batchError.message : String(batchError);
+    if (!/no such (?:table|column):/i.test(batchMessage)) {
+      reportCloudFailure("cloud.bot_links_batch_failed", { message: batchMessage });
+    }
+    // Partial-migration test harness fallback: tolerate missing optional tables individually.
+    const [botRes, runnerRes, signedOutMap, upstreamRes] = await Promise.all([
+      botStmt.all<BotLinkRow>(),
+      runnerStmt.all<RunnerLinkRow>().catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
-        if (/no such table:\s*cloud_chat_runners/i.test(message)) {
-          return { results: [] as Array<{ instance_id: string; chat_id: string; project_origin: string | null }> };
-        }
+        if (/no such table:\s*cloud_chat_runners/i.test(message)) return { results: [] as RunnerLinkRow[] };
         reportCloudFailure("cloud.runner_links_read_failed", { message });
         throw error;
       }),
-    readSignedOutAt(env, idsJson),
-    upstreamCandidateIds.length > 0
-      ? env.DB.prepare("select user_id, launch_id from cloud_upstream_tasks where launch_id in (select value from json_each(?))")
-          .bind(JSON.stringify(upstreamCandidateIds)).all<{ user_id: string; launch_id: string }>()
-          .catch((error: unknown) => {
+      readSignedOutAt(env, idsJson),
+      upstreamStmt
+        ? upstreamStmt.all<UpstreamRow>().catch((error: unknown) => {
             const message = error instanceof Error ? error.message : String(error);
-            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) {
-              return { results: [] as Array<{ user_id: string; launch_id: string }> };
-            }
+            if (/no such table:\s*cloud_upstream_tasks/i.test(message)) return { results: [] as UpstreamRow[] };
             reportCloudFailure("cloud.upstream_links_read_failed", { message });
             throw error;
           })
-      : Promise.resolve({ results: [] as Array<{ user_id: string; launch_id: string }> }),
-  ]);
-  const botById = new Map((botRes.results ?? []).map((link) => [link.instance_id, link]));
-  const runnerById = new Map((runnerRes.results ?? []).map((link) => [link.instance_id, link]));
-  const upstreamByKey = new Set((upstreamRes.results ?? []).map((task) => `${task.user_id}:${task.launch_id}`));
+        : Promise.resolve({ results: [] as UpstreamRow[] }),
+      withMacWaits(env, rows),
+    ]);
+    botRows = botRes.results ?? [];
+    runnerRows = runnerRes.results ?? [];
+    signedOutById = signedOutMap;
+    upstreamRows = upstreamRes.results ?? [];
+  }
+  const botById = new Map(botRows.map((link) => [link.instance_id, link]));
+  const runnerById = new Map(runnerRows.map((link) => [link.instance_id, link]));
+  const upstreamByKey = new Set(upstreamRows.map((task) => `${task.user_id}:${task.launch_id}`));
   for (const row of rows) {
     const link = botById.get(row.instance_id);
     row.bot_id = link?.bot_id ?? null;
@@ -993,6 +1175,9 @@ export async function withBotLinks<
     row.bot_project_origin = link?.bot_project_origin ?? null;
     const runner = runnerById.get(row.instance_id);
     row.runner_chat_id = runner?.chat_id ?? null;
+    row.runner_lane_id = runner?.lane_id ?? null;
+    row.runner_busy = runner?.busy === 1;
+    row.runner_generation = runner ? (typeof runner.generation === "number" ? runner.generation : 1) : null;
     row.runner_project_origin = runner?.project_origin ?? null;
     row.signed_out_at = signedOutById.get(row.instance_id) ?? null;
     if (row.upstream === undefined && row.user_id) {
@@ -1007,7 +1192,7 @@ export async function withBotLinks<
 
 /** `withBotLinks` for one row, or none. */
 export async function withBotLink<
-  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_project_origin" | "signed_out_at" | "upstream">>,
+  T extends Pick<ComputerRow, "instance_id"> & Partial<Pick<ComputerRow, "user_id" | "lane_id" | "request_id" | "bot_id" | "bot_launched" | "bot_project_origin" | "runner_chat_id" | "runner_lane_id" | "runner_generation" | "runner_busy" | "runner_project_origin" | "signed_out_at" | "upstream" | "mac_state" | "mac_wait">>,
 >(
   env: CloudDb,
   row: T | null,
@@ -1103,7 +1288,7 @@ export function moveQueuedMessagesStatement(
 /** A message still waiting on a computer that was deleted before it brought the chat back. */
 const COMPUTER_DELETED_MESSAGE_ERROR = "This computer was deleted before the message was sent. Send it again.";
 /** The same for one the computer had claimed: it may have reached the chat there (a chat a move brought, filed under its old address). */
-const COMPUTER_DELETED_CLAIMED_ERROR = "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there.";
+export const COMPUTER_DELETED_CLAIMED_ERROR = "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there.";
 
 /** A message the old computer took before a move paused it: it may have reached the chat there, so it is never sent again. */
 export const MOVE_CUT_MESSAGE_ERROR = "The move to the new computer started while this message was being sent. Check the chat, and send it again if it isn't there.";
@@ -1355,7 +1540,7 @@ const DELETE_OWED_FREE_MS = 365 * 86_400_000;
 
 /**
  * A computer whose delete the person asked for but the provider refused (a
- * launch's or an undone move's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
+ * launch's or an undone move's owed delete, `oweDelete` in owedDeletes.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and
@@ -1398,9 +1583,31 @@ function powerAction(previous: string, next: string): "wake" | "sleep" | "stop" 
   return null;
 }
 
-export function powerLogStatement(env: CloudEnv, computer: Pick<ComputerRow, "instance_id" | "user_id">, action: string, reason: string, now: number): D1PreparedStatement {
-  return env.DB.prepare("insert into cloud_power_log (instance_id, user_id, action, reason, created_at) values (?, ?, ?, ?, ?)")
-    .bind(computer.instance_id, computer.user_id, action, reason, now);
+/** Sanitize optional wake attribution fields (`surface:reason:action`) for `cloud_power_log.wake_detail`. */
+export function sanitizeWakeDetail(input: { surface?: unknown; reason?: unknown; action?: unknown }): string | null {
+  const clean = (value: unknown, max: number): string =>
+    typeof value === "string" ? value.trim().replace(/[^a-zA-Z0-9._-]/g, "").slice(0, max) : "";
+  const surface = clean(input.surface, 20);
+  const reason = clean(input.reason, 32);
+  const action = clean(input.action, 64);
+  if (!surface && !reason && !action) return null;
+  return [surface || "unknown", reason || "unspecified", ...(action ? [action] : [])].join(":").slice(0, 120);
+}
+
+/** Backoff schedule for repeated zero-work wake→idle cycles (15m, 30m, 60m). */
+const ZERO_WORK_WAKE_GUARD_THRESHOLD = 3;
+const ZERO_WORK_WAKE_GUARD_BASE_MS = 15 * 60_000;
+
+export function powerLogStatement(
+  env: CloudEnv,
+  computer: Pick<ComputerRow, "instance_id" | "user_id">,
+  action: string,
+  reason: string,
+  now: number,
+  wakeDetail: string | null = null,
+): D1PreparedStatement {
+  return env.DB.prepare("insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail) values (?, ?, ?, ?, ?, ?)")
+    .bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail);
 }
 
 /**
@@ -1412,7 +1619,7 @@ export function powerLogStatement(env: CloudEnv, computer: Pick<ComputerRow, "in
 export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
 
 /**
- * A wake's side of the delete claim (`claimSavedDelete`, the idle cleanup's
+ * A wake's side of the delete claim (`claimComputerDelete`, the idle cleanup's
  * `claimDelete`): one conditional write, read fresh in D1, that holds only
  * while no delete claims the row or is owed, and that clears the backups it rested with,
  * which every delete claim needs. Of a wake and a delete claim at once,
@@ -1425,11 +1632,20 @@ export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
  * path that starts a resting computer takes it first: a person's wake, an
  * event wake, a resize, a free's and a move's wake (`frees.ts`, `moves.ts`).
  */
+/** Short grace push applied to `idle_deletes_at` by `takeFromDeletes` so an in-flight wake cannot be raced by idle cleanup before the provider start lands, without restarting `last_awake_at` or leaving `idle_claimed_at` set. */
+const TAKE_FROM_DELETES_HOLD_MS = 2 * 60_000;
+
 export async function takeFromDeletes(env: CloudEnv, instanceId: string, now: number): Promise<boolean> {
+  // Clearing `idle_claimed_at` aborts any in-flight `claimSave` before `claimDelete`, and pushing an already-set
+  // `idle_deletes_at` forward by 2 minutes prevents a concurrent idle tick from claiming a Free hard-delete while
+  // the provider start is in flight — without mutating `last_awake_at` if the start fails.
+  const holdUntil = now + TAKE_FROM_DELETES_HOLD_MS;
   const taken = await env.DB.prepare(`
-    update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null
+    update cloud_computers set backup_rest_at = null, backup_report_state = null, backup_report_id = null,
+      idle_claimed_at = null,
+      idle_deletes_at = case when idle_deletes_at is not null then max(idle_deletes_at, ?) else null end
     where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
-  `).bind(instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
+  `).bind(holdUntil, instanceId, now - SAVED_DELETE_CLAIM_STALE_MS).run();
   return (taken.meta?.changes ?? 0) === 1;
 }
 
@@ -1450,7 +1666,15 @@ export function nameMachineAfterComputerStatement(env: CloudEnv, computer: Pick<
  * The writes of a status change, read from `computer` as it was read. `onlyIf`: a condition every write also
  * needs, checked in the same batch (a Mac's webhook start counts only where its own guarded move landed).
  */
-export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, status: string, now: number, reason: string, onlyIf?: StatusGuard): D1PreparedStatement[] {
+export function statusChangeStatements(
+  env: CloudEnv,
+  computer: ComputerRow,
+  status: string,
+  now: number,
+  reason: string,
+  onlyIf?: StatusGuard,
+  wakeDetail: string | null = null,
+): D1PreparedStatement[] {
   if (computer.status === status) return [];
   const statements: D1PreparedStatement[] = [];
   const previous = computer.status;
@@ -1475,6 +1699,46 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     computer.free_wake_started_at = null;
     computer.free_wake_until = null;
     if (!freeWakeNotUse) computer.last_awake_at = now;
+    // Track repeated zero-work wake→idle/hung/unseen cycles (both Linux and Mac) in `cloud_wake_guards` against
+    // `guard_active_at` (genuine server-observed activity, never `POST /disk-usage` from older brains).
+    if (!freeWakeNotUse && (reason === "idle_request" || reason === "hung_backstop" || reason === "no_check_in")) {
+      const didWorkExpr = "g.guard_active_at is not null and (g.zero_work_wake_active_at is null or g.guard_active_at > g.zero_work_wake_active_at)";
+      statements.push(env.DB.prepare(`
+        insert into cloud_wake_guards (instance_id, zero_work_wake_streak, zero_work_wake_active_at, active_work_at, pending_wake_detail, wake_guard_until, updated_at)
+        select c.instance_id,
+          case when ${didWorkExpr} then 0 else coalesce(g.zero_work_wake_streak, 0) + 1 end,
+          null,
+          null,
+          null,
+          case when ${didWorkExpr} then null
+            when coalesce(g.zero_work_wake_streak, 0) + 1 >= ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then ? + (${ZERO_WORK_WAKE_GUARD_BASE_MS} * case
+              when coalesce(g.zero_work_wake_streak, 0) + 1 = ${ZERO_WORK_WAKE_GUARD_THRESHOLD} then 1
+              when coalesce(g.zero_work_wake_streak, 0) + 1 = ${ZERO_WORK_WAKE_GUARD_THRESHOLD + 1} then 2
+              else 4 end)
+            else g.wake_guard_until end,
+          ?
+        from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
+        where c.instance_id = ? and ${guard.sql}
+        on conflict (instance_id) do update set
+          zero_work_wake_streak = excluded.zero_work_wake_streak,
+          zero_work_wake_active_at = null,
+          active_work_at = null,
+          pending_wake_detail = null,
+          wake_guard_until = excluded.wake_guard_until,
+          updated_at = excluded.updated_at
+      `).bind(now, now, computer.instance_id, ...guard.binds));
+    } else {
+      statements.push(env.DB.prepare(`
+        update cloud_wake_guards set zero_work_wake_active_at = null, active_work_at = null, pending_wake_detail = null, updated_at = ?
+        where instance_id = ? and (zero_work_wake_active_at is not null or active_work_at is not null or pending_wake_detail is not null) and exists (select 1 from cloud_computers where ${guard.sql})
+      `).bind(now, computer.instance_id, ...guard.binds));
+    }
+  } else if (!isRestingStatus(previous) && isRestingStatus(status)) {
+    // Failed start (`starting`/`waking` -> `stopped`/`sleeping`): clear any wake-start baseline and pending wake detail.
+    statements.push(env.DB.prepare(`
+      update cloud_wake_guards set zero_work_wake_active_at = null, active_work_at = null, pending_wake_detail = null, updated_at = ?
+      where instance_id = ? and (zero_work_wake_active_at is not null or active_work_at is not null or pending_wake_detail is not null) and exists (select 1 from cloud_computers where ${guard.sql})
+    `).bind(now, computer.instance_id, ...guard.binds));
   } else if (!wasMetered && nextMetered) {
     computer.awake_since = now;
     computer.last_awake_at = now;
@@ -1490,8 +1754,28 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
   computer.cold_storage = 0;
   const action = powerAction(previous, status);
   if (action) {
-    statements.push(env.DB.prepare(`insert into cloud_power_log (instance_id, user_id, action, reason, created_at) select ?, ?, ?, ?, ? where ${guard.sql}`)
-      .bind(computer.instance_id, computer.user_id, action, reason, now, ...guard.binds));
+    const isWakeAction = action === "wake" || action === "start" || action === "starting";
+    if (isWakeAction) {
+      statements.push(env.DB.prepare(`
+        insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail)
+        select ?, ?, ?, ?, ?, coalesce(?, (select pending_wake_detail from cloud_wake_guards where instance_id = ?))
+        where ${guard.sql}
+      `).bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail, computer.instance_id, ...guard.binds));
+    } else {
+      statements.push(env.DB.prepare(`insert into cloud_power_log (instance_id, user_id, action, reason, created_at, wake_detail) select ?, ?, ?, ?, ?, ? where ${guard.sql}`)
+        .bind(computer.instance_id, computer.user_id, action, reason, now, wakeDetail, ...guard.binds));
+    }
+  }
+  const leavingRest = isRestingStatus(previous) && !isRestingStatus(status);
+  const loggedWakeAction = Boolean(action && (action === "wake" || action === "start" || action === "starting"));
+  if (leavingRest) {
+    // Snapshot `guard_active_at` at wake start (including `stopped -> starting` for Macs and `sleeping -> waking` for Linux)
+    // so genuine work reported during boot advances `guard_active_at > zero_work_wake_active_at` and is never counted as zero-work.
+    // Only clear `pending_wake_detail` if a wake power-log action actually consumed it (`sleeping -> waking` has `action = null`).
+    statements.push(wakeGuardBaselineStatement(env, computer.instance_id, now, guard, false, loggedWakeAction));
+  } else if (!wasMetered && nextMetered) {
+    // Preserve an earlier wake-start baseline if already snapshotted; otherwise initialize from `guard_active_at`.
+    statements.push(wakeGuardBaselineStatement(env, computer.instance_id, now, guard, true, loggedWakeAction));
   }
   // Last: the writes above read this row through the guard.
   statements.push(env.DB.prepare(`
@@ -1504,6 +1788,34 @@ export function statusChangeStatements(env: CloudEnv, computer: ComputerRow, sta
     computer.instance_id, previous, ...alsoBinds,
   ));
   return statements;
+}
+
+/**
+ * Snapshots `guard_active_at` onto `cloud_wake_guards.zero_work_wake_active_at`
+ * when a computer wakes (or enters a wake-triggered update), and clears any
+ * consumed `pending_wake_detail`. When `preserveExisting` is true, an earlier
+ * wake-start baseline (e.g. from `starting`/`waking`) is kept intact.
+ */
+export function wakeGuardBaselineStatement(
+  env: CloudDb,
+  instanceId: string,
+  now: number,
+  guard?: StatusGuard,
+  preserveExisting = false,
+  clearPendingDetail = true,
+): D1PreparedStatement {
+  const baselineExpr = preserveExisting ? "coalesce(g.zero_work_wake_active_at, g.guard_active_at)" : "g.guard_active_at";
+  const where = guard ? `where c.instance_id = ? and ${guard.sql}` : "where c.instance_id = ?";
+  return env.DB.prepare(`
+    insert into cloud_wake_guards (instance_id, zero_work_wake_active_at, pending_wake_detail, updated_at)
+    select c.instance_id, ${baselineExpr}, ${clearPendingDetail ? "null" : "g.pending_wake_detail"}, ?
+    from cloud_computers c left join cloud_wake_guards g on g.instance_id = c.instance_id
+    ${where}
+    on conflict (instance_id) do update set
+      zero_work_wake_active_at = excluded.zero_work_wake_active_at,
+      pending_wake_detail = ${clearPendingDetail ? "null" : "cloud_wake_guards.pending_wake_detail"},
+      updated_at = excluded.updated_at
+  `).bind(now, instanceId, ...(guard?.binds ?? []));
 }
 
 /**
@@ -1534,20 +1846,33 @@ export function deleteLogStatement(
 export const LAUNCH_COMPUTER_DELETED = "This launch's DAEX Cloud computer was deleted before it finished. Retry makes a new one.";
 /** The same ending as rows saved before the rename hold it; compare stored errors with both. */
 export const LEGACY_LAUNCH_COMPUTER_DELETED = "This launch's ADE Cloud computer was deleted before it finished. Retry makes a new one.";
+/** The note of a `cancelled` launch that ended with its computer, with nothing for a person to do: its agent had started, or the person deleted the lane. */
+export const LAUNCH_ENDED_WITH_COMPUTER = "This launch ended when its computer was deleted.";
+
+/** The person deleted the lane or its project, or archived the lane. Not a move, a freed lane, a cleanup, or a computer that its provider lost. */
+export const deletedByPerson = (by: Pick<DeleteArgs, "reason"> | undefined): boolean => by?.reason === "user" || by?.reason === "project_delete" || by?.reason === "lane_archived";
 
 /**
  * A deleted computer's unfinished launch ends too, or the web and phone list it as running for good.
+ * A chat or lane launch is `cancelled`, which every app takes quietly, when its agent had started (a setup step still
+ * in the background fails nothing) or when the person deleted or archived the lane, also one that had failed. Any other one failed.
+ * "Started" is the agent stage's own end: a stored session id comes before the first message goes out.
  * Not a Retry in flight ('retrying'): that launch is getting a new computer.
  */
-export function endLaunchOfComputerStatement(env: CloudDb, instanceId: string, now: number): D1PreparedStatement {
+export function endLaunchOfComputerStatement(env: CloudDb, instanceId: string, now: number, by?: DeleteArgs): D1PreparedStatement {
+  const quiet = `(coalesce(kind, '') not in ('machine', 'bot', 'runner') and (?1 = 1 or exists (
+    select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
+    where json_extract(value, '$.id') = '${LAUNCH_AGENT_STAGE}' and json_extract(value, '$.status') in ('done', 'warning'))))`;
   return env.DB.prepare(`
-    update cloud_launches set state = 'failed', error = ?, updated_at = ?
-    where instance_id = ? and state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
-  `).bind(LAUNCH_COMPUTER_DELETED, now, instanceId);
+    update cloud_launches set state = iif(${quiet}, 'cancelled', 'failed'), error = iif(${quiet}, ?2, ?3),
+      approval_url = iif(${quiet}, null, approval_url), sign_in_json = iif(${quiet}, null, sign_in_json), updated_at = ?4
+    where instance_id = ?5 and (state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
+      or (state = 'failed' and ?1 = 1 and ${quiet}))
+  `).bind(deletedByPerson(by) ? 1 : 0, LAUNCH_ENDED_WITH_COMPUTER, LAUNCH_COMPUTER_DELETED, now, instanceId);
 }
 
 /** Settles an open stretch and marks the computer deleted, for after the provider's delete. */
-export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: number): D1PreparedStatement[] {
+export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: number, by?: DeleteArgs): D1PreparedStatement[] {
   // Guarded: two deletes of one computer charge its last stretch once. A free
   // window it held (an update's, a launch's sign-in wait) goes into `free_ms`,
   // so the daily reconcile doesn't charge it back.
@@ -1568,7 +1893,8 @@ export function markDeletedStatements(env: CloudDb, computer: ComputerRow, now: 
   `).bind(now, now, computer.instance_id));
   statements.push(env.DB.prepare("update cloud_bot_computers set bot_project_origin = null where instance_id = ?").bind(computer.instance_id));
   statements.push(env.DB.prepare("update cloud_chat_runners set project_origin = null where instance_id = ?").bind(computer.instance_id));
-  statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now));
+  statements.push(env.DB.prepare("delete from cloud_macs where computer_id = ?").bind(computer.instance_id));
+  statements.push(endLaunchOfComputerStatement(env, computer.instance_id, now, by));
   return statements;
 }
 
@@ -1696,7 +2022,7 @@ function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user
 export function closedComputerStatements(
   env: CloudDb,
   computer: ComputerRow,
-  args: DeleteArgs & { events: unknown[] | null },
+  args: DeleteArgs & { events: unknown[] | null; after?: object },
   now: number,
 ): D1PreparedStatement[] {
   return [
@@ -1717,7 +2043,17 @@ export function closedComputerStatements(
         and t.instance_id not like 'pending:%' and not exists (select 1 from cloud_jobs j where ${serverMoveToSql("j", "t")} and json_extract(j.facts_json, '$.copyStartedAt') is null)
     `).bind(now, computer.user_id, computer.instance_id),
     ...handOverEditsStatements(env, computer)]),
-    ...markDeletedStatements(env, computer, now),
+    ...markDeletedStatements(env, computer, now, args),
+    // What is left to do once it is gone (`computerDeleteAfter.ts`), in the write that makes it gone: a request cut off
+    // right after it leaves the rest to the sweep. One whose delete was owed has it on its mark already. One the
+    // provider lost while a person's delete held it: that delete did it and died, and its ask says what is left.
+    ...(args.after ? [env.DB.prepare(`
+      update cloud_computers set mac_delete_after_save_at = ?1, mac_delete_after_save_json = ?2 where instance_id = ?3 and deleted_at = ?1 and mac_delete_after_save_at is null
+    `).bind(now, JSON.stringify({ reason: args.reason, after: args.after }), computer.instance_id)] : args.reason === "gone_from_provider" ? [env.DB.prepare(`
+      update cloud_computers set mac_delete_after_save_at = ?1, mac_delete_after_save_json = a.body_json from cloud_delete_asks a
+      where cloud_computers.instance_id = ?2 and cloud_computers.deleted_at = ?1 and cloud_computers.mac_delete_after_save_at is null
+        and a.instance_id = ?2 and a.asked_at = cloud_computers.idle_deleting_at and json_extract(a.body_json, '$.after') is not null
+    `).bind(now, computer.instance_id)] : []),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
     // or not: it can be sent again now.
@@ -1730,6 +2066,9 @@ export function closedComputerStatements(
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_lane_archives where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_delete_asks where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_computer_saves where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
     // The pull requests the server watched for it at rest (`prWakes.ts`).
     env.DB.prepare("delete from cloud_pr_wakes where instance_id = ? and user_id = ?").bind(computer.instance_id, computer.user_id),
@@ -1739,6 +2078,7 @@ export function closedComputerStatements(
     env.DB.prepare("delete from cloud_computer_activity where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_update_meta where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_computer_sign_ins where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_wake_guards where instance_id = ?").bind(computer.instance_id),
     usedStatement(env, computer.instance_id),
   ];
 }
@@ -1786,6 +2126,8 @@ function forgetMachineStatements(env: CloudDb, computer: ComputerRow, now: numbe
       .bind(computer.user_id, key, ...unshared.binds),
     env.DB.prepare(`delete from account_lane_index_state where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
       .bind(computer.user_id, key, ...unshared.binds),
+    env.DB.prepare(`delete from cloud_runner_memberships where user_id = ? and lower(machine_key) = lower(?) and ${unshared.sql}`)
+      .bind(computer.user_id, key, ...unshared.binds),
   ];
 }
 
@@ -1813,34 +2155,36 @@ export class ComputerCloseError extends Error {
 }
 
 /**
- * Deletes a computer on the provider, then logs it and closes its row. Its events
- * go with it, so they're read first. Already gone counts as deleted; any other
+ * Deletes a computer that passed the gate (`deleteGate.ts`) on the provider, then logs it and closes its row, with the
+ * events the pass read before. One the provider said it doesn't have (`gone`) only gets its row closed: were that
+ * answer wrong, a delete would take work nobody saved. Already gone at the delete counts as deleted; any other
  * provider failure throws, with the row left open. A close that fails after
  * the provider's delete throws `ComputerCloseError`.
  */
 export async function deleteComputer(
   env: CloudDb,
-  provider: Pick<CloudProvider, "instanceEvents" | "deleteInstance">,
-  computer: ComputerRow,
-  args: DeleteArgs,
+  provider: Pick<CloudProvider, "deleteInstance">,
+  pass: DeletePass,
+  args: DeleteArgs & { after?: object },
   now: number,
 ): Promise<void> {
-  const events = await provider.instanceEvents(computer.instance_id).catch((error: unknown) => {
-    reportCloudFailure("cloud.delete_events_read_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-    return null;
-  });
-  try {
-    await provider.deleteInstance(computer.instance_id);
-  } catch (error) {
-    if (!(error instanceof CloudProviderError && error.status === 404)) {
-      // A retry's refused tries read in order before its `delete`. Never in place of the error.
-      await refusedDeleteStatement(env, computer, error, args.powerReason ?? args.reason, now).run()
-        .catch((logError: unknown) => reportCloudFailure("cloud.delete_failed_log_failed", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
-      throw error;
+  const computer = pass.computer;
+  if (pass.proof === "gone") {
+    logCloud("cloud.delete_closed_gone", { userId: computer.user_id, instanceId: computer.instance_id, reason: args.reason });
+  } else {
+    try {
+      await provider.deleteInstance(computer.instance_id);
+    } catch (error) {
+      if (!(error instanceof CloudProviderError && error.status === 404)) {
+        // A retry's refused tries read in order before its `delete`. Never in place of the error.
+        await refusedDeleteStatement(env, computer, error, args.powerReason ?? args.reason, now).run()
+          .catch((logError: unknown) => reportCloudFailure("cloud.delete_failed_log_failed", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
+        throw error;
+      }
     }
   }
   try {
-    await env.DB.batch(closedComputerStatements(env, computer, { ...args, events }, now));
+    await env.DB.batch(closedComputerStatements(env, computer, { ...args, events: pass.events }, now));
   } catch (error) {
     throw new ComputerCloseError(error);
   }
@@ -2303,10 +2647,24 @@ export function accountDiskSql(userIdSql: string, options: { except?: boolean; b
     + `${options.billable ? ` and dc.instance_id not like '${PENDING_PREFIX}%'` : ""}${options.except ? " and dc.instance_id <> ?" : ""})`;
 }
 
-/** The disk `computers` (one account's, not deleted) count toward the plan; as `accountDiskSql`. */
-export function countedDiskGb(computers: Pick<ComputerRow, "instance_id" | "disk_gb" | "moving_from" | "type">[]): number {
+/** One account's live disks, matching accountDiskSql. The plan reserves
+ * the larger end of a move until the old computer can no longer come back. */
+export function countedDiskGb(
+  computers: Pick<ComputerRow, "instance_id" | "disk_gb" | "moving_from" | "type">[],
+  options: { eitherEnd?: boolean } = {},
+): number {
   const moving = new Set(computers.map((computer) => computer.moving_from).filter((id) => id != null));
-  return computers.reduce((sum, computer) => (moving.has(computer.instance_id) || computer.type === "mac" ? sum : sum + computer.disk_gb), 0);
+  const sources = new Map<string, number>();
+  if (options.eitherEnd && moving.size) {
+    for (const computer of computers) {
+      if (computer.type !== "mac" && moving.has(computer.instance_id)) sources.set(computer.instance_id, computer.disk_gb);
+    }
+  }
+  return computers.reduce((sum, computer) => {
+    if (moving.has(computer.instance_id) || computer.type === "mac") return sum;
+    const reserved = computer.moving_from ? sources.get(computer.moving_from) : undefined;
+    return sum + Math.max(computer.disk_gb, reserved ?? 0);
+  }, 0);
 }
 
 /**
@@ -2894,6 +3252,27 @@ async function startFreshPeriod(
     where user_id = ? and state = 'live' and credits = 1 and created_at >= ?
       and ${accountExistsSql}
   `).bind(...phonePeriod, ...accountGuardBinds));
+  // A running simulator build's time so far, by the same rule (`phoneBuildMeter.ts`). It isn't stopped: it ends within its granted time.
+  const buildMilliAt = buildCreditMilliAtSql(now);
+  statements.push(env.DB.prepare(`
+    update cloud_accounts set used_milli = used_milli + coalesce((
+      select sum(max(0, ${buildMilliAt} - credited_milli)) from cloud_phone_builds
+      where user_id = ? and ended_at is null and credits = 1 and started_at >= ?
+    ), 0)
+    where ${accountGuardSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
+  statements.push(env.DB.prepare(`
+    update cloud_phone_builds set credited_milli = max(credited_milli, ${buildMilliAt})
+    where user_id = ? and ended_at is null and credits = 1 and started_at >= ?
+      and ${accountExistsSql}
+  `).bind(...phonePeriod, ...accountGuardBinds));
+  // Cross-period live phones stop billing once `period_start` advances; mark them due immediately
+  // so the 1-minute tick (`stopPhonesDue`) and Revyl calls stop them instead of letting them run unbilled.
+  statements.push(env.DB.prepare(`
+    update cloud_phones set stop_at = min(coalesce(stop_at, ?), ?)
+    where user_id = ? and state = 'live' and credits = 1 and created_at < ?
+      and ${accountExistsSql}
+  `).bind(now, now, account.user_id, next.start, ...accountGuardBinds));
   // After the settles above, before `used_milli` resets below; both columns read the row as it was.
   statements.push(env.DB.prepare(`
     update cloud_accounts set earned_used_milli = earned_used_milli + ${EARNED_DRAW_SQL}
@@ -2904,9 +3283,10 @@ async function startFreshPeriod(
   // Run immediately before the period reset while `accountGuardSql` still matches iff the reset will succeed.
   statements.push(env.DB.prepare(`
     delete from cloud_phone_chats where user_id = ?
-      and phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
+      and (phone_id in (select phone_id from cloud_phones where user_id = ? and created_at < ?)
+        or phone_id in (select 'build:' || id from cloud_phone_builds where user_id = ? and started_at < ?))
       and ${accountExistsSql}
-  `).bind(account.user_id, account.user_id, next.start, ...accountGuardBinds));
+  `).bind(account.user_id, account.user_id, next.start, account.user_id, next.start, ...accountGuardBinds));
   const restored = account.warned_zero_at != null ? now : account.hours_restored_at;
   // A refusal written since `account` was read still holds: the free hours are read from the row.
   const included = next.included === "free" ? `case when free_refused_at is not null or free_github_hold is not null then 0 else ${FREE_INCLUDED_MILLI} end` : "?";

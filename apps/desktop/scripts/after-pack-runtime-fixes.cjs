@@ -297,25 +297,6 @@ function assertPackagedRuntimeTargets(
   console.log(`[afterPack] Packaged runtime sidecars for ${targets.join(", ")}: ${diff.actual.join(", ")}`);
 }
 
-function cursorNativePackagesToPrune(platform) {
-  const byPlatform = {
-    darwin: [
-      path.join("node_modules", "@cursor", "sdk-darwin-arm64"),
-      path.join("node_modules", "@cursor", "sdk-darwin-x64"),
-    ],
-    linux: [
-      path.join("node_modules", "@cursor", "sdk-linux-arm64"),
-      path.join("node_modules", "@cursor", "sdk-linux-x64"),
-    ],
-    win32: [
-      path.join("node_modules", "@cursor", "sdk-win32-x64"),
-    ],
-  };
-  return Object.entries(byPlatform)
-    .filter(([targetPlatform]) => targetPlatform !== platform)
-    .flatMap(([, packages]) => packages);
-}
-
 // Every native platform variant of Codex, Claude Code and OpenCode -- including
 // the one matching the build target. Unlike the Cursor prune above, which keeps
 // the on-target arch, these three tools have no on-target copy to keep: they are
@@ -329,7 +310,6 @@ function runtimeFetchedToolPackagesToPrune(runtimeFetchedToolPackageNames) {
 
 function pruneUnneededRuntimePayload(runtimeRoot, platform, runtimeFetchedToolPackageNames) {
   const commonNonRuntimePayload = [
-    ...cursorNativePackagesToPrune(platform),
     ...runtimeFetchedToolPackagesToPrune(runtimeFetchedToolPackageNames),
     path.join("node_modules", "node-pty", "deps"),
     path.join("node_modules", "node-pty", "src"),

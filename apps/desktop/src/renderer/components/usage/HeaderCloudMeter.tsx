@@ -85,8 +85,8 @@ function githubHoldOf(state: CloudAccountState): { hold: CloudFreeGithubHoldFact
   if (hold.reason === "no_github" && cloudCreditsWaitingForGithub(state).totalMilli > 0) return { hold, placement: "under" };
   // Spent invite credits count as nothing left, the rule Settings and the phone use too.
   if (includedMilliOf(state) <= 0 && hoursOf(state).leftMilli <= 0) return { hold, placement: "instead" };
-  // Credits still to show: connecting GitHub stays the note under them.
-  return hold.reason === "no_github" ? { hold, placement: "under" } : null;
+  // Credits still to show (e.g. bonus credits): keep the GitHub hold visible right under them.
+  return { hold, placement: "under" };
 }
 
 function hoursLeftPct(state: CloudAccountState): number {
@@ -226,7 +226,13 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
       {github ? <div className="mt-1"><HeldCloudCredits hold={github.hold} state={state} onNavigate={onNavigate} /></div> : null}
       </>
       )}
-      {freeModelsUsage ? <FreeModelsDayBar usage={freeModelsUsage} title={`${BRAND.NAME} Free Models`} /> : null}
+      {freeModelsUsage ? (
+        <FreeModelsDayBar
+          usage={freeModelsUsage}
+          title={`${BRAND.NAME} Free Models`}
+          hasNoBarModels={(state.freeModels?.noBarModelIds?.length ?? 0) > 0}
+        />
+      ) : null}
     </section>
   );
 }
@@ -253,6 +259,10 @@ function HeldCloudCredits({ hold, state, onNavigate }: { hold: CloudFreeGithubHo
           connectGithub: () => {
             onNavigate();
             connectGithubForCloud("header_meter");
+          },
+          switchGithub: () => {
+            onNavigate();
+            connectGithubForCloud("header_meter", { pickAccount: true });
           },
           connecting,
           seePlans: () => {

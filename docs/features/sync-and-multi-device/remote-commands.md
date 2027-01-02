@@ -108,7 +108,8 @@ namespaces over the wire. Notable rules per family:
 - **`account.getMachineInventory`** — viewer-allowed, token-free, only for an
   online connected machine.
 - **`providerAccounts.*`** (runtime) — `list`, `getSettings`, `refresh` are
-  viewer-allowed; changes and sign-in reads (link, device code) are
+  viewer-allowed; changes and sign-in reads (kept for older clients; current
+  Claude and Codex sign-ins use `pty.authTerminal` private terminals) are
   controller-only. `providerAccountRemoteCommands.ts` forwards each to the
   `provider_instances` action domain.
 - **`usage.*`** — `getAdeStats` (`scope` `account`/`machine`/`project`; `force`
@@ -184,7 +185,7 @@ Selected chat contracts:
 
 | Action | Rules |
 |---|---|
-| `chat.recoverTurn` | Viewer-allowed, live-only; `wait`, `nudge`, `retry_same_runtime`, `restart_resume`, and `resume_turn` (interrupted Cursor turns; no legacy twin). Older hosts have only `chat.recoverCodexTurn`. |
+| `chat.recoverTurn` | Viewer-allowed, live-only; `wait`, `nudge`, `retry_same_runtime`, `restart_resume`. Older hosts have only `chat.recoverCodexTurn`. |
 | `chat.resolveUnprocessedMessage` | Viewer-allowed, live-only, idempotent via a `user_message_resolution` receipt. |
 | `chat.regenerateSessionMetadata` | Viewer-allowed, live-only; `fields` subset of `title`, `laneName`, `statusLine`. |
 | `chat.resolveSmartLinkPreview`, `chat.resolveSourceFavicons` | Viewer-allowed reads through SSRF-guarded fetchers. |
@@ -195,8 +196,7 @@ Selected chat contracts:
 | `chat.typeIntoCli` | Types into an agent CLI only at a free prompt (`delivered`, `deferred`, `held` up to six hours, `ended`). `holdUntilFree` defaults true; a repeat `clientMessageId` gets the first answer. |
 
 `chat.modelCatalog` takes `mode` (`cached`, `refresh-stale`, `force`),
-`refreshProvider` and `cursorSource` (chat surfaces pass `sdk` to skip the slow
-CLI spawn).
+and an optional `refreshProvider` to target one provider.
 
 ## Argument parsing
 
@@ -270,7 +270,9 @@ logged.
 
 ## Integration with other sync surfaces
 
-- State effects arrive as replicated rows.
+- State effects arrive as replicated rows on CRDT peers (desktops and legacy
+  phones), or as compact `invalidation_batch` hints that trigger scoped
+  conditional reads on `mobileCacheV1` phones and invalidation-only browsers.
 - After a PTY command the controller sends `terminal_subscribe`. With
   `features.rosterTerminal`, a host streams another open project's terminal named
   by the envelope `projectId` (`syncTerminalStreams.ts`). One terminal input

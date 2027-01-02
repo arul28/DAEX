@@ -32,6 +32,8 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { MAX_CHAT_ATTACHMENT_BYTES, attachmentTooLargeMessage } from "./chatAttachmentLimits";
 import { resolveProjectAdeDir } from "./adeDirNames";
+import { sniffImageMimeType } from "./imageSniff";
+import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "./types/chat";
 
 /** Extensions are the only client-controlled part of a staged attachment name. */
 const SAFE_ATTACHMENT_EXTENSION_PATTERN = /^\.[A-Za-z0-9]{1,16}$/;
@@ -78,6 +80,35 @@ export function resolveStagedAttachmentExtension(
   return safeAttachmentExtension(filename) || safeAttachmentExtension(sourcePath);
 }
 
+/**
+ * The composer gives known images a MIME-derived extension. Legacy clipboard
+ * uploads can still be unnamed or called "clipboard". A named file without
+ * a suffix (README, .gitkeep) is otherwise an ordinary file unless its bytes
+ * identify an image.
+ */
+export function uploadedAttachmentExtension(filename: string | null | undefined): string {
+  const name = filename?.trim();
+  return !name || name.toLowerCase() === "clipboard" ? ".png" : safeAttachmentExtension(name);
+}
+
+/**
+ * Extension matching the sniffed image MIME of `head`, keeping `namedExtension`
+ * when it already maps to that exact MIME (so `.jpg` and `.jpeg` stay intact).
+ * Returns null when `head` is not a supported image format.
+ */
+export function resolveSniffedImageExtension(
+  head: Uint8Array,
+  namedExtension: string,
+): string | null {
+  const mimeType = sniffImageMimeType(head);
+  if (!mimeType) return null;
+  if (namedExtension && IMAGE_ATTACHMENT_MEDIA_TYPES[namedExtension] === mimeType) {
+    return namedExtension;
+  }
+  return Object.entries(IMAGE_ATTACHMENT_MEDIA_TYPES)
+    .find(([, entryMime]) => entryMime === mimeType)?.[0] ?? null;
+}
+
 function assertContainedAttachmentPath(baseDir: string, destPath: string): string {
   // `path.relative` rather than `startsWith(baseDir + path.sep)`. The prefix
   // form false-rejects whenever the resolved base already ends in a separator
@@ -103,12 +134,13 @@ function assertContainedAttachmentPath(baseDir: string, destPath: string): strin
  *
  * `extension` must already be a validated safe extension (see
  * {@link safeAttachmentExtension}); anything else is dropped rather than
- * trusted.
+ * trusted. `name` replaces the random part and must never come from a caller's
+ * own text.
  */
-export function stagedAttachmentDestPath(attachmentsDir: string, extension: string): string {
+export function stagedAttachmentDestPath(attachmentsDir: string, extension: string, name: string = randomUUID()): string {
   const baseDir = path.resolve(attachmentsDir);
   const ext = SAFE_ATTACHMENT_EXTENSION_PATTERN.test(extension) ? extension : "";
-  const destPath = path.resolve(path.join(baseDir, `${randomUUID()}${ext}`));
+  const destPath = path.resolve(path.join(baseDir, `${name}${ext}`));
   return assertContainedAttachmentPath(baseDir, destPath);
 }
 
@@ -223,12 +255,13 @@ export async function stageAttachmentCopy(
       attachmentTooLargeMessage(path.basename(absolute), stat.size, MAX_CHAT_ATTACHMENT_BYTES),
     );
   }
+  const extension = resolveStagedAttachmentExtension(args.filename, absolute);
+  if (stat.size === 0 && IMAGE_ATTACHMENT_MEDIA_TYPES[extension]) {
+    throw new Error("Temporary attachment data is empty.");
+  }
   const baseDir = path.resolve(args.attachmentsDir);
   await fs.promises.mkdir(baseDir, { recursive: true });
-  const destPath = stagedAttachmentDestPath(
-    baseDir,
-    resolveStagedAttachmentExtension(args.filename, absolute),
-  );
+  const destPath = stagedAttachmentDestPath(baseDir, extension);
   await fs.promises.copyFile(absolute, destPath);
   return { path: destPath };
 }
@@ -241,17 +274,19 @@ export async function stageAttachmentCopy(
  * them: the base64 paths carry a smaller, image-shaped cap than the copy path,
  * and the message a user sees names which one they hit.
  *
- * The extension falls back to `.png` because every writer of this path is an
- * image producer, and a viewer that gets no extension at all shows nothing. An
- * extension the regex rejects now takes that fallback instead of reaching the
- * destination raw — the callers this replaced used `path.extname(filename)`
- * unvalidated, so a display name could name its own on-disk extension.
+ * Keep the legacy PNG fallback for a rejected suffix without copying the
+ * caller's unchecked extension to disk.
  */
 export async function stageAttachmentBytes(args: {
   content: Buffer;
   filename?: string | null;
   attachmentsDir: string;
 }): Promise<{ path: string }> {
+  const namedExtension = uploadedAttachmentExtension(args.filename);
+  const image = Boolean(IMAGE_ATTACHMENT_MEDIA_TYPES[namedExtension]);
+  if (args.content.byteLength === 0 && image) {
+    throw new Error("Temporary attachment data is empty.");
+  }
   const baseDir = path.resolve(args.attachmentsDir);
   await fs.promises.mkdir(baseDir, { recursive: true });
   const namedPath = stagedPastedAttachmentPath(baseDir, args.filename);
@@ -265,10 +300,11 @@ export async function stageAttachmentBytes(args: {
       if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") throw error;
     }
   }
-  const destPath = stagedAttachmentDestPath(
-    baseDir,
-    resolveStagedAttachmentExtension(args.filename, null) || ".png",
-  );
+  const extension = (!namedExtension || image
+    ? resolveSniffedImageExtension(args.content, namedExtension)
+    : null)
+    ?? (namedExtension || (path.extname(args.filename?.trim() ?? "") ? ".png" : ""));
+  const destPath = stagedAttachmentDestPath(baseDir, extension);
   await fs.promises.writeFile(destPath, args.content);
   return { path: destPath };
 }

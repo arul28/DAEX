@@ -201,7 +201,12 @@ export type PrStatus = {
    * or REST `mergeable === null`). The merge UI keeps polling while this is true.
    */
   mergeabilityComputing?: boolean;
-  /** Viewer can bypass branch protection (admin / bypass permission). Gates the bypass UI. */
+  /**
+   * Viewer can bypass branch protection / repository rulesets (GraphQL
+   * `viewerCanMergeAsAdmin`, falling back to `viewerPermission === "ADMIN"`).
+   * `undefined` means unknown (GraphQL unavailable); only explicit `false`
+   * confirms the viewer cannot bypass.
+   */
   canBypass?: boolean;
   /** Head SHA at the time status was computed; used for the stale-head guard. */
   headSha?: string | null;
@@ -211,6 +216,10 @@ export type PrStatus = {
   autoMergeEnabled?: boolean;
   /** Method the armed auto-merge will use. */
   autoMergeMethod?: MergeMethod | null;
+  /** Merge methods allowed by the repository settings; omitted/null when unknown. */
+  allowedMergeMethods?: MergeMethod[] | null;
+  /** True when the PR is currently enqueued in a GitHub merge queue. */
+  inMergeQueue?: boolean;
 };
 
 export type PrCheck = {

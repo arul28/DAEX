@@ -1,3 +1,4 @@
+import { reportBrainFailure } from "../../sentry/brainFailures";
 import { WebSocket, type RawData } from "ws";
 import {
   SYNC_CHANGESET_ACK_WINDOW_CAPABILITY,
@@ -560,8 +561,12 @@ export function createSyncPeerService(args: SyncPeerServiceArgs) {
         try {
           let appliedCount = 0;
           if (changes.length) {
-            const applyResult = args.db.sync.applyChanges(changes);
-            appliedCount = applyResult.appliedCount;
+            try {
+              appliedCount = args.db.sync.applyChanges(changes).appliedCount;
+            } catch (error) {
+              reportBrainFailure("peer_apply", error);
+              throw error;
+            }
             args.onRemoteChangesApplied?.();
           }
           changesetApplyBlockedCursor = null;

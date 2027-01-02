@@ -25,6 +25,7 @@ import type {
   UserInputAnswer,
   UserInputRequestParams,
 } from "@muse-code/sdk/dist/src/msp.js";
+import { nativeQuestionAnswers } from "./nativeQuestionAnswers";
 import { buildAcpPromptBlocks, type AcpResolvedAttachment } from "./acpHost/acpPromptBlocks";
 import { chooseProviderOption, museProviderOptions, pickedOptionCandidates } from "../../../shared/providerOptionChooser";
 import { redactCommandLine } from "../../../shared/secretRedaction";
@@ -357,7 +358,8 @@ export function museChoiceForAnswer(
   choices: readonly ApprovalChoice[],
   answer: { decision?: AgentChatApprovalDecision; responseText?: string | null; answers?: Record<string, string | string[]> },
 ): ApprovalChoice | null {
-  const chosen = chooseProviderOption(museProviderOptions(choices), answer.decision ?? "decline", pickedOptionCandidates(answer));
+  const options = museProviderOptions(choices);
+  const chosen = chooseProviderOption(options, answer.decision ?? "decline", pickedOptionCandidates(answer, options));
   return chosen ? choices.find((choice) => choice.choiceId === chosen.id) ?? null : null;
 }
 
@@ -402,15 +404,14 @@ export function museAnswersFor(
   answers: Record<string, string | string[]> | undefined,
   responseText: string | null | undefined,
 ): UserInputAnswer[] {
+  const parts = nativeQuestionAnswers(request.questions.map(({ id, options, selection }) => ({
+    id,
+    choices: options.map((option) => option.label),
+    maxSelections: selection.mode === "multiple" ? selection.maxSelections ?? options.length : 1,
+  })), { rawAnswers: answers, responseText });
   return request.questions.map((question, index) => {
-    const raw = answers?.[question.id];
-    const values = (Array.isArray(raw) ? raw : raw != null ? [raw] : [])
-      .map((value) => String(value).trim())
-      .filter(Boolean);
-    const labels = new Set(question.options.map((option) => option.label));
-    const picked = values.filter((value) => labels.has(value));
-    const free = values.filter((value) => !labels.has(value)).join("\n")
-      || (index === 0 && !values.length ? responseText?.trim() ?? "" : "");
+    const { picks: picked, notes } = parts[index]!;
+    const free = notes.join("\n");
     if (question.selection.mode === "multiple" && picked.length) {
       return { questionId: question.id, selectedLabels: picked, ...(free ? { note: free } : {}) };
     }

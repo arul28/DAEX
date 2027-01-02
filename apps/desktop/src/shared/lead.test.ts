@@ -21,7 +21,7 @@ import {
   type LeadAvatarSpec,
 } from "./lead";
 import { leadLineAtRest, leadRestLine } from "./leadRestLine";
-import { buildWorkNesting, indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
+import { buildWorkNesting, filedSubagentsOf, indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
 
 function makeSession(overrides: Partial<SpawnNestingSession> & { id: string; laneId: string }): SpawnNestingSession {
   return {
@@ -326,7 +326,7 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(rest(note)).toBe(`Asleep. Last note: ${note}`);
     expect(rest(note, { stopped: true })).toBe(`Asleep. Last note: ${note}`);
     expect(rest("Login fix merged", { waitsFor: "Waiting for PR #12" })).toBe("Waiting for PR #12");
-    expect(rest("Login fix merged", { crewAtWork: 2 })).toBe("Waiting for 2 threads");
+    expect(rest("Login fix merged", { crewAtWork: 2 })).toBe("Waiting for 2 chats");
     expect([rest(null), rest(null, { stopped: true })]).toEqual(["Done", null]);
     expect(leadLineAtRest({ statusNote: "Running tests" })).toBe("Last note: Running tests");
   });
@@ -398,6 +398,18 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(index.nestedChildToRootParentId.get("child-a")).toBe("lead-root");
     expect(index.nestedChildToRootParentId.get("grandchild-a")).toBe("lead-root");
     expect(index.nestedChildIds.has("peer-a")).toBe(false);
+
+    expect(filedSubagentsOf([lead, child, grandchild, peer], child.id, nowMs).map(row => row.id))
+      .toEqual([grandchild.id]);
+
+    // Lane and status filters can hide either link in the same chain.
+    const parentSessions = new Map([lead, child, grandchild].map((row) => [row.id, row]));
+    for (const parent of [child, lead]) {
+      const filtered = buildWorkNesting([parent, grandchild], {
+        parentSessions, visibleParentIds: new Set([parent.id, grandchild.id]), nowMs,
+      });
+      expect([...filtered.nestedChildToRootParentId]).toEqual([[grandchild.id, parent.id]]);
+    }
   });
 
   it("keeps everything a Lead's crew starts under the Lead, except what a person took out", () => {
@@ -572,6 +584,28 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
         doneCloudChildOfSettledLead,
       ].map((session) => [session.id, session] as const),
     );
+
+    // A full foreign page can list the shells before their settled owner arrives in history.
+    const firstPage: SpawnNestingSession[] = [
+      cloudAttachedShell,
+      { ...cloudAttachedShell, id: "stopped", status: "disposed", runtimeState: "killed" },
+      { ...cloudAttachedShell, id: "running", runtimeState: "running" },
+      { ...cloudAttachedShell, id: "asking", pendingInputItemId: "ask" },
+      { ...cloudAttachedShell, id: "standalone", chatSessionId: null },
+      { ...cloudAttachedShell, id: "cli", toolType: "claude" },
+    ];
+    const partial = buildWorkNesting(firstPage, { parentSessions: new Map([[macLead.id, macLead]]), nowMs });
+    expect(partial.excludedTopLevelIds).toEqual(new Set([cloudAttachedShell.id, "stopped"]));
+    expect(buildWorkNesting(firstPage, { nestSubagents: false, nowMs }).excludedTopLevelIds.size).toBe(0);
+    expect(buildWorkNesting(firstPage, {
+      parentSessions: combinedRosterById, visibleParentIds: new Set(firstPage.map((row) => row.id)), nowMs,
+    }).excludedTopLevelIds.size).toBe(0);
+    // A quiet shell whose owner is locally present but hidden by a filter still
+    // stays at the top level, even when the caller supplies no parent map.
+    const localFiltered = buildWorkNesting([cloudChildOfMacLead, cloudAttachedShell], {
+      visibleParentIds: new Set([cloudAttachedShell.id]), nowMs,
+    });
+    expect(localFiltered.excludedTopLevelIds.has(cloudAttachedShell.id)).toBe(false);
 
     // 1. Foreign fan-out lane (only contains children of Mac Lead + a peer)
     const cloudFanoutSlice = [cloudChildOfMacLead, cloudGrandchild, cloudAttachedShell, cloudPeerOfMacLead];

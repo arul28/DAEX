@@ -31,7 +31,7 @@ import { issueChatLaunchArgs } from "../../lib/linearBatchLaunch";
 import { askFirstNativeControls } from "../../lib/nativeLaunchControls";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
 import { resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
-import { SessionLaunchModelControls, type SessionLaunchModelConfig } from "../shared/SessionLaunchModelControls";
+import { SessionLaunchModelControls, useSessionLaunchConnections, type SessionLaunchModelConfig } from "../shared/SessionLaunchModelControls";
 import { useModelRecents } from "../shared/ModelPicker/useModelRecents";
 import { showToast } from "../app/toast/toastStore";
 import { SettingsToggle } from "../settings/primitives";
@@ -197,7 +197,7 @@ export function MoveProjectDialog({
     () => recents[0] ?? getAppDefaultModelDescriptor()?.id ?? getDefaultModelDescriptor("claude")?.id ?? "",
     [recents],
   );
-  const [checkConfig, setCheckConfig] = useState<SessionLaunchModelConfig>(() => ({
+  const [checkDraft, setCheckConfig] = useState<SessionLaunchModelConfig>(() => ({
     modelId: "",
     reasoningEffort: null,
     fastMode: false,
@@ -206,7 +206,10 @@ export function MoveProjectDialog({
     // anything. The person can still widen them in the picker.
     nativeControls: askFirstNativeControls(),
   }));
-  const checkModelId = checkConfig.modelId || defaultModelId;
+  const movedPin = record ? localProjectBindingForRoot(record.destinationRoot, projectName) : null;
+  const selection = useSessionLaunchConnections({ pin: movedPin, enabled: checkOpen && !!movedPin });
+  const check = selection({ ...checkDraft, modelId: checkDraft.modelId || defaultModelId });
+  const checkConfig = check.config;
   const checkRequest = useRef(0);
   const moveStarted = useRef(false);
   // The dialog opens on the name field with the name selected, as Finder's
@@ -332,15 +335,18 @@ export function MoveProjectDialog({
   };
 
   const startAgentCheck = async () => {
-    if (!record) return;
+    if (!record || !movedPin) return;
     setStartingCheck(true);
     try {
       // The moved copy is on this computer, at its new folder: the check runs there.
-      const movedPin = localProjectBindingForRoot(record.destinationRoot, projectName);
+      if (check.problem) {
+        check.refresh();
+        throw new Error(check.problem);
+      }
       const lanes = await window.ade.lanes.list({ includeStatus: false }, movedPin);
       const primary = lanes.find((lane) => lane.laneType === "primary");
       if (!primary) throw new Error("The moved project's main lane isn't ready yet. Try again in a moment.");
-      if (!checkModelId && !checkConfig.presetId) throw new Error("Pick a model for the agent.");
+      if (!checkConfig.modelId && !checkConfig.presetId) throw new Error("Pick a model for the agent.");
       const target = checkConfig.presetId ? resolveHarnessLaunchTarget(checkConfig.presetId, harnessPresets) : null;
       if (checkConfig.presetId && !target) throw new Error("That custom provider is no longer available. Pick another one.");
       await ensureHarnessPresetOnBrain(checkConfig.presetId ?? null, { targetsAnotherMachine: false });
@@ -348,12 +354,9 @@ export function MoveProjectDialog({
       const { permissionMode, ...launchArgs } = issueChatLaunchArgs({
         laneId: primary.id,
         config: {
-          modelId: checkModelId,
-          reasoningEffort: checkConfig.reasoningEffort,
-          fastMode: checkConfig.fastMode,
+          ...checkConfig,
           kickoffPrompt: checkPrompt,
           branchOverride: "",
-          nativeControls: checkConfig.nativeControls,
           presetLaunch: target ? { presetId: target.presetId, harness: target.harness, model: target.launchModelId } : null,
         },
         kickoffText: checkPrompt.trim() || agentCheckPrompt(record),
@@ -800,7 +803,9 @@ export function MoveProjectDialog({
                 {checkOpen ? (
                   <div className="ade-pm-check">
                     <SessionLaunchModelControls
-                      config={{ ...checkConfig, modelId: checkModelId }}
+                      config={checkConfig}
+                      connections={check.connections}
+                      pickerProps={{ runtimePin: movedPin }}
                       showSessionType={false}
                       disabled={startingCheck}
                       onChange={(patch) => setCheckConfig((current) => ({ ...current, ...patch }))}

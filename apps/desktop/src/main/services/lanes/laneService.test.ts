@@ -2341,10 +2341,20 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     vi.mocked(runGitOrThrow).mockReset();
   });
 
+  function stubSuccessfulDeleteGit() {
+    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
+      const laneBranchGitStub = defaultLaneBranchGitStub(args);
+      if (laneBranchGitStub) return laneBranchGitStub;
+      return { exitCode: 0, stdout: "", stderr: "" } as any;
+    });
+    vi.mocked(runGitOrThrow).mockImplementation(async () => ({ exitCode: 0, stdout: "", stderr: "" }) as any);
+  }
+
   function makeFakeServices() {
     const calls: string[] = [];
     const agentChatService = {
       countActiveForLane: vi.fn(() => 0),
+      settleCliResumeTargets: vi.fn(async (_ids: string[]) => {}),
       disposeForLane: vi.fn(async () => {
         calls.push("stop_chats");
         return 0;
@@ -2458,12 +2468,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { db, service, repoRoot } = await setupWithLane({ teardown: fake, events });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
-    vi.mocked(runGitOrThrow).mockImplementation(async () => ({ exitCode: 0, stdout: "", stderr: "" }) as any);
+    stubSuccessfulDeleteGit();
 
     const artifactsDir = path.join(repoRoot, ".daex", "artifacts", "computer-use");
     fs.mkdirSync(artifactsDir, { recursive: true });
@@ -2519,12 +2524,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { db, service, repoRoot } = await setupWithLane({ teardown: fake, events });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
-    vi.mocked(runGitOrThrow).mockImplementation(async () => ({ exitCode: 0, stdout: "", stderr: "" }) as any);
+    stubSuccessfulDeleteGit();
 
     const relativeUri = ".daex/artifacts/computer-use/shared-uri.png";
     const artifactFile = path.join(repoRoot, relativeUri);
@@ -2594,12 +2594,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { db, service } = await setupWithLane({ teardown: fake, events });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
-    vi.mocked(runGitOrThrow).mockImplementation(async () => ({ exitCode: 0, stdout: "", stderr: "" }) as any);
+    stubSuccessfulDeleteGit();
 
     seedLaneActivity(db, "lane-child");
 
@@ -2627,19 +2622,14 @@ describe("laneService delete teardown + cancellation + streaming", () => {
   });
 
   it("keeps a deleted lane's chat history through the delete and gives it back when the lane is restored", async () => {
-    // DAEX's transcript is a chat's only full history (tool cards, compaction
-    // dividers, notices); the agent's own copy holds the messages only. Losing
-    // it at the lane delete is losing the chat as it was.
-    const events: any[] = [];
     const fake = makeFakeServices();
-    const { db, service, repoRoot } = await setupWithLane({ teardown: fake, events });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
-    vi.mocked(runGitOrThrow).mockImplementation(async () => ({ exitCode: 0, stdout: "", stderr: "" }) as any);
-
+    const { db, service, repoRoot } = await setupWithLane({ teardown: fake, events: [] });
+    stubSuccessfulDeleteGit();
+    const { prepareAntigravityChatHome } = await import("../chat/antigravityChatHome");
+    const userHome = path.join(repoRoot, "test-home");
+    const privateHome = prepareAntigravityChatHome(path.join(userHome, ".daex"), "chat-agy", service.projectId);
+    db.run(`insert into terminal_sessions(id, lane_id, title, status, started_at, tool_type)
+            values ('chat-agy', 'lane-child', 'Gemini', 'exited', '2026-03-12T10:00:00.000Z', 'antigravity-chat')`);
     const threadId = "11111111-2222-4333-8444-555555555555";
     const layout = resolveAdeLayout(repoRoot);
     fs.mkdirSync(layout.chatSessionsDir, { recursive: true });
@@ -2662,10 +2652,8 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const copyRecordPath = path.join(layout.chatSessionsDir, "chat-copy.json");
     const copiedFrom = { provider: "opencode", sessionId: "ses_original", mode: "fork" };
     fs.writeFileSync(copyRecordPath, JSON.stringify({ provider: "opencode", providerSessionId: "ses_own_fork", importedFrom: copiedFrom }));
-    db.run(
-      `insert into terminal_sessions(id, lane_id, title, status, started_at, tool_type)
-       values ('chat-copy', 'lane-child', 'Reopened chat', 'running', '2026-03-12T11:00:00.000Z', 'opencode-chat')`,
-    );
+    db.run(`insert into terminal_sessions(id, lane_id, title, status, started_at, tool_type)
+            values ('chat-copy', 'lane-child', 'Reopened chat', 'running', '2026-03-12T11:00:00.000Z', 'opencode-chat')`);
     // The stop drops the copy's own session from its record (a closed chat must not resume).
     fake.agentChatService.countActiveForLane.mockReturnValue(1);
     fake.agentChatService.disposeForLane.mockImplementation(async () => {
@@ -2673,13 +2661,23 @@ describe("laneService delete teardown + cancellation + streaming", () => {
       return 1;
     });
 
-    await service.delete({ laneId: "lane-child", deleteBranch: false });
-
+    db.run(`insert into terminal_sessions(id, lane_id, title, status, started_at, tracked, tool_type)
+            values ('cli-kept', 'lane-child', 'CLI', 'running', '2026-03-12T11:00:00.000Z', 1, 'opencode')`);
+    fake.agentChatService.settleCliResumeTargets.mockImplementation(async (ids) => {
+      if (!fake.calls.includes("stop_ptys") || !ids.includes("cli-kept")) return;
+      const metadata = { provider: "opencode", targetKind: "session", targetId: "ses_on_exit", launch: {} };
+      db.run("update terminal_sessions set resume_metadata_json = ? where id = 'cli-kept'", [JSON.stringify(metadata)]);
+    });
+    const home = vi.spyOn(os, "homedir").mockReturnValue(userHome);
+    vi.stubEnv("ADE_HOME", path.join(userHome, ".ade"));
+    try { await service.delete({ laneId: "lane-child", deleteBranch: false }); } finally { home.mockRestore(); vi.unstubAllEnvs(); }
+    expect(fs.existsSync(privateHome)).toBe(false);
     expect(db.get("select id from terminal_sessions where id = 'chat-kept'")).toBeNull();
     // Saved under its own session: one saved under the original would forget every turn since the reopen.
     expect(db.get("select external_id as externalId from deleted_chats where id = 'chat-copy'")).toEqual({ externalId: "ses_own_fork" });
+    expect(db.get("select external_id from deleted_chats where id = 'cli-kept'")).toEqual({ external_id: "ses_on_exit" });
     // The restore below is about the kept history; no OpenCode store is set up here.
-    db.run("update deleted_chats set hidden_at = deleted_at, hidden_reason = 'removed' where id = 'chat-copy'");
+    db.run("update deleted_chats set hidden_at = deleted_at, hidden_reason = 'removed' where id in ('chat-copy', 'cli-kept', 'chat-agy')");
     // The agent's copy of the conversation, in the account folder the chat ran in.
     const codexHome = path.join(repoRoot, "codex-home");
     const dayDir = path.join(codexHome, "sessions", "2026", "03", "12");
@@ -2724,12 +2722,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { db, service } = await setupWithLane({ teardown: fake, events });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
-    vi.mocked(runGitOrThrow).mockImplementation(async () => ({ exitCode: 0, stdout: "", stderr: "" }) as any);
+    stubSuccessfulDeleteGit();
 
     seedLaneActivity(db, "lane-child");
     const now = "2026-03-12T12:00:00.000Z";
@@ -3167,18 +3160,21 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     expect(events.at(-1)?.progress.overallStatus).toBe("failed");
   });
 
+  /** The lane's branch is on the remote. */
+  const stubBranchOnRemote = () => vi.mocked(runGit).mockImplementation(async (args: string[]) => {
+    const laneBranchGitStub = defaultLaneBranchGitStub(args);
+    if (laneBranchGitStub) return laneBranchGitStub;
+    if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
+    if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
+    if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
+    return { exitCode: 0, stdout: "", stderr: "" } as any;
+  });
+
   it("deletes the lane locally when optional remote branch cleanup fails", async () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { service, db } = await setupWithLane({ teardown: fake, events, createWorktree: false });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
-      if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
-      if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
+    stubBranchOnRemote();
     vi.mocked(runGitOrThrow).mockImplementation(async (args: string[]) => {
       if (args[0] === "push") throw new Error("remote rejected delete");
       return { exitCode: 0, stdout: "", stderr: "" } as any;
@@ -3204,14 +3200,7 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const events: any[] = [];
     const fake = makeFakeServices();
     const { service, db } = await setupWithLane({ teardown: fake, events, createWorktree: false });
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
-      if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
-      if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
+    stubBranchOnRemote();
     vi.mocked(runGitOrThrow).mockImplementation(async (args: string[]) => {
       if (args[0] === "push") throw new Error("remote rejected delete");
       return { exitCode: 0, stdout: "", stderr: "" } as any;
@@ -3242,18 +3231,17 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const { service, db } = await setupWithLane({ teardown: fake, events, createWorktree: false });
     db.run("update lanes set branch_ref = ? where id = ?", ["origin/feature/child", "lane-child"]);
     const gitOrThrowCalls: string[][] = [];
-    vi.mocked(runGit).mockImplementation(async (args: string[]) => {
-      const laneBranchGitStub = defaultLaneBranchGitStub(args);
-      if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "show-ref") return { exitCode: 0, stdout: "", stderr: "" } as any;
-      if (args[0] === "remote" && args[1] === "get-url") return { exitCode: 0, stdout: "git@example.test/repo.git\n", stderr: "" } as any;
-      if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc\trefs/heads/feature/child\n", stderr: "" } as any;
-      return { exitCode: 0, stdout: "", stderr: "" } as any;
-    });
+    stubBranchOnRemote();
     vi.mocked(runGitOrThrow).mockImplementation(async (args: string[]) => {
       gitOrThrowCalls.push(args);
       return { exitCode: 0, stdout: "", stderr: "" } as any;
     });
+
+    // A deleted cloud lane's branch goes by name: never the project's own, nor one a lane here is on.
+    for (const branchRef of ["main", "refs/heads/feature/child"]) {
+      await expect(service.deleteGithubBranch({ branchRef })).rejects.toThrow("so it stays on GitHub");
+    }
+    expect(gitOrThrowCalls.filter(([command]) => command === "push")).toEqual([]);
 
     await service.delete({
       laneId: "lane-child",
@@ -3481,12 +3469,13 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const fake = makeFakeServices();
     fake.agentChatService.countActiveForLane.mockReturnValue(1);
     const { service } = await setupWithLane({ teardown: fake, events });
-    // 3 unpushed commits + remote branch exists.
     vi.mocked(runGit).mockImplementation(async (args: string[]) => {
+      if (args[0] === "for-each-ref" && args.at(-1) === "refs/heads/feature/child") return { exitCode: 0, stdout: "refs/heads/feature/child\n", stderr: "" } as any;
+      if (args[0] === "rev-parse" && ["refs/heads/feature/child^{commit}", "HEAD^{commit}"].includes(args.at(-1)!)) return { exitCode: 0, stdout: "a".repeat(40), stderr: "" } as any;
       const laneBranchGitStub = defaultLaneBranchGitStub(args);
       if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "status") return { exitCode: 0, stdout: "", stderr: "" } as any;
-      if (args[0] === "rev-list") return { exitCode: 0, stdout: "3", stderr: "" } as any;
+      if (args[0] === "symbolic-ref") return { exitCode: 1, stdout: "", stderr: "" } as any;
+      if (args[0] === "rev-list") return { exitCode: 0, stdout: args.includes("HEAD") && args.at(-1) === "refs/heads/feature/child" ? "2" : "3", stderr: "" } as any;
       if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc123\trefs/heads/feature/child", stderr: "" } as any;
       return { exitCode: 0, stdout: "", stderr: "" } as any;
     });
@@ -3497,6 +3486,8 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     expect(risk.activeWatcherCount).toBe(1);
     expect(risk.hasUnpushedCommits).toBe(true);
     expect(risk.unpushedCommitCount).toBe(3);
+    // The folder is on no branch: these go with it even when the branch stays.
+    expect(risk.folderOnlyCommitCount).toBe(2);
     expect(risk.remoteBranchExists).toBe(true);
   });
 });

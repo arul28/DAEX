@@ -22,7 +22,6 @@
  *
  * The others take the registry's servers through a file of their own, below:
  * Droid's `--settings` overlay and Pi's `--extension` (private DAEX files),
- * Cursor's `--plugin-dir` plugin (a private folder, values by `${env:…}`),
  * Antigravity's, Kimi's, Grok's and Devin's project MCP file in the lane
  * (add-only, secret-free), and an OpenCode terminal's DAEX server profile.
  */
@@ -33,7 +32,7 @@ import path from "node:path";
 
 import { ensurePrivateDirectory, writePrivateFile } from "../../../../../ade-cli/src/lib/trustedWindowsTools";
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { providerInstanceLaunchEnv, type LaunchProfile, type ProviderInstanceLaunchTarget, type TrackedCliUserMcp } from "../../../shared/cliLaunch";
+import { providerInstanceLaunchEnv, type ProviderInstanceLaunchTarget, type TrackedCliUserMcp } from "../../../shared/cliLaunch";
 import { mcpPlainTextSecretFindings } from "../../../shared/mcpServerImport";
 import { callerMcpServersToOpenCodeConfig, type CallerMcpServers, type OpenCodeMcpServerConfig } from "../../../shared/callerMcpServers";
 import {
@@ -44,10 +43,10 @@ import {
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
   resolveNativeMcpBlock,
+  type NativeMcpBlock,
 } from "../chat/mcpRegistryLaunch";
 import { mainCheckoutOf } from "../projects/recentProjectSummary";
 import { createChatUserMcp } from "./chatUserMcp";
-import { cursorMcpPluginRoot, cursorMcpPluginSessionDirName } from "./cursorMcpPluginDir";
 import { captureError } from "../../../shared/sentry/capture";
 import type { AntigravityWorkspaceMcpResult } from "./antigravityWorkspaceMcp";
 import { syncLaneMcpFile, type LaneMcpFileProvider, type LaneMcpFileResult } from "./laneMcpConfigFile";
@@ -132,6 +131,17 @@ export function setTrackedCliRegistrySecretReader(reader: ((vaultKey: string) =>
   registrySecretReader = reader;
 }
 
+function readRegistrySecret(vaultKey: string): string | null {
+  return registrySecretReader?.(vaultKey) ?? null;
+}
+
+/** Claude Code in a terminal loads user, project (`.mcp.json`), and local scopes. */
+const CLAUDE_TERMINAL_SETTING_SOURCES = ["user", "project", "local"] as const;
+
+function effectiveTrackedCliProjectRoot(cwd: string, projectRoot?: string | null): string {
+  return projectRoot?.trim() || mainCheckoutOf(cwd) || cwd;
+}
+
 /** The tracked CLIs ADE hands MCP servers to. */
 type TrackedCliMcpProvider = "claude" | "codex" | "copilot" | "qwen" | "muse";
 const TRACKED_CLI_MCP_PROVIDERS: ReadonlySet<string> = new Set<TrackedCliMcpProvider>(["claude", "codex", "copilot", "qwen", "muse"]);
@@ -150,13 +160,13 @@ export function trackedCliTakesMcpServers(provider: string): provider is Tracked
  * per-tool filter the CLI's config cannot carry.
  */
 /** Every provider a terminal launch hands registry servers to. */
-type RegistryProvider = TrackedCliMcpProvider | "droid" | "pi" | "antigravity" | "cursor" | "opencode" | LaneMcpFileProvider;
+type RegistryProvider = TrackedCliMcpProvider | "droid" | "pi" | "antigravity" | "opencode" | LaneMcpFileProvider;
 
 /**
  * Which per-tool filters each CLI's config carries: Qwen's file both
  * (`includeTools`, `excludeTools`), and so do Droid's, Antigravity's and
- * Kimi's (`enabledTools`, `disabledTools`); Copilot's and Cursor's take the
- * allow list (`tools`, `enabledTools`), Devin's the deny list
+ * Kimi's (`enabledTools`, `disabledTools`); Copilot's takes the
+ * allow list (`tools`), Devin's the deny list
  * (`disabledTools`). A provider not named takes neither.
  */
 const FILTER_SUPPORT: Partial<Record<RegistryProvider, { allow: boolean; deny: boolean }>> = {
@@ -165,38 +175,57 @@ const FILTER_SUPPORT: Partial<Record<RegistryProvider, { allow: boolean; deny: b
   antigravity: { allow: true, deny: true },
   kimi: { allow: true, deny: true },
   copilot: { allow: true, deny: false },
-  cursor: { allow: true, deny: false },
   devin: { allow: false, deny: true },
 };
+
+/** Reasons safe to show in Work. Never expose a server's arguments or environment. */
+export function trackedCliMcpGap(provider: string, server: CallerMcpServers[string], cliPath?: string): string | null {
+  const filters = FILTER_SUPPORT[provider as RegistryProvider];
+  if ((server.disallowedTools?.length && !filters?.deny) || (server.allowedTools?.length && !filters?.allow)) {
+    return "unsupported tool filter";
+  }
+  if (server.type === "stdio" && (provider === "muse" || provider === "codex")) {
+    if (provider === "muse" && Object.keys(server.env ?? {}).length) return "requires environment values";
+    if (codexEntryCarriesSecret(codexOverlayServer(server), resolveDaexCliCommand(cliPath))) return "requires private launch values";
+  }
+  return null;
+}
 
 function trackedCliRegistryServers(args: {
   provider: RegistryProvider;
   cwd: string;
   projectRoot: string;
   env: NodeJS.ProcessEnv;
+  blocked?: NativeMcpBlock | null;
+  settingSources?: readonly string[];
 }): CallerMcpServers {
   const registry = resolveMcpRegistryForLaunch({
     adeHome: resolveMachineAdeLayout().adeDir,
     projectRoot: args.projectRoot,
     provider: args.provider,
     cliCommand: args.env.ADE_CLI_PATH,
-    readSecret: (vaultKey) => registrySecretReader?.(vaultKey) ?? null,
+    readSecret: readRegistrySecret,
   });
   if (!registry.servers) return {};
   // A server that wants a sign-in this account lacks is already held back
   // (`registry.withheld`): a CLI handed its bare URL can open a browser tab
   // on every 401.
-  const incomplete = new Set(registry.missing.map((entry) => entry.split(":")[0]!.trim()));
+  // The shared resolver omits incomplete definitions. Native suppression
+  // uses that same readiness decision for collisions with provider files.
   const complete: CallerMcpServers = {};
-  const filters = FILTER_SUPPORT[args.provider] ?? { allow: false, deny: false };
   for (const [name, server] of Object.entries(registry.servers)) {
-    if (incomplete.has(name)) continue;
-    if ((server.disallowedTools?.length && !filters.deny) || (server.allowedTools?.length && !filters.allow)) continue;
+    if (trackedCliMcpGap(args.provider, server, args.env.ADE_CLI_PATH)) continue;
     complete[name] = server;
   }
   if (!Object.keys(complete).length) return {};
   return createChatUserMcp({ projectRoot: args.projectRoot })
-    .registryServers({ provider: args.provider, cwd: args.cwd, env: args.env }, complete) ?? {};
+    .registryServers({
+      provider: args.provider,
+      cwd: args.cwd,
+      env: args.env,
+      ...(args.blocked !== undefined ? { blocked: args.blocked } : {}),
+      ...(args.settingSources ? { settingSources: args.settingSources } : {}),
+    }, complete) ?? {};
 }
 
 /** A registry server as Claude's `--mcp-config` file names it. */
@@ -246,6 +275,7 @@ export async function resolveTrackedCliUserMcp(args: {
   provider: string;
   cwd: string | null | undefined;
   projectRoot?: string | null;
+  primaryRoot?: () => string | null | undefined;
   instance?: ProviderInstanceLaunchTarget | null;
   /** A harness preset's env, which can name its own config home. */
   presetEnv?: Record<string, string> | null;
@@ -259,11 +289,22 @@ export async function resolveTrackedCliUserMcp(args: {
     ...providerInstanceLaunchEnv(provider, args.instance),
     ...(args.presetEnv ?? {}),
   };
-  const projectRoot = args.projectRoot ?? mainCheckoutOf(cwd);
-  const launchRegistry = (): CallerMcpServers => {
+  let projectRoot = args.projectRoot?.trim();
+  if (!projectRoot && args.primaryRoot) {
     try {
-      return trackedCliRegistryServers({ provider, cwd, projectRoot: projectRoot ?? cwd, env });
+      projectRoot = args.primaryRoot()?.trim();
     } catch (error) {
+      captureError(error, { fingerprint: ["mcp", "tracked_cli_primary_root"], handled: true });
+    }
+  }
+  const canonicalProjectRoot = projectRoot || mainCheckoutOf(cwd);
+  const effectiveProjectRoot = canonicalProjectRoot ?? cwd;
+  const chatUserMcp = createChatUserMcp({ projectRoot: effectiveProjectRoot });
+  const launchRegistry = (blocked?: NativeMcpBlock | null, settingSources?: readonly string[]): CallerMcpServers => {
+    try {
+      return trackedCliRegistryServers({ provider, cwd, projectRoot: effectiveProjectRoot, env, blocked, settingSources });
+    } catch (error) {
+      if (blocked) throw error;
       captureError(error, {
         fingerprint: ["mcp", "tracked_cli_registry_servers", args.provider],
         tags: { provider: args.provider },
@@ -271,10 +312,20 @@ export async function resolveTrackedCliUserMcp(args: {
       return {};
     }
   };
-  // The machine login's servers that are off here are not handed over either.
-  // A terminal's CLI still reads its own config as the user left it.
-  const switchedOff = () => resolveNativeMcpBlock({ adeHome: resolveMachineAdeLayout().adeDir, projectRoot: projectRoot ?? cwd });
+  // Off, unselected, or withheld (missing-credential) registry servers are
+  // neither inherited from the machine login nor allowed to start from
+  // Claude's or Codex's own config when the CLI supports launch-time denial.
+  // If access cannot be determined, do not silently start a terminal
+  // with the provider's unrestricted configuration. When there is no
+  // policy the overlay is still optional, as before.
+  let enforcing = provider === "claude" || provider === "codex";
   try {
+    const blocked = enforcing ? resolveNativeMcpBlock({
+      adeHome: resolveMachineAdeLayout().adeDir,
+      projectRoot: effectiveProjectRoot,
+      readSecret: readRegistrySecret,
+    }) : null;
+    enforcing = blocked != null;
     if (args.provider === "copilot") {
       const registry = launchRegistry();
       const servers = Object.fromEntries(Object.entries(registry).map(([name, server]) => [name, copilotFileServer(server)]));
@@ -291,7 +342,6 @@ export async function resolveTrackedCliUserMcp(args: {
     // servers go only when their definition carries no value and needs no env.
     if (args.provider === "muse") {
       const cliCommand = resolveDaexCliCommand(env.ADE_CLI_PATH);
-      const effectiveProjectRoot = projectRoot ?? cwd;
       const servers = Object.entries(launchRegistry()).flatMap(([name, server]) => {
         if (server.type !== "stdio") {
           const bridged = registryBridgeLaunch(name, {
@@ -315,41 +365,81 @@ export async function resolveTrackedCliUserMcp(args: {
     }
     if (args.provider === "codex") {
       const cliCommand = resolveDaexCliCommand(env.ADE_CLI_PATH);
-      const effectiveProjectRoot = projectRoot ?? cwd;
-      const overlay = await resolveCodexUserServers(launcher, { env, cwd, skipNames: new Set(["computer_use"]), blocked: switchedOff() });
-      const registry = Object.fromEntries(Object.entries(launchRegistry())
-        .filter(([name]) => name !== "computer_use")
-        .map(([name, server]) => {
-          if (server.type === "sse") {
-            return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
-          }
-          const entry = codexOverlayServer(server);
-          if (server.type === "http" && codexEntryCarriesSecret(entry, cliCommand)) {
-            return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
-          }
-          return [name, entry];
-        }));
-      const merged = { ...overlay, ...registry };
-      const safe = Object.fromEntries(Object.entries(merged).filter(([, entry]) => !codexEntryCarriesSecret(entry, cliCommand)));
+      const safeRegistry = Object.fromEntries(
+        Object.entries(launchRegistry(blocked))
+          .filter(([name]) => name !== "computer_use")
+          .map(([name, server]): [string, Record<string, unknown>] => {
+            if (server.type === "sse") {
+              return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
+            }
+            const entry = codexOverlayServer(server);
+            if (server.type === "http" && codexEntryCarriesSecret(entry, cliCommand)) {
+              return [name, codexOverlayServer(mcpRegistryBridgeServer({ serverName: name, cliCommand, projectRoot: effectiveProjectRoot }))];
+            }
+            return [name, entry];
+          })
+          .filter(([, entry]) => !codexEntryCarriesSecret(entry, cliCommand)),
+      );
+      const daexNames = new Set(["computer_use", ...Object.keys(safeRegistry)]);
+      // Codex refuses an `enabled=false` override for a server absent from its
+      // own config, so only `own` blocked servers are disabled at launch.
+      const disabled = blocked
+        ? chatUserMcp.nativeServers({ provider: "codex", cwd, env, blocked })
+          .filter((server) => server.own && server.blocked && !daexNames.has(server.name))
+          .map((server) => server.name)
+        : [];
+      const overlay = await resolveCodexUserServers(launcher, {
+        env,
+        cwd,
+        skipNames: new Set([...daexNames, ...disabled]),
+        blocked,
+      }).catch((error: unknown) => registryServersFailed("codex", error) ?? {});
+      const safeOverlay = Object.fromEntries(
+        Object.entries(overlay).filter(([, entry]) => !codexEntryCarriesSecret(entry, cliCommand)),
+      );
+      const disabledEntries = Object.fromEntries(disabled.map((name) => [name, { enabled: false }]));
+      const safe = { ...disabledEntries, ...safeOverlay, ...safeRegistry };
       return Object.keys(safe).length ? { codex: safe } : null;
     }
-    const registry = Object.fromEntries(Object.entries(launchRegistry()).map(([name, server]) => [name, claudeFileServer(server)]));
+    const registry = Object.fromEntries(
+      Object.entries(launchRegistry(blocked, CLAUDE_TERMINAL_SETTING_SOURCES))
+        .map(([name, server]) => [name, claudeFileServer(server)]),
+    );
+    const denied = blocked
+      ? chatUserMcp.nativeServers({
+          provider: "claude",
+          cwd,
+          env,
+          blocked,
+          settingSources: CLAUDE_TERMINAL_SETTING_SOURCES,
+        })
+          .filter((server) => server.own && server.blocked && !Object.hasOwn(registry, server.name))
+          .map((server) => server.name)
+      : [];
     const user = await resolveClaudeUserServers(launcher, {
       env,
       cwd,
-      projectRoots: projectRoot ? [projectRoot] : [],
-      settingSources: ["user", "local"],
+      projectRoots: canonicalProjectRoot ? [canonicalProjectRoot] : [],
+      settingSources: CLAUDE_TERMINAL_SETTING_SOURCES,
+      skipNames: new Set([...Object.keys(registry), ...denied]),
       launchServers: registry,
-      blocked: switchedOff(),
-    });
+      blocked,
+    }).catch((error: unknown) => registryServersFailed("claude", error) ?? { servers: {}, standIns: new Map<string, string>() });
     const servers = mergeClaudeLaunchServers(registry, user);
-    return Object.keys(servers).length ? { claudeConfigPath: writeClaudeMcpConfigFile(servers) } : null;
+    const claudeConfigPath = Object.keys(servers).length ? writeClaudeMcpConfigFile(servers) : null;
+    if (!claudeConfigPath && !denied.length) return null;
+    return {
+      ...(claudeConfigPath ? { claudeConfigPath } : {}),
+      ...(denied.length ? { claudeDeniedMcpServers: denied } : {}),
+    };
   } catch (error) {
-    // The CLI still starts with the servers its own config gives it.
     captureError(error, {
       fingerprint: ["mcp", "tracked_cli_user_servers", args.provider],
       tags: { provider: args.provider },
     });
+    if (enforcing) {
+      throw new Error("Couldn’t apply this project’s MCP access settings. Check Integrations and retry the terminal launch.", { cause: error });
+    }
     return null;
   }
 }
@@ -375,7 +465,7 @@ function registryFor(provider: RegistryProvider, args: { cwd: string; projectRoo
     return trackedCliRegistryServers({
       provider,
       cwd,
-      projectRoot: args.projectRoot ?? mainCheckoutOf(cwd) ?? cwd,
+      projectRoot: effectiveTrackedCliProjectRoot(cwd, args.projectRoot),
       env: process.env,
     });
   } catch (error) {
@@ -393,13 +483,14 @@ function registryFor(provider: RegistryProvider, args: { cwd: string; projectRoo
 export async function syncAntigravityTerminalMcp(args: { cwd: string; projectRoot?: string | null }): Promise<AntigravityWorkspaceMcpResult | null> {
   const registry = registryFor("antigravity", args);
   if (!registry) return null;
+  const cwd = args.cwd.trim();
   try {
     return await syncLaneMcpFile({
       provider: "antigravity",
-      folder: args.cwd.trim(),
+      folder: cwd,
       servers: registry,
       bridgeCommand: resolveDaexCliCommand(),
-      projectRoot: args.projectRoot ?? mainCheckoutOf(args.cwd.trim()) ?? args.cwd.trim(),
+      projectRoot: effectiveTrackedCliProjectRoot(cwd, args.projectRoot),
     });
   } catch (error) {
     return registryServersFailed("antigravity", error);
@@ -420,13 +511,14 @@ export async function syncLaneTerminalMcp(args: {
 }): Promise<LaneMcpFileResult | null> {
   const registry = registryFor(args.provider, args);
   if (!registry) return null;
+  const cwd = args.cwd.trim();
   try {
     return await syncLaneMcpFile({
       provider: args.provider,
-      folder: args.cwd.trim(),
+      folder: cwd,
       servers: registry,
       bridgeCommand: resolveDaexCliCommand(),
-      projectRoot: args.projectRoot ?? mainCheckoutOf(args.cwd.trim()) ?? args.cwd.trim(),
+      projectRoot: effectiveTrackedCliProjectRoot(cwd, args.projectRoot),
     });
   } catch (error) {
     return registryServersFailed(args.provider, error);
@@ -447,113 +539,6 @@ export function openCodeTerminalMcpServers(args: { cwd: string; projectRoot?: st
     return callerMcpServersToOpenCodeConfig(registry);
   } catch (error) {
     return registryServersFailed("opencode", error);
-  }
-}
-
-/** How long a Cursor terminal's plugin folder is kept; Cursor reads it at startup. */
-const CURSOR_PLUGIN_KEEP_MS = 24 * 60 * 60 * 1000;
-
-/**
- * A registry server as a Cursor plugin's `.mcp.json` names it, with every
- * value that could be a secret moved out of the file: env and header values
- * always, an argument that looks like one, and a URL that carries credentials,
- * a query or a fragment. Each becomes `${env:<name>}`, which cursor-agent
- * 2026.11.22 expands from its own environment when it loads the plugin
- * (`cursor-plugins` `mcp-parser`), and its value goes in `env` for the
- * terminal's launch env.
- */
-function cursorPluginServer(
-  server: CallerMcpServers[string],
-  nextVariable: () => string,
-  env: Record<string, string>,
-): Record<string, unknown> {
-  const hidden = (value: string): string => {
-    const name = nextVariable();
-    env[name] = value;
-    return `\${env:${name}}`;
-  };
-  const tools = server.allowedTools?.length ? { enabledTools: [...server.allowedTools] } : {};
-  if (server.type === "stdio") {
-    const args = server.args ?? [];
-    const secretArg = (index: number): boolean =>
-      mcpPlainTextSecretFindings({ args: [args[index]!] }).some((finding) => finding.kind === "value")
-      || (index > 0 && CREDENTIAL_FLAG.test(args[index - 1]!) && !args[index - 1]!.includes("=") && !args[index]!.startsWith("-"));
-    return {
-      command: server.command,
-      ...(args.length ? { args: args.map((arg, index) => (secretArg(index) ? hidden(arg) : arg)) } : {}),
-      ...(server.env && Object.keys(server.env).length
-        ? { env: Object.fromEntries(Object.entries(server.env).map(([key, value]) => [key, isPathEnvKey(key) ? value : hidden(value)])) }
-        : {}),
-      ...tools,
-    };
-  }
-  let urlHoldsSecret = mcpPlainTextSecretFindings({ url: server.url }).some((finding) => finding.kind === "value");
-  try {
-    const parsed = new URL(server.url);
-    urlHoldsSecret ||= Boolean(parsed.username || parsed.password || parsed.search || parsed.hash);
-  } catch {
-    urlHoldsSecret = true;
-  }
-  return {
-    url: urlHoldsSecret ? hidden(server.url) : server.url,
-    ...(server.headers && Object.keys(server.headers).length
-      ? { headers: Object.fromEntries(Object.entries(server.headers).map(([key, value]) => [key, hidden(value)])) }
-      : {}),
-    ...tools,
-  };
-}
-
-/**
- * A Cursor terminal's MCP servers: a private per-terminal plugin folder
- * (`cursor-agent --plugin-dir <dir>`), outside the lane, holding the
- * registry's servers in `.mcp.json`. cursor-agent 2026.11.22+ registers a
- * `--plugin-dir` folder as a local plugin (named by the folder, `daex`) when
- * the signed-in profile has `enableUserLocalPlugins` (its default), reads the
- * plugin's `.mcp.json`, and starts those servers without the approval its
- * project `.cursor/mcp.json` needs. No secret is in the file: each value is a
- * `${env:…}` reference, and the values come back in `env` for the terminal's
- * launch env (Cursor expands them from its own environment). Null when the
- * registry has nothing for Cursor here.
- */
-export function writeCursorMcpPlugin(args: {
-  sessionId: string;
-  cwd: string;
-  projectRoot?: string | null;
-}): { pluginDir: string; env: Record<string, string>; serverCount: number } | null {
-  const registry = registryFor("cursor", args);
-  if (!registry || !Object.keys(registry).length) return null;
-  try {
-    const env: Record<string, string> = {};
-    let counter = 0;
-    const nextVariable = () => `DAEX_MCP_VALUE_${++counter}`;
-    const servers = Object.fromEntries(Object.entries(registry).map(([name, server]) => [name, cursorPluginServer(server, nextVariable, env)]));
-    const root = cursorMcpPluginRoot();
-    const safeId = cursorMcpPluginSessionDirName(args.sessionId);
-    const sessionDir = path.join(root, safeId);
-    // Cursor names a `--plugin-dir` plugin by its folder.
-    const pluginDir = path.join(sessionDir, "daex");
-    ensurePrivateDirectory(root);
-    ensurePrivateDirectory(sessionDir);
-    ensurePrivateDirectory(pluginDir);
-    ensurePrivateDirectory(path.join(pluginDir, ".cursor-plugin"));
-    writePrivateFile(
-      path.join(pluginDir, ".cursor-plugin", "plugin.json"),
-      `${JSON.stringify({ name: "daex", description: "DAEX's MCP servers for this terminal" }, null, 2)}\n`,
-    );
-    writePrivateFile(path.join(pluginDir, ".mcp.json"), `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`);
-    const cutoff = Date.now() - CURSOR_PLUGIN_KEEP_MS;
-    try {
-      for (const name of fs.readdirSync(root)) {
-        if (name === safeId) continue;
-        const other = path.join(root, name);
-        if (fs.statSync(other).mtimeMs < cutoff) fs.rmSync(other, { recursive: true, force: true });
-      }
-    } catch (error) {
-      captureError(error, { fingerprint: ["mcp", "tracked_cli_config_prune"], tags: { provider: "cursor" } });
-    }
-    return { pluginDir, env, serverCount: Object.keys(servers).length };
-  } catch (error) {
-    return registryServersFailed("cursor", error);
   }
 }
 
@@ -671,7 +656,7 @@ export function writePiMcpExtension(args: { cwd: string; projectRoot?: string | 
       } else if (server.type === "sse") {
         const bridged = registryBridgeLaunch(name, {
           cliCommand,
-          projectRoot: args.projectRoot ?? mainCheckoutOf(args.cwd.trim()) ?? args.cwd.trim(),
+          projectRoot: effectiveTrackedCliProjectRoot(args.cwd.trim(), args.projectRoot),
         });
         const env = literals(bridged.env);
         servers[name] = { command: bridged.command, args: bridged.args, ...(env ? { env } : {}) };

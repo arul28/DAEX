@@ -1,6 +1,6 @@
 /**
  * How one computer picks among its Claude or Codex accounts: which one new
- * chats use, Smart balance and Auto-start. The top of that computer's
+ * chats use, and Smart balance (Claude only). The top of that computer's
  * Details on a provider's page, under its scope, so a change lands on the
  * computer the Details are about. The Accounts box above reads the change too
  * (`useProviderInstances().announce`).
@@ -22,23 +22,25 @@ const BALANCED = "";
 
 export function ComputerAccountSettings({ provider }: { provider: ProviderInstanceProvider }) {
   const { pin } = useSettingsMachineScope();
-  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } = useProviderInstances(provider);
+  const accounts = useProviderInstances(provider);
   const { snapshot } = useUsageSnapshot({ pin });
+  const { instances, settings, loading, bridgeMissing, error, reload, saveSettings, announce } = accounts;
   // A copy of another account's login is not a choice of its own, and a signed-out one can't take a chat.
   const usable = useMemo(
     () => instances.filter((instance) => !instance.sameLoginAs && !accountSignedOut(snapshot, provider, instance)),
     [instances, provider, snapshot],
   );
   if (bridgeMissing || (loading && !instances.length)) return null;
-  const showPick = usable.length > 1;
-  const shown = routingSwitchesShown(provider, instances, settings, snapshot);
-  if (!showPick && !shown.smartBalance && !shown.autoStart) return null;
-
-  const current = settings.smartBalance ? BALANCED : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
+  const shown = routingSwitchesShown(provider, instances, settings);
+  const smartBalanceActive = provider !== "codex" && settings.smartBalance;
+  const current = smartBalanceActive || settings.preferApiKey ? BALANCED
+    : usable.find((instance) => instance.isDefault)?.id ?? BALANCED;
   const options = [
-    ...(current === BALANCED ? [{ value: BALANCED, label: settings.smartBalance ? "Smart balance picks" : "Choose an account" }] : []),
-    ...usable.map((instance) => ({ value: instance.id, label: providerAccountDisplayName(instance) })),
+    ...(current === BALANCED ? [{ value: BALANCED, label: smartBalanceActive ? "Smart balance picks" : "Choose an account" }] : []),
+    ...usable.map((instance) => ({ value: instance.id, label: instance.nickname ?? providerAccountDisplayName(instance) })),
   ];
+  const showPick = usable.length > 1;
+  if (!showPick && !shown.smartBalance) return null;
 
   /** Picking an account means "use this one": Smart balance goes off first. */
   const pickAccount = async (id: string) => {
@@ -46,7 +48,7 @@ export function ComputerAccountSettings({ provider }: { provider: ProviderInstan
     if (!api || !id || id === current) return;
     try {
       // Smart balance still on would pick for new chats anyway: no switch without it off.
-      if (settings.smartBalance && !(await saveSettings({ smartBalance: false }))) return;
+      if (smartBalanceActive && !(await saveSettings({ smartBalance: false }))) return;
       await api.setDefault({ id });
       await reload();
       announce();

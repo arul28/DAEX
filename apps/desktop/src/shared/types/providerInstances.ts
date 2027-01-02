@@ -1,6 +1,5 @@
 import type { ClaudePromptCacheTtl } from "../claudePromptCache";
 import type { ProviderCompactionSettings } from "../compactionSettings";
-import type { UsageWindowType } from "./usage";
 /**
  * Provider accounts ("instances").
  *
@@ -42,13 +41,14 @@ export const PROVIDER_INSTANCE_ENV_KEY: Record<ProviderInstanceProvider, string>
 /** One local account for one provider. */
 export type ProviderInstance = {
   compaction?: ProviderCompactionSettings;
+  /** A name for this account on this computer. Never used as its identity. */
+  nickname?: string;
   /** Stable machine-local id. The default instance's id IS the provider slug. */
   id: string;
   provider: ProviderInstanceProvider;
   /**
    * What every surface calls the account: its signed-in email (see
-   * `providerAccountName`), never its id. Set by the host; accounts have no
-   * names of their own.
+   * `providerAccountName`), never its id. Set by the host.
    */
   label: string;
   /** `#rrggbb`, chosen by the user to tell accounts apart at a glance. */
@@ -76,6 +76,12 @@ export type ProviderInstance = {
    * the usage poller has not found its saved login broken.
    */
   signedIn: boolean;
+  /** Key-only access on this computer. Independent of signedIn (an OAuth account usable for routing). */
+  apiKeyLogin?: true;
+  /** Non-key environment access without a named account, e.g. CLAUDE_CODE_OAUTH_TOKEN. */
+  environmentLogin?: true;
+  /** A secondary Claude account whose login was cleared. Keep its card distinct from an unused config home. */
+  previouslySignedIn?: true;
   /**
    * The config home names an account, but its saved login no longer works
    * (the provider CLI cleared it). `signedIn` is false; the account needs a
@@ -142,6 +148,14 @@ export function sameProviderEmail(a: string | null | undefined, b: string | null
   return Boolean(a?.trim() && b?.trim() && a.trim().toLowerCase() === b.trim().toLowerCase());
 }
 
+/** Codex subscriptions are scoped to a workspace. Other logins are identified by email. */
+export function providerLoginKey(provider: string, account?: { email?: string | null; id?: string | null } | null): string | undefined {
+  const workspace = provider === "codex" && account?.id?.trim();
+  if (workspace) return "workspace:" + workspace;
+  const email = account?.email?.trim().toLowerCase();
+  return email ? "email:" + email : undefined;
+}
+
 /** Shown where an account's name goes before it has signed in. */
 export const PROVIDER_ACCOUNT_NOT_SIGNED_IN = "Not signed in";
 
@@ -155,21 +169,21 @@ export const PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL = "Signed in, no email";
  * before the account signs in, `PROVIDER_ACCOUNT_NOT_SIGNED_IN`.
  */
 export function providerAccountName(
-  instance: { account?: { email?: string | null; plan?: string | null } | null } | null | undefined,
+  instance: { account?: { id?: string | null; email?: string | null; plan?: string | null } | null } | null | undefined,
 ): string {
   const email = instance?.account?.email?.trim();
   if (email) return email;
-  return instance?.account?.plan?.trim() ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN;
+  return instance?.account?.id?.trim() || instance?.account?.plan?.trim() ? PROVIDER_ACCOUNT_SIGNED_IN_NO_EMAIL : PROVIDER_ACCOUNT_NOT_SIGNED_IN;
 }
 
 /**
- * What a pickable account is called: its stored label (the pass title for an
- * email-less Claude pass) first, then the canonical email/no-email name.
+ * What a pickable account is called: its stored label first, then the canonical email/no-email name.
  */
 export function providerAccountDisplayName(
   instance: Pick<ProviderInstance, "label" | "account">,
 ): string {
-  return instance.label?.trim() || providerAccountName(instance);
+  const label = instance.label?.trim();
+  return label && label !== PROVIDER_ACCOUNT_NOT_SIGNED_IN ? label : providerAccountName(instance);
 }
 
 /**
@@ -196,19 +210,11 @@ export function countProviderLogins(instances: readonly Pick<ProviderInstance, "
 /** Per-provider settings that are about the set of accounts, not one account. */
 export type ProviderInstanceSettings = {
   compaction?: ProviderCompactionSettings;
-  /**
-   * Spread new chats across signed-in accounts instead of always using the
-   * default. Stored here; the scheduler that reads it lands with the UI.
-   */
+  /** Spread new Claude chats across signed-in accounts. Always false for Codex. */
   smartBalance: boolean;
-  /**
-   * Auto-start 5-hour quota windows. When an account's five-hour window
-   * closes, ADE sends one tiny request on the provider's cheapest model
-   * through that account's own config home so the next window opens at
-   * once. Off by default; once on it runs at all hours for every account of
-   * this provider that reports a five-hour window. Unrelated to the Windows
-   * operating system.
-   */
+  /** Machine-only default for new chats. Claude Smart Balance takes precedence. */
+  preferApiKey?: boolean;
+  /** Retired. Kept false for older clients. */
   autoStartWindows: boolean;
   /**
    * Read-only, set by the host: this computer's own login holds a login the
@@ -216,29 +222,6 @@ export type ProviderInstanceSettings = {
    */
   ownLoginRemoved?: boolean;
 };
-
-/**
- * The quota window ADE auto-starts for each provider, and the only providers
- * that offer the toggle. A window qualifies only when the provider starts it on
- * the first request after the last one ends (Claude's and Codex's five-hour
- * windows). Rolling windows (OpenCode, Kimi), calendar or billing periods
- * (Copilot, Cursor, Grok) and windows nobody has confirmed the start of (Muse)
- * are left out: a request there opens nothing. The opener that sends the
- * request lives with the scheduler in `windowAutoStart.ts`.
- */
-export const AUTOSTART_WINDOW_TYPE = {
-  claude: "five_hour",
-  codex: "five_hour",
-} as const satisfies Partial<Record<ProviderInstanceProvider, UsageWindowType>>;
-
-export type AutoStartProvider = keyof typeof AUTOSTART_WINDOW_TYPE;
-
-export const AUTOSTART_PROVIDERS = Object.keys(AUTOSTART_WINDOW_TYPE) as AutoStartProvider[];
-
-/** The window ADE auto-starts for this provider, or undefined when it offers none. */
-export function autoStartWindowType(provider: ProviderInstanceProvider): UsageWindowType | undefined {
-  return (AUTOSTART_WINDOW_TYPE as Partial<Record<ProviderInstanceProvider, UsageWindowType>>)[provider];
-}
 
 export const DEFAULT_PROVIDER_INSTANCE_SETTINGS: ProviderInstanceSettings = {
   smartBalance: false,
@@ -344,6 +327,7 @@ export type ProviderInstanceSetSettingsArgs = {
  * alone, and null clears it.
  */
 export type ProviderInstanceSettingsPatch = Omit<Partial<ProviderInstanceSettings>, "compaction" | "ownLoginRemoved"> & {
+  nickname?: string | null;
   compaction?: ProviderCompactionSettings | null;
   subagentPromptCacheTtl?: "1h" | null;
   mainPromptCacheTtl?: ClaudePromptCacheTtl | null;

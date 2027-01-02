@@ -1,3 +1,4 @@
+import { reportDesktopFailure } from "../../../shared/desktopOperationFailure";
 import { ipcMain } from "electron";
 import { IPC } from "../../../shared/ipc";
 import { appOwnedService } from "../../../shared/quitPromptModel";
@@ -149,6 +150,7 @@ export function registerBackgroundServiceControls(deps: BackgroundServiceControl
       deps.noteStopForGood?.(false);
       deps.pool.endUpdateWindow(`${STOP_REASON}_failed`);
       recordStop("failed");
+      reportDesktopFailure(["background_service", "stop_failed"]);
       return { ok: false, failed: true, message: error instanceof Error ? error.message : String(error) };
     }
     recordStop("completed");

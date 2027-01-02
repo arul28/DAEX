@@ -1,6 +1,7 @@
 import { authenticate } from "../callerToken";
-import { fail, json, UUID_PATTERN, withNoStoreCorsHeaders } from "../cloud/http";
-import { reportCloudFailure, type CloudEnv } from "../cloud/store";
+import { isCloudBlocked } from "../cloud/blocks";
+import { fail, json, tooManyRequests, UUID_PATTERN, withNoStoreCorsHeaders } from "../cloud/http";
+import { reportCloudFailure, takeRequest, type CloudEnv } from "../cloud/store";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { readBoundedJson } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "../trustedOrigin";
@@ -39,16 +40,22 @@ export async function handleSurveyRequest(request: Request, env: CloudEnv & WebC
   const userId = caller.userId;
   const signedOut = await refuseSignedOutMachine(request, userId, env);
   if (signedOut) return cors(signedOut);
-  const body = await readBoundedJson(request, 96 * 1024);
   const surface = origin ? "web" : "desktop";
   const offer = path === OFFER_PATH;
-  if (!body || (offer ? !uuid(body.launchId) : !valid(body))) return cors(fail("bad_request", "Invalid survey request.", 400));
+  const now = Date.now();
   try {
-    if (body.consent !== true || await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()) {
+    if (!await takeRequest(env, userId, "surveys", now)) {
+      return cors(tooManyRequests("Too many survey requests. Try again in a minute."));
+    }
+    const body = await readBoundedJson(request, 96 * 1024);
+    if (!body || (offer ? !uuid(body.launchId) : !valid(body))) return cors(fail("bad_request", "Invalid survey request.", 400));
+    if (body.consent !== true
+      || await env.DB.prepare("select 1 from account_erasures where user_id = ?").bind(userId).first()
+      || await isCloudBlocked(env, userId)) {
       return cors(offer ? json(null) : fail("survey_disabled", "Feedback is unavailable.", 403));
     }
-    return cors(offer ? json(await reserveOffer(env, userId, surface, body as SurveyOfferRequest, Date.now()))
-      : await acceptEvent(env, userId, surface, body as SurveyEvent, Date.now()));
+    return cors(offer ? json(await reserveOffer(env, userId, surface, body as SurveyOfferRequest, now))
+      : await acceptEvent(env, userId, surface, body as SurveyEvent, now));
   } catch {
     // Privacy invariant: never include survey text or answers in Sentry telemetry.
     reportCloudFailure(

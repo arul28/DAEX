@@ -35,7 +35,8 @@ import type {
   AccountSessionReadState,
   AccountSessionState,
 } from "./accountAuthService";
-import { defaultRelayUrl } from "../sync/syncCloudRelayStore";
+import { resolveMachineAdeLayout } from "../projects/machineLayout";
+import { defaultRelayUrl, readRelayMachineScope } from "../sync/syncCloudRelayStore";
 import {
   readLocalAccountMachineKey,
   readMachineSignOutResponse,
@@ -493,6 +494,13 @@ export class AccountMachineDirectoryService {
       },
     });
     if (listed.state === "ok") {
+      // Local changes can precede the next heartbeat or an upgraded directory.
+      // Match only this identity, never another install with the same device id.
+      const local = readRelayMachineScope(resolveMachineAdeLayout().secretsDir);
+      if (local) {
+        const here = listed.machines.find(machine => machine.machineKey === local.machineKey);
+        if (here) here.keptSeparate = local.keptSeparate;
+      }
       const activeKeys = new Set(listed.machines.map((machine) => machine.machineKey.trim().toLowerCase()));
       const activeDeviceIds = new Set(listed.machines.flatMap((machine) => (machine.deviceId?.trim() ? [machine.deviceId.trim()] : [])));
       const dropped = [...(listed.removed ?? []), ...(listed.forgotten ?? [])].filter((entry) => {

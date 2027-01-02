@@ -117,7 +117,7 @@ function readManagedProvider(configPath: string): ManagedProvider | undefined {
   }
   let providers: unknown;
   try {
-    providers = parseKimiConfigToml(text).providers;
+    providers = parseProviderConfigToml(text).providers;
   } catch {
     return undefined;
   }
@@ -221,7 +221,7 @@ export function resolveKimiCodeLogin(args: { env?: NodeJS.ProcessEnv; homeDir?: 
 // hand-edited files. This reader covers the TOML Kimi writes (smol-toml's
 // `stringify`) and what a hand edit adds: comments, `[table]` and
 // `[[array]]` headers, dotted and quoted keys, the four string forms, inline
-// tables, and arrays. Numbers, booleans, and dates are stepped over and read
+// tables, and arrays. Numbers and dates are stepped over and read
 // as null. It throws on anything else, a bare word (`k = hello`) included,
 // which the caller reads as no config — what Kimi's own lenient loader does
 // with a file smol-toml cannot parse.
@@ -252,8 +252,8 @@ const SCALAR = new RegExp(
   "y",
 );
 
-/** Kimi's `config.toml`, as far as ADE reads it. Exported for tests. */
-export function parseKimiConfigToml(source: string): TomlTable {
+/** Provider config tables, strings and booleans. */
+export function parseProviderConfigToml(source: string): TomlTable {
   const text = source.startsWith("\uFEFF") ? source.slice(1) : source;
   const root = newTable();
   const headerTables = new Set<TomlTable>();
@@ -439,8 +439,8 @@ export function parseKimiConfigToml(source: string): TomlTable {
       index += 1;
       return items;
     }
-    // A number, boolean, or date: stepped over, not decoded.
-    readMatch(SCALAR);
+    const scalar = readMatch(SCALAR);
+    if (scalar === "true" || scalar === "false") return scalar === "true";
     return null;
   };
 

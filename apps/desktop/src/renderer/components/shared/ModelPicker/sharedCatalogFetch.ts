@@ -17,6 +17,8 @@ import { isAccountAnsweredPin } from "../../../../shared/adeCloud/binding";
 import type { AgentChatModelCatalogRefreshProvider, OpenProjectBinding } from "../../../../shared/types";
 import { MODEL_CATALOG_REFRESH_PROVIDERS } from "../../../../shared/types/chat";
 import { getAiStatusCached } from "../../../lib/aiDiscoveryCache";
+import { cacheScopeKey } from "../../../lib/tabBindingKey";
+import { isWebClientMode } from "../../../lib/webClientMode";
 import { accountReadStamp, isAccountReadCurrent } from "../../../state/accountScopedStorage";
 import { noteLiveCloudComputerCatalog } from "../../../state/cloudComputerModels";
 import { requestModelCatalog } from "./modelCatalog";
@@ -44,7 +46,6 @@ export type SharedCatalogFetchArgs = {
   scopeKey: string;
   mode: "cached" | "refresh-stale" | "force";
   refreshProvider?: AgentChatModelCatalogRefreshProvider;
-  cursorSource?: "cli" | "sdk";
   pin?: OpenProjectBinding | null;
   /** A person pressed Refresh for `refreshProvider` (see `AgentChatModelCatalogArgs`). */
   userRefresh?: boolean;
@@ -59,6 +60,15 @@ function catalogBridgeAvailable(scopeKey: string): boolean {
 }
 
 /**
+ * True when a read with no pin has no project to answer it: desktop Home. The
+ * bridge would pass such a read to Electron, which refuses it. Personal chats
+ * and the web client answer their own reads.
+ */
+function catalogReadHasNoProject(scopeKey: string, pin: OpenProjectBinding | null | undefined): boolean {
+  return !pin && !isPersonalChatCatalogScopeKey(scopeKey) && !isWebClientMode() && cacheScopeKey(null) === null;
+}
+
+/**
  * Fetch the catalog for one scope, sharing an in-flight request.
  *
  * A caller that arrives while another caller's request is open awaits that one
@@ -69,16 +79,18 @@ function catalogBridgeAvailable(scopeKey: string): boolean {
 export async function fetchSharedRuntimeCatalog(
   args: SharedCatalogFetchArgs,
 ): Promise<SharedCatalogFetchResult> {
-  const { scopeKey, mode, refreshProvider, cursorSource, pin } = args;
+  const { scopeKey, mode, refreshProvider, pin } = args;
   const userRefresh = args.userRefresh === true && refreshProvider != null && mode === "force";
   if (!catalogBridgeAvailable(scopeKey)) return { status: "unavailable" };
   // The account answers this pin, not a computer: there is no catalog to read.
   if (!isPersonalChatCatalogScopeKey(scopeKey) && isAccountAnsweredPin(pin)) return { status: "unavailable" };
+  // The same answer the refused call gave, without the call.
+  if (catalogReadHasNoProject(scopeKey, pin)) return { status: "error" };
 
   // A read started before the machine's last change is not joined: its
   // answer may predate the change (`rememberRuntimeCatalog` drops it).
   const invalidationGeneration = runtimeCatalogScopeInvalidationGeneration(scopeKey);
-  const requestKey = `${scopeKey}|${mode}:${refreshProvider ?? "all"}:${cursorSource ?? "all"}${userRefresh ? ":user" : ""}#${invalidationGeneration}`;
+  const requestKey = `${scopeKey}|${mode}:${refreshProvider ?? "all"}${userRefresh ? ":user" : ""}#${invalidationGeneration}`;
   const existing = getRuntimeCatalogRequest(requestKey);
   if (existing) return await existing;
 
@@ -87,7 +99,6 @@ export async function fetchSharedRuntimeCatalog(
   const fetchArgs = {
     mode,
     ...(refreshProvider ? { refreshProvider } : {}),
-    ...(cursorSource ? { cursorSource } : {}),
     ...(userRefresh ? { userRefresh: true } : {}),
   };
   const request: Promise<SharedCatalogFetchResult> = (async () => {

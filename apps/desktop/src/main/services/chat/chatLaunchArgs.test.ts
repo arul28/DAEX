@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { encodeConnectionRoute } from "../../../shared/connectionRoute";
 import {
+  parseAgentChatCreateFields,
   parseAgentChatFileRefs,
   parseAgentChatSendArgs,
   parseChatLaunchArgs,
@@ -21,6 +23,25 @@ function rawLaunch(chat: Record<string, unknown>) {
 }
 
 describe("chatLaunchArgs (desktop action + sync host share this parser)", () => {
+  it("validates the original model and billing choice before normalizing a remote launch", () => {
+    const model = "vendor/model:latest";
+    const presetId = encodeConnectionRoute({ harness: "codex", id: LAUNCH_ID, revision: "r1", model });
+    const create = { provider: "codex", model, presetId };
+    const launch = (change: Record<string, unknown>) =>
+      parseChatLaunchArgs(rawLaunch({ create: { ...create, ...change }, message: { text: "hello" } }));
+    expect(launch({})).toMatchObject({ chat: { create } });
+    for (const change of [
+      { presetId: " " + presetId }, { presetId: presetId + " " }, { model: model + " " },
+      { modelId: "other" }, { provider: "claude" }, { credentialId: "default" },
+      { instanceId: "account" }, { presetSnapshot: {} }, { connectionKeyVersion: "r1" },
+    ]) expect(() => launch(change)).toThrow(/API connection/);
+  });
+
+  it("keeps the selected saved key on remote chat creation", () => {
+    expect(parseAgentChatCreateFields({ provider: "claude", credentialId: "  second " }).credentialId).toBe("second");
+    expect(parseAgentChatCreateFields({ credentialId: " " }).credentialId).toBeUndefined();
+  });
+
   it("requires the chat's provider and a string opening message", () => {
     expect(() => parseChatLaunchArgs(rawLaunch({ create: { model: "" }, message: { text: "x" } }))).toThrow(/provider/);
     expect(() => parseChatLaunchArgs(rawLaunch({ create: { provider: "codex" }, message: {} }))).toThrow(/message\.text/);
@@ -28,10 +49,23 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
     expect(() => parseChatLaunchArgs(null)).toThrow(/object payload/);
   });
 
-  it("keeps what the desktop composer sends: harness ids, context-only messages, cursor runtime", () => {
+  it("preserves Cloud automation identity through the wire round trip and discards invalid ids", () => {
+    const launch = (automationId: unknown, automationRunId: unknown) => rawLaunch({
+      create: { provider: "claude", automationId, automationRunId },
+      message: { text: "Run this rule" },
+    });
+    const parsed = parseChatLaunchArgs(launch(" rule-1 ", " run-1 "));
+    const received = parseChatLaunchArgs(JSON.parse(JSON.stringify(parsed)));
+    expect(received.chat?.create).toMatchObject({ automationId: "rule-1", automationRunId: "run-1" });
+    const invalid = parseChatLaunchArgs(launch("  ", { id: "run" }));
+    expect(invalid.chat?.create).not.toHaveProperty("automationId");
+    expect(invalid.chat?.create).not.toHaveProperty("automationRunId");
+  });
+
+  it("keeps what the desktop composer sends: harness ids and context-only messages", () => {
     const parsed = parseChatLaunchArgs(rawLaunch({
       create: {
-        provider: "cursor",
+        provider: "codex",
         model: "",
         presetId: " preset-1 ",
         instanceId: " account-2 ",
@@ -50,12 +84,11 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
           { kind: "linear_issue", id: "ADE-2" },
           "junk",
         ],
-        runtime: "local",
         attachments: [{ path: "/tmp/a.png", type: "image" }, { path: "", type: "file" }],
       },
     }));
     expect(parsed.chat?.create).toMatchObject({
-      provider: "cursor",
+      provider: "codex",
       model: "",
       presetId: "preset-1",
       instanceId: "account-2",
@@ -79,14 +112,19 @@ describe("chatLaunchArgs (desktop action + sync host share this parser)", () => 
       text: "",
       displayText: "Selected visual app context",
       attachments: [{ path: "/tmp/a.png", type: "image" }],
-      runtime: "local",
     });
     expect(contextAttachments?.map((attachment) => attachment.type === "linear_issue" && attachment.issue.identifier))
       .toEqual(["ADE-1"]);
   });
 
   it("CLI launches carry no chat", () => {
-    const parsed = parseChatLaunchArgs({ kind: "cli", launchId: LAUNCH_ID, mode: "background", prompt: "p", laneId: " abc " });
+    const parsed = parseChatLaunchArgs({
+      kind: "cli", provider: "codex", launchId: LAUNCH_ID, mode: "background", prompt: "p", laneId: " abc ",
+      cli: { orchestrationParentSessionId: "forged", spawnKind: "peer", childReportMode: "immediate" },
+    });
+    expect(parsed.cli).not.toHaveProperty("orchestrationParentSessionId");
+    expect(parsed.cli).not.toHaveProperty("spawnKind");
+    expect(parsed.cli).not.toHaveProperty("childReportMode");
     expect(parsed).toMatchObject({ kind: "cli", mode: "background", laneId: "abc" });
     expect(parsed.chat).toBeUndefined();
   });

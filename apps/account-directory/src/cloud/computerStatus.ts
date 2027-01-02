@@ -16,7 +16,7 @@ import { isMacRow, macLiveDrive, recordMacLiveDrive } from "./macProvider";
 import { fail, json } from "./http";
 import { hoursMilliFor, utcDay } from "./plans";
 import type { CloudProvider, CloudInstanceHealth, CloudInstanceMetrics } from "./provider";
-import { cloudEnvironmentOf, liveMilli, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { PAID_RULES_SQL, cloudEnvironmentOf, liveMilli, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 import type { CloudWaitUntil } from "./analytics";
 import { readBoundedBody } from "../sinkUtils";
 import { verifyWebhookSignature, type WebhookSignatureCheck } from "../webhookSignature";
@@ -190,13 +190,19 @@ export function parseActivityReport(body: Record<string, unknown> | null, now: n
   const work = Array.isArray(body.fullPriceWork) ? { fullPriceWork: readFullPriceWork(body.fullPriceWork) } : {};
   // The terminals open now (a launch's free sign-in wait ends at the first); an older brain sends none.
   const terminals = typeof body.openTerminals === "number" && Number.isInteger(body.openTerminals) && body.openTerminals >= 0 && body.openTerminals <= 10_000
-    ? { openTerminals: body.openTerminals }
+    ? {
+      openTerminals: body.openTerminals,
+      ...(typeof body.authOnlyTerminals === "number" && Number.isInteger(body.authOnlyTerminals)
+        && body.authOnlyTerminals > 0 && body.authOnlyTerminals <= body.openTerminals
+        ? { authOnlyTerminals: body.authOnlyTerminals } : {}),
+    }
     : {};
   // A Mac's drive now; a Linux computer and an older brain send none. One that can't be read is left out, never the report.
   const drive = driveReportOf(body.drive);
   // Lightweight CPU/RAM snapshot reported by the brain; invalid values are dropped cleanly without rejecting the report.
   const resources = parseResourcesSnapshot(body.resources, now);
-  const extra = { ...work, ...terminals, ...(drive ? { drive } : {}), ...(resources ? { resources } : {}) };
+  const activeWork = typeof body.activeWork === "boolean" ? { activeWork: body.activeWork } : {};
+  const extra = { ...work, ...terminals, ...activeWork, ...(drive ? { drive } : {}), ...(resources ? { resources } : {}) };
   // Busy has no idle stretch; an idle one has no sleep while busy.
   return body.busy
     ? { busy: true, idleSince: null, sleepsAt: null, runningAgents, reportedAt, ...extra }
@@ -259,6 +265,7 @@ export async function recordActivity(
   const instanceId = computer.instance_id;
   const openTerminals = report.openTerminals ?? null;
   const resourcesJson = report.resources ? JSON.stringify(report.resources) : null;
+  const hasActiveWork = report.runningAgents > 0 || report.activeWork === true;
   const saved = await env.DB.prepare(`
     insert into cloud_computer_activity (instance_id, busy, idle_since, sleeps_at, running_agents, reported_at, open_terminals, resources_json, agents_quiet_since)
     values (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -270,12 +277,58 @@ export async function recordActivity(
       reported_at = excluded.reported_at,
       open_terminals = excluded.open_terminals,
       resources_json = excluded.resources_json,
-      agents_quiet_since = case when excluded.running_agents > 0 then null
-        else coalesce(cloud_computer_activity.agents_quiet_since, excluded.reported_at) end
+      agents_quiet_since = case when excluded.agents_quiet_since is null then null
+        else coalesce(cloud_computer_activity.agents_quiet_since, excluded.agents_quiet_since) end
     where excluded.reported_at >= cloud_computer_activity.reported_at
   `).bind(instanceId, report.busy ? 1 : 0, report.idleSince, report.sleepsAt, report.runningAgents, report.reportedAt, openTerminals, resourcesJson,
-    report.runningAgents > 0 ? null : report.reportedAt).run();
+    hasActiveWork ? null : report.reportedAt).run();
   const kept = (saved.meta?.changes ?? 0) > 0;
+  if (kept && (report.runningAgents > 0 || report.activeWork === true)) {
+    // Active agents or genuine non-agent work (e.g. a running shell build) always refresh `active_work_at`
+    // so uncapped shell builds stay protected in `extendMac` / `handleComputerUse` / `sleepHungComputers`.
+    // However, on an unattended timer-driven Free computer (no human `last_active_at` within 90m
+    // AND currently timer-driven via `cloud_timer_idle` or an active `timed_wake_streak > 0`),
+    // automated cron heartbeats must NOT advance `guard_active_at` or reset `timed_wake_streak` / wake guards
+    // (capped Free cron loops still sleep once `timed_wake_streak >= TIMED_WAKE_CAP_FREE`).
+    // A merely scheduled future cron in `cloud_wakes` does not mark an interactive session as timer-driven.
+    const UNATTENDED_FREE_TIMER_STALE_MS = 90 * 60_000;
+    const allowGuardResetSql = `(
+      exists (select 1 from cloud_accounts a where a.user_id = c.user_id and (${PAID_RULES_SQL}))
+      or (c.last_active_at is not null and ? - c.last_active_at < ${UNATTENDED_FREE_TIMER_STALE_MS})
+      or (
+        not exists (select 1 from cloud_timer_idle ti where ti.instance_id = c.instance_id)
+        and coalesce(g.timed_wake_streak, 0) = 0
+      )
+    )`;
+    await env.DB.prepare(`
+      insert into cloud_wake_guards (instance_id, guard_active_at, active_work_at, zero_work_wake_streak, wake_guard_until, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start, updated_at)
+      select c.instance_id, case when ${allowGuardResetSql} then ? else null end, ?, 0, null, 0, null, null, ?
+      from cloud_computers c
+      left join cloud_wake_guards g on g.instance_id = c.instance_id
+      where c.instance_id = ? and c.deleted_at is null
+      on conflict (instance_id) do update set
+        guard_active_at = case
+          when excluded.guard_active_at is not null then max(coalesce(cloud_wake_guards.guard_active_at, 0), excluded.guard_active_at)
+          else cloud_wake_guards.guard_active_at end,
+        active_work_at = max(coalesce(cloud_wake_guards.active_work_at, 0), excluded.active_work_at),
+        zero_work_wake_streak = case when excluded.guard_active_at is not null then 0 else cloud_wake_guards.zero_work_wake_streak end,
+        wake_guard_until = case when excluded.guard_active_at is not null then null else cloud_wake_guards.wake_guard_until end,
+        timed_wake_streak = case when excluded.guard_active_at is not null then 0 else cloud_wake_guards.timed_wake_streak end,
+        timed_wake_streak_active_at = case when excluded.guard_active_at is not null then null else cloud_wake_guards.timed_wake_streak_active_at end,
+        timed_wake_window_start = case when excluded.guard_active_at is not null then null else cloud_wake_guards.timed_wake_window_start end,
+        updated_at = excluded.updated_at
+    `).bind(now, now, report.reportedAt, now, instanceId).run().catch((error: unknown) => {
+      reportCloudFailure("cloud.activity_wake_guard_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" });
+    });
+  } else if (kept && report.runningAgents === 0 && report.activeWork === false) {
+    // Explicitly clear `active_work_at` once a new brain reports no active work so a stuck brain ages out promptly.
+    await env.DB.prepare(`
+      update cloud_wake_guards set active_work_at = null, updated_at = ?
+      where instance_id = ? and active_work_at is not null
+    `).bind(now, instanceId).run().catch((error: unknown) => {
+      reportCloudFailure("cloud.activity_wake_guard_clear_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" });
+    });
+  }
   if (kept && report.drive && isMacRow(computer)) await recordMacLiveDrive(env, instanceId, report.drive, now);
   forgetStatus(env, instanceId, waitUntil);
   return kept;

@@ -5,12 +5,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readCachedMcpRegistry } from "./mcpRegistryCache";
 import { resolveMcpRegistryForLaunch } from "../chat/mcpRegistryLaunch";
 import {
+  mcpOAuthVaultKey,
+  mcpSecretVaultKey,
   mcpRegistryToCallerServers,
   nextUniqueMcpServerName,
   type McpRegistryServer,
 } from "../../../shared/mcpRegistry";
-import { defaultProjectScopeForMcpCatalogue, mcpCatalogueEntry } from "../../../shared/mcpCatalogue";
-import { defaultProjectScopeForComposioApp } from "../../../shared/composioConnections";
+import { editMcpConnection, MCP_REENTER_VALUES, MCP_SERVICE_CHANGE } from "../../../shared/mcpRegistration";
 import { DAEX_CLOUD_WHERE_KEY, normalizeLocalProjectKey } from "../../../shared/whereScope";
 
 const OLD = "repo:github.com/acme/project";
@@ -147,11 +148,152 @@ describe("Vendor MCP multi-account naming and Computers/Projects scoping", () =>
     );
     expect(Object.keys(homePersonalLaunch.servers ?? {})).toEqual(["sentry-personal"]);
 
-    // Smart per-project defaults: Sentry & Asana default to current_project; Gmail & Notion default to all_projects.
-    expect(defaultProjectScopeForMcpCatalogue(mcpCatalogueEntry("sentry")!)).toBe("current_project");
-    expect(defaultProjectScopeForMcpCatalogue(mcpCatalogueEntry("notion")!)).toBe("all_projects");
-    expect(defaultProjectScopeForComposioApp("asana")).toBe("current_project");
-    expect(defaultProjectScopeForComposioApp("gmail")).toBe("all_projects");
+  });
+
+  it("launches only explicitly chosen sign-ins, including after expiry, deletion or a third account", () => {
+    const home = tempDir("ade-mcp-accounts-");
+    const projectRoot = tempDir("ade-mcp-repo-");
+    vi.stubEnv("ADE_HOME", home);
+    fs.mkdirSync(path.join(projectRoot, ".git"));
+    fs.writeFileSync(path.join(projectRoot, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/renamed.git\n');
+    const url = "https://mcp.sentry.dev/mcp";
+    const servers = ["work", "personal", "third"].map((name) => ({
+      name, connectionId: `id-${name}`, transport: "http", url, enabled: true,
+    }));
+    function write(selections: Record<string, string[]>, mode = "all", deleted = false) {
+      fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
+        accountUserId: "user_a",
+        settings: {
+          "all\u0000mcp.servers": { value: servers },
+          [`${NEW}\u0000mcp.access`]: { deleted, value: { version: 1, mode, selections } },
+        },
+      }));
+    }
+    const readSecret = vi.fn((key: string) => key === "mcp/_id-work/oauth/token" ? JSON.stringify({
+      v: 1, url, connectionId: "id-work", accessToken: "work", clientId: "client", tokenEndpoint: "https://example.org/token",
+    }) : null);
+    const launch = () => resolveMcpRegistryForLaunch({ provider: "claude", adeHome: home, projectRoot, readSecret });
+    write({ "vendor.sentry": ["id-work"] });
+    expect(launch().servers).toMatchObject({ work: { headers: { Authorization: "Bearer work" } } });
+    expect(new Set(readSecret.mock.calls.map(([key]) => key.split("/")[1]))).toEqual(new Set(["_id-work"]));
+    readSecret.mockImplementation((key) => key === mcpOAuthVaultKey({ name: "work", connectionId: "id-work" }) ? JSON.stringify({
+      v: 1, url, connectionId: "id-work", accessToken: "work", expiresAt: "2001-01-01T00:00:00Z", clientId: "client", tokenEndpoint: "https://example.org/token",
+    }) : null);
+    expect(launch()).toMatchObject({ servers: null, withheld: [{ server: "work", reason: "sign_in_expired" }] });
+    // Reusing the old tool name is not consent for a different login.
+    servers[0]!.connectionId = "id-recreated";
+    write({ "vendor.sentry": ["id-work"] });
+    readSecret.mockClear();
+    expect(launch().servers).toBeNull();
+    expect(readSecret).not.toHaveBeenCalled();
+    // Even with explicit approval for the replacement, a late vault sync
+    // must not let it use the old account at the exact same URL.
+    write({ "vendor.sentry": ["id-recreated"] });
+    readSecret.mockImplementation((key) => key === mcpOAuthVaultKey({ name: "work", connectionId: "id-work" }) ? JSON.stringify({
+      v: 1, url, connectionId: "id-work", accessToken: "previous", clientId: "client", tokenEndpoint: "https://example.org/token",
+    }) : null);
+    expect(launch()).toMatchObject({ servers: null, withheld: [{ server: "work", reason: "needs_sign_in" }] });
+    expect(readSecret).toHaveBeenCalledWith("mcp/_id-recreated/oauth/token");
+    write({}, "only");
+    expect(launch().servers).toBeNull();
+    write({ "vendor.sentry": ["id-personal", "id-third"] }, "only");
+    expect(launch().withheld.map(({ server }) => server)).toEqual(["personal", "third"]);
+    // A removed rule no longer pins the remaining accounts, even if its old
+    // payload is still present in the same cache entry during sync.
+    write({ "vendor.sentry": ["id-personal", "id-third"] }, "only", true);
+    expect(launch().withheld.map(({ server }) => server).sort()).toEqual(["personal", "third", "work"]);
+  });
+
+  it("keeps project choices but switches credential slots only when a destination edit commits", async () => {
+    const home = tempDir("ade-mcp-retarget-");
+    const projectRoot = tempDir("ade-mcp-project-");
+    vi.stubEnv("ADE_HOME", home);
+    fs.mkdirSync(path.join(projectRoot, ".git"));
+    fs.writeFileSync(path.join(projectRoot, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/acme/project.git\n');
+    const original: McpRegistryServer = {
+      name: "docs", connectionId: "first", enabled: true, transport: "http",
+      url: "https://old.example/mcp", headerNames: ["Authorization"], envNames: [],
+    };
+    const next = { ...original, url: "https://new.example/mcp" };
+    const values = new Map([[mcpSecretVaultKey(original, "header", "Authorization"), "first-value"]]);
+    let registry = [original];
+    let allowed = true;
+    const launch = () => {
+      fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
+        settings: {
+          "all\u0000mcp.servers": { value: registry },
+          [OLD + "\u0000mcp.access"]: { value: { version: 1, mode: "all", selections: { "server.docs": allowed ? ["first"] : [] } } },
+        },
+      }));
+      return resolveMcpRegistryForLaunch({
+        provider: "claude", adeHome: home, projectRoot, readSecret: (key) => values.get(key) ?? null,
+      }).servers;
+    };
+    let conflict = true;
+    const edit = (server: McpRegistryServer, previous = original) => editMcpConnection({
+      original: previous, server,
+      secrets: [{ field: "header", name: "Authorization", value: "second-value" }],
+      store: {
+        get: async () => registry,
+        remove: async () => { throw new Error("unexpected removal"); },
+        set: async (_row, value) => {
+          // A chat can launch while the new credentials have reached this computer
+          // but the matching settings revision has not.
+          expect(launch()?.docs).toMatchObject({ url: original.url, headers: { Authorization: "first-value" } });
+          if (conflict) throw new Error("conflict");
+          registry = value as McpRegistryServer[];
+        },
+      },
+      vault: {
+        setSecret: async (input) => {
+          values.set(mcpSecretVaultKey({ name: input.server, connectionId: input.connectionId }, input.field, input.name), input.value);
+          return { ok: true, value: null };
+        },
+        pruneSecrets: async (input) => {
+          values.delete(mcpSecretVaultKey({ name: input.server, connectionId: input.connectionId }, "header", "Authorization"));
+          return { ok: true, value: null };
+        },
+        syncWhere: async () => ({ ok: true, value: null }),
+      },
+    });
+    await expect(edit({ ...next, headerNames: ["Authorization", "X-Team"] })).rejects.toThrow(MCP_REENTER_VALUES);
+    await expect(edit(original)).rejects.toThrow("conflict");
+    await expect(edit(next)).rejects.toThrow("conflict");
+    expect([...values.values()]).toEqual(["first-value"]);
+    conflict = false;
+    await edit(next);
+    expect(launch()?.docs).toMatchObject({ url: next.url, headers: { Authorization: "second-value" } });
+    expect([...values.values()]).toEqual(["second-value"]);
+    allowed = false;
+    expect(launch()).toBeNull();
+    await expect(edit({ ...registry[0]!, url: "https://mcp.sentry.dev/mcp" }, registry[0]!)).rejects.toThrow(MCP_SERVICE_CHANGE);
+    expect(launch()).toBeNull();
+    const vendor = { ...registry[0]!, catalogueId: "sentry", url: "https://mcp.sentry.dev/mcp" };
+    registry = [vendor];
+    // A vendor label cannot carry the original project's grants to a new service.
+    await expect(edit({ ...vendor, url: "https://mcp.notion.com/mcp" }, vendor)).rejects.toThrow(MCP_SERVICE_CHANGE);
+    expect(registry).toEqual([vendor]);
+  });
+
+  it("waits for declared command values before starting an imported or custom server", () => {
+    const home = tempDir("ade-mcp-command-");
+    const projectRoot = tempDir("ade-mcp-project-");
+    vi.stubEnv("ADE_HOME", home);
+    vi.stubEnv("DB_PASSWORD", "unrelated-process-value");
+    const servers = [
+      { name: "mongo", command: "npx", args: ["-y", "mongodb-mcp-server@latest", "--readOnly"], envNames: ["MDB_MCP_CONNECTION_STRING"] },
+      { name: "custom", command: "demo", envNames: ["DB_PASSWORD", "REGION"] },
+    ].map((server) => ({ ...server, transport: "stdio", enabled: true }));
+    fs.writeFileSync(path.join(home, "account-settings.json"), JSON.stringify({
+      settings: { "all\u0000mcp.servers": { value: servers } },
+    }));
+    const secrets = new Map([["mcp/custom/env/REGION", "east"]]);
+    const launch = () => resolveMcpRegistryForLaunch({
+      provider: "claude", adeHome: home, projectRoot, readSecret: (key) => secrets.get(key) ?? null,
+    });
+    expect(launch()).toMatchObject({ servers: null, missing: ["mongo: MDB_MCP_CONNECTION_STRING", "custom: DB_PASSWORD"] });
+    secrets.set("mcp/custom/env/DB_PASSWORD", "selected-account");
+    expect(launch().servers).toMatchObject({ custom: { env: { DB_PASSWORD: "selected-account", REGION: "east" } } });
   });
 
   it("enforces DAEX Cloud env, local-only project keys, missing machine keys, and proved-only repo aliases at launch", () => {

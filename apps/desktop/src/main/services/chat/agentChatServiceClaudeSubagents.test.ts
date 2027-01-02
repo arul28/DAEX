@@ -9,11 +9,11 @@ import {
   type ExternalParentWake,
 } from "./externalChats";
 import { MAC_DESKTOP_INPUT_LEASE_METADATA_KEY } from "../../../shared/types/macDesktop";
+import { resolvePendingInputResponse } from "../../../shared/pendingInputCommand";
 import {
   AgentChatEventEnvelope,
   PendingInputRequest,
   SESSION_STALE_AFTER_MS,
-  acquireCursorSdkConnection,
   claudeSdkCreateSessionCompat,
   claudeSdkResumeSessionCompat,
   createAgentChatService,
@@ -27,7 +27,6 @@ import {
   installRealTranscriptParser,
   loadWholeExternalSessionHistory,
   mockState,
-  parkCursorSend,
   parseAgentChatTranscript,
   path,
   query,
@@ -45,7 +44,7 @@ import {
   settleSteppingTimeouts,
 } from "./agentChatService.testHarness";
 import { botAskChildSessionId } from "./botAskRelay";
-import { describe, expect, it, test, vi } from "vitest";
+import { afterEach, describe, expect, it, test, vi } from "vitest";
 import { resolveAdeHomeForOwnership } from "./chatRuntimeOwnership";
 
 /**
@@ -751,7 +750,10 @@ describe("createAgentChatService", () => {
       });
     });
 
+    afterEach(() => { vi.unstubAllEnvs(); });
+
     it("reports a child completion into the CTO thread as one line, never a transcript dump", async () => {
+      vi.stubEnv("ANTHROPIC_API_KEY", "test-cto-child");
       const events: AgentChatEventEnvelope[] = [];
       const stream = vi.fn(() => (async function* () {
         yield { type: "system", subtype: "init", session_id: "sdk-cto-spawn", slash_commands: [] };
@@ -1542,38 +1544,41 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("converts an orphaned subagent to a peer when the parent is gone", async () => {
+    it("detaches surviving chats permanently instead of redirecting them to a live ancestor", async () => {
       const { service } = createService();
-      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      const child = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        orchestrationParentSessionId: parent.id,
-        spawnKind: "subagent",
+      const chat = (parentId?: string) => service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet",
+        ...(parentId ? { orchestrationParentSessionId: parentId, spawnKind: "subagent" as const } : {}),
       });
+      const ancestor = await chat();
+      const parent = await chat(ancestor.id);
+      const child = await chat(parent.id);
       await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
 
+      const dismissed = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
+      expect(dismissed.subagentTakeoverPromptShownAt).toBeUndefined();
       const summary = await service.getSessionSummary(child.id);
-      expect(summary?.spawnKind).toBe("peer");
-      expect(summary?.orchestrationParentReachable).toBe(false);
-      expect(summary?.subagentTakeoverPromptShownAt).toBeTruthy();
-
-      const takeover = await service.updateSession({ sessionId: child.id, spawnKind: "peer" });
-      expect(takeover.spawnKind).toBe("peer");
-      expect(takeover.subagentTakeoverPromptShownAt).toBeTruthy();
-      expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
+      expect(summary?.spawnKind).toBeUndefined();
+      expect(summary?.orchestrationParentSessionId).toBeUndefined();
+      expect(readPersistedChatState(child.id).orchestrationParentSessionId).toBeUndefined();
+      const reopened = await createService().service.getSessionSummary(child.id);
+      expect(reopened?.sessionId).toBe(child.id);
+      expect(reopened?.orchestrationParentSessionId).toBeUndefined();
+      expect(service.setParent({
+        sessionId: child.id, parentSessionId: ancestor.id, actingAgentSessionId: ancestor.id,
+      })).toMatchObject({ orchestrationParentSessionId: ancestor.id, spawnKind: "subagent" });
+      service.noteExternalParentUnreachable({ childSessionId: child.id, parentSessionId: parent.id, childTurnId: null, reason: "parent_gone" });
+      expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBe(ancestor.id);
+      await flushAllQueuedTranscriptWrites();
+      const notice = { type: "system_notice", noticeKind: "info", status: "spawn_parent_relinked", openSessionId: ancestor.id, message: "Relinked" };
+      fs.appendFileSync(dedicatedTranscriptPath(child.id), JSON.stringify({ sessionId: child.id, timestamp: new Date().toISOString(), event: notice }) + "\n");
+      expect((await createService().service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBe(ancestor.id);
     });
 
     it("keeps a moved chat's children here reporting to it after the copy it left is deleted", async () => {
       configureExternalChatStore(null);
       const routed: ExternalParentWake[] = [];
-      const clearRouter = setExternalParentRouter({
-        route: (wake) => {
-          routed.push(wake);
-          return true;
-        },
-      });
+      const clearRouter = setExternalParentRouter({ route: (wake) => { routed.push(wake); return true; } });
       try {
         const kv = new Map<string, unknown>();
         const db = {
@@ -1582,25 +1587,24 @@ describe("createAgentChatService", () => {
           all: () => [],
         };
         const { service } = createService({ db });
-        const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-        const child = await service.createSession({
-          laneId: "lane-1",
-          provider: "claude",
-          model: "sonnet",
-          orchestrationParentSessionId: parent.id,
-          spawnKind: "subagent",
-        });
-        kv.set(`agent-chat-cross-machine-move:v1:${parent.id}`, {
+        const work = { laneId: "lane-1", provider: "claude", model: "sonnet" } as const;
+        const parent = await service.createSession(work);
+        const child = await service.createSession({ ...work, orchestrationParentSessionId: parent.id, spawnKind: "subagent" });
+        const move = {
           request: { sourceSessionId: parent.id, targetMachineKey: "mac-target", targetMachineName: "Mac Studio", mode: "move" },
           record: {
             handoffId: "move-1",
-            state: "continued",
+            state: "unknown",
             targetMachineKey: "mac-target",
             targetMachineName: "Mac Studio",
             targetSessionId: "dest-parent-1",
             updatedAt: new Date().toISOString(),
           },
-        });
+        };
+        kv.set(`agent-chat-cross-machine-move:v1:${parent.id}`, move);
+        service.noteExternalParentUnreachable({ childSessionId: child.id, parentSessionId: parent.id, childTurnId: null, reason: "parent_gone" });
+        expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBe(parent.id);
+        move.record.state = "continued";
         rememberMovedParentWakeToken(parent.id, "dest-parent-1", "tok-move");
 
         // The person deletes the copy the chat left here.
@@ -1710,25 +1714,19 @@ describe("createAgentChatService", () => {
       configureExternalChatStore(null);
       const restoreRouter = setExternalParentRouter({ route: () => true });
       try {
-        rememberExternalChat("remote:device-a:parent-a", {
-          scope: null,
-          machineKey: "machine-a",
-          machineName: "Mac mini",
-          permissionLevel: "full-auto",
-        });
+        const parent = "remote:device-a:parent-a";
+        rememberExternalChat(parent, { scope: null, machineKey: "machine-a", machineName: "Mac mini", permissionLevel: "full-auto" });
         const { service } = createService();
         const child = await service.createSession({
-          laneId: "lane-1",
-          provider: "claude",
-          model: "sonnet",
-          orchestrationParentSessionId: "remote:device-a:parent-a",
-          spawnKind: "subagent",
+          laneId: "lane-1", provider: "claude", model: "sonnet", orchestrationParentSessionId: parent, spawnKind: "subagent",
         });
 
         const summary = await service.getSessionSummary(child.id);
         expect(summary?.spawnKind).toBe("subagent");
         expect(summary?.orchestrationParentSessionId).toBe("remote:device-a:parent-a");
         expect(summary?.subagentTakeoverPromptShownAt ?? null).toBeNull();
+        service.noteExternalParentUnreachable({ childSessionId: child.id, parentSessionId: parent, childTurnId: null, reason: "parent_gone" });
+        expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBeUndefined();
       } finally {
         restoreRouter();
         configureExternalChatStore(null);
@@ -1809,30 +1807,6 @@ describe("createAgentChatService", () => {
         restoreRouter();
         configureExternalChatStore(null);
       }
-    });
-
-    it("dismissing takeover on an orphan converts ownership and stays dismissed", async () => {
-      const { service } = createService();
-      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      const child = await service.createSession({
-        laneId: "lane-1",
-        provider: "claude",
-        model: "sonnet",
-        orchestrationParentSessionId: parent.id,
-        spawnKind: "subagent",
-      });
-      await service.deleteSession({ sessionId: parent.id, keepSubagents: true });
-
-      const dismissed = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
-      expect(dismissed.spawnKind).toBe("peer");
-      expect(dismissed.subagentTakeoverPromptShownAt).toBeTruthy();
-      const again = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
-      expect(again.spawnKind).toBe("peer");
-      expect(again.subagentTakeoverPromptShownAt).toBe(dismissed.subagentTakeoverPromptShownAt);
-      const replacement = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
-      expect(service.setParent({
-        sessionId: child.id, parentSessionId: replacement.id, actingAgentSessionId: replacement.id,
-      })).toMatchObject({ orchestrationParentSessionId: replacement.id, spawnKind: "subagent" });
     });
 
     it("reports a stopped completion before deleting an unfinished child", async () => {
@@ -2061,7 +2035,7 @@ describe("createAgentChatService", () => {
         event.event.type === "system_notice"
         && event.event.status === "spawn_completion_delivery_failed"
       )).toBe(false);
-      expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
+      expect((await service.getSessionSummary(child.id))?.orchestrationParentSessionId).toBeUndefined();
       expect(logger.warn.mock.calls.filter(
         ([message]) => message === "agent_chat.spawn_completion_delivery_failed",
       )).toHaveLength(0);
@@ -3974,70 +3948,59 @@ describe("createAgentChatService", () => {
       const { service, session, events, opts } = await openClaudeApprovalHarness("sdk-session-option-answer");
       const raisedCards = () => events.filter((event) => event.event.type === "approval_request");
 
-      const denied = opts!.canUseTool!(
-        "Bash",
-        { command: "rm -rf ./build" },
-        { signal: new AbortController().signal, toolUseID: "tool-option-answer-1" },
+      const ask = (toolUseID: string) => opts!.canUseTool!(
+        "Bash", { command: "echo still asking" }, { signal: new AbortController().signal, toolUseID },
       );
-      const deniedCard = await waitForEvent(
-        events,
-        (event): event is AgentChatEventEnvelope & {
-          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
-        } => event.event.type === "approval_request",
-      );
+      const nextCard = async (count: number) => {
+        await waitForCondition(() => raisedCards().length === count, "the same command must ask again");
+        return raisedCards()[count - 1]!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      };
+      const receipt = (itemId: string) => events.find(({ event }) =>
+        event.type === "pending_input_resolved" && event.itemId === itemId)?.event;
+
+      const denied = ask("deny-chip");
+      const deniedCard = await nextCard(1);
       await service.respondToInput({
-        sessionId: session.id,
-        itemId: deniedCard.event.itemId,
-        decision: "accept",
-        answers: { tool_decision: "deny" },
+        sessionId: session.id, itemId: deniedCard.itemId, decision: "accept",
+        answers: { tool_decision: "deny" }, responseText: "allow_session",
       });
       await expect(denied).resolves.toMatchObject({ behavior: "deny" });
-      // The durable receipt records the effective decision, not the raw
-      // `accept`, or the transcript disagrees with what the tool did.
-      const deniedReceipt = events.find((event) =>
-        event.event.type === "pending_input_resolved"
-        && (event.event as { itemId?: string }).itemId === deniedCard.event.itemId)?.event as
-        { resolution?: string } | undefined;
-      expect(deniedReceipt?.resolution).toBe("declined");
+      expect(receipt(deniedCard.itemId)).toMatchObject({ resolution: "declined" });
 
-      // A typed answer rides the same channel: iOS freeform-only submissions
-      // send `answers: nil` with the text in `responseText`.
-      const typedDeny = opts!.canUseTool!(
-        "Bash",
-        { command: "rm -rf ./build" },
-        { signal: new AbortController().signal, toolUseID: "tool-option-answer-typed" },
-      );
-      await waitForCondition(() => raisedCards().length >= 2, "a card for the typed answer");
-      const typedCard = raisedCards()[1]!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      // Older iOS sends a typed denial without a keyed answer.
+      const typed = ask("deny-text");
+      const typedCard = await nextCard(2);
       await service.respondToInput({
-        sessionId: session.id,
-        itemId: typedCard.itemId,
-        decision: "accept",
-        responseText: "deny",
+        sessionId: session.id, itemId: typedCard.itemId, decision: "accept", responseText: "deny",
       });
-      await expect(typedDeny).resolves.toMatchObject({ behavior: "deny" });
-      expect(raisedCards()).toHaveLength(2);
+      await expect(typed).resolves.toMatchObject({ behavior: "deny" });
+      expect(receipt(typedCard.itemId)).toMatchObject({ resolution: "declined" });
 
-      // The session-wide chip persists the same override the desktop button
-      // would: the next ask for the same command is answered without a card.
-      const sessionWide = opts!.canUseTool!(
-        "Bash",
-        { command: "echo still asking" },
-        { signal: new AbortController().signal, toolUseID: "tool-option-answer-2" },
-      );
-      await waitForCondition(() => raisedCards().length >= 3, "a third card for the session-wide chip");
-      const sessionWideCard = raisedCards()[2]!.event as Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+      // CLI --option 1 --text allow_session and --approve --text allow_session.
+      for (const [index, options] of [["1"], []].entries()) {
+        const once = ask(`once-${index}`);
+        const card = await nextCard(3 + index);
+        const request = (card.detail as { request: PendingInputRequest }).request;
+        const reply = resolvePendingInputResponse([request], true, {
+          sessionId: session.id, options, decision: options.length ? null : "accept", text: "allow_session",
+        });
+        await service.respondToInput({ sessionId: session.id, ...reply });
+        await expect(once).resolves.toMatchObject({ behavior: "allow" });
+        expect(receipt(card.itemId)).toMatchObject({ resolution: "accepted" });
+        if (options.length) expect(receipt(card.itemId)).toMatchObject({ answers: { tool_decision: "allow" } });
+        else expect(receipt(card.itemId)).not.toHaveProperty("answers");
+        expect(readPersistedChatState(session.id).approvalOverrides ?? []).toEqual([]);
+      }
+
+      const sessionWide = ask("session-chip");
+      const sessionWideCard = await nextCard(5);
       await service.respondToInput({
-        sessionId: session.id,
-        itemId: sessionWideCard.itemId,
-        decision: "accept",
-        answers: { tool_decision: "allow_session" },
+        sessionId: session.id, itemId: sessionWideCard.itemId, decision: "accept",
+        answers: { tool_decision: "allow_session" }, responseText: "allow",
       });
       await expect(sessionWide).resolves.toMatchObject({ behavior: "allow" });
-      await expect(
-        opts!.canUseTool!("Bash", { command: "echo still asking" }, { signal: new AbortController().signal, toolUseID: "tool-option-answer-3" }),
-      ).resolves.toMatchObject({ behavior: "allow" });
-      expect(raisedCards()).toHaveLength(3);
+      await expect(ask("session-repeat")).resolves.toMatchObject({ behavior: "allow" });
+      expect(raisedCards()).toHaveLength(5);
     });
 
     it("does not read an AskUserQuestion option named deny as an approval verdict", async () => {
@@ -4172,68 +4135,6 @@ describe("createAgentChatService", () => {
       });
       expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
       expect(sessionService.clearSessionActivity).not.toHaveBeenCalled();
-    });
-
-
-    it("preserves lifecycle markers when an idle Cursor user steer is rejected before dispatch", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      vi.mocked(acquireCursorSdkConnection).mockRejectedValueOnce(
-        new Error("Cursor rejected the dispatch."),
-      );
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      sessionService.clearTurnStartMarkers.mockClear();
-      sessionService.clearSessionActivity.mockClear();
-
-      await expect(service.steerUserMessage({
-        sessionId: session.id,
-        text: "Continue from my answer.",
-      })).rejects.toThrow("Cursor rejected the dispatch.");
-      expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
-      expect(sessionService.clearSessionActivity).not.toHaveBeenCalled();
-    });
-
-
-    it("preserves lifecycle markers when a Cursor user steer is rejected by a full queue", async () => {
-      process.env.CURSOR_API_KEY = "cursor-test-key";
-      const finishTurn = parkCursorSend();
-      const { service, sessionService } = createService();
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "cursor",
-        model: "composer-2",
-        modelId: "cursor/composer-2",
-      });
-      await service.sendMessage({
-        sessionId: session.id,
-        text: "Keep this turn active.",
-      }, { awaitDispatch: true });
-      for (let index = 0; index < 10; index += 1) {
-        await expect(service.steer({
-          sessionId: session.id,
-          text: `Queued agent message ${index + 1}.`,
-        })).resolves.toMatchObject({ queued: true });
-      }
-      sessionService.clearTurnStartMarkers.mockClear();
-
-      try {
-        await expect(service.steerUserMessage({
-          sessionId: session.id,
-          text: "This message should be rejected.",
-        })).resolves.toMatchObject({
-          queued: false,
-          reason: "queue_full",
-        });
-        expect(sessionService.clearTurnStartMarkers).not.toHaveBeenCalled();
-      } finally {
-        await service.interrupt({ sessionId: session.id });
-        finishTurn();
-      }
     });
 
     it("settles a still-open background task as stopped on interrupt (genuine teardown)", async () => {

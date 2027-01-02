@@ -1,8 +1,7 @@
 /**
  * The `provider_logins` actions: `status` (a read for anyone), `captureNow`
- * (the person's "look now"), `allowKeychain` (the person's one OS keyring read
- * on their desktop, user-only and machine-scoped), and the person's writes `use`, `setCloud`,
- * `setCloudAll`, `setCloudBalance`, `setOnComputer`, `chooseComputers`, `signOutEverywhere` and `remove` (user-only: the desktop app, never the CLI, an
+ * (the person's "look now"), and the person's writes `use`, `setCloud`,
+ * `setCloudAll`, `setOnComputer`, `chooseComputers`, `signOutEverywhere` and `remove` (user-only: the desktop app, never the CLI, an
  * agent or an outside app; `actionPolicy.ts`). Each one runs on the brain the
  * call reaches; the writes are account-wide, so any brain of the person's
  * answers the same. None ever returns a token, a key, a file's content or a
@@ -39,7 +38,7 @@ function notThisRuntime(provider: ProviderLoginProvider | null): ProviderLoginSt
       cloudComputer: false,
       lastPassAt: null,
     },
-    cloud: { enabled: true, inUse: {}, claude: { smartBalance: false } },
+    cloud: { enabled: true, inUse: {} },
     signIns: [],
     providers: PROVIDER_LOGIN_CARRY
       .filter((row) => !provider || row.provider === provider)
@@ -79,20 +78,6 @@ export function buildProviderLoginsDomainService(): Record<ProviderLoginAction, 
       const sync = providerLoginSync();
       return sync ? await sync.captureNow(provider) : notThisRuntime(provider);
     },
-    /**
-     * `{provider: "antigravity", slot?}`: copy the agy CLI sign-in from this
-     * computer's OS keyring, once. Refused on a cloud computer. The desktop calls it only for the computer
-     * the person is using (a remote pin is refused in the preload).
-     */
-    async allowKeychain(args?: unknown): Promise<ProviderLoginStatus> {
-      const provider = readProvider(args);
-      if (provider !== "antigravity") throw new Error("provider_logins.allowKeychain needs provider \"antigravity\".");
-      const raw = isRecord(args) ? args.slot : undefined;
-      if (raw !== undefined && raw !== null && raw !== "personal" && raw !== "business") {
-        throw new Error("provider_logins.allowKeychain takes slot \"personal\" or \"business\".");
-      }
-      return await requireSync().allowKeychain({ provider, slot: raw ?? null });
-    },
     /** `{provider, key}`: a vault key, "key" for the saved key, or null for the newest. Pi takes `slot` with null. */
     async use(args?: unknown): Promise<ProviderLoginStatus> {
       const provider = readProvider(args);
@@ -107,12 +92,6 @@ export function buildProviderLoginsDomainService(): Record<ProviderLoginAction, 
     },
     async setCloudAll(args?: unknown): Promise<ProviderLoginStatus> {
       return await requireSync().setCloudAll({ on: readOn(args) });
-    },
-    /** `{provider: "claude", on}`: Claude's smart balance on ADE Cloud (one switch for ADE Cloud). */
-    async setCloudBalance(args?: unknown): Promise<ProviderLoginStatus> {
-      const provider = readProvider(args);
-      if (provider !== "claude") throw new Error("provider_logins.setCloudBalance needs provider \"claude\".");
-      return await requireSync().setCloudBalance({ provider, on: readOn(args) });
     },
     /**
      * `{provider, key?, slot?, on, machineKey?, replace?, evenIfInUse?}`: have one account on a computer, or not. It

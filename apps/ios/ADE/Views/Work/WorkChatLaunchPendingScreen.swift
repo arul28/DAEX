@@ -85,7 +85,7 @@ struct WorkChatLaunchPendingScreen: View {
           )
           .id("launch-card")
           ForEach(snapshot.queuedMessages) { message in
-            WorkChatLaunchQueuedMessageView(message: message)
+            WorkChatLaunchQueuedMessageView(message: message, computerGone: snapshot.cloud?.computerGone == true)
               .transition(.opacity.combined(with: .move(edge: .bottom)))
           }
           if let failure = store.sendFailures[launchId] {
@@ -273,7 +273,7 @@ struct WorkChatLaunchPendingScreen: View {
   /// The lane a start may have left its agent in, on the start's machine.
   private func openLane(of run: WorkPhoneLaunchRun) {
     guard let laneId = run.openableLaneId(
-      focusedMachineKey: syncService.focusedMachineKey,
+      workspaceMachineKey: syncService.workspaceMachineKey,
       target: WorkPhoneLaunches.shared.target(launchId: launchId)
     ) else { return }
     syncService.requestedLaneNavigation = LaneNavigationRequest(

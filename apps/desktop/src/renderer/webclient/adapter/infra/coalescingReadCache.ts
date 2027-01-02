@@ -9,8 +9,18 @@ type CacheWriteOptions<T> = {
   ttlMs?: number;
 };
 
-export function createCoalescingReadCache(defaultTtlMs: number) {
+type CoalescingReadCacheOptions = {
+  maxEntries?: number;
+};
+
+export function createCoalescingReadCache(
+  defaultTtlMs: number,
+  cacheOptions: CoalescingReadCacheOptions = {},
+) {
   const entries = new Map<string, CacheEntry>();
+  const maxEntries = typeof cacheOptions.maxEntries === "number" && cacheOptions.maxEntries > 0
+    ? Math.floor(cacheOptions.maxEntries)
+    : null;
 
   function clearEvictionTimer(entry: CacheEntry): void {
     if (entry.evictionTimer == null) return;
@@ -27,6 +37,8 @@ export function createCoalescingReadCache(defaultTtlMs: number) {
   function get<T>(key: string): Promise<T> | null {
     const cached = entries.get(key);
     if (cached && cached.expiresAt > Date.now()) {
+      entries.delete(key);
+      entries.set(key, cached);
       return cached.promise as Promise<T>;
     }
     if (cached) deleteEntry(key, cached);
@@ -46,8 +58,18 @@ export function createCoalescingReadCache(defaultTtlMs: number) {
       evictionTimer: null,
     };
     const previous = entries.get(key);
-    if (previous) clearEvictionTimer(previous);
+    if (previous) {
+      clearEvictionTimer(previous);
+      entries.delete(key);
+    }
     entries.set(key, entry);
+    if (maxEntries != null) {
+      while (entries.size > maxEntries) {
+        const oldest = entries.entries().next().value as [string, CacheEntry] | undefined;
+        if (!oldest || oldest[0] === key) break;
+        deleteEntry(oldest[0], oldest[1]);
+      }
+    }
     void promise.then(
       (value) => {
         if (entries.get(key) !== entry) return;

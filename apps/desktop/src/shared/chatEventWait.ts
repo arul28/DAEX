@@ -59,6 +59,8 @@ export type ChatEventWait = CreateEventWaitArgs & {
   status: "waiting" | "ready" | "delivering" | "delivered" | "expired" | "cancelled" | "failed";
   createdAt: string;
   deliveredAt?: string;
+  /** When it failed. Absent on a wait an older host failed. */
+  failedAt?: string;
   expiresAt: string;
   error?: string;
 };

@@ -35,7 +35,6 @@ export function foldCtoPreferenceProvider(provider: string | null | undefined): 
   if (family.includes("claude") || family.includes("anthropic")) return "claude";
   if (family.includes("codex") || family.includes("openai")) return "codex";
   if (family === "github-copilot" || family.includes("copilot")) return "copilot";
-  if (family.includes("cursor")) return "cursor";
   if (family === "xai" || family.includes("grok")) return "grok";
   if (family.includes("kimi") || family.includes("moonshot")) return "kimi";
   if (family.includes("droid") || family.includes("factory")) return "droid";

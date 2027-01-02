@@ -1,3 +1,4 @@
+import { repoMatchKey } from "../../../../shared/cloudRepoMatch";
 /**
  * What both cloud-agent strategies share: this project's origin, the chat and
  * lane lookups that link an agent to ADE, and the cloud-lane helpers — make a
@@ -20,11 +21,9 @@ import {
   withCloudLaneTag,
   type CloudLaneProvider,
 } from "../../../../shared/cloudLanes";
-import { repoMatchKey } from "../../../../shared/cursorCloudRepoMatch";
 import { AdeExpectedError } from "../../../../shared/expectedError";
 import type { Logger } from "../../logging/logger";
 import type { AgentChatDevinCloudConfig } from "../../../../shared/types/chat";
-import type { CursorCloudFleetResult } from "../../../../shared/types/config";
 import type { DevinCloudDirectory } from "../devinCloudDirectory";
 import { resolveGithubSshAliasUrl } from "../../github/githubSshAlias";
 import { redactGitOutput } from "../../../utils/redaction";
@@ -43,13 +42,6 @@ export type CloudAgentsServiceDeps = {
   projectRoot: string;
   logger: Logger;
   devinDirectory: DevinCloudDirectory;
-  cursorFleet: {
-    getFleet: (args?: { force?: boolean; includeArchived?: boolean }) => Promise<CursorCloudFleetResult>;
-    resolveLaneForAgent: (agentId: string) => Promise<{ laneId: string; laneName: string; created: boolean }>;
-    stopAgentRun: (agentId: string) => Promise<{ stopped: boolean }>;
-    invalidateCache: () => void;
-  } | null;
-  cursorArchive?: ((agentId: string, archived: boolean) => Promise<unknown>) | null;
   /** Null when Cursor has no API key; the Cursor list then says so. */
   cursorUnavailableReason?: () => Promise<string | null>;
   lanes: LaneDeps;
@@ -61,18 +53,10 @@ export type CloudAgentsServiceDeps = {
       sessionId?: string | null;
       devinCloud?: AgentChatDevinCloudConfig | null;
     }) => Promise<{ sessionId: string }>;
-    openCursorCloudChat: (args: { cloudAgentId: string; laneId: string; sessionId?: string | null }) => Promise<{ sessionId: string }>;
     interrupt: (sessionId: string) => Promise<unknown>;
     createDevinCloudChat: (args: { laneId: string; devinCloud: AgentChatDevinCloudConfig }) => Promise<{ id: string }>;
     send: (args: { sessionId: string; text: string }) => Promise<unknown>;
   };
-  cursorCreateRun?: ((args: {
-    promptText: string;
-    repoUrl: string;
-    startingRef: string;
-    modelId?: string | null;
-    laneId: string;
-  }) => Promise<{ agent: { agentId: string } }>) | null;
 };
 
 /** How long a just-launched Devin chat without a session id still counts as running. */
@@ -147,7 +131,7 @@ export function createCloudAgentsContext(deps: CloudAgentsServiceDeps) {
   };
 
   /** Most recent chat per provider id, so a relinked agent shows its live chat. */
-  const chatIndex = async (key: "devinSessionId" | "cursorCloudAgentId") => {
+  const chatIndex = async (key: "devinSessionId") => {
     const chats = await deps.chats.list();
     const index = new Map<string, AgentChatSessionSummary>();
     for (const chat of [...chats].sort((a, b) => Date.parse(a.lastActivityAt) - Date.parse(b.lastActivityAt))) {
@@ -263,7 +247,7 @@ export function createCloudAgentsContext(deps: CloudAgentsServiceDeps) {
     const running = (await deps.chats.list()).find((chat) =>
       chat.laneId === args.laneId
       && (
-        (chat.status === "active" && (Boolean(chat.devinSessionId) || Boolean(chat.cursorCloudAgentId)))
+        (chat.status === "active" && (Boolean(chat.devinSessionId)))
         || (Boolean(chat.devinCloud) && !chat.devinSessionId && chat.status !== "ended" && Date.now() - Date.parse(chat.startedAt) < LAUNCH_SETTLE_MS)
       ));
     if (running) throw new Error(ONE_AGENT_PER_LANE_MESSAGE);

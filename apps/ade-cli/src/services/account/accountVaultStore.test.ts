@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,8 @@ import {
   createAccountVaultStore,
   type AccountVaultRelay,
 } from "./accountVaultStore";
-import { PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
+import { PushRelayUnreachableError, PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
+import * as machine from "../sync/syncCloudRelayStore";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
 import { isAccountVaultItemUploaded } from "../../../../desktop/src/shared/types/accountVault";
 
@@ -63,6 +65,44 @@ describe("account vault store", () => {
       getDeviceId: () => "this-machine",
       ...override,
     });
+
+  it("keeps a pending vault write through malformed replies and reports only the sustained upload failure", async () => {
+    vi.useFakeTimers();
+    try {
+      await withBrainIssueRecorder(async (issues) => {
+        const store = makeStore();
+        store.set("all", "provider_key", "anthropic", "private-fixture");
+        for (let pass = 0; pass < 3; pass += 1) {
+          vi.setSystemTime(Date.now() + 180_000);
+          relay.putAccountVault.mockRejectedValueOnce(new PushRelayUnreachableError("invalid_response"));
+          expect(await store.sync()).toBe("failed");
+        }
+        expect(issues).toEqual([["brain", "vault_sync", "upload_stalled_invalid_response"]]);
+        expect(await store.sync()).toBe("ready");
+        expect(relay.putAccountVault).toHaveBeenCalledTimes(4);
+        expect(store.get("all", "provider_key", "anthropic")).toBe("private-fixture");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("withholds legacy Copilot Cloud keys from a personal cache even on an unscoped pull", async () => {
+    const store = makeStore();
+    const at = "2026-09-16T00:00:00.000Z";
+    relay.getAccountVault.mockResolvedValueOnce({
+      items: [
+        { ...item("cloud-key-copilot", "legacy", at), kind: "integration" },
+        { ...item("copilot#ade-cloud", "cloud", at), kind: "provider_api_key" },
+        { ...item("copilot", "shared", at), kind: "provider_api_key" },
+      ], cursor: at, truncated: false,
+    });
+    expect(await store.sync()).toBe("ready");
+    expect(store.get("all", "integration", "cloud-key-copilot")).toBeNull();
+    expect(store.get("all", "provider_api_key", "copilot#ade-cloud")).toBeNull();
+    expect(store.get("all", "provider_api_key", "copilot")).toBe("shared");
+    expect(store.list("all").filter(row => row.withheld).map(row => row.key)).toEqual(["cloud-key-copilot", "copilot#ade-cloud"]);
+  });
 
   it("answers a read from the cache without touching the network", () => {
     const store = makeStore();
@@ -318,6 +358,87 @@ describe("account vault store", () => {
     store.set("all", "provider_key", "anthropic", "sk-live-abc");
 
     expect(fs.statSync(store.cachePathForTests()).mode & 0o777).toBe(0o600);
+  });
+
+  it("discards offline and parked retired login uploads on restart but sends their deletes", async () => {
+    const claudeKey = "claude-pass/0123456789ab";
+    const codexKey = "codex/0123456789ab.base";
+    const agyKey = "antigravity/0123456789ab.personal";
+    const openCodeKey = "opencode/0123456789ab.base";
+    const codexExtraKey = "codex/0123456789ab/x.work";
+    const kind = "provider_login";
+    const at = "2026-09-16T00:00:00.000Z";
+    const row = { value: "retired", updatedAt: at, writerDeviceId: null, refreshOwner: null };
+    fs.writeFileSync(path.join(adeDir, "account-vault.json"), JSON.stringify({
+      version: 1, seqCounter: 6, accountUserId: USER, cursor: null,
+      items: {
+        ["all\u0000provider_login\u0000" + agyKey]: row,
+        ["all\u0000provider_login\u0000" + openCodeKey]: { ...row, withheld: true },
+        ["all\u0000provider_login\u0000" + claudeKey]: row,
+        "all\u0000integration\u0000cloud-claude-token": row,
+        ["all\u0000provider_login\u0000" + codexKey]: row,
+        ["all\u0000provider_login\u0000" + codexExtraKey]: { ...row, withheld: true },
+      },
+      pending: [
+        { scope: "all", kind, key: claudeKey, value: row.value, deleted: false, refreshOwner: null, seq: 1, parked: { reason: "refused", at } },
+        { scope: "all", kind: "integration", key: "cloud-claude-token", value: row.value, deleted: false, refreshOwner: null, seq: 2 },
+        { scope: "all", kind, key: codexKey, value: row.value, deleted: false, refreshOwner: null, seq: 3, parked: { reason: "refused", at } },
+        { scope: "all", kind, key: codexExtraKey, value: row.value, deleted: false, refreshOwner: null, seq: 4 },
+        { scope: "all", kind, key: agyKey, value: row.value, deleted: false, refreshOwner: null, seq: 5 },
+        { scope: "all", kind, key: openCodeKey, value: row.value, deleted: false, refreshOwner: "this-machine", seq: 6, parked: { reason: "refused", at } },
+      ],
+    }));
+    const store = makeStore();
+    expect(store.get("all", kind, openCodeKey)).toBeNull();
+    expect(store.list("all").some((item) => item.key === openCodeKey)).toBe(false);
+    expect(store.set("all", kind, openCodeKey, "new")).toBe(false);
+    relay.putAccountVaultWhere = vi.fn(async () => "ok");
+    expect(await store.setWhere([{ scope: "all", kind, key: openCodeKey }], { machine: "laptop", on: true })).toBe("unsupported");
+    expect(relay.putAccountVaultWhere).not.toHaveBeenCalled();
+    expect(store.get("all", kind, agyKey)).toBeNull();
+    expect(store.set("all", kind, agyKey, "new")).toBe(false);
+    expect(store.remove("all", kind, agyKey)).toBe(true);
+    expect(store.get("all", kind, claudeKey)).toBe(row.value);
+    expect(store.get("all", kind, codexKey)).toBeNull();
+    expect(store.get("all", kind, codexExtraKey)).toBeNull();
+    expect(store.parkedKeys("all", kind)).toEqual([]);
+    expect(store.pendingKeys("all", "integration")).toEqual([]);
+    expect(store.set("all", kind, claudeKey, "new")).toBe(false);
+    expect(store.set("all", kind, codexKey, "new")).toBe(false);
+    expect(store.set("all", kind, codexExtraKey, "new")).toBe(false);
+    expect(store.remove("all", kind, claudeKey)).toBe(true);
+    expect(store.remove("all", kind, codexKey)).toBe(true);
+    // Saved OpenAI API key for Codex still writes cleanly.
+    expect(store.set("all", "integration", "cloud-key-codex", JSON.stringify({ v: 1, token: "sk-live-abc", savedAt: 1 }))).toBe(true);
+    await store.sync();
+    expect(relay.putAccountVault).toHaveBeenCalledTimes(1);
+    expect(relay.putAccountVault).toHaveBeenCalledWith(
+      [expect.objectContaining({ scope: "all", kind: "integration", key: "cloud-key-codex" })],
+      expect.anything(),
+    );
+    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps redacted retired rows deletable without turning them off on this computer", async () => {
+    const store = makeStore();
+    const keys = ["antigravity/0123456789ab.personal", "codex/0123456789ab.base", "proxy/0123456789ab.base"];
+    relay.getAccountVault.mockResolvedValueOnce({
+      items: keys.map((key) => ({
+        scope: "all", kind: "provider_login", key, value: null, updatedAt: "2026-09-18T00:00:00.000Z",
+        writerDeviceId: null, refreshOwner: null,
+      })),
+      cursor: null, truncated: false,
+    });
+    expect(await store.sync()).toBe("ready");
+    for (const key of keys) {
+      const row = store.list("all").find((entry) => entry.key === key);
+      expect(row).toMatchObject({ readable: false });
+      expect(row).not.toHaveProperty("withheld");
+      expect(store.get("all", "provider_login", key)).toBeNull();
+      expect(store.remove("all", "provider_login", key)).toBe(true);
+    }
+    expect(await store.sync()).toBe("ready");
+    expect(relay.deleteAccountVaultItem).toHaveBeenCalledTimes(keys.length);
   });
 
   it("ignores corrupt persisted rows and pending entries with one warning", () => {
@@ -850,6 +971,39 @@ describe("account vault store", () => {
       expect(keys).toEqual(sent);
       expect(restarted.get("all", "provider_key", "anthropic")).toBe(anthropic);
       expect(restarted.get("all", "provider_key", "openai")).toBe("still-newest");
+    });
+
+    it("withholds everywhere keys on a separate machine even on a pull from an older relay", async () => {
+      const scope = vi.spyOn(machine, "readRelayMachineScope").mockReturnValue({ machineKey: "this-machine", keptSeparate: true });
+      try {
+        const store = makeStore();
+        const where = { mode: "everywhere" as const, machines: [] };
+        expect(store.set("all", "provider_api_key", "openai", "local-write", { where })).toBe(true);
+        expect(store.get("all", "provider_api_key", "openai")).toBeNull();
+        const stamp = "2026-09-18T00:00:00.000Z";
+        relay.getAccountVault.mockResolvedValueOnce({
+          items: [{ ...item("anthropic", "remote-key", stamp), kind: "provider_api_key", keyRevision: "first-key", where, whereAt: stamp }],
+          cursor: null, truncated: false,
+        });
+        await store.sync();
+        expect(store.get("all", "provider_api_key", "anthropic")).toBeNull();
+        expect(store.list("all")).toContainEqual(expect.objectContaining({ key: "anthropic", readable: false, withheld: true, keyRevision: "first-key" }));
+        const only = { mode: "only" as const, machines: ["this-machine"] };
+        store.set("all", "provider_api_key", "openai", "explicit", { where: only });
+        expect(store.get("all", "provider_api_key", "openai")).toBe("explicit");
+      } finally {
+        scope.mockRestore();
+      }
+    });
+
+    it("keeps an excluded native key out of reads while its scoped upload is pending", async () => {
+      const store = makeStore();
+      const where = { mode: "only" as const, machines: [] };
+      expect(store.set("all", "provider_api_key", "anthropic", "test-key", { where })).toBe(true);
+      expect(store.get("all", "provider_api_key", "anthropic")).toBeNull();
+      expect(store.list("all")).toMatchObject([{ readable: false, withheld: true, where }]);
+      await store.sync();
+      expect(relay.putAccountVault.mock.calls[0][0]).toMatchObject([{ key: "anthropic", value: "test-key", where }]);
     });
 
     it("immediately clears a locally cached MCP secret when the account marks it withheld for this machine", async () => {

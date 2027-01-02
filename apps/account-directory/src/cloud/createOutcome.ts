@@ -1,3 +1,4 @@
+import type { CloudRunnerFacts } from "./runnerComputers";
 import type { FirstMessageProof } from "./adProof";
 import type { CloudInstance } from "./contract";
 import { fail, json } from "./http";
@@ -61,7 +62,7 @@ export type CreateComputerExtras = {
    * `runner` launch (`handleRunnerStart`). Client metadata never names one
    * (`CLOUD_RUNNER_METADATA` is stripped from client metadata).
    */
-  runner?: { chatId: string; projectOrigin: string | null };
+  runner?: CloudRunnerFacts;
   /**
    * Server-resolved per-repo snapshot for this launch (`repoSnapshots.ts`).
    * Strictly resolved server-side by authenticated `userId` — NEVER supplied by a client.

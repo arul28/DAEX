@@ -179,6 +179,8 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
     );
     db.exec(`insert into cloud_settings (key, value, updated_at) values ('owner_cost_limit_usd', '10', ?), ('free_cost_mtd_micros', '20000000', ?)`, NOW, NOW);
 
+    // With a workspace but no source, a release that passes the plan checks reaches input validation.
+    db.exec("insert into cloud_phone_revyl (user_id, external_id, app_id, created_at, updated_at) values (?, ?, ?, ?, ?)", OWNER, "ade-comp", "app", NOW, NOW);
     const releaseBefore = await send("POST", "/cloud/phone/call", { action: "build.release" });
     const freeCapBefore = await freeCapRefuses(env, { user_id: OWNER, plan: "free", stripe_status: null, comp_plan: null }, clock);
 
@@ -205,7 +207,7 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
       state.hours.includedMilli,
       state.billing.stripeStatus,
       state.extraHours.available,
-      releaseAfter.status !== 402 && releaseAfter.status !== 404,
+      releaseAfter.status,
       freeCapAfter,
       extraRes.status,
       listed.comps[0]?.plan,
@@ -215,7 +217,7 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
       emails.some((e) => e.subject === "Your DAEX Cloud Max plan is active"),
       posthogEvents.some((e) => e.event === "ade_cloud_action" && e.properties.comp === true && (e.properties.$set as Row)?.cloud_comp === true),
     ]).toEqual([
-      402,
+      503,
       true,
       expect.objectContaining({ plan: "max", until: null, note: "Founder gift" }),
       null,
@@ -226,7 +228,7 @@ describe("cloud gifted plans (`comp`) and owner bonus credits (`bonusCredits`)",
       2_000_000,
       null,
       false,
-      true,
+      400,
       false,
       403,
       "max",

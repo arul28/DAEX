@@ -28,8 +28,10 @@ struct CloudComputerLimit: Equatable, Identifiable {
     var hasLane = true
     /// A chat borrowed it: it can only be deleted, and no chat is on it.
     var borrowed = false
-    /// The chat that borrowed it, when this phone knows its title.
+    /// The chat or lane that borrowed it, when this phone knows its name.
     var borrowedBy: String?
+    /// True when a lane owns the borrowed computer rather than one legacy chat.
+    var borrowedByLane = false
     /// A scout lives on it: it goes with the scout, never from here.
     var isScouts = false
     /// It holds no lane, and the phone can't tell yet that no scout lives on it: not offered until it can.
@@ -280,7 +282,12 @@ struct CloudComputerLimitSheet: View {
     }
     named.laneName = CloudBorrowedDeleteWords.name(mac: instance.isMac)
     named.borrowed = true
-    named.borrowedBy = instance.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+    named.borrowedByLane = instance.runnerLaneId != nil
+    if instance.runnerLaneId != nil {
+      named.borrowedBy = syncService.cloudLaneName(laneId: instance.runnerLaneId) ?? "a lane"
+    } else {
+      named.borrowedBy = instance.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+    }
     return named
   }
 
@@ -530,7 +537,9 @@ struct CloudComputerLimitSheet: View {
       }
       what(lane.hasLane
         ? "The lane, its computer and its chats are deleted. \(Brand.name) asks first if any work isn't on GitHub."
-        : lane.borrowed ? CloudBorrowedDeleteWords.goes : "This computer has no lane. It is deleted with any chats on it.")
+        : lane.borrowed
+          ? (lane.borrowedByLane ? CloudBorrowedDeleteWords.laneGoes : CloudBorrowedDeleteWords.goes)
+          : "This computer has no lane. It is deleted with any chats on it.")
       confirm(
         title: lane.hasLane ? "Delete lane and computer" : lane.borrowed ? "Delete \(lane.laneName.prefix(1).lowercased())\(lane.laneName.dropFirst())" : "Delete this computer",
         busyTitle: "Deleting…",

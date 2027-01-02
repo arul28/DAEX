@@ -35,7 +35,6 @@ export function uncachedInputTokens(
  * | Copilot | Yes | fixtures/copilot.model-probe.json: `outputTokens` 53 with `thoughtTokens` 47, and `totalTokens` 18626 = input 18573 + output 53. |
  * | Qwen | Yes | `readQwenUsageRow` reconciles each request against its total before live and history aggregation, including separately reported thoughts once. |
  * | Kimi | Yes | Kimi sends the same ACP `usage` block as Copilot (acpDialects/shared.ts `readAcpPromptUsage`); no live capture yet. |
- * | Cursor | Yes | Cursor's dashboard bills input, output, and cache only (cursorDashboardUsage.ts `parseEvent`); there is no reasoning line to add. |
  */
 const REASONING_BILLED_SEPARATELY: ReadonlySet<string> = new Set(["opencode"]);
 

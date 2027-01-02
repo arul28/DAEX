@@ -8,6 +8,9 @@ import {
   removeApplied,
   writeAppliedState,
 } from "../../../../desktop/src/main/services/providerLogins/providerLoginApply";
+import { clearProviderLoginState, readSavedLoginState } from "../../../../desktop/src/main/services/providerLogins/providerLoginState";
+import { retireMarkedCodexCopies } from "../../../../desktop/src/main/services/providerLogins/providerLoginCodexAccounts";
+import { createProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import { shortHash } from "../../../../desktop/src/main/services/providerLogins/providerLoginPayload";
 import { setCopilotCarriedToken } from "../../../../desktop/src/main/services/providerLogins/providerLoginCopilotEnv";
 import { providerLoginSync } from "../../../../desktop/src/main/services/providerLogins/providerLoginSync";
@@ -109,7 +112,12 @@ async function removeCopiedProviderSignIns(
     safeRemove(path.join(adeDir, "provider-logins", "applied.json"), false, logger, "provider-logins/applied.json");
   }
   setCopilotCarriedToken(null);
-  safeRemove(path.join(adeDir, "provider-logins", "state.json"), false, logger, "provider-logins/state.json");
+  const marks = readSavedLoginState(adeDir);
+  if (marks?.codexAccounts) {
+    const homes = createProviderInstanceStore({ adeDir, env }).conversationHomes("codex");
+    retireMarkedCodexCopies(marks, homes, logger);
+  }
+  clearProviderLoginState(adeDir, marks?.codexAccounts);
 }
 
 /**

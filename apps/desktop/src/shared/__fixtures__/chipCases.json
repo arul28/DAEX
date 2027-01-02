@@ -39,6 +39,9 @@
     { "url": "ade://settings/agents.providers", "kind": "setting", "label": "Providers › AI connections" },
     { "url": "ade://settings/lanes-git.pr-chat-transcripts", "kind": "setting", "label": "Lanes › PR chat transcripts" },
     { "url": "ade://settings/mcp.servers", "kind": "setting", "label": "Integrations › MCP servers" },
+    { "url": "ade://settings/account.privatenetwork", "kind": "setting", "label": "Your computers › Private network" },
+    { "url": "ade://settings/appearance", "kind": "setting", "label": "Settings › Appearance" },
+    { "url": "ade://settings/providers", "kind": "setting", "label": "Settings › Providers" },
     { "url": "ade://settings/not-a-setting", "kind": "ade_link", "label": "DAEX · settings/not-a-setting" },
     { "url": "ade://open/prs", "kind": "place", "label": "Pull requests" },
     { "url": "ade://open/not-a-page", "kind": "ade_link", "label": "DAEX · open/not-a-page" }

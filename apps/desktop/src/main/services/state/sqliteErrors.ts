@@ -22,6 +22,26 @@ export function isSqliteBusyOrLockedError(error: unknown): boolean {
   return /database (?:table )?is locked|\bSQLITE_(?:BUSY|LOCKED)(?:_[A-Z]+)?\b/i.test(sqliteMessage(error));
 }
 
+/**
+ * Keep SQLite's five-second contention budget without sleeping inside a native
+ * call. Attempts must use a zero busy timeout and release any transaction
+ * before throwing. Only retry SQLite lock errors, never arbitrary I/O failures.
+ */
+export async function retrySqliteBusy<T>(attempt: () => T | Promise<T>): Promise<T> {
+  const deadline = performance.now() + 5_000;
+  let delay = 25;
+  for (;;) {
+    try {
+      return await attempt();
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0 || !isSqliteBusyOrLockedError(error)) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delay, remaining)));
+      delay = Math.min(250, delay * 2);
+    }
+  }
+}
+
 const SQLITE_IOERR = 10;
 /**
  * I/O result codes that mean the bytes are wrong or memory ran out, not that

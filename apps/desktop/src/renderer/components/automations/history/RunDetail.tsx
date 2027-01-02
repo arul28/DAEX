@@ -11,6 +11,8 @@ import { eventLabel } from "../triggerCatalog";
 import { readTestRunInfo, summarizeTestRun, testRunLabel } from "./testRunInfo";
 import { STATE_HALO, STATE_TEXT, StatusGlyph, durationLabel, messageTone, runState, statusWord } from "./runPresentation";
 import { BRAND } from "../../../../shared/brand";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
+import { openCloudPlanSettings } from "../../remoteTargets/openCloudPlanSettings";
 
 function stepLabel(actionType: string): string {
   if (actionType === "lane-setup") return "Set up the lane";
@@ -176,6 +178,25 @@ export function RunDetail({
             {message ? (
               <p className={cn("mt-4 text-sm leading-relaxed", messageTone(state))}>{message}</p>
             ) : null}
+            {state === "failed" && message ? (() => {
+              const needsGithub = /connect (?:a )?github|github account|unverified accounts/i.test(message);
+              const needsPlan = /out of (?:cloud )?credits|free plan|upgrade (?:your |to )?(?:daex|ade|plus|pro|max|plan)|see plans|cloud hours/i.test(message);
+              if (!needsGithub && !needsPlan) return null;
+              return (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {needsGithub ? (
+                    <Button variant="outline" size="sm" casing="sentence" onClick={() => connectGithubForCloud("tool_gate", { waitingToast: true })}>
+                      Connect GitHub
+                    </Button>
+                  ) : null}
+                  {needsPlan ? (
+                    <Button variant="outline" size="sm" casing="sentence" onClick={openCloudPlanSettings}>
+                      See plans
+                    </Button>
+                  ) : null}
+                </div>
+              );
+            })() : null}
             {(laneId || prUrl || verifyBeforePublish) ? (
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 {verifyBeforePublish ? <span className="kit-tag" data-tone="warn">Verify before publish</span> : null}
@@ -245,9 +266,9 @@ export function RunDetail({
 
         {detail.chatSession ? (
           <section className="kit-card">
-            <header className="kit-card-head">Automation thread</header>
+            <header className="kit-card-head">Automation chat</header>
             <div className="kit-card-body">
-              <div className="mb-3 text-xs text-[color:var(--kit-text-3)]">This thread lives in Automations history. It doesn't appear in the Work tab.</div>
+              <div className="mb-3 text-xs text-[color:var(--kit-text-3)]">This chat lives in Automations history. It doesn't appear in the Work tab.</div>
               <div className="h-[560px] overflow-hidden rounded-xl border border-fg/[0.06] bg-black/[0.18]">
                 <AgentChatPane
                   laneId={detail.chatSession.laneId}
@@ -259,9 +280,9 @@ export function RunDetail({
                   permissionModeLocked
                   presentation={{
                     mode: "standard",
-                    title: detail.chatSession.title ?? detail.rule?.name ?? "Automation thread",
+                    title: detail.chatSession.title ?? detail.rule?.name ?? "Automation chat",
                     assistantLabel: "Automation",
-                    messagePlaceholder: "Continue the automation thread…",
+                    messagePlaceholder: "Continue the automation chat…",
                   }}
                 />
               </div>

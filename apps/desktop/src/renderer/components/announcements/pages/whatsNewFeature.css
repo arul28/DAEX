@@ -172,6 +172,19 @@
   animation-delay: calc(var(--wn-intro, 0ms) + 820ms);
 }
 
+/* A live character, floating off the window's top corner, nearest to you. */
+.ade-wnf-character {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: 0;
+  translate: 8% -68%;
+  transform: translateZ(70px);
+  filter: drop-shadow(0 26px 30px rgba(4, 2, 16, 0.55));
+  animation: ade-wnf-arrive 1100ms cubic-bezier(0.22, 1.2, 0.36, 1) backwards;
+  animation-delay: calc(var(--wn-intro, 0ms) + 520ms);
+}
+
 /* A callout: one thing the feature does, on glass, over the window's edge. */
 .ade-wnf-callout {
   /* The tile's colour: the page's, or DAEX violet. */
@@ -266,7 +279,8 @@
   .ade-wnf-action { margin-top: 12px; grid-row: 2; grid-column: 2; }
   .ade-wnf-stage { transform: none; width: min(100cqw, 100cqh * var(--wnf-ratio)); }
   .ade-wnf-callout,
-  .ade-wnf-scout { display: none; }
+  .ade-wnf-scout,
+  .ade-wnf-character { display: none; }
 }
 
 @keyframes ade-wnf-rise {
@@ -281,6 +295,12 @@
   from { opacity: 0; transform: translateZ(40px) translateY(10px) scale(0.9); }
   to { opacity: 1; transform: translateZ(40px); }
 }
+/* Up from below the window, past its spot, then into it. */
+@keyframes ade-wnf-arrive {
+  from { opacity: 0; transform: translateZ(70px) translate(-60px, 220px) rotate(14deg) scale(0.7); }
+  35% { opacity: 1; }
+  to { opacity: 1; transform: translateZ(70px); }
+}
 @keyframes ade-wnf-peek {
   from { transform: translateY(10%); }
   to { transform: translateY(-62%); }
@@ -291,10 +311,12 @@
   .ade-wnf-stage,
   .ade-wnf-scene,
   .ade-wnf-scout,
+  .ade-wnf-character,
   .ade-wnf-callout { animation: none; }
 }
 html[data-motion="reduced"] .ade-wnf-text,
 html[data-motion="reduced"] .ade-wnf-stage,
 html[data-motion="reduced"] .ade-wnf-scene,
 html[data-motion="reduced"] .ade-wnf-scout,
+html[data-motion="reduced"] .ade-wnf-character,
 html[data-motion="reduced"] .ade-wnf-callout { animation: none; }

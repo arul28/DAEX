@@ -862,6 +862,8 @@ export type MacDesktopReleaseInputArgs = MacDesktopControllerArgs & MacDesktopSi
 
 export type MacDesktopWaitArgs = {
   laneId: string;
+  /** Limit all predicates and the returned observation to this window. */
+  windowId?: number | null;
   /** Wait until an element matching this text exists. */
   text?: string | null;
   /** Wait until no element matching this text exists. */
@@ -928,7 +930,9 @@ export type MacDesktopInputResult = MacDesktopActionResult | MacDesktopSilentAct
 export type MacDesktopWaitResult = {
   ok: boolean;
   waitedMs: number;
-  /** Null when the wait timed out. */
+  /** Explains a timeout or a read that could not establish absence. */
+  reason?: string;
+  /** Null for a timeout, a title match or a successful absence check. */
   matched: MacDesktopElement | null;
   observation: MacDesktopObservation;
 };
@@ -1354,7 +1358,7 @@ export type MacDesktopStatus = {
  * - `move.local`: display-local `x/y` (`local: true`) on `macDesktop.move`,
  *   converted to global points by the brain from the live display origin.
  */
-export const MAC_DESKTOP_BRAIN_CAPABILITIES = ["open.newInstance", "proof.plain", "target.local", "move.local"] as const;
+export const MAC_DESKTOP_BRAIN_CAPABILITIES = ["open.newInstance", "proof.plain", "target.local", "move.local", "wait.windowId"] as const;
 export type MacDesktopBrainCapability = (typeof MAC_DESKTOP_BRAIN_CAPABILITIES)[number];
 
 /** The host-aware summary at the top of `ade screen status`. */

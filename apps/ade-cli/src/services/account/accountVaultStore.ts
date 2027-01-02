@@ -31,6 +31,8 @@ import {
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
+import { copilotCloudKeyScope, isRetiredClaudeSignIn, isRetiredLoginCopy, isRetiredOpenCodeSignIn } from "../../../../desktop/src/shared/cloudSignIns";
+import { whereAllowsLocalMachine } from "../../../../desktop/src/main/services/account/localMachineIdentity";
 import type { WhereScope } from "../../../../desktop/src/shared/whereScope";
 
 /**
@@ -84,6 +86,7 @@ type CachedItem = {
   /** Whose sign-in a withheld item is. */
   account?: VaultItemAccount;
   where?: WhereScope;
+  keyRevision?: string;
   whereAt?: string;
   /** True when the row holds an unconfirmed local write awaiting server pull reconciliation. */
   unconfirmed?: true;
@@ -164,6 +167,7 @@ function decodeCachedItem(value: unknown): CachedItem | null {
     refreshOwner,
     ...(value.deleted === true ? { deleted: true } : {}),
     ...(value.withheld === true ? { withheld: true as const, ...readVaultItemAccount(value.account) } : {}),
+    ...(typeof value.keyRevision === "string" ? { keyRevision: value.keyRevision } : {}),
     ...(where && whereAt ? { where, whereAt } : {}),
     ...(value.unconfirmed === true ? { unconfirmed: true as const } : {}),
   };
@@ -258,6 +262,11 @@ export function createAccountVaultStore(args: {
   logger?: AccountVaultLogger;
   now?: () => number;
 }) {
+  const excludedKey = (kind: string, key: string, where?: WhereScope | null) => {
+    // Older relay responses and offline caches predate scope metadata.
+    const cloudOnly = copilotCloudKeyScope(kind, key, where);
+    return (cloudOnly !== null || kind === "provider_api_key") && !whereAllowsLocalMachine(cloudOnly ?? where);
+  };
   const now = args.now ?? Date.now;
   const logger = args.logger ?? { info: () => {}, warn: () => {} };
   const cachePath = path.join(args.adeDir, CACHE_FILE);
@@ -378,7 +387,23 @@ export function createAccountVaultStore(args: {
       itemsParked: "account.vault_items_parked",
       writesSuperseded: "account.vault_writes_superseded",
     },
-    readFile: readCacheFile,
+    readFile: (file) => {
+      const loaded = readCacheFile(file);
+      // Discard offline and hourly parked uploads from older versions before
+      // scheduling sync. Keep the rows visible for cleanup and preserve deletes.
+      if (isRecord(loaded) && Array.isArray(loaded.pending)) {
+        loaded.pending = loaded.pending.filter((entry) => !isRecord(entry) || entry.deleted === true
+          || typeof entry.kind !== "string" || typeof entry.key !== "string"
+          || (!isRetiredClaudeSignIn(entry.kind, entry.key) && !isRetiredLoginCopy(entry.kind, entry.key)));
+      }
+      if (isRecord(loaded) && isRecord(loaded.items)) {
+        for (const [composite, row] of Object.entries(loaded.items)) {
+          const parts = splitCacheKey(composite);
+          if (parts && isRetiredLoginCopy(parts.kind, parts.key) && isRecord(row)) row.value = null;
+        }
+      }
+      return loaded;
+    },
     writeFile: writeCacheFile,
     hasRelay: () => args.relay !== null,
     relayId: () => args.relay?.baseUrl ?? null,
@@ -636,10 +661,14 @@ export function createAccountVaultStore(args: {
     },
     // A switch of computers that landed just before this machine's own write has that write's stamp.
     changedAtSameStamp: (item, cached) =>
-      (item.withheld ?? false) !== (cached.withheld ?? false)
+      Boolean(item.withheld || (!item.deleted && excludedKey(item.kind, item.key, item.where))) !== Boolean(cached.withheld)
+      || item.keyRevision !== cached.keyRevision
       || JSON.stringify(item.where ?? null) !== JSON.stringify(cached.where ?? null),
     toRow: (item, cached, context) => {
-      const where = item.where && item.whereAt ? { where: item.where, whereAt: item.whereAt } : {};
+      const where = {
+        ...(item.keyRevision ? { keyRevision: item.keyRevision } : {}),
+        ...(item.where && item.whereAt ? { where: item.where, whereAt: item.whereAt } : {}),
+      };
       // A tombstone is the one row that DOES have to replace a readable local
       // value: it says the credential was deleted on another machine, and the
       // consumer has to hear it.
@@ -653,7 +682,13 @@ export function createAccountVaultStore(args: {
           ...where,
         };
       }
-      if (item.withheld) {
+      if (isRetiredLoginCopy(item.kind, item.key)) {
+        return {
+          value: null, updatedAt: item.updatedAt, writerDeviceId: item.writerDeviceId,
+          refreshOwner: item.refreshOwner, ...(item.withheld ? { withheld: true as const } : {}), ...where,
+        };
+      }
+      if (item.withheld || excludedKey(item.kind, item.key, item.where)) {
         return {
           // Only provider_login keeps the cached value until its own reconciler calls
           // `forgetWithheld`. Other kinds (like MCP secrets) drop it immediately so
@@ -735,6 +770,7 @@ export function createAccountVaultStore(args: {
     value: string | null,
     options: AccountVaultStoreWriteOptions | undefined,
   ): AccountVaultWriteAnswer => {
+    if (value !== null && (isRetiredClaudeSignIn(kind, key) || isRetiredLoginCopy(kind, key))) return "refused";
     const expectedRevision = options?.expectedRevision;
     let stale = false;
     const queued = cache.mutate((current, queue) => {
@@ -786,8 +822,12 @@ export function createAccountVaultStore(args: {
       // A queued write that this one replaces may have named the where the account has not heard yet.
       const queuedWhere = pendingFor(current, composite)?.where;
       const where = options?.where !== undefined ? options.where : queuedWhere;
+      // A scoped write can originate outside its destination. Keep the upload
+      // in the encrypted queue only until the relay acknowledges it.
+      const withheld = (kind === "provider_api_key" && kept.withheld) || excludedKey(kind, key, kept.where);
       current.rows[composite] = {
-        value,
+        value: withheld ? null : value,
+        ...(withheld ? { withheld: true as const } : {}),
         updatedAt: new Date(now()).toISOString(),
         writerDeviceId: args.getDeviceId?.() ?? null,
         refreshOwner,
@@ -801,7 +841,7 @@ export function createAccountVaultStore(args: {
 
   /**
    * The cached items' keys, split and sorted by key, for each scope and for
-   * all of them. Every provider login pass, Claude pass check, Jira read and
+   * all of them. Every provider login pass, Jira read and
    * project secret read lists the vault, and each list split every key again.
    * Built once per cache revision (any write, pull, reset or account switch
    * changes it); the items themselves are always read live.
@@ -814,7 +854,7 @@ export function createAccountVaultStore(args: {
       const all: SplitKey[] = [];
       for (const composite of Object.keys(cache.readCache().rows)) {
         const split = splitCacheKey(composite);
-        if (split) all.push({ composite, split });
+        if (split && !isRetiredOpenCodeSignIn(split.kind, split.key)) all.push({ composite, split });
       }
       // Stable, so keys equal across scopes keep the cache's order, as before.
       all.sort((left, right) => left.split.key.localeCompare(right.split.key));
@@ -854,6 +894,7 @@ export function createAccountVaultStore(args: {
       /** Whose sign-in a withheld item is. */
       account?: VaultItemAccount;
       where?: WhereScope;
+      keyRevision?: string;
       whereAt?: string;
     }> {
       const entries = indexedKeys(scope);
@@ -864,15 +905,17 @@ export function createAccountVaultStore(args: {
         const item = current.rows[composite];
         if (!item) continue;
         const seq = queuedSeq.get(composite);
+        const excluded = !item.deleted && excludedKey(split.kind, split.key, item.where);
         rows.push({
           ...split,
           updatedAt: item.updatedAt,
-          readable: item.value !== null,
+          ...(item.keyRevision ? { keyRevision: item.keyRevision } : {}),
+          readable: !excluded && item.value !== null,
           refreshOwner: item.refreshOwner,
           ...(item.deleted === true ? { deleted: true } : {}),
           // Same rule as `revisionOf`, without a scan of the queue per row.
           revision: seq !== undefined ? `${ACCOUNT_VAULT_LOCAL_REVISION_PREFIX}${seq}` : item.updatedAt,
-          ...(item.withheld ? { withheld: true as const, ...(item.account ? { account: item.account } : {}) } : {}),
+          ...(item.withheld || excluded ? { withheld: true as const, ...(item.account ? { account: item.account } : {}) } : {}),
           ...(item.where && item.whereAt ? { where: item.where, whereAt: item.whereAt } : {}),
         });
       }
@@ -882,7 +925,8 @@ export function createAccountVaultStore(args: {
 
     /** The credential itself. Callers are the services that use it, not the UI. */
     get(scope: string, kind: AccountVaultItemKind, key: string): string | null {
-      return cache.readCache().rows[cacheKey(scope, kind, key)]?.value ?? null;
+      const row = cache.readCache().rows[cacheKey(scope, kind, key)];
+      return row && !excludedKey(kind, key, row.where) ? row.value : null;
     },
 
     /** Queue a write. False when it was refused, or (with `expectedRevision`) stale. */
@@ -935,13 +979,22 @@ export function createAccountVaultStore(args: {
     async setWhere(
       items: ReadonlyArray<{ scope: string; kind: AccountVaultItemKind; key: string }>,
       change: AccountVaultWhereChange,
+      options?: Pick<AccountVaultWriteOptions, "expectedAccountUserId">,
     ): Promise<"ok" | "unsupported" | "stale" | "unavailable"> {
-      if (!args.relay?.putAccountVaultWhere) return "unsupported";
+      // A caller that doesn't name the account is still bound to the one
+      // signed in before the first await, for every kind of vault item.
+      const currentOwner = args.getAccountUserId();
+      const owner = options?.expectedAccountUserId ?? currentOwner;
+      if (!owner || owner !== currentOwner) return "unavailable";
+      if (!args.relay?.putAccountVaultWhere || items.some(({ kind, key }) => isRetiredOpenCodeSignIn(kind, key))) return "unsupported";
       // A write still queued here goes first, so the account has every row the
       // switch is about. If sync fails or any requested item is still queued
       // locally (not yet uploaded), refuse rather than scoping only a subset
       // and letting a later upload land unrestricted.
       const preSync = await cache.sync();
+      // No wait between this check and the relay call, which holds the same
+      // account until its answer.
+      if (owner !== args.getAccountUserId()) return "unavailable";
       const targetKeys = new Set(items.map((item) => cacheKey(item.scope, item.kind, item.key)));
       const hasPendingTarget = cache.readCache().pending.some((entry) => targetKeys.has(cacheKey(entry.scope, entry.kind, entry.key)));
       if (preSync !== "ready" || hasPendingTarget) return "unavailable";

@@ -12,10 +12,31 @@
  */
 
 import React, { useEffect, useMemo, useState } from "react";
+import { CheckCircle, GitBranch, GitPullRequest } from "@phosphor-icons/react";
 import type { GitHubStatus } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
 import { machineScopeUpdateMessage } from "../../../../shared/machineScope";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
+import { signOutGithubAccountApp, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
+import { confirmDialog } from "../../ui/dialog";
+import { showToast } from "../../app/toast/toastStore";
+import {
+  CloudFreeGithubHold,
+  cloudFreeCreditsHoldActions,
+  freeModelsLockHold,
+  freePlanGithubHold,
+  useCloudFreeUnlock,
+} from "../cloudDashboard/CloudFreeGithubNotice";
+import { openCloudPlanSettings } from "../../remoteTargets/openCloudPlanSettings";
+import { useStreamerMode } from "../../../lib/streamerMode";
+import { useAppStore } from "../../../state/appStore";
+import { SettingsSubPageHeader } from "../primitives";
+import { SettingsEmptyPage, type SettingsEmptyPoint } from "../primitives/SettingsEmptyPage";
+import { IntegrationTile, PlugArt } from "../../chat/promptCardArt";
+import "../../chat/promptCard.css";
+import { integrationBrand } from "./integrationBrand";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { withMachineTimeout } from "../../../state/projectMachines";
 import { accountReadStamp } from "../../../state/accountScopedStorage";
@@ -30,6 +51,7 @@ import { JiraSection } from "../JiraSection";
 import { NoProjectCopyNotice } from "../ProjectComputersNotice";
 import { ProjectCopyScopeProvider, settingsCopyScope, useAccountProjectPage, useOpenProjectKey, useProjectCopyPage } from "../ProjectCopyScope";
 import { SettingsMachineScopeProvider } from "../SettingsMachineScope";
+import { useLeaveSettingsForHome } from "../useLeaveSettingsForHome";
 import { machineRouteAnswers, routedPageFor, settingsMachinePageFor } from "../SettingsMachinesNav";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
 import { useMachineFacts } from "../machines/machineFacts";
@@ -63,7 +85,139 @@ function describeComputerGitHub(read: ComputerGitHubRead): { tone: IntegrationTo
   return { tone: "neutral", text: "Not signed in" };
 }
 
+/**
+ * GitHub on the web with no project open. Only the account's own connection
+ * can answer; the rest of the page asks a computer, and there is none.
+ */
+const GITHUB_POINTS: readonly SettingsEmptyPoint[] = [
+  { icon: <GitBranch size={18} weight="duotone" />, title: "Your code", text: "Open a repository, and each task gets its own branch." },
+  { icon: <GitPullRequest size={18} weight="duotone" />, title: "Pull requests", text: "Agents open them, and you review and merge them here." },
+  { icon: <CheckCircle size={18} weight="duotone" />, title: "Checks and reviews", text: "Agents can fix a failed check or answer a comment." },
+];
+
+function GitHubAccountPage() {
+  const github = useGithubAccountApp();
+  const cloudAccount = useCloudAccount(true);
+  const creditsHold = freePlanGithubHold(cloudAccount);
+  const freeModelsHold = !creditsHold && cloudAccount?.freeModels?.locked
+    ? freeModelsLockHold(cloudAccount.freeModels.locked)
+    : null;
+  const activeHold = creditsHold ?? (freeModelsHold && freeModelsHold.reason !== "no_github" ? freeModelsHold : null);
+  const activeHoldPurpose = creditsHold ? "credits" as const : "free-models" as const;
+  const { busy: cardBusy, addCard } = useCloudFreeUnlock({ purpose: activeHoldPurpose });
+  const [disconnecting, setDisconnecting] = useState(false);
+  const login = useStreamerMode() ? null : github.status?.githubLogin?.trim() || null;
+  const goHome = useLeaveSettingsForHome();
+  if (!github.loaded) return null;
+  const handleDisconnect = async () => {
+    const confirmed = await confirmDialog({
+      title: `Disconnect GitHub from your ${BRAND.NAME} account?`,
+      message: `Every computer on your ${BRAND.NAME} account stops using this sign-in until you connect again.`,
+      confirmLabel: "Disconnect",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    setDisconnecting(true);
+    try {
+      const result = await signOutGithubAccountApp();
+      if (result.superseded) return;
+      if (!result.ok) {
+        showToast({ tone: "error", title: "Couldn't disconnect GitHub", message: "Check your connection and try again." });
+        return;
+      }
+      refreshCloudAccount();
+      showToast({
+        tone: "success",
+        title: "GitHub disconnected",
+        message: result.deletedAtGitHub
+          ? `GitHub is disconnected from your ${BRAND.NAME} account.`
+          : `GitHub is disconnected from your ${BRAND.NAME} account. Also remove ${BRAND.NAME} from your authorized GitHub apps if needed.`,
+      });
+    } finally {
+      setDisconnecting(false);
+    }
+  };
+  return (
+    <>
+      <SettingsSubPageHeader title="GitHub" backLabel="Back to Integrations" />
+      {github.connected && activeHold && activeHold.reason !== "no_github" ? (
+        <div style={{ marginBottom: 16 }}>
+          <CloudFreeGithubHold
+            hold={activeHold}
+            purpose={activeHoldPurpose}
+            plusIncludedMilli={cloudAccount?.catalog?.plans?.plus?.includedMilli ?? null}
+            actions={cloudFreeCreditsHoldActions(activeHold, {
+              addCard: () => void addCard(),
+              cardBusy,
+              connectGithub: () => connectGithubForCloud("settings", { waitingToast: true }),
+              switchGithub: () => connectGithubForCloud("settings", { pickAccount: true, waitingToast: true }),
+              connecting: github.connecting,
+              seePlans: openCloudPlanSettings,
+              checkAgain: refreshCloudAccount,
+            })}
+          />
+        </div>
+      ) : null}
+      <SettingsEmptyPage
+        art={<span className="ade-empty-page-plug"><PlugArt app={<IntegrationTile brand={integrationBrand("github")} size={56} />} state={github.connected ? "in" : github.connecting ? "near" : "apart"} /></span>}
+        sky="24% 58%"
+        title={github.connected
+          ? <>GitHub is connected{login ? <span data-ph-mask="">{` as ${login}`}</span> : null}</>
+          : github.needsReauth ? "Connect GitHub again" : "Work on your own repositories"}
+        text={github.connected
+          ? `Your agents can use your repositories. Start a task and pick one, and this page fills in with that project's GitHub settings.`
+          : github.needsReauth
+            ? "GitHub ended the sign-in. Your projects are safe. Connect again to keep opening repositories and pull requests."
+            : "Connect GitHub so your agents can open your code, push their changes and make pull requests. You choose which repositories they see."}
+        actions={(
+          <>
+            {github.connected ? (
+              <>
+                <button type="button" className="ade-modern-btn" data-tone="primary" onClick={goHome}>
+                  Start a task
+                </button>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  disabled={github.connecting || disconnecting}
+                  onClick={() => connectGithubForCloud("settings", { pickAccount: true, waitingToast: true })}
+                >
+                  {github.connecting ? "Waiting for GitHub…" : "Switch GitHub account"}
+                </button>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  data-variant="link"
+                  disabled={disconnecting || github.connecting}
+                  onClick={() => void handleDisconnect()}
+                >
+                  {disconnecting ? "Disconnecting" : "Disconnect"}
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="ade-modern-btn" data-tone="primary" onClick={() => connectGithubForCloud("settings", { waitingToast: true })}>
+                  {github.connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+                </button>
+                <button type="button" className="ade-modern-btn" onClick={goHome}>
+                  Start without GitHub
+                </button>
+              </>
+            )}
+          </>
+        )}
+        points={GITHUB_POINTS}
+      />
+    </>
+  );
+}
+
 export function UnifiedGitHubPage() {
+  const projectOpen = useAppStore((state) => state.projectBinding) != null;
+  return isWebClientMode() && !projectOpen ? <GitHubAccountPage /> : <GitHubComputersPage />;
+}
+
+function GitHubComputersPage() {
   const isWeb = isWebClientMode();
   const { machines, machineNames } = useSettingsMachines();
   const updateSnapshot = useAutoUpdateSnapshot();

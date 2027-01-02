@@ -10,6 +10,7 @@
  * taken out), and keep the action as the `runtime.action` tag.
  */
 import { isErrnoLikeCode, parseCodedErrorMessage } from "../codedError";
+import { scrubCoveredControlDetails } from "./scrub";
 
 const MAX_GROUPING_TEXT = 200;
 
@@ -66,9 +67,11 @@ export function runtimeActionFingerprint(error: unknown, action: string): string
     ? directCode.trim()
     : null;
   const name = error instanceof Error ? error.name : "unknown";
-  const message = error instanceof Error ? error.message : String(error);
+  // Page text can look like a programming error or split one issue by selector.
+  const message = scrubCoveredControlDetails(error instanceof Error ? error.message : String(error));
   const programmingError = PROGRAMMING_ERROR_NAMES.has(name) || PROGRAMMING_ERROR_MESSAGE.test(message);
   if (adeCode && !programmingError) return ["runtime-action", adeCode];
-  const fingerprint = ["runtime-action", parsed.code ?? name, normalizeErrorMessageForGrouping(parsed.message || message)];
+  const cause = parsed.message ? scrubCoveredControlDetails(parsed.message) : message;
+  const fingerprint = ["runtime-action", parsed.code ?? name, normalizeErrorMessageForGrouping(cause)];
   return programmingError ? [...fingerprint, action] : fingerprint;
 }

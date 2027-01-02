@@ -3,8 +3,8 @@
  *
  * Resolving a launch is synchronous on purpose — it runs inside the PTY
  * materializer, the resume path and the chat env builder, none of which can
- * await. The one thing a route needs that is inherently async is ADE's local
- * proxy: a translated route (Claude Code on an OpenAI-chat-only model) cannot
+ * await. A direct connection needs an account vault refresh. Separately, a
+ * translated route (Claude Code on an OpenAI-chat-only model) cannot
  * resolve until the proxy is running. So every async launch entry calls
  * {@link prepareHarnessLaunch} first; it dry-resolves the launch and, when the
  * only thing missing is the proxy, starts it. The real resolve that follows
@@ -16,7 +16,10 @@
  */
 
 import { captureError } from "../../../shared/sentry/capture";
-import { resolveLaunchBrain } from "./harnessPresetLaunch";
+import { isConnectionRoute } from "../../../shared/connectionRoute";
+import { AdeExpectedError } from "../../../shared/expectedError";
+import { syncOpenCodeApiConnections } from "../opencode/openCodeApiConnections";
+import { connectionRouteForLaunch, resolveLaunchBrain, type HarnessLaunchSelection } from "./harnessPresetLaunch";
 import type { RouteProtocol } from "../../../shared/harnessRoutes";
 
 type ProxyStarter = () => Promise<unknown>;
@@ -57,19 +60,33 @@ export async function startHarnessProxy(): Promise<boolean> {
 }
 
 /**
- * Start ADE's proxy when this launch needs it. Returns true when it started it
- * (the caller should drop any launch plan it cached while the proxy was down).
- * Never throws: a proxy that fails to start leaves the resolver's reason for
- * the user, which is more useful than a thrown launch.
+ * True tells the caller to drop any cached launch plan. Explicit connections
+ * fail closed before the harness starts. Legacy proxy startup remains best effort.
  */
-export async function prepareHarnessLaunch(args: {
-  provider: string;
-  presetId?: string | null;
-  credentialId?: string | null;
-}): Promise<boolean> {
+export async function prepareHarnessLaunch(args: HarnessLaunchSelection): Promise<boolean> {
   const presetId = args.presetId?.trim() || null;
   const credentialId = args.credentialId?.trim() || null;
   if (!presetId && !credentialId) return false;
+  if (isConnectionRoute(presetId)) {
+    const mode = args.mode;
+    if (!connectionRouteForLaunch(args)) {
+      throw new AdeExpectedError("This API key selection does not match the harness or model. Choose it again.", "user");
+    }
+    // Never let an earlier cached key stand in for a fresh billing check.
+    const sync = await syncOpenCodeApiConnections({ pullVault: true });
+    if (!sync.ok || !sync.pulled) {
+      throw new AdeExpectedError("DAEX couldn’t check this API key with your account. Check your connection and try again.", "network");
+    }
+    // The caller may have edited the selection while the vault was syncing.
+    if (args.presetId !== presetId || args.mode !== mode) {
+      throw new AdeExpectedError("The API key selection changed. Choose it again.", "user");
+    }
+    const plan = resolveLaunchBrain(args, { writeConfig: false });
+    if (plan?.status !== "ready") {
+      throw new AdeExpectedError(plan?.unsupported ?? "The selected API key is unavailable here.", "user");
+    }
+    return true;
+  }
   if (proxyStarters.size === 0 && !processProxyStarter) return false;
   let needsProxy = false;
   try {

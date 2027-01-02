@@ -6,10 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_ATTENTION_PREFERENCES } from "../../../../desktop/src/shared/types/attention";
 import type { AgentChatEventEnvelope } from "../../../../desktop/src/shared/types/chat";
 import type { SyncRosterProject } from "../../../../desktop/src/shared/types/sync";
-import type {
-  PushDeviceRegistration,
-  PushQuietHours,
-} from "../../../../desktop/src/shared/types/push";
+import type { PushDeviceRegistration, PushQuietHours } from "../../../../desktop/src/shared/types/push";
 import {
   createPushRegistrationStore,
   type PushRegistrationStore,
@@ -271,33 +268,16 @@ describe("createPushPublisherService flush", () => {
       promptFlushMs: 150,
       activityRosterProvider: options.activityRosterProvider,
     });
-    const cliSessions = new Map<string, {
-      title: string | null;
-      toolType?: string | null;
-      chatSessionId?: string | null;
-      status?: string | null;
-      runtimeState?: string | null;
-      settledAt?: string | null;
-      settleOverride?: "settled" | "active" | null;
-    }>();
     const detach = publisher.attachSources("scope-1", {
       agentChatService: agentChatService as never,
       projectName: "ADE",
       projectRoot: "/projects/ADE",
       resolveLaneName: (laneId: string) => laneId,
-      resolveCliSession: (sessionId: string) => cliSessions.get(sessionId) ?? null,
     });
     return {
-      publisher,
-      publish,
-      publishAttention,
-      acknowledgeAttention,
+      publisher, publish, publishAttention, acknowledgeAttention,
       emit: (env: AgentChatEventEnvelope) => chatCb?.(env),
-      store,
-      relayClient,
-      cliSessions,
-      detach,
-      agentChatService,
+      store, relayClient, detach, agentChatService,
       attentionAcknowledgments,
       remoteAttentionAcknowledgments,
       publisherLogger,
@@ -885,6 +865,25 @@ describe("createPushPublisherService flush", () => {
     expect(items.map((item) => item.destination)).toContainEqual(
       expect.objectContaining({ sessionId: "s-1" }),
     );
+    publisher.dispose();
+  });
+
+  it("keeps a CLI running across a relaunch until its final exit", async () => {
+    const { publisher } = makeHarness(device, undefined, { activityProtocol: 2 });
+    const cli = { laneId: "lane", sessionId: "cli", ptyId: "pty", exitCode: 0 };
+    let exit!: (event: typeof cli & { relaunching?: boolean }) => void;
+    publisher.attachSources("cli", {
+      resolveCliSession: () => ({ title: "Work", status: "running", toolType: "codex" }),
+      ptyService: { onExit: (listener) => { exit = listener; return () => {}; } },
+    });
+    await publisher.start();
+    const phases = async () => (await publisher.getMachineAttentionSnapshot()).items.map((item) => item.phase);
+    publisher.handleCliRuntimeSignal("cli", { ...cli, runtimeState: "running" });
+    expect(await phases()).toEqual(["running"]);
+    exit({ ...cli, relaunching: true });
+    expect(await phases()).toEqual(["running"]);
+    exit({ ...cli, ptyId: "replacement" });
+    expect(await phases()).toEqual(["completed"]);
     publisher.dispose();
   });
 

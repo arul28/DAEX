@@ -1,4 +1,8 @@
+import { requestNetwork } from "./sponsoredConsent";
+import { requestMachineKey } from "../machineGrants";
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import { normalizeSessionStatusNote } from "../../../desktop/src/shared/sessionStatusNote";
+import { readCliSessionRoute } from "../../../desktop/src/shared/cliSessionRoute";
 import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_INSTANCE_HEADER,
@@ -46,7 +50,10 @@ const DEFAULT_LIST_LIMIT = 100;
 const MAX_LIST_LIMIT = 200;
 
 const notFound = () => fail("not_found", "DAEX Cloud has no copy of that session.", 404);
-const unavailable = () => fail("unavailable", "Saved sessions aren't available right now. Try again soon.", 503);
+const unavailable = () => {
+  storageAccessFailed("session", "unavailable");
+  return fail("unavailable", "Saved sessions aren't available right now. Try again soon.", 503);
+};
 const unreadable = () => fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
 
 /** A JSON body of at most `maxBytes`. */
@@ -142,6 +149,7 @@ function pickText(record: Record<string, unknown>, key: string, max: number): st
 function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
+  if (record.authOnly === true || pickText(record, "toolType", 60) === "auth") return null;
   const kind = record.kind === "cli" || record.kind === "shell" ? record.kind : null;
   if (!kind) return null;
   const laneId = pickText(record, "laneId", 160);
@@ -158,8 +166,12 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
   };
   if ((laneId && !ROW_ID.test(laneId)) || (parentChatId && !ROW_ID.test(parentChatId))) return null;
   if (lastActivityAt && Number.isNaN(Date.parse(lastActivityAt))) return null;
+  const revision = kind === "cli" ? record.cliHistoryRevision : undefined;
+  if (revision !== undefined && (typeof revision !== "string" || !/^[a-f0-9]{32}$/.test(revision))) return null;
   return {
     kind,
+    ...(revision ? { cliHistoryRevision: revision } : {}),
+    ...(kind === "cli" && record.cliRoute !== undefined ? { cliRoute: readCliSessionRoute(record.cliRoute) } : {}),
     title: pickText(record, "title", 300),
     laneId,
     laneName: pickText(record, "laneName", 200),
@@ -252,11 +264,14 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
   const workGroup = cloudWorkGroupOf(record.workGroup);
   const startedAt = text("startedAt");
   const statusNote = text("statusNote");
+  const revision = row.kind === "cli" ? text("cliHistoryRevision") : null;
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
     instanceId: row.instance_id,
     kind: row.kind === "cli" ? "cli" : "shell",
+    ...(revision ? { cliHistoryRevision: revision } : {}),
+    ...(row.kind === "cli" && record.cliRoute !== undefined ? { cliRoute: readCliSessionRoute(record.cliRoute) } : {}),
     title: text("title"),
     laneId: row.lane_id,
     laneName: text("laneName"),
@@ -291,12 +306,35 @@ function lastLines(text: string): { text: string; lines: number } {
 async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, userId: string, machineKey: string, sessionId: string, now: number): Promise<Response> {
   const body = await readCappedJson(request, CLOUD_SESSION_MAX_BYTES + BODY_OVERHEAD_BYTES);
   if (!body.ok) return body.tooLarge ? fail("copy_too_large", "That session copy is too large to save.", 413) : unreadable();
+  // The live edge carries IDs only. A real copy (including its encrypted
+  // screen) is still written only by the normal rest/save path.
+  if (body.value.kind === "cli_activity") {
+    const computer = await callingComputer(env, request, userId, body.value.instanceId);
+    if (!computer || computer.machine_key !== machineKey || requestMachineKey(request) !== machineKey
+      || request.headers.get(CLOUD_INSTANCE_HEADER) !== computer.instance_id) return notFound();
+    // When the computer has joined, require its independently observed
+    // network as well as the signed-in account and registered machine.
+    const network = computer.join_asn ?? computer.net_asn;
+    if (network != null && requestNetwork(request) !== network) return notFound();
+    const submit = body.value.submitId ?? null;
+    if (submit !== null && (typeof submit !== "string" || submit.length > 150 || !ROW_ID.test(submit))) return unreadable();
+    await env.DB.prepare(`
+      insert into cloud_cli_activity (user_id, instance_id, session_id, updated_at, submit_id, submitted_at)
+      values (?1, ?2, ?3, ?4, ?5, case when ?5 is not null then ?4 end)
+      on conflict(user_id, session_id, instance_id) do update set
+        updated_at = excluded.updated_at,
+        submit_id = coalesce(excluded.submit_id, submit_id),
+        submitted_at = coalesce(excluded.submitted_at, submitted_at)
+    `).bind(userId, computer.instance_id, sessionId, now, submit).run();
+    return json({ ok: true });
+  }
   const [computer, keys] = await Promise.all([
     callingComputer(env, request, userId, body.value.instanceId),
     userKeys(env, userId, now),
   ]);
   // Only the owner's own computers save copies.
   if (!computer) return fail("not_found", "DAEX Cloud has no such computer.", 404);
+  if (body.value.authOnly === true || body.value.toolType === "auth") return unreadable();
   const input = readSessionRowInput(body.value.row);
   const format: CloudSessionCopyFormat | null = body.value.format === "text" || body.value.format === "xterm" ? body.value.format : null;
   if (!input || !format || typeof body.value.text !== "string") return unreadable();
@@ -307,7 +345,10 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
   const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity, saysGroup: input.workGroup !== undefined }, now);
   const aad = summaryAad(userId, machineKey, sessionId);
-  const sealSummary = ({ workGroup, startedAt, statusNote }: Pick<CloudSessionRow, "workGroup" | "startedAt" | "statusNote">) => sealJson(keys, aad, {
+  const sealSummary = ({ workGroup, startedAt, statusNote, cliRoute }: Pick<CloudSessionRow, "workGroup" | "startedAt" | "statusNote" | "cliRoute">) => sealJson(keys, aad, {
+    ...(cliRoute ? { cliRoute } : {}),
+    // An older writer replaces the screen too. Never retain a previous screen's revision.
+    ...(input.cliHistoryRevision ? { cliHistoryRevision: input.cliHistoryRevision } : {}),
     title: input.title,
     laneName: input.laneName,
     toolType: input.toolType,
@@ -351,10 +392,12 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
     }
     // An older computer says nothing about the group, the start or the note: the copy keeps what it has now.
     const keepsGroup = input.workGroup === undefined && !pending.groupEnded;
-    const held = existing && (keepsGroup || input.startedAt === undefined || input.statusNote === undefined)
+    const keepsRoute = input.kind === "cli" && input.cliRoute === undefined;
+    const held = existing && (keepsRoute || keepsGroup || input.startedAt === undefined || input.statusNote === undefined)
       ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined
       : null;
     summary = await sealSummary({
+      cliRoute: keepsRoute && held?.cliRoute !== undefined ? readCliSessionRoute(held.cliRoute) : input.cliRoute,
       workGroup: keepsGroup ? cloudWorkGroupOf(held?.workGroup) : input.workGroup,
       startedAt: input.startedAt ?? (typeof held?.startedAt === "string" ? held.startedAt : null),
       statusNote: input.statusNote === undefined ? normalizeSessionStatusNote(held?.statusNote) : input.statusNote,
@@ -365,21 +408,27 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       await bucket.put(key, sealed);
     }
     const published = publishedStatement(env, key, rowWithObject(userId, machineKey, sessionId, key));
+    // Re-check the account byte cap atomically inside the write so concurrent
+    // distinct session saves cannot overshoot CLOUD_SESSION_MAX_ACCOUNT_BYTES.
+    const fitsCap = {
+      sql: "(select coalesce(sum(bytes), 0) from cloud_session_copies where user_id = ? and not (machine_key = ? and session_id = ?)) + ? <= ?",
+      binds: [userId, machineKey, sessionId, sealed.byteLength, CLOUD_SESSION_MAX_ACCOUNT_BYTES],
+    };
     if (existing) {
       // This save's object replaces the one read, and that one is recorded to sweep, in one write:
       // both hold to the same conditions, so a refused update records nothing.
       const row = rowWithObject(userId, machineKey, sessionId, existing.r2_key);
-      const replaces = { sql: `${row.sql} and ${unclaimed.sql}`, binds: [...row.binds, ...unclaimed.binds] };
+      const replaces = { sql: `${row.sql} and ${unclaimed.sql} and ${fitsCap.sql}`, binds: [...row.binds, ...unclaimed.binds, ...fitsCap.binds] };
       const results = await env.DB.batch([
         sweepStatement(env, userId, objectOf(existing.r2_key), now, replaces),
         env.DB.prepare(`
           update cloud_session_copies set
             instance_id = ?, project_key = coalesce(?, project_key), lane_id = coalesce(?, lane_id), kind = ?, parent_chat_id = coalesce(?, parent_chat_id),
             summary_sealed = ?, r2_key = ?, bytes = ?, line_count = ?, last_activity_at = coalesce(?, last_activity_at), updated_at = ?
-          where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${unclaimed.sql}
+          where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${unclaimed.sql} and ${fitsCap.sql}
         `).bind(
           computer.instance_id, input.projectKey, input.laneId, input.kind, input.parentChatId, summary, key, sealed.byteLength, copy.lines, lastActivity, now,
-          userId, machineKey, sessionId, existing.r2_key, ...unclaimed.binds,
+          userId, machineKey, sessionId, existing.r2_key, ...unclaimed.binds, ...fitsCap.binds,
         ),
         published,
       ]);
@@ -389,11 +438,11 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       const [inserted] = await env.DB.batch([
         env.DB.prepare(`
           insert into cloud_session_copies (user_id, machine_key, session_id, instance_id, project_key, lane_id, kind, parent_chat_id, summary_sealed, r2_key, bytes, line_count, last_activity_at, updated_at)
-          select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimed.sql}
+          select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimed.sql} and ${fitsCap.sql}
           on conflict (user_id, machine_key, session_id) do nothing
         `).bind(
           userId, machineKey, sessionId, computer.instance_id, input.projectKey, input.laneId, input.kind, input.parentChatId, summary, key,
-          sealed.byteLength, copy.lines, lastActivity, now, ...unclaimed.binds,
+          sealed.byteLength, copy.lines, lastActivity, now, ...unclaimed.binds, ...fitsCap.binds,
         ),
         published,
       ]);
@@ -403,6 +452,13 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (!written) {
     // Never published: no row reads it.
     await sweep(env, [objectOf(key)]);
+    const otherTotal = await env.DB.prepare(
+      "select coalesce(sum(bytes), 0) as total from cloud_session_copies where user_id = ? and not (machine_key = ? and session_id = ?)",
+    ).bind(userId, machineKey, sessionId).first<{ total: number }>();
+    if ((otherTotal?.total ?? 0) + sealed.byteLength > CLOUD_SESSION_MAX_ACCOUNT_BYTES) {
+      logCloud("cloud.session_account_full", { userId, limitBytes: CLOUD_SESSION_MAX_ACCOUNT_BYTES });
+      return fail("account_full", "This account's saved sessions are full. Delete some to save new ones.", 413);
+    }
     return fail("session_changed", "This session's saved copy changed while it was saved. Try again.", 409);
   }
   // An edit that came while this save was on its way: the save wrote what it read before.
@@ -478,17 +534,17 @@ export async function listSessionRows(
 }
 
 async function handleGet(env: CloudEnv, bucket: R2Bucket, userId: string, machineKey: string, sessionId: string, now: number): Promise<Response> {
-  const [row, keys] = await Promise.all([
-    env.DB.prepare("select * from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
-      .bind(userId, machineKey, sessionId).first<SessionRow>(),
-    userKeys(env, userId, now),
-  ]);
+  const read = () => env.DB.prepare("select * from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
+    .bind(userId, machineKey, sessionId).first<SessionRow>();
+  const [row, keys] = await Promise.all([read(), userKeys(env, userId, now)]);
   if (!row || await sessionDeleted(env, userId, sessionId)) return notFound();
   if (!keys) return unavailable();
   const object = await bucket.get(row.r2_key);
   const opened = object ? await openBytes(keys.aes, copyAad(userId, machineKey, sessionId), new Uint8Array(await object.arrayBuffer())) : null;
   if (!opened) {
     logCloud("cloud.session_copy_unreadable", { userId, machineKey, sessionId });
+    if (object) storageAccessFailed("session", "unreadable");
+    else await checkMissingObject("session", async () => (await read())?.r2_key === row.r2_key && !await sessionDeleted(env, userId, sessionId));
     return fail("copy_unreadable", "This session copy can't be read right now.", 503);
   }
   const value = JSON.parse(decoder.decode(opened)) as { format?: string; text?: string };
@@ -630,6 +686,7 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
       // A newer save replaced the copy (and its object) since the read: read it again.
       if ((await rowAt(machineKey))?.r2_key !== source.r2_key) continue;
       logCloud("cloud.session_copy_unreadable", { userId, machineKey, sessionId });
+      storageAccessFailed("session", object ? "unreadable" : "missing");
       return fail("copy_unreadable", "This session copy can't be read right now.", 503);
     }
     // This move's own object: no other move, and no save of the new computer's own copy, writes it.

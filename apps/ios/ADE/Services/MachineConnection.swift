@@ -10,18 +10,13 @@ func syncHeartbeatSentAt() -> String {
   syncHeartbeatFormatter.string(from: Date())
 }
 
-/// One light "roster" connection to a paired machine that is NOT the focused
-/// machine. It never replicates the project database and never switches the
-/// machine's project: it keeps the machine-wide roster live (every project's
-/// lanes and chats), streams the chats the user opens from it, and sends
-/// commands for those chats. The focused machine's full connection stays in
-/// `SyncService`.
+/// Live account connection for roster, chat, file and command traffic.
+/// The project subscription, when requested, is managed by SyncService.
 ///
-/// Rules this class relies on (see `.ade/plans/phase-2-3-design.md`):
 /// - The host keeps one socket per phone per machine, and a newer hello closes
 ///   the older one. `SyncService.fleetBlockedMachineKeys` and
 ///   `fleetHelloOnHold` are checked right before the hello is sent, so a roster
-///   hello never reaches the focused machine.
+///   hello never reaches the workspace owner.
 /// - The hello says `syncRole: "roster"`. A host that does not advertise the
 ///   `rosterPeer` feature would replicate its database to this socket, so the
 ///   connection closes at once and the machine shows "update ADE".
@@ -29,7 +24,7 @@ func syncHeartbeatSentAt() -> String {
 final class MachineConnection {
   enum Phase: Equatable {
     /// Not running (paused by the fleet, the app is in the background, or the
-    /// machine is focused).
+    /// machine is workspace).
     case idle
     case connecting
     case live
@@ -86,13 +81,14 @@ final class MachineConnection {
   private(set) var supportsMachineDesktop = false
   private(set) var supportsMacDesktopControl = false
   private(set) var supportsChatStreaming = false
+  private(set) var supportsConnectionRoutes = false
   private(set) var supportsChatLogV2 = false
   private(set) var supportsChatHistoryPaging = false
   private(set) var supportsChatHistoryPageBySequence = false
   /// The host answers `project_set_icon_request`.
   private(set) var supportsProjectIcon = false
   /// The host streams terminals of any open project to this socket
-  /// (`rosterTerminal`), so a terminal opens here without a focus switch.
+  /// (`rosterTerminal`), so a terminal opens here without a workspace change.
   private(set) var supportsRosterTerminal = false
   private(set) var commandDescriptors: [SyncRemoteCommandDescriptor] = [] {
     didSet { commandDescriptorsByAction = syncCommandDescriptorIndex(commandDescriptors) }
@@ -167,10 +163,12 @@ final class MachineConnection {
   private(set) var presentedRouteKind: SyncConnectionRouteKind?
   /// The address the live socket dialed (nil while not live). A side channel
   /// to this machine (the Apple device video) resolves against it, never
-  /// against the focused machine's address.
+  /// against the workspace owner's address.
   private(set) var liveAddress: String?
   /// When the current link went live, for the drop report's age.
-  private var liveSinceUptime: TimeInterval?
+  private(set) var liveSinceUptime: TimeInterval?
+  /// Changes on every successful hello, even for a redial within a single run.
+  private(set) var linkRevision: UInt64 = 0
   /// The socket this phone closed itself for heartbeat silence. Its close is
   /// explained, so the drop report skips it.
   private weak var heartbeatClosedSocket: URLSessionWebSocketTask?
@@ -221,7 +219,7 @@ final class MachineConnection {
   }
 
   /// `RosterCacheStore` key of this machine's offline roster (shared with the
-  /// focused connection's cache for the same machine).
+  /// project connection's cache for the same machine).
   private let rosterCacheKey: String?
 
   init(
@@ -240,6 +238,11 @@ final class MachineConnection {
     self.rosterCacheKey = cacheKey
     self.rosterProjects = cacheKey.map(RosterCacheStore.shared.roster(for:)) ?? []
     self.hostName = nonEmptyTrimmed(profile.hostName)
+    if let saved = SyncSavedActions.load(machineKey) {
+      commandDescriptors = saved.descriptors
+      commandDescriptorsByAction = syncCommandDescriptorIndex(saved.descriptors)
+      commandRoutingDigest = saved.digest
+    }
   }
 
   var isLive: Bool { phase == .live && socket != nil }
@@ -411,7 +414,7 @@ final class MachineConnection {
     while !Task.isCancelled, generation == runGeneration {
       guard let syncService else { return }
       guard mayDial(syncService) else {
-        // The focused connection holds this machine (or has a socket whose
+        // The project connection holds this machine (or has a socket whose
         // machine is not known yet). Wait for the fleet to decide.
         try? await Task.sleep(nanoseconds: 1_000_000_000)
         continue
@@ -482,7 +485,7 @@ final class MachineConnection {
       } catch is CancellationError {
         guard generation == dialGeneration, !Task.isCancelled else { return }
         if !mayDial(syncService) {
-          // Transient hold (for example while the focused connection handshakes):
+          // Transient hold (for example while the project connection handshakes):
           // re-enter the `mayDial` wait without burning the retry budget.
           continue
         }
@@ -556,6 +559,7 @@ final class MachineConnection {
     supportsMachineDesktop = (negotiation.features?["machineDesktop"] as? [String: Any])?["version"] as? Int == 1
     supportsMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
     supportsChatStreaming = featureEnabled("chatStreaming", "chat_streaming")
+    supportsConnectionRoutes = featureEnabled("connectionRoutes", "connection_routes")
     supportsChatHistoryPaging = featureEnabled("chatHistoryPaging", "chat_history_paging")
     supportsChatLogV2 = featureEnabled("chatLogV2", "chat_log_v2")
     supportsChatHistoryPageBySequence = featureEnabled("chatHistoryPageBySequence", "chat_history_page_by_sequence")
@@ -575,8 +579,11 @@ final class MachineConnection {
       cachedDescriptors: commandDescriptors,
       cachedDigest: commandRoutingDigest
     )
-    commandDescriptors = decodedCommandRouting.descriptors
-    commandRoutingDigest = decodedCommandRouting.digest
+    if commandRoutingDigest != decodedCommandRouting.digest || commandDescriptors != decodedCommandRouting.descriptors {
+      commandDescriptors = decodedCommandRouting.descriptors
+      commandRoutingDigest = decodedCommandRouting.digest
+      SyncSavedActions(descriptors: commandDescriptors, digest: commandRoutingDigest).save(machineKey)
+    }
     if let brain = payload["brain"] as? [String: Any],
        let name = nonEmptyTrimmed(brain["deviceName"] as? String) {
       hostName = name
@@ -592,6 +599,7 @@ final class MachineConnection {
     liveRouteKind = syncConnectionRouteKind(result.address)
     presentedRouteKind = liveRouteKind
     liveAddress = result.address
+    linkRevision &+= 1
     liveSinceUptime = ProcessInfo.processInfo.systemUptime
     lastInboundUptime = ProcessInfo.processInfo.systemUptime
     lastUpdateAt = Date()
@@ -610,7 +618,7 @@ final class MachineConnection {
     restoreChatSubscriptions()
     restoreTerminalSubscriptions()
     // Over the relay the host closes this socket when the account proof in
-    // the hello expires (about a minute). Renew it like the focused
+    // the hello expires (about a minute). Renew it like the workspace
     // connection does, or every relay-connected machine drops and redials
     // once a minute.
     if syncIsTrustedRelayRoute(result.address),
@@ -708,7 +716,7 @@ final class MachineConnection {
     }
   }
 
-  /// This computer was live over the focused link since.
+  /// This computer was live over the project link since.
   func forgetDrop() {
     guard linkHoldTask == nil else { return }
     linkDroppedAt = nil
@@ -821,6 +829,9 @@ final class MachineConnection {
     generation loopGeneration: UInt64
   ) {
     guard socket === task, generation == loopGeneration else { return }
+    if let reason = syncFrameDecodeFailure(error) {
+      CrashReporting.reportSyncFailure(.fleetFrame, reason: reason, outcome: "receive_stopped")
+    }
     machineConnectionLog.error(
       "fleet frame failed machine=\(self.machineKey, privacy: .public) error=\(String(describing: error), privacy: .public)"
     )
@@ -895,7 +906,7 @@ final class MachineConnection {
     case "command_result", "chat_history", "chat_history_page", "chat_tool_result", "file_response", "relay_reauthorize_result",
          "project_set_icon_result", "roster_chats", "terminal_snapshot", "terminal_history",
          // The project actions Start on and Add project send to a computer
-         // that is not the primary.
+         // that is not the workspace owner.
          "project_browse_result", "project_default_parent_dir", "project_open_result",
          "project_create_result", "project_clone_result", "project_forget_result",
          "project_list_my_github_repos_result":
@@ -1066,6 +1077,7 @@ final class MachineConnection {
     projectId: String? = nil,
     timeoutNanoseconds: UInt64,
     timeoutMessage: String,
+    disconnectOnTimeout: Bool = true,
     accept: ((Any) throws -> Void)? = nil,
     lateWriteAction: String? = nil,
     lateWriteMachineName: String? = nil
@@ -1092,7 +1104,7 @@ final class MachineConnection {
         let timeoutTask = Task { @MainActor [weak self] in
           try? await Task.sleep(nanoseconds: timeoutNanoseconds)
           guard !Task.isCancelled else { return }
-          self?.handleRequestTimeout(requestId: requestId, timeoutMessage: timeoutMessage)
+          self?.handleRequestTimeout(requestId: requestId, timeoutMessage: timeoutMessage, disconnectOnTimeout: disconnectOnTimeout)
         }
         pending[requestId] = PendingRequest(
           continuation: continuation,
@@ -1119,7 +1131,7 @@ final class MachineConnection {
     }
   }
 
-  private func handleRequestTimeout(requestId: String, timeoutMessage: String) {
+  private func handleRequestTimeout(requestId: String, timeoutMessage: String, disconnectOnTimeout: Bool) {
     if let pendingRequest = pending[requestId], let lateWrite = pendingRequest.lateWrite {
       recordLateWriteWaiter(requestId: requestId, waiter: lateWrite)
       resolve(
@@ -1133,7 +1145,7 @@ final class MachineConnection {
     // socket has actually been silent; a slow/busy cellular link still carrying
     // frames should not tear itself down because one heavy command timed out.
     if syncRequestTimeoutRecoveryAction(
-      disconnectOnTimeout: true,
+      disconnectOnTimeout: disconnectOnTimeout,
       now: ProcessInfo.processInfo.systemUptime,
       lastInboundMessageAt: lastInboundUptime > 0 ? lastInboundUptime : nil
     ) == .probeTransport {
@@ -1174,7 +1186,7 @@ final class MachineConnection {
 
   /// A write on this machine answered after this link's client wait ran out.
   /// It is this machine's result: refresh this machine's roster so its lanes
-  /// and chats show the write. Never the focused machine's banner or
+  /// and chats show the write. Never the workspace owner's banner or
   /// projections, which describe another computer.
   private func applyLateWriteResult(waiter: LateWriteWaiter, result: Result<Any, Error>) {
     switch result {
@@ -1269,15 +1281,19 @@ final class MachineConnection {
     timeoutNanoseconds: UInt64? = nil,
     /// A start's own id for a create (`SyncService.sendCommand`): the host's
     /// ledger answers a repeat with the first call's result.
-    commandId: String? = nil
+    commandId: String? = nil,
+    queueWhenOffline: Bool = false,
+    failurePolicy: SyncAttemptedLiveFailurePolicy = .preserveForManualRetry,
+    disconnectOnTimeout: Bool = true
   ) async throws -> Any {
+    try checkConnectionRouteSupport(action: action, args: args)
     let commandId = commandId ?? UUID().uuidString
     let holdLateWrite = syncShouldHoldLateWriteResult(
       action: action,
       args: args,
       policy: commandDescriptor(for: action)?.policy,
-      queueWhenOffline: false,
-      attemptedLiveFailurePolicy: .preserveForManualRetry
+      queueWhenOffline: queueWhenOffline,
+      attemptedLiveFailurePolicy: failurePolicy
     )
     let machineName = syncService?.machineFleet?.machine(for: machineKey)?.name
       ?? hostName
@@ -1294,6 +1310,7 @@ final class MachineConnection {
       requestId: commandId,
       timeoutNanoseconds: timeoutNanoseconds ?? SyncRequestTimeout.commandTimeoutNanoseconds(for: action),
       timeoutMessage: SyncRequestTimeout.message,
+      disconnectOnTimeout: disconnectOnTimeout,
       lateWriteAction: holdLateWrite ? action : nil,
       lateWriteMachineName: holdLateWrite ? machineName : nil
     )
@@ -1309,7 +1326,8 @@ final class MachineConnection {
       payload: ["action": action, "args": args],
       projectId: projectId,
       timeoutNanoseconds: SyncRequestTimeout.defaultTimeoutNanoseconds,
-      timeoutMessage: SyncRequestTimeout.message
+      timeoutMessage: SyncRequestTimeout.message,
+      disconnectOnTimeout: action != "readArtifact" && action != "readArtifactRange"
     )
     if let response = raw as? [String: Any], let ok = response["ok"] as? Bool, ok == false {
       let message = (response["error"] as? [String: Any])?["message"] as? String ?? "File request failed."
@@ -1362,7 +1380,7 @@ final class MachineConnection {
   // MARK: - Relay authorization
 
   /// Keeps a relay socket's account proof fresh with the same loop the
-  /// focused connection runs (`syncRunRelayReauthorizationLoop`). When it
+  /// project connection runs (`syncRunRelayReauthorizationLoop`). When it
   /// stops (an account change, or retries past the lease) the host closes the
   /// socket at expiry and the run loop redials.
   private func startRelayReauthorization(lease: SyncRelayAuthorizationLease, generation leaseGeneration: UInt64) {
@@ -1505,23 +1523,42 @@ final class MachineConnection {
   /// Fetch chats the head rows leave out, by id. Returns true when any arrived.
   @discardableResult
   func loadRosterChats(projectId: String, ids: [String]) async -> Bool {
+    await loadRosterChats(projectId: projectId, ids: ids, scope: nil) == .loaded
+  }
+
+  /// Missing parents use the same by-id read as a deep link, but only
+  /// while the opening project still owns a partial roster. A real empty
+  /// answer is final. Only a failed read merits a bounded retry.
+  func loadRosterChats(
+    projectId: String, ids: [String], scope: MissingParentReadScope?
+  ) async -> RosterChatsLoadOutcome {
     let wanted = ids.filter { !$0.isEmpty }
-    guard !wanted.isEmpty, presentedLink.showsLive,
-          let project = rosterProjects.first(where: { $0.projectId == projectId }),
-          project.chatTotal != nil,
-          let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
-          page.projectId == projectId,
-          !page.chats.isEmpty
-    else { return false }
+    func current() -> Bool {
+      guard let scope else { return true }
+      return !Task.isCancelled && isCurrentReadScope(scope) && hasMoreOlderRosterChats(projectId: projectId)
+    }
+    guard !wanted.isEmpty, current() else { return .unavailable }
+    // request() waits through a resume on this existing connection.
+    guard presentedLink.showsLive else { return .unavailable }
+    guard let project = rosterProjects.first(where: { $0.projectId == projectId }),
+          project.chatTotal != nil else { return .unavailable }
+    guard let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted, "includeAncestors": true])
+    else { return current() ? .retryable : .unavailable }
+    guard current(), page.projectId == projectId, !page.chats.isEmpty else { return .unavailable }
     RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     onChange?()
-    return true
+    return .loaded
+  }
+
+  private func isCurrentReadScope(_ scope: MissingParentReadScope) -> Bool {
+    guard let syncService, scope.isCurrent(in: syncService) else { return false }
+    return syncService.machineFleet?.connection(for: machineKey) === self
   }
 
   /// A chat the roster leaves out, found as `SyncService.findUnlistedChat`
-  /// finds one on the focused computer: by id, then in the list as it is now.
+  /// finds one on the workspace owner: by id, then in the list as it is now.
   func findUnlistedChat(_ sessionId: String) async {
     if await loadUnlistedChat(sessionId) { return }
     requestRosterSnapshot()
@@ -1564,7 +1601,7 @@ final class MachineConnection {
       guard generation == rosterOlderChatsGeneration,
             accountGeneration == syncService?.accountDataGeneration
       else { return nil }
-      return page
+      return page?.excludingIdentityChats()
     } catch {
       return nil
     }
@@ -1581,6 +1618,7 @@ final class MachineConnection {
     guard !rosterAnswered else { return }
     rosterAnswered = true
     onChange?()
+    syncService?.ownerRosterReady(machineKey)
   }
 
   private func applyRosterSnapshot(_ snapshot: RemoteRosterSnapshotPayload) {
@@ -2113,7 +2151,7 @@ final class MachineConnection {
     registry.routeLive(decoded, key: key)
     // A change made somewhere else (model, effort, access mode, title) and a
     // move's state notices also update the chat's cached summary, as they do
-    // for chats on the focused machine.
+    // for chats on the workspace owner.
     syncService?.applyChatSessionMetaModeUpdateIfNeeded(envelope: decoded.envelope, rawPayload: dict)
     syncService?.applyCrossMachineHandoffNoticeIfNeeded(sessionId: sessionId, rawPayload: dict)
   }

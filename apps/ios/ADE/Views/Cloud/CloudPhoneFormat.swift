@@ -57,17 +57,25 @@ struct CloudHoursNote: Hashable {
 func cloudFreeGithubLine(_ account: CloudPhoneAccount) -> String? {
   guard let github = account.freePlan?.github, let state = github.state else { return nil }
   let words = CloudBalanceWords(account)
+  let trimmedLogin = github.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let atLogin = (trimmedLogin?.isEmpty == false) ? "@\(trimmedLogin!.replacingOccurrences(of: "^@", with: "", options: .regularExpression))" : nil
   switch state {
   case "no_github":
     guard account.needsGitHubForFreeCredits else { return nil }
     return "Free cloud computers are available after GitHub verification."
   case "too_new":
+    let who = atLogin.map { "GitHub account \($0)" } ?? "Your GitHub account"
+    let refused = account.freePlan?.state == "refused"
+    let switchHint = refused ? "" : " Switch to another GitHub account to start now."
     if let at = github.oldEnoughAt {
-      return "Your GitHub account is new, so \(words.free) start on \(cloudFreeGithubDay(at))."
+      return "\(who) is under 30 days old, so \(words.free) start on \(cloudFreeGithubDay(at)).\(switchHint)"
     }
-    return "Your GitHub account is new, so \(words.free) start when it is 30 days old."
+    return "\(who) is under 30 days old, so \(words.free) start when it is 30 days old.\(switchHint)"
   case "used":
-    return "This GitHub account already gives another \(Brand.name) account its \(words.free), so the free plan has no \(words.unit) here."
+    let who = atLogin.map { "GitHub account \($0)" } ?? "This GitHub account"
+    let refused = account.freePlan?.state == "refused"
+    let switchHint = refused ? "" : " Switch to a different GitHub account (at least 30 days old)."
+    return "\(who) already unlocked a free plan on another \(Brand.name) account, so the free plan has no \(words.unit) here.\(switchHint)"
   case "checking":
     return "\(Brand.name) couldn't check your GitHub account just now. It tries again in a few minutes."
   default:
@@ -195,10 +203,18 @@ struct CloudIdleDeletingWords: Equatable {
       losesOutsideLane = false
       return
     }
-    kept = laneName != nil
-      ? "The lane, its chats, and its work that isn't on GitHub"
-      : "Its work that isn't on GitHub"
+    let freeHardDelete = entry.deleteEvenIfUnsaved == true
+    kept = freeHardDelete
+      ? (laneName != nil
+          ? "The lane, saved chats, and any work already saved in \(Brand.cloudName)"
+          : "Any work already saved in \(Brand.cloudName)")
+      : (laneName != nil
+          ? "The lane, its chats, and its work that isn't on GitHub"
+          : "Its work that isn't on GitHub")
     var lost: [String] = []
+    if freeHardDelete {
+      lost.append("Recent unpushed changes or unsaved chats if an automatic save couldn't finish on the Free plan.")
+    }
     if let ignored = entry.ignoredFiles {
       if let list = cloudIgnoredFilesList(ignored) {
         lost.append("\(list) (git ignores \(ignored.paths.count + ignored.more == 1 ? "it" : "them"))")
@@ -347,8 +363,16 @@ func cloudPhoneWords(_ message: String?) -> String? {
   // Preserve the non-billing GitHub remedy when a server refusal offers
   // "Connect GitHub or add a card …" before stripping purchase sentences.
   let rewritten = message.replacingOccurrences(
-    of: #"connect github or add a card"#,
-    with: "Connect GitHub",
+    of: #"(switch to [^.,!?]*github account),?\s+or add a card(?:\s*\(no charge\))?"#,
+    with: "$1",
+    options: [.regularExpression, .caseInsensitive]
+  ).replacingOccurrences(
+    of: #"(connect github),?\s+or add a card(?:\s*\(no charge\))?"#,
+    with: "$1",
+    options: [.regularExpression, .caseInsensitive]
+  ).replacingOccurrences(
+    of: #",?\s+or a payment card"#,
+    with: "",
     options: [.regularExpression, .caseInsensitive]
   )
   let purchase = [
@@ -784,15 +808,24 @@ func cloudBorrowedDeleteSentence(
   subject: CloudBorrowedDeleteSubject
 ) -> String? {
   guard !borrowed.isEmpty else { return nil }
+  let laneOwned = borrowed.contains { $0.isLaneBorrowed }
+  let onlyLaneOwned = borrowed.allSatisfy(\.isLaneBorrowed)
   let owner: String
   switch subject {
   case .chat: owner = "this chat borrowed"
   case .sideChat: owner = "the side chat borrowed"
   case .chats: owner = "these chats borrowed"
   case .session: owner = "this session borrowed"
-  case .lane: owner = "this lane's chats borrowed"
-  case .lanes: owner = "these lanes' chats borrowed"
-  case .computer: owner = "this computer's chats borrowed"
+  case .lane:
+    owner = laneOwned
+      ? (onlyLaneOwned ? "this lane borrowed" : "this lane or its chats borrowed")
+      : "this lane's chats borrowed"
+  case .lanes:
+    owner = laneOwned
+      ? (onlyLaneOwned ? "these lanes borrowed" : "these lanes or their chats borrowed")
+      : "these lanes' chats borrowed"
+  case .computer:
+    owner = laneOwned ? "this computer's lane or chats borrowed" : "this computer's chats borrowed"
   case .scout: owner = "this scout borrowed"
   }
   return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). \(cloudBorrowedFilesGo(borrowed.count))"
@@ -814,8 +847,14 @@ enum CloudBorrowedDeleteWords {
     ownComputer.map { "This chat and its \($0) stay." } ?? "This chat and the code on its machine stay."
   }
 
+  /// What stays when a lane owns the borrowed runner: the lane and every chat in it.
+  static func laneStays(ownComputer: String?) -> String {
+    ownComputer.map { "This lane, its chats and its \($0) stay." } ?? "This lane and its chats stay."
+  }
+
   /// In a list of computers.
   static let borrowerStays = "The chat that borrowed it stays."
+  static let laneBorrowerStays = "The lane that borrowed it stays."
 
   static func message(stays: String) -> String {
     "\(cloudBorrowedFilesGo(1)) It stops and uses no more credits. \(stays)"
@@ -823,6 +862,7 @@ enum CloudBorrowedDeleteWords {
 
   /// Where only the computer goes and no price shows (the computer limit).
   static let goes = "\(cloudBorrowedFilesGo(1)) \(borrowerStays)"
+  static let laneGoes = "\(cloudBorrowedFilesGo(1)) \(laneBorrowerStays)"
 }
 
 /// "the DAEX Cloud Mac", "the DAEX Cloud computer and DAEX Cloud Mac".
@@ -832,16 +872,6 @@ private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
   if macCount == borrowed.count { return "the \(macCount) \(CloudMacWords.name)s" }
   if macCount == 1, borrowed.count == 2 { return "the \(Brand.cloudName) computer and \(CloudMacWords.name)" }
   return "the \(borrowed.count) \(Brand.cloudName) computers"
-}
-
-/// What a Lead's delete question says of borrowed computers: its own go either
-/// way, its threads' only with the threads.
-func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
-  let sentences = [
-    cloudBorrowedDeleteSentence(lead, subject: .chat),
-    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
-  ].compactMap { $0 }
-  return sentences.isEmpty ? nil : sentences.joined(separator: " ")
 }
 
 /// Prepends `cloudBorrowedDeleteSentence` before `base` when `borrowed` is non-empty,
@@ -1077,6 +1107,26 @@ extension CloudPhoneAccount {
   var needsGitHubForFreeCredits: Bool {
     freeGithubGate != "open" && freeRulesApply && hours.leftMilli <= 0
       && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
+  }
+
+  /// True when the connected GitHub account is held (`used` or `too_new`) and switching GitHub accounts can lift it.
+  var hasSwitchableGitHubHold: Bool {
+    freeRulesApply && freePlan?.state != "refused"
+      && (freePlan?.github?.state == "used" || freePlan?.github?.state == "too_new")
+  }
+
+  /// True when an admitted account has a linked GitHub login that is still under 30 days old
+  /// (`oldEnoughAt != nil`), so verification/network limits require switching to another GitHub account.
+  var hasYoungGitHubLogin: Bool {
+    guard let gh = freePlan?.github,
+          let login = gh.githubLogin?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !login.isEmpty else { return false }
+    return gh.oldEnoughAt != nil
+  }
+
+  /// True when connecting or switching GitHub is the direct recovery action for held free credits.
+  var hasActionableGitHubHoldForFreeCredits: Bool {
+    needsGitHubForFreeCredits || (hasSwitchableGitHubHold && hours.leftMilli <= 0)
   }
 
   /// The period total stays constant as invite credits are spent.

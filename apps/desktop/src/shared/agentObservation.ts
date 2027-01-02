@@ -812,7 +812,7 @@ function(inputArg) {
     const label = labelFor(hit);
     const sel = selectorFor(hit);
     const parts = [role || tag, label ? JSON.stringify(label.slice(0, 60)) : null, sel ? "(" + sel + ")" : null].filter(Boolean);
-    return { reachable: false, blocker: parts.join(" ") || tag, blockerFading: isFadingOut(hit, ctx) };
+    return { reachable: false, blocker: parts.join(" ").replace(/\s+/g, " ").trim() || tag, blockerFading: isFadingOut(hit, ctx) };
   };
   const centerReachable = (node, ctx) => targetReachability(node, ctx).reachable;
   const findByIdInRoot = (node, id) => {
@@ -1599,10 +1599,12 @@ function(inputArg) {
     }
     return cursorMatch;
   };
-  // Exact match wins; then the smaller own text (a row beats the list holding
-  // it); then the smaller box; then the deeper element.
+  // Exact match wins; then visible shown text over aria-label/declared-only
+  // controls; then the smaller matched text (a row beats the list holding it);
+  // then the smaller box; then the deeper element.
   const betterTextMatch = (candidate, incumbent) => {
     if (candidate.exact !== incumbent.exact) return candidate.exact;
+    if (candidate.hasShownText !== incumbent.hasShownText) return candidate.hasShownText;
     if (candidate.length !== incumbent.length) return candidate.length < incumbent.length;
     if (candidate.area !== incumbent.area) return candidate.area < incumbent.area;
     return candidate.depth > incumbent.depth;
@@ -1694,9 +1696,15 @@ function(inputArg) {
       const exactOwn = shown === needle;
       const exactDeclared = declared === needle;
       const isExact = hay === needle || exactLabel || exactOwn || exactDeclared;
+      const hasShownText = shown.length > 0 && shown.includes(needle);
+      const rawOwnLength = ownText(entry.node).length;
+      const effectiveLength = hasShownText
+        ? (rawOwnLength > 0 ? rawOwnLength : shown.length)
+        : (declared.length || hay.length || Number.MAX_SAFE_INTEGER);
       const score = {
         exact: isExact,
-        length: ownText(entry.node).length,
+        hasShownText,
+        length: effectiveLength,
         depth: elementDepth(entry.node),
         area: elementArea(entry.node, entry.ctx),
       };
@@ -1744,15 +1752,15 @@ function(inputArg) {
       return best ? { ...best, exactTies } : null;
     };
     const wholePage = () => scopes || contexts.map((ctx) => ({ node: ctx.root, ctx }));
-    let textBest = smallestShownText(includesBest
-      ? [{ node: includesBest.entry.node, ctx: includesBest.entry.ctx }]
-      : wholePage());
+    // Search all visible text in scope so a partial aria-label or wider control
+    // never short-circuits past real visible text elsewhere on the page.
+    const textBest = smallestShownText(wholePage());
     if (textBest) {
       if (!allowAmbiguousText && textBest.exactTies && textBest.exactTies.length > 1) {
         const tieClickables = [];
         const seenClickable = new Set();
         for (const tie of textBest.exactTies) {
-          const clickable = closestClickable(tie.node, tie.ctx) || tie.node;
+          const clickable = visibilityOnly ? tie.node : (closestClickable(tie.node, tie.ctx) || tie.node);
           if (!seenClickable.has(clickable)) {
             seenClickable.add(clickable);
             tieClickables.push({ node: clickable, ctx: tie.ctx });
@@ -1761,28 +1769,23 @@ function(inputArg) {
         const distinctTies = innermostEntries(tieClickables);
         if (distinctTies.length > 1) return { error: describeAmbiguous(distinctTies) };
       }
-      if (!visibilityOnly) {
-        const clickable = closestClickable(textBest.node, textBest.ctx);
-        if (clickable) return { node: clickable, ctx: textBest.ctx };
+      if (visibilityOnly) {
+        return { node: textBest.node, ctx: textBest.ctx };
       }
+      const clickable = closestClickable(textBest.node, textBest.ctx);
+      if (clickable) return { node: clickable, ctx: textBest.ctx };
+      // Visible text has no clickable ancestor: an exact visible match still
+      // beats a partial aria-label-only control, while a real visible-text
+      // control beats a non-clickable partial match.
+      if (includesBest && includesBest.score.hasShownText) return includesBest.entry;
+      if (textBest.length === needle.length) return { node: textBest.node, ctx: textBest.ctx };
+      if (includesBest && declaredText(includesBest.entry.node).includes(needle)) return includesBest.entry;
+      return { node: textBest.node, ctx: textBest.ctx };
     }
-    if (includesBest && !textBest) {
-      // No shown text in the control carries the needle: it matched on text
-      // nobody can see (display:none content). Its own declared name (an icon
-      // button's aria-label) still counts. Anything else would put a click at
-      // its center, on whatever happens to be there; look for the text where
-      // it is shown instead.
-      if (declaredText(includesBest.entry.node).includes(needle)) return includesBest.entry;
-      textBest = smallestShownText(wholePage());
-      if (textBest && !visibilityOnly) {
-        const clickable = closestClickable(textBest.node, textBest.ctx);
-        if (clickable) return { node: clickable, ctx: textBest.ctx };
-      }
-    } else if (includesBest) {
+    if (includesBest && declaredText(includesBest.entry.node).includes(needle)) {
       return includesBest.entry;
     }
-    // A heading or status line ("Count: 3") that a wait or an assert must find.
-    return textBest ? { node: textBest.node, ctx: textBest.ctx } : null;
+    return null;
   };
   const targetFromLocate = () => {
     if (!locate) return null;

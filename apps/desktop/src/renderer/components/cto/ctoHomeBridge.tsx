@@ -43,7 +43,7 @@ export type CtoHomeBridge = {
   previewSystemPrompt(): Ret<CtoIpc["previewSystemPrompt"]>;
   refreshContext(): Ret<CtoIpc["refreshContext"]>;
   getSummary(args: Arg<ChatIpc["getSummary"]>): Ret<ChatIpc["getSummary"]>;
-  listEventWaits(args: { sessionId: string }): Ret<ChatIpc["listEventWaits"]>;
+  listEventWaits(args: { sessionId: string; includeHistory?: boolean }): Ret<ChatIpc["listEventWaits"]>;
   cancelEventWait(args: { sessionId: string; id: string }): Ret<ChatIpc["cancelEventWait"]>;
   listScheduledWork(args: Arg<ChatIpc["listScheduledWork"]>): Ret<ChatIpc["listScheduledWork"]>;
   setScheduledWorkItemPaused(args: Arg<ChatIpc["setScheduledWorkItemPaused"]>): Ret<ChatIpc["setScheduledWorkItemPaused"]>;

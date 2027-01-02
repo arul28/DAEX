@@ -40,7 +40,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
   private let agentHold = DeviceAgentHold()
   /// A sentence the view flashes once (control ended, an input refused).
   @Published private(set) var notice: String?
-  /// The machine the lane lives on, when it is not the focused one.
+  /// The machine the lane lives on, when it is not the workspace owner.
   @Published private(set) var machineName: String?
   /// The emulator is not running: the ticket was refused, or the status says so.
   @Published private(set) var deviceOff = false

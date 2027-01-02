@@ -361,8 +361,12 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     // The full CLI words the refusal (and its did-you-mean).
     return { handled: false };
   }
-  // (The full CLI also checks that the planner took a named scheme or configuration.)
-  if (plan.ask || plan.help || plan.laneId || plan.planId || plan.timeoutMs || plan.scheme || plan.configuration) return { handled: false };
+  // The full CLI checks that the planner understood a named target, scheme or configuration.
+  if (plan.ask || plan.targetPreference || plan.help || plan.laneId || plan.planId || plan.timeoutMs || plan.scheme || plan.configuration) return { handled: false };
+  // The full CLI reads this chat's device source and checks the planner
+  // acknowledged its stable key before returning any simulator steps.
+  if ((plan.intent === "preview" || plan.intent === "test")
+    && (env.ADE_CHAT_SESSION_ID?.trim() || env.DAEX_CHAT_SESSION_ID?.trim())) return { handled: false };
   if (plan.projectRoot && leadingProjectRoot) return { handled: false };
   // `--project-root <folder>` names the app folder wherever it is typed (before
   // `apple` or after `plan`), as `applePlanFolderRoot` reads it. A folder that
@@ -429,7 +433,7 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     const value = (result.structuredContent ?? result).result;
     if (value?.intent !== plan.intent || !value.planId) return { handled: false };
     const output = text ? formatApplePlanText(value) : JSON.stringify(value, null, 2);
-    return { handled: true, stdout: `${output}\n` };
+    return { handled: true, stdout: `${output}\n`, exitCode: value.mode === "wait" || value.answerWait ? 3 : 0 };
   });
 }
 
@@ -457,6 +461,8 @@ async function readRuntimeStatus(text: boolean): Promise<CliFastPathResult> {
 }
 
 async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
+  // Mac routing and its per-command overrides are resolved by the full CLI.
+  if (argv.includes("--mac-app")) return { handled: false };
   const env = process.env;
   const lane = env.ADE_LANE_ID?.trim();
   const chat = env.ADE_CHAT_SESSION_ID?.trim();

@@ -91,6 +91,8 @@ export type ChatTurnStatusSnapshot = {
   modelId?: string;
   /** Present when the id names a tracked CLI terminal rather than a chat. */
   cliSession?: CliSessionFacts;
+  /** A CLI sign-in hold requires a person, so an unattended wait must stop. */
+  pendingInputUserOnly?: boolean;
   /**
    * Another live brain runs this chat. The answering brain cannot see that
    * turn, so it reports the chat busy rather than idle: an "idle" here is what

@@ -8,6 +8,7 @@ import type {
   AutomationRuleDraft,
   AutomationRuleSummary,
 } from "../../../../shared/types";
+import { BRAND } from "../../../../shared/brand";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
 import { inputCls } from "../designTokens";
@@ -33,7 +34,7 @@ export type RuleMachineView = {
   isActiveBinding: boolean;
 };
 
-/** Provenance axis for the list: everything, the CTO's rules, or handoffs. */
+/** Provenance axis for the list: everything, Scout rules, or handoffs. */
 export type RuleOriginFilter = "all" | "cto" | "handoff";
 
 export const RULE_ORIGIN_FILTERS: ReadonlyArray<{
@@ -42,7 +43,7 @@ export const RULE_ORIGIN_FILTERS: ReadonlyArray<{
   hint: string;
 }> = [
   { key: "all", label: "All", hint: "Every automation in this project." },
-  { key: "cto", label: "By CTO", hint: "Automations the CTO wrote for you." },
+  { key: "cto", label: "By Scout", hint: `Automations a ${BRAND.BOT_NOUN} wrote for you.` },
   { key: "handoff", label: "Handoffs", hint: "Automations that hand a chat to another model." },
 ];
 
@@ -68,7 +69,7 @@ export function matchesRuleOriginFilter(
   filter: RuleOriginFilter,
 ): boolean {
   if (filter === "all") return true;
-  if (filter === "cto") return ruleOrigin(rule) === "cto";
+  if (filter === "cto") return Boolean(rule.botId) || ruleOrigin(rule) === "cto";
   return ruleHasHandoffAction(rule);
 }
 

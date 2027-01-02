@@ -65,15 +65,15 @@ import {
   type StepResult,
   tryExecIfRunning,
 } from "./jobs";
-import { BOT_COMPUTER_BUSY_MESSAGE, MOVE_UNDONE_DELETE_REASON, liveBotLaunchSql, machineLaunchMinVersion, markDeleteOwed, readLaunch, startMachineLaunch } from "./launches";
+import { BOT_COMPUTER_BUSY_MESSAGE, MOVE_UNDONE_DELETE_REASON, liveBotLaunchSql, machineLaunchMinVersion, readLaunch, startMachineLaunch } from "./launches";
 import { deleteBackupsWithComputer } from "./laneBackups";
 import { MOVE_LEAVES_SENTENCE, moveRoomProblem, moveShrinksTo } from "./moveFit";
 import { askedSize, cloudSizeFor, cloudSizeForTier, isMeteredStatus, isRestingStatus, sizeFactsOf, sizeKeyOf, smallestSizeWith, utcDay, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import { computerDeviceId, scoutsHomedOn } from "./scoutFacts";
 import { hasPendingEdits, movePendingEditsStatements } from "./sessionEditRows";
+import { retireRunnerSourceLinkStatement, retireRunnerTargetLinkStatement } from "./runnerMoveFence";
 import {
-  deleteComputer,
   endFreeWindow,
   handOverQueuedMessagesStatements,
   logCloud,
@@ -88,6 +88,7 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { deleteThroughGate } from "./deleteGate";
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { isUpdateOrRollbackInFlight, readUpdateChannel } from "./updates";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
@@ -286,8 +287,6 @@ type MoveFacts = {
   saveStartedAt?: number;
   saveEndedAt?: number;
   copyStartedAt?: number;
-  /** The pull was asked for more than once: its count of what arrived may be the last one's alone. */
-  pulledAgain?: boolean;
   transferMs?: number;
   /** The new disk is smaller than the old one, so the files are measured before anything stops (`fit`). */
   shrinks?: boolean;
@@ -298,6 +297,8 @@ type MoveFacts = {
   deleteTries?: number;
   /** A Scout lives on the old computer: its data and its home go along (the head comment). Decided in `make`. */
   scouts?: boolean;
+  /** Managed folders and workspace metadata only travel with their borrowed computer. */
+  runner?: boolean;
   /** The device the old computer signed in as, for the Scouts whose home names only that: its account row goes with the computer. */
   sourceDeviceId?: string | null;
   /** Set before the new computer is asked to take the Scouts over: an undo takes back what it took. */
@@ -622,7 +623,7 @@ async function make(env: CloudEnv, job: JobRow, ctx: JobContext, params: MovePar
   if (source.disk_reserved_at != null) return { kind: "wait", delayMs: JOIN_POLL_MS };
   const instance = await ctx.provider.getInstance(source.instance_id);
   const moveDiskGb = moveShrinksTo(source, size);
-  let facts: MoveFacts = { ...factsOf(job), shrinks: moveDiskGb != null };
+  let facts: MoveFacts = { ...factsOf(job), runner: Boolean(source.runner_lane_id || source.runner_chat_id), shrinks: moveDiskGb != null };
   if (facts.scouts == null) {
     const scouts = source.bot_id != null || ((await scoutsHomedOn(env, job.user_id, computerAddress(source, job.source_machine_key)))?.length ?? 0) > 0;
     if (scouts && !mayMoveScouts(source)) return { kind: "fail", error: SCOUTS_NEED_UPDATE, refused: true };
@@ -807,7 +808,7 @@ async function fit(job: JobRow, ctx: JobContext, params: MoveParams): Promise<St
   // Never copied unmeasured: the new disk is smaller, and a full one ends in half a home.
   if (read === "failed" || ctx.now - (job.step_started_at ?? ctx.now) > FIT_WAIT_MAX_MS) return { kind: "fail", error: "DAEX couldn't measure its files." };
   // Not started yet, or its marker went with a restart.
-  if (read === "not_started") await tryExec(ctx, job.source_instance_id!, moveFitStartCommand(job.job_id, { scouts: factsOf(job).scouts }), SHORT_EXEC_MS);
+  if (read === "not_started") await tryExec(ctx, job.source_instance_id!, moveFitStartCommand(job.job_id, factsOf(job)), SHORT_EXEC_MS);
   return { kind: "wait", delayMs: FIT_POLL_MS };
 }
 
@@ -853,7 +854,7 @@ async function serve(env: CloudEnv, job: JobRow, ctx: JobContext, params: MovePa
   // Noted before the pause: whatever happens next, an undo lets its ADE start again.
   facts = { ...facts, pausedAt: facts.pausedAt ?? ctx.now, counted: true };
   await ctx.save({ facts_json: JSON.stringify(facts) });
-  const paused = await ctx.provider.exec(sourceId, pauseAndServeHomeCommand(MOVE_SERVE_PORT, { scouts: facts.scouts }), EXEC_MS);
+  const paused = await ctx.provider.exec(sourceId, pauseAndServeHomeCommand(MOVE_SERVE_PORT, facts), EXEC_MS);
   if (facts.scouts && /^brain_running$/m.test(paused.stdout)) return { kind: "fail", error: "its DAEX didn't stop, so its files can't be copied safely." };
   if (!/started/.test(paused.stdout)) return { kind: "fail", error: "the old computer didn't start handing its files over." };
   return { kind: "next", step: "receive", patch: { facts_json: JSON.stringify(facts), message: copyingMessage(job, params.to) } };
@@ -863,8 +864,7 @@ async function receive(job: JobRow, ctx: JobContext): Promise<StepResult> {
   // The link is made here and handed straight to the new computer: never kept, never logged.
   const signed = await ctx.provider.signedUrl(job.source_instance_id!, { port: MOVE_SERVE_PORT, ttlSeconds: SERVE_LINK_TTL_S });
   const facts = factsOf(job);
-  // Asked for again, it may be a second pull: the new computer restarted, which empties its /tmp, marker and count too.
-  const pull = { copyStartedAt: facts.copyStartedAt ?? ctx.now, ...(facts.copyStartedAt != null ? { pulledAgain: true } : {}) };
+  const pull = { copyStartedAt: facts.copyStartedAt ?? ctx.now };
   await ctx.save({ facts_json: withFacts(job, pull) });
   const started = await ctx.provider.exec(job.target_instance_id!, `${cloudHoldCommand("move", MOVE_HOLD_MS)}\n${receiveHomeOnceCommand(moveArchiveUrl(signed.url), { scouts: facts.scouts })}`, EXEC_MS);
   if (!/started/.test(started.stdout)) return { kind: "fail", error: "the new computer didn't start copying the files." };
@@ -1041,7 +1041,7 @@ async function takeScoutsBack(env: CloudEnv, job: JobRow, ctx: JobContext, sourc
  * provider still names the Scout on it, which would link it again
  * (`botFactsStatement`) once the other one is gone.
  */
-const unlinkBotStatement = (env: CloudEnv, instanceId: string, now: number): D1PreparedStatement =>
+export const unlinkBotStatement = (env: CloudEnv, instanceId: string, now: number): D1PreparedStatement =>
   env.DB.prepare("update cloud_bot_computers set unlinked_at = ? where instance_id = ? and unlinked_at is null").bind(now, instanceId);
 
 /** What clients changed during the move: its chats are the new computer's now. `stays`: the old computer goes on too. */
@@ -1057,7 +1057,7 @@ async function keepSource(env: CloudEnv, job: JobRow, ctx: JobContext, params: M
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, job.source_instance_id!, `${MOVE_UNPAUSE_COMMAND}\n${releaseSourceCommand()}`, SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
-  await env.DB.batch([...tookPlaceStatements(env, job, job.target_instance_id!, ctx.now), unlinkBotStatement(env, job.source_instance_id!, ctx.now)]);
+  await env.DB.batch([...tookPlaceStatements(env, job, job.target_instance_id!, ctx.now), unlinkBotStatement(env, job.source_instance_id!, ctx.now), retireRunnerSourceLinkStatement(env, job)]);
   reportCloudFailure("cloud.move_source_left", { jobId: job.job_id, sourceId: job.source_instance_id });
   return {
     kind: "end",
@@ -1107,7 +1107,8 @@ async function deleteSource(env: CloudEnv, job: JobRow, ctx: JobContext, params:
   const waits = await bringLateScouts(env, job, ctx, params);
   if (waits) return waits;
   try {
-    await deleteComputer(env, ctx.provider, source, { who: "move", reason: "moved" }, ctx.now);
+    const gone = await deleteThroughGate(env, ctx.provider, source, { who: "move", reason: "moved" }, { ask: { at: ctx.now, ownJob: job.job_id, replaced: true, save: "none" } });
+    if (!gone.ok) throw new CloudProviderError(gone.reason, gone.code, 409);
   } catch (error) {
     const tries = (facts.deleteTries ?? 0) + 1;
     logCloud("cloud.move_source_delete_failed", { jobId: job.job_id, tries, code: error instanceof CloudProviderError ? error.code : "unknown" });
@@ -1115,7 +1116,7 @@ async function deleteSource(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     return { kind: "wait", delayMs: DELETE_RETRY_MS, patch: { facts_json: withFacts(job, { deleteTries: tries }) } };
   }
   // Its backups go with its machine key; the lane's stay (the new computer holds the lane now).
-  await deleteBackupsWithComputer(env, source, false).catch((error: unknown) =>
+  await deleteBackupsWithComputer(env, source, { replaced: true }).catch((error: unknown) =>
     reportCloudFailure("cloud.move_backups_left", { jobId: job.job_id, message: error instanceof Error ? error.message : "unknown" }));
   await chargeTarget(env, job, ctx.now);
   return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1 } };
@@ -1136,7 +1137,7 @@ async function confirmDelete(job: JobRow, ctx: JobContext): Promise<StepResult> 
     reportCloudFailure("cloud.move_source_delete_unconfirmed", { jobId: job.job_id, sourceId: job.source_instance_id });
     return next;
   }
-  await ctx.provider.deleteInstance(job.source_instance_id!).catch(() => undefined);
+  // Only the gate asks for a delete: a computer whose row closed because the provider had lost it may hold work.
   return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
 }
 
@@ -1152,7 +1153,7 @@ async function rename(env: CloudEnv, job: JobRow, ctx: JobContext, params: MoveP
       logCloud("cloud.move_rename_failed", { jobId: job.job_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     }),
   ]);
-  const updates: D1PreparedStatement[] = tookPlaceStatements(env, job, targetId, ctx.now);
+  const updates: D1PreparedStatement[] = [...tookPlaceStatements(env, job, targetId, ctx.now), retireRunnerSourceLinkStatement(env, job)];
   if (renamed) {
     updates.push(env.DB.prepare("update cloud_computers set name = ? where instance_id = ?").bind(name, targetId));
   }
@@ -1227,10 +1228,6 @@ async function sourceGone(ctx: JobContext, source: ComputerRow | null): Promise<
   }
 }
 
-/** The copy ended with no file unpacked. An unread count is not a no: the files may be there. Neither is a pull asked for again: it counts only its own. */
-const nothingArrived = async (job: JobRow, ctx: JobContext): Promise<boolean> =>
-  !factsOf(job).pulledAgain && (await tryExec(ctx, job.target_instance_id!, MOVE_RECEIVED_COMMAND, SHORT_EXEC_MS))?.stdout.trim() === "0";
-
 /** The failure's end when the old computer isn't as it was: it was deleted beside the move. */
 async function saySourceGone(job: JobRow, ctx: JobContext, left: string, patch: Parameters<JobContext["save"]>[0] = {}): Promise<void> {
   const gone = `${sourceNameOf(job)} was deleted meanwhile${left}`;
@@ -1274,7 +1271,7 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
   await handOverHeldMessages(env, job, ctx);
   await tryExec(ctx, target.instance_id, cloudReleaseHoldCommand("move"), SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
-  await env.DB.batch(tookPlaceStatements(env, job, target.instance_id, ctx.now));
+  await env.DB.batch([...tookPlaceStatements(env, job, target.instance_id, ctx.now), retireRunnerSourceLinkStatement(env, job)]);
   // `source_deleted`: the lane's messages go to the new computer from now on (`moveMessageRouteOf`).
   await saySourceGone(job, ctx, ", so DAEX kept the new computer with the files that arrived.", { source_deleted: 1 });
   reportCloudFailure("cloud.move_target_kept", { jobId: job.job_id, sourceId: job.source_instance_id, instanceId: target.instance_id });
@@ -1285,12 +1282,15 @@ async function keepTarget(env: CloudEnv, job: JobRow, ctx: JobContext, target: C
  * Undoes a move that stopped before its old computer was deleted: lets the
  * old computer's ADE start again, ends the new computer's launch, deletes the
  * new computer (its account machine row goes with it). A delete the provider
- * refuses is owed (`markDeleteOwed`): the computer is stopped and charges
+ * refuses is owed (`owedDeletes.ts`): the computer is stopped and charges
  * nothing, and the launch sweep tries it every tick until it goes. The new
  * computer stays when the old one is gone and files may have arrived (`keepTarget`).
  */
 async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<boolean> {
-  if (job.source_deleted === 1) return true;
+  if (job.source_deleted === 1) {
+    await retireRunnerSourceLinkStatement(env, job).run();
+    return true;
+  }
   const facts = factsOf(job);
   const source = await sourceOf(env, job);
   if (source && (facts.pausedAt != null || facts.sourceHeld || facts.sourceMarked)) {
@@ -1308,8 +1308,9 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
   const copied = facts.copyStartedAt != null;
   if (copied ? await sourceGone(ctx, source) : !source) {
     const target = await targetOf(env, job);
-    if (copied && target && !await nothingArrived(job, ctx)) return await keepTarget(env, job, ctx, target);
-    await saySourceGone(job, ctx, job.target_instance_id ? " and no files had arrived, so DAEX deleted the new computer too." : ".");
+    // What arrived can't be told for sure, so the new computer stays, with whatever it got.
+    if (copied && target) return await keepTarget(env, job, ctx, target);
+    await saySourceGone(job, ctx, job.target_instance_id ? " and no files had been sent, so DAEX deleted the new computer too." : ".");
   }
   // Before the new computer goes: a Scout whose home names it would lose its way, and the old one still holds all of its files.
   if (facts.handoffAt != null && source) {
@@ -1331,21 +1332,27 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
     await env.DB.batch(handOverQueuedMessagesStatements(env, { userId: job.user_id, fromInstanceId: targetId, toInstanceId: job.source_instance_id, now: ctx.now }));
   }
   await sendHeldOnSource(env, job, ctx);
-  if (!targetId) return true;
+  if (!targetId) {
+    await retireRunnerTargetLinkStatement(env, job).run();
+    return true;
+  }
   const target = await ownedComputer(env, job.user_id, targetId);
-  if (!target) return true;
-  const why = { who: "move", reason: MOVE_UNDONE_DELETE_REASON };
-  try {
-    await deleteComputer(env, ctx.provider, target, why, ctx.now);
-  } catch (error) {
-    if (!job.target_launch_id) throw error;
-    await markDeleteOwed(env, ctx.provider, { launch_id: job.target_launch_id, user_id: job.user_id }, target, why, ctx.now, error);
-    // The old computer is free again: its next move or resize doesn't wait for this delete.
-    await moveEndedStatement(env, target.instance_id).run();
+  if (!target) {
+    await retireRunnerTargetLinkStatement(env, job).run();
+    return true;
+  }
+  if (target.mac_delete_after_save_at == null) {
+    const gone = await deleteThroughGate(env, ctx.provider, target, { who: "move", reason: MOVE_UNDONE_DELETE_REASON }, { ask: { at: ctx.now, ownJob: job.job_id, save: "none" }, owe: true });
+    if (!gone.ok) {
+      logCloud("cloud.move_target_delete_refused", { jobId: job.job_id, instanceId: target.instance_id, code: gone.code });
+      return false;
+    }
+    // The old computer is free again: its next move or resize doesn't wait for a delete that is owed.
+    if (gone.state === "owed") await moveEndedStatement(env, target.instance_id).run();
   }
   // Also when the delete is owed: until it goes, the Scout's computer is the old one alone. Not before it: a try that
   // ends halfway leaves a computer that the next one may keep (`keepTarget`).
-  await unlinkBotStatement(env, target.instance_id, ctx.now).run();
+  await env.DB.batch([unlinkBotStatement(env, target.instance_id, ctx.now), retireRunnerTargetLinkStatement(env, job)]);
   return true;
 }
 
@@ -1356,7 +1363,10 @@ async function undoMove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<bo
  */
 async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<JobPatch> {
   const [source, target] = await Promise.all([sourceOf(env, job), targetOf(env, job)]);
-  if (!target) return {};
+  if (!target) {
+    await retireRunnerTargetLinkStatement(env, job).run();
+    return {};
+  }
   // The files that arrived stay with the new computer, whether or not its DAEX took the Scouts over yet. The person is never told to delete the only copy.
   if (!source || await sourceGone(ctx, source).catch(() => false)) {
     await keepTarget(env, job, ctx, target, true);
@@ -1378,7 +1388,7 @@ async function undoGaveUp(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<
   await tryExec(ctx, target.instance_id, `${MOVE_UNPAUSE_COMMAND}\n${cloudReleaseHoldCommand("move")}`, SHORT_EXEC_MS);
   await chargeTarget(env, job, ctx.now);
   await env.DB.batch([
-    ...(scoutsOver ? tookPlaceStatements(env, job, target.instance_id, ctx.now) : [moveEndedStatement(env, target.instance_id)]),
+    ...(scoutsOver ? [...tookPlaceStatements(env, job, target.instance_id, ctx.now), retireRunnerSourceLinkStatement(env, job)] : [moveEndedStatement(env, target.instance_id), retireRunnerTargetLinkStatement(env, job)]),
     ...(over ? [unlinkBotStatement(env, scoutsOver ? source.instance_id : target.instance_id, ctx.now)] : []),
   ]);
   if (scoutsOver) {

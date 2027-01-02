@@ -30,6 +30,8 @@ import { HelpHint } from "../primitives/HelpHint";
 import { ModernSection } from "../primitives/SettingsModern";
 import "./customProviders.css";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
+import { useSettingsMachines } from "../machines/settingsMachinesContext";
+import { useMachineFacts } from "../machines/machineFacts";
 import { useSettingsReadPin } from "../ProjectCopyScope";
 import { useApiCredentialsPin } from "../providers/keys/useApiCredentials";
 import { bodyLogoFamily } from "./presetFacts";
@@ -37,7 +39,7 @@ import { CustomHero, CustomEquation } from "./CustomProviderHero";
 import { harnessModelFamily, harnessModelLabel, providerFamilyForSource } from "./harnessModels";
 import { readStoredKeySources } from "./harnessSources";
 import { CustomProviderDialog, emptyCustomProviderDraft } from "./CustomProviderDialog";
-import { buildTerminalLauncher } from "./harnessLauncher";
+import { buildTerminalLauncher, terminalLauncherPlatform } from "./harnessLauncher";
 import { harnessShortLabel, sourceSummary, starterSuggestions, type StarterSuggestion } from "./harnessReach";
 import { routeTestKey, useHarnessReach, type HarnessReach, type HarnessRouteTestState } from "./useHarnessReach";
 import { useHarnessPresets } from "./useHarnessPresets";
@@ -48,7 +50,7 @@ import { BRAND } from "../../../../shared/brand";
 /**
  * Settings › Providers › Custom.
  *
- * One section, no drill-down: saved Custom providers lie flat as rows (mark,
+ * One section, no drill-down: saved Agent presets lie flat as rows (mark,
  * name, the harness that runs it, the models it thinks with, then Test / Edit
  * / a ⋯ menu). An empty list is one line of help, a few one-click starters
  * built from what this computer has connected, and Add.
@@ -59,9 +61,9 @@ import { BRAND } from "../../../../shared/brand";
  */
 
 const CUSTOM_HELP =
-  "A custom provider runs any harness on any model you have connected: another provider's sign-in (no extra login), an OpenCode sign-in, or a stored API key. Pick one in any model picker.";
+  "An agent preset pairs a harness and model with a sign-in or API key. Choose it in any model picker.";
 
-/** The section's own colour: a custom provider's default accent, so the hero reads as "yours", not a vendor's. */
+/** The section's own colour: an agent preset's default accent, so the hero reads as "yours", not a vendor's. */
 const CUSTOM_BANNER_COLOR = DEFAULT_HARNESS_PRESET_ACCENT;
 
 type DialogState =
@@ -95,7 +97,13 @@ export function CustomProvidersSection({
   /** Legacy stored-key provider list, for import's "do you hold this key" check. */
   storedProviders: readonly string[];
 }) {
-  const { pin, machineName } = useSettingsMachineScope();
+  const { pin, machineId, machineName, isThisMachine, isCloudComputer } = useSettingsMachineScope();
+  const { machines } = useSettingsMachines();
+  const machineFacts = useMachineFacts(machines, null, !isThisMachine);
+  const launcherPlatform = terminalLauncherPlatform(machineFacts.get(machineId)?.platform, {
+    isThisMachine,
+    isCloudComputer,
+  });
   const credentialPin = useApiCredentialsPin();
   const { presets, createPreset, updatePreset, duplicatePreset, deletePreset } = useHarnessPresets();
 
@@ -199,7 +207,7 @@ export function CustomProvidersSection({
 
   const handleRename = useCallback(async (preset: HarnessPreset) => {
     const name = await promptDialog({
-      title: "Rename custom provider",
+      title: "Rename agent preset",
       defaultValue: preset.name,
       confirmLabel: "Rename",
       validate: (value) =>
@@ -234,6 +242,7 @@ export function CustomProvidersSection({
       source: preset.source,
       ...(preset.reasoningEffort ? { reasoningEffort: preset.reasoningEffort } : {}),
       ...(preset.reasoningTiers?.length ? { reasoningTiers: preset.reasoningTiers } : {}),
+      ...(launcherPlatform ? { platform: launcherPlatform } : {}),
     });
     if (!line) return;
     void copyTextToClipboard(line).then((ok) =>
@@ -241,7 +250,7 @@ export function CustomProvidersSection({
         ? { tone: "success", title: "Launcher copied", message: "Paste it in any terminal. It holds no key." }
         : { tone: "error", title: "Could not copy the launcher" }),
     );
-  }, []);
+  }, [launcherPlatform]);
 
   const toolbar = (
     <>
@@ -259,9 +268,9 @@ export function CustomProvidersSection({
     <ModernSection
       group="Connections"
       anchor="ai-harnesses"
-      title="Custom providers"
+      title="Agent presets"
       hint="Any harness on a model you already pay for — saved to your account, on every machine."
-      actions={toolbar}
+      actions={presets.length > 0 ? toolbar : <HelpHint label="About agent presets" text={CUSTOM_HELP} />}
     >
       {pin ? (
         // The rest of this page edits the selected machine; this list does
@@ -275,7 +284,7 @@ export function CustomProvidersSection({
         ref={importInputRef}
         type="file"
         accept="application/json,.json"
-        aria-label="Import a custom provider"
+        aria-label="Import an agent preset"
         style={{ display: "none" }}
         onChange={(event) => {
           void handleImportFile(event.target.files?.[0]);
@@ -285,7 +294,7 @@ export function CustomProvidersSection({
 
       {presets.length === 0 ? (
         <div data-custom-empty="" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-          <CustomHero color={CUSTOM_BANNER_COLOR} label="Custom providers">
+          <CustomHero color={CUSTOM_BANNER_COLOR} label="Agent presets">
             <CustomEquation />
             <div className="ade-cp-hero-id">
               <span className="ade-cp-hero-title">Any harness. Any model you pay for.</span>
@@ -339,7 +348,7 @@ export function CustomProvidersSection({
           ))}
           <button type="button" className="ade-pv-open ade-cp-card" data-new="true" onClick={openCreate} style={{ "--cp-accent": CUSTOM_BANNER_COLOR } as React.CSSProperties}>
             <Plus size={16} />
-            <span style={{ fontSize: 12.5, fontWeight: 500 }}>New custom provider</span>
+            <span style={{ fontSize: 12.5, fontWeight: 500 }}>New agent preset</span>
           </button>
         </div>
       )}
@@ -352,6 +361,7 @@ export function CustomProvidersSection({
           missing={dialog.mode === "create" ? dialog.missing : []}
           status={status}
           reach={reach}
+          platform={launcherPlatform}
           onClose={() => setDialog({ mode: "closed" })}
           onSave={async (draft) => {
             const { preset: saved, accountError } = dialog.mode === "edit"
@@ -390,7 +400,7 @@ function presetSourceText(preset: HarnessPreset, reach: HarnessReach): string {
   return detail ? `${title} · ${detail}` : title;
 }
 
-/** Harness + model, as two chips: what this custom provider is made of. */
+/** Harness + model, as two chips: what this agent preset is made of. */
 function PairChips({ harness, modelId, modelLabel, family }: {
   harness: HarnessPreset["harness"];
   modelId: string;

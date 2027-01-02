@@ -4,7 +4,7 @@
  * The local sign-in card (#2171) asks the chat's computer, which a draft that
  * runs on a new ADE Cloud computer does not use (`draftSkipsLocalSignIn`).
  * This asks the account instead: the sign-ins the account carries to ADE
- * Cloud (`providerLogins.status`, its `cloud` picks) and the Claude passes,
+ * Cloud (`providerLogins.status`, its `cloud` picks),
  * plus the saved ADE Cloud keys (`cloud.cloudSignInStatus`). The words come
  * from `adeCloudProviderSignIn`, the same answer Settings › Providers › ADE
  * Cloud draws, so the card and that page never disagree.
@@ -23,7 +23,7 @@
  * The same read answers whether the account has nothing to run a chat with
  * on DAEX Cloud (`cloudNothingSignedIn`), for the new chat's free
  * default (`useFreeModelsDraft`). So it reads while the draft is on a free
- * model too: a pass or key saved meanwhile takes the free default back.
+ * model too: a sign-in or key saved meanwhile takes the free default back.
  * The answer belongs to the account: it is dropped when the draft stops
  * being bound for DAEX Cloud and when the account changes, and a read that
  * started under another account is not kept.
@@ -46,8 +46,6 @@ import { BRAND } from "../../../shared/brand";
 
 export type AdeCloudSignInNeed = {
   provider: ProviderLoginProvider;
-  /** Claude needs a pass on ADE Cloud; any other provider needs a sign-in there. */
-  kind: "claude-pass" | "sign-in";
   /** Changes with the need (provider and its line), so the strip remounts for a new one. */
   key: string;
 };
@@ -80,16 +78,19 @@ export function useAdeCloudSignInNeed({
   recheck: () => void;
   /** Why Send is off while the need holds, for the composer. */
   blockReason: string | null;
-  /** Opens Settings › Providers › ADE Cloud on the provider's page (Claude's has the pass sheet). */
+  /** Opens Settings › Providers › ADE Cloud on the provider's page. */
   openSignIn: () => void;
   /** The account has nothing a DAEX Cloud computer could run a chat with; null while not known. */
   accountNothingSignedIn: boolean | null;
+  /** Whether the account has a saved DAEX Cloud OpenAI API key for Codex. */
+  codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown";
 } {
   // The need holds Send only for a model that needs a sign-in; the read runs
   // for any draft bound for DAEX Cloud (the free default reads it too).
-  const active = enabled && Boolean(provider) && !isFreeModelId(modelId);
+  const active = enabled && provider !== "claude" && Boolean(provider) && !isFreeModelId(modelId);
   const scope = useAccountScope();
   const [state, setState] = useState<AdeCloudSignInParts | null>(null);
+  const [readDone, setReadDone] = useState(false);
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -100,6 +101,7 @@ export function useAdeCloudSignInNeed({
   // Another account, or no draft bound for DAEX Cloud: the last answer is not this one's.
   useEffect(() => {
     setState(null);
+    setReadDone(false);
   }, [enabled, scope]);
 
   useEffect(() => {
@@ -108,9 +110,13 @@ export function useAdeCloudSignInNeed({
     const stamp = accountReadStamp();
     void readAdeCloudSignInParts().then(
       (next) => {
-        if (!cancelled && isAccountReadCurrent(stamp)) setState(next);
+        if (!cancelled && isAccountReadCurrent(stamp)) {
+          setState(next);
+          setReadDone(true);
+        }
       },
       (error: unknown) => {
+        if (!cancelled) setReadDone(true);
         console.warn("[chat] reading the account's ADE Cloud sign-ins failed", error);
       },
     );
@@ -120,7 +126,7 @@ export function useAdeCloudSignInNeed({
   }, [enabled, scope, tick]);
 
   const need = useMemo<AdeCloudSignInNeed | null>(() => {
-    if (!active || !state || !provider || !isProviderLoginProvider(provider)) return null;
+    if (!active || !state || !provider || provider === "claude" || !isProviderLoginProvider(provider)) return null;
     const { account } = state;
     // Sign-ins switched off for ADE Cloud: the person signs in on each cloud
     // computer, a choice and not a missing sign-in.
@@ -136,16 +142,13 @@ export function useAdeCloudSignInNeed({
     if (answer.state !== "not_signed_in") return null;
     return {
       provider,
-      kind: provider === "claude" ? "claude-pass" : "sign-in",
       key: `ade-cloud:${provider}:${answer.line}`,
     };
   }, [active, provider, state]);
 
   const recheck = useCallback(() => setTick((value) => value + 1), []);
   const blockReason = need
-    ? need.kind === "claude-pass"
-      ? `Claude needs a pass on ${BRAND.CLOUD_NAME} first`
-      : `Sign in to ${providerSignInSpec(need.provider)?.label ?? need.provider} on ${BRAND.CLOUD_NAME} first`
+    ? `Sign in to ${providerSignInSpec(need.provider)?.label ?? need.provider} on ${BRAND.CLOUD_NAME} first`
     : null;
   const needProvider = need?.provider ?? null;
   const openSignIn = useCallback(() => {
@@ -156,5 +159,14 @@ export function useAdeCloudSignInNeed({
     () => (state?.account.state === "ok" ? cloudNothingSignedIn(cloudSignInFactsOfAccount(state.account.status, state.saved)) : null),
     [state],
   );
-  return { need, recheck, blockReason, openSignIn, accountNothingSignedIn };
+  const codexSavedKeyStatus: "loading" | "saved" | "absent" | "unknown" = !enabled
+    ? "absent"
+    : !readDone
+      ? "loading"
+      : state?.saved == null
+        ? "unknown"
+        : state.saved.some((entry) => entry.id === "codex" && entry.saved)
+          ? "saved"
+          : "absent";
+  return { need, recheck, blockReason, openSignIn, accountNothingSignedIn, codexSavedKeyStatus };
 }

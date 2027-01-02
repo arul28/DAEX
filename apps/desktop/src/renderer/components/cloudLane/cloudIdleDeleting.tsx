@@ -70,9 +70,13 @@ export function CloudIdleDeletingBanner({
 function IdleDeleteFacts({ entry, scout, after }: { entry: CloudIdleCleanupEntry; scout: boolean; after?: string }) {
   const kept = scout
     ? `Its memory, skills and routines, in your ${BRAND.NAME} account`
-    : entry.laneName !== undefined && entry.laneName !== null
-      ? "The lane, its chats, and its work that isn't on GitHub"
-      : "Its work that isn't on GitHub";
+    : entry.deleteEvenIfUnsaved
+      ? entry.laneName !== undefined && entry.laneName !== null
+        ? `The lane, saved chats, and any work already saved in ${BRAND.CLOUD_NAME}`
+        : `Any work already saved in ${BRAND.CLOUD_NAME}`
+      : entry.laneName !== undefined && entry.laneName !== null
+        ? "The lane, its chats, and its work that isn't on GitHub"
+        : "Its work that isn't on GitHub";
   const gone = scout ? null : <IdleDeleteLosses entry={entry} />;
   return (
     <dl className="ade-idle-facts">
@@ -92,25 +96,30 @@ function Fact({ icon, tone, label, children }: { icon: ReactNode; tone?: "ok" | 
   );
 }
 
+/** Whether files git ignores may go with the computer: an older one saves none of them, a newer one all it lets go. */
+const ignoredFilesGo = (ignored: CloudIdleCleanupEntry["ignoredFiles"]): boolean =>
+  !ignored?.copied && (ignored == null || ignored.incomplete === true || ignored.paths.length > 0 || ignored.more > 0);
+
 /** Whether the delete may lose something: false only once every lane was read and none held an ignored file. */
 function idleDeleteLoses(entry: CloudIdleCleanupEntry): boolean {
   const ignored = entry.ignoredFiles;
-  return ignored == null || ignored.incomplete === true || ignored.paths.length > 0 || ignored.more > 0 || (entry.laneName != null && entry.bigDiskGb != null);
+  return Boolean(entry.deleteEvenIfUnsaved) || ignoredFilesGo(ignored) || (entry.laneName != null && entry.bigDiskGb != null);
 }
 
-/** The files git ignores (never saved), by name when the computer listed them, and what a big disk holds outside the lane's folder. */
+/** The files git ignores (which an older computer never saves), by name when the computer listed them, and what a big disk holds outside the lane's folder. */
 function IdleDeleteLosses({ entry }: { entry: CloudIdleCleanupEntry }) {
   const ignored = entry.ignoredFiles;
-  const named = ignored && (ignored.paths.length > 0 || ignored.more > 0);
+  const named = ignored && !ignored.copied && (ignored.paths.length > 0 || ignored.more > 0);
   return (
     <>
+      {entry.deleteEvenIfUnsaved ? <span>Recent unpushed changes or unsaved chats if an automatic save couldn't finish on the Free plan.</span> : null}
       {named ? (
         <>
           {ignored.paths.map((path) => <code key={path} className="kit-tag">{path}</code>)}
           {ignored.more > 0 ? <span>{ignored.paths.length ? `and ${ignored.more} more` : `${ignored.more} files`} git ignores</span> : <span>(git ignores {ignored.paths.length === 1 ? "it" : "them"})</span>}
         </>
-      ) : ignored == null || ignored.incomplete ? <span>Files git ignores, such as .env</span> : null}
-      {ignored?.incomplete ? <span>There may be more: {BRAND.NAME} couldn't read every lane.</span> : null}
+      ) : ignoredFilesGo(ignored) ? <span>Files git ignores, such as .env</span> : null}
+      {ignored?.incomplete && !ignored.copied ? <span>There may be more: {BRAND.NAME} couldn't read every lane.</span> : null}
       {entry.laneName != null && entry.bigDiskGb != null ? <span>Anything outside the lane's folder, such as Docker volumes and virtual machines</span> : null}
     </>
   );

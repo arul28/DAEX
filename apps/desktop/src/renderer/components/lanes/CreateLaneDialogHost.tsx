@@ -806,6 +806,8 @@ export const CreateLaneDialogHost = memo(function CreateLaneDialogHost({
       tierId: adeCloudFixed && adeCloudTierId ? adeCloudTierId : adeCloud.tierId,
       onChooseTier: adeCloudFixed && onChooseAdeCloudTier ? onChooseAdeCloudTier : adeCloud.chooseTier,
       words: adeCloud.words,
+      priced: adeCloud.priced,
+      hoursLeftMilli: adeCloud.hoursLeftMilli,
       // Linux or Mac is the person's saved pick: the composer and this dialog show one answer.
       macOffer: adeCloud.macOffer,
       os: adeCloud.os,
@@ -818,6 +820,8 @@ export const CreateLaneDialogHost = memo(function CreateLaneDialogHost({
     adeCloud.account,
     adeCloud.chooseOs,
     adeCloud.chooseTier,
+    adeCloud.priced,
+    adeCloud.hoursLeftMilli,
     adeCloud.macOffer,
     adeCloud.os,
     adeCloud.detail,

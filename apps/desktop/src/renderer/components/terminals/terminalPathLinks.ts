@@ -255,7 +255,7 @@ export type TerminalPathLinkContext = {
   openWebLink: TerminalWebLinkOpener;
 };
 
-type ProbeResult = { openable: boolean; path: string };
+type ProbeResult = { openable: boolean; path: string; error?: boolean };
 
 const probeCache = new Map<string, { result: ProbeResult; expiresAt: number }>();
 
@@ -274,6 +274,9 @@ async function probeWithCache(context: TerminalPathLinkContext, location: Worksp
     cwd: context.cwd,
     pin: context.runtimePin,
   });
+  // Never cache a transport/probe failure as confirmed openable or missing:
+  // hovering again after reconnect must re-probe cleanly.
+  if (result.error) return result;
   if (probeCache.size >= PROBE_CACHE_MAX) {
     const oldest = probeCache.keys().next().value;
     if (oldest !== undefined) probeCache.delete(oldest);

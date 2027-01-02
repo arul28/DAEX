@@ -1,4 +1,5 @@
 import { spendStatements, evaluateUnverifiedSpendBackstop } from "./unverifiedBackstop";
+import { TIMED_WAKE_CAP_FREE, effectiveTimedWakeStreak } from "../cloudWake";
 import { unverifiedFreeAccountCheck } from "./freePlanGithub";
 import { syncAdPricesInTick, syncComputerPrice, syncPhonePricesInTick } from "./adPrice";
 import { runWithConcurrency } from "./concurrency";
@@ -7,11 +8,11 @@ import { carryLaunchMessagesForComputer, expireChatMessages } from "./chatMessag
 import { runLinearRenewalCron } from "./linearRenewal";
 import { captureCloudDay, type CloudDayCost, type CloudWaitUntil } from "./analytics";
 import { captureAdoptedComputerAction } from "./adoptedActionAnalytics";
-import { reconcileDays } from "./cronReconcile";
+import { MAC_RECONCILED_DAY, reconcileDays, unexplainedMacMinutes } from "./cronReconcile";
 import { cancelTimedWakes, type WakeBlock } from "./accountNotices";
 import { forgetDeletedAccountComputers } from "./accountDeletion";
 import { resolvePendingPhoneBeta } from "./phoneBeta";
-import { enforcePhoneAllowance, runPhoneChecks, stopPhonesDue } from "./phones";
+import { enforcePhoneAllowance, reconcileOpenBuilds, runPhoneChecks, stopPhonesDue } from "./phones";
 import { liveCreditPhonesRead, unsettledPhoneMilliByUser, unsettledPhoneMilliOfRead, upstreamCreditsRead, upstreamUsedMilliOfRead } from "./credits";
 import { sendCloudEmail } from "./email";
 import { hoursWarningDue, warnHours } from "./hoursWarnings";
@@ -28,7 +29,7 @@ import { AWAKE_COMPUTER_CAP, cloudSizeFor, usesHours, computeCostMicrosFor, isMe
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import { createComputerProvider } from "./computerProvider";
 import { runMacDriveUpkeep } from "./macDrives";
-import { isMacRow, runMacTick } from "./macProvider";
+import { isMacRow, runMacTick, stopMac } from "./macProvider";
 import { runPlanLimitChecks } from "./planCleanup";
 import { idleSleepBusy } from "./idleSleep";
 import { enforceBlocksInTick } from "./safety";
@@ -36,12 +37,12 @@ import { computersJoiningLaunches } from "./launches";
 import { computersInJobs, liveJobSql } from "./jobs";
 import { KEEP_AWAKE_STATE_COMMAND, onlyTimerKeepsAwake } from "./computerCommands";
 import { ASK_SIGN_IN_AFTER_MS, computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
-import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
+import { CloudUpdateInProgressError, automaticUpdateTarget, followAccountTrack, readUpdateTargets, resolveCloudAccountTracks, runCloudAutoUpdates, startCloudUpdate, updateBootStatements } from "./updates";
 import {
   withBotLinks,
+  PAID_RULES_SQL,
   PENDING_TIMEOUT_MS,
   adoptionStatements,
-  deleteComputer,
   diskDayStatement,
   hasNoFreePlan,
   freeWakeStatements,
@@ -77,6 +78,7 @@ import {
   type CloudEnv,
   type ComputerRow,
 } from "./store";
+import { deleteThroughGate } from "./deleteGate";
 
 /**
  * The minute cron for ADE Cloud (README, "ADE Cloud account"). One provider
@@ -149,6 +151,9 @@ export async function runCloudMinuteCron(env: CloudEnv, options: { now?: number;
     (async () => {
       await stopPhonesDue(env, now).catch((error: unknown) => {
         reportCloudFailure("cloud.phone_stops_failed", { message: error instanceof Error ? error.message : "unknown" });
+      });
+      await reconcileOpenBuilds(env, now, waitUntil).catch((error: unknown) => {
+        reportCloudFailure("cloud.phone_builds_failed", { message: error instanceof Error ? error.message : "unknown" });
       });
       // Pricing v3: each cloud iPhone on its price now, with or without computers (`adPrice.ts`). Never throws.
       await syncPhonePricesInTick(env as GravityEnv, now);
@@ -299,7 +304,9 @@ async function runComputerTick(env: CloudEnv, now: number, options: { provider?:
   } catch (error) {
     reportCloudFailure("cloud.auto_updates_failed", { message: error instanceof Error ? error.message : "unknown" });
   }
-  await Promise.all([sleepUnseen(env, provider, live, now), askSilentSignIns(env, provider, live, now)]);
+  // Run `sleepUnseen` before `sleepHungComputers` so both never race on the same silent computer row.
+  await sleepUnseen(env, provider, live, now);
+  await Promise.all([sleepHungComputers(env, provider, live, now), askSilentSignIns(env, provider, live, now)]);
   await runOwnerChecks(env, provider, instances, live, now);
   await runDaily(env, provider, live, now, waitUntil);
 }
@@ -458,6 +465,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
   let inJobsPromise: Promise<Set<string>> | null = null;
   const readInJobs = (): Promise<Set<string>> => (inJobsPromise ??= computersInJobs(env));
   const isUnverifiedFree = unverifiedFreeAccountCheck(env, accounts.map((row) => row.user_id));
+  const unverifiedSpendCharges: D1PreparedStatement[] = [];
   await runWithConcurrency(accounts, 6, async (row) => {
     // Most accounts roll at once on the 1st: a tick does its share and leaves the rest due.
     if (row.deleted_at == null && row.period_end <= now && ++rolls > PERIOD_ROLLS_PER_TICK) return;
@@ -465,7 +473,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       if (row.deleted_at != null) {
         // A create that was still running when the account was deleted lands here once adopted.
         for (const computer of byUser.get(row.user_id) ?? []) {
-          await deleteComputer(env, provider, computer, { who: "system", reason: "account_deleted" }, now);
+          await deleteThroughGate(env, provider, computer, { who: "system", reason: "account_deleted" }, { ask: { at: now, save: "none" } });
         }
         await forgetDeletedAccountComputers(env, row.user_id);
         return;
@@ -480,7 +488,7 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
         const charges = owned.flatMap((c) => c.awake_since == null || c.awake_since >= now ? [] :
           spendStatements(env, account.user_id, "compute", computeCostMicrosFor(now - c.awake_since,
             { type: c.type, cpu: c.cpu, memoryGb: c.memory_gb }), now, c.instance_id + ":" + c.awake_since, statusGuard(c)));
-        if (charges.length) await env.DB.batch(charges);
+        if (charges.length) unverifiedSpendCharges.push(...charges);
       }
       let phoneMilli = account === row ? phones.get(account.user_id) ?? 0 : 0;
       let used = liveUsedMilli(account, owned, now) + phoneMilli;
@@ -518,6 +526,19 @@ async function settleAccounts(env: CloudEnv, provider: CloudProvider, computers:
       reportCloudFailure("cloud.tick_account_failed", { userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
     }
   });
+  // Flush all unverified-account compute spend statements sequentially in bounded batches (avoiding
+  // N+1 contention on `(bucket_hour, 'compute')` across accounts; `statusGuard` keeps stopped VMs idempotent).
+  for (let i = 0; i < unverifiedSpendCharges.length; i += 60) {
+    try {
+      await env.DB.batch(unverifiedSpendCharges.slice(i, i + 60));
+    } catch (error) {
+      reportCloudFailure("cloud.unverified_spend_batch_failed", {
+        batchStart: i,
+        statements: Math.min(60, unverifiedSpendCharges.length - i),
+        message: error instanceof Error ? error.message : "unknown",
+      });
+    }
+  }
   // One query however many accounts are blocked. Scheduled work is refused while wakes are: a timed
   // wake reaches only a sleeping computer, and these are stopped.
   // The person hears once a period that their timed wake-ups were cancelled (`accountNotices.ts`).
@@ -642,6 +663,121 @@ async function sleepUnseen(env: CloudEnv, provider: CloudProvider, computers: Ti
   });
 }
 
+/** Dead/unreachable brain backstop (neither `/activity` nor `machines.last_seen_at` fresh for 30m). */
+const HUNG_DEAD_BRAIN_MS = 30 * 60_000;
+/** Alive-but-stuck-idle backstop (0 running agents and no `/use` for 90m — safely above older brains' 60m `/use` throttle and 60m quiet builds). */
+const HUNG_IDLE_NO_AGENTS_MS = 90 * 60_000;
+
+/**
+ * Server-side hung/stuck-idle safety net for BOTH Linux and Mac computers:
+ * - Unreachable/hung brain: running >= 30m with neither `/activity` (`reported_at`) nor `machines.last_seen_at`
+ *   updated in the last 30m (checking `last_seen_at` protects older brains on long single agent runs).
+ * - Stuck idle (e.g. forgotten open terminal or old brain stuck `busy=1`): running >= 90m with `running_agents = 0`,
+ *   no real work (`last_active_at`) for >= 90m, and `agents_quiet_since` >= 90m ago.
+ * Never interrupts computers with `running_agents > 0`, recent `last_active_at < 90m`, active builds, joining launches, server jobs, or active sign-in.
+ */
+async function sleepHungComputers(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
+  const candidates = computers.filter((computer) =>
+    computer.status === "running"
+    && computer.awake_since != null
+    && computer.idle_claimed_at == null
+    && (computer.free_wake_until == null || computer.free_wake_until <= now)
+    && now - Math.max(computer.status_changed_at ?? computer.awake_since, computer.update_started_at ?? 0) >= HUNG_DEAD_BRAIN_MS
+    && now - (computer.last_awake_at ?? computer.awake_since) >= HUNG_DEAD_BRAIN_MS,
+  );
+  if (candidates.length === 0) return;
+  const eligible = await withoutJoiningOrInJob(env, candidates, now, "none");
+  if (eligible.length === 0) return;
+  const idsJson = JSON.stringify(eligible.map((computer) => computer.instance_id));
+  const userIdsJson = JSON.stringify([...new Set(eligible.map((computer) => computer.user_id))]);
+  const [activityBatch, guardBatch, paidBatch] = await env.DB.batch([
+    env.DB.prepare(`
+      select instance_id, running_agents, reported_at, agents_quiet_since
+      from cloud_computer_activity
+      where instance_id in (select value from json_each(?))
+    `).bind(idsJson),
+    env.DB.prepare(`
+      select instance_id, guard_active_at, active_work_at, timed_wake_streak, timed_wake_streak_active_at, timed_wake_window_start
+      from cloud_wake_guards
+      where instance_id in (select value from json_each(?))
+    `).bind(idsJson),
+    env.DB.prepare(`
+      select user_id from cloud_accounts
+      where user_id in (select value from json_each(?)) and (${PAID_RULES_SQL})
+    `).bind(userIdsJson),
+  ]);
+  const activityRows = (activityBatch?.results ?? []) as Array<{
+    instance_id: string;
+    running_agents: number;
+    reported_at: number;
+    agents_quiet_since: number | null;
+  }>;
+  const guardRows = (guardBatch?.results ?? []) as Array<{
+    instance_id: string;
+    guard_active_at: number | null;
+    active_work_at: number | null;
+    timed_wake_streak: number | null;
+    timed_wake_streak_active_at: number | null;
+    timed_wake_window_start: number | null;
+  }>;
+  const paidUsers = new Set(((paidBatch?.results ?? []) as Array<{ user_id: string }>).map((row) => row.user_id));
+  const activityById = new Map(activityRows.map((row) => [row.instance_id, row]));
+  const guardById = new Map(guardRows.map((row) => [row.instance_id, row]));
+  const hung = eligible.filter((computer) => {
+    const activity = activityById.get(computer.instance_id);
+    const guard = guardById.get(computer.instance_id);
+    const effectiveLastActiveAt = Math.max(computer.last_active_at ?? 0, guard?.guard_active_at ?? 0) || null;
+    const activeWorkFresh = guard?.active_work_at != null && now - guard.active_work_at < HUNG_DEAD_BRAIN_MS;
+    const activityStale = !activity || now - activity.reported_at >= HUNG_DEAD_BRAIN_MS;
+    const seenStale = computer.last_seen_at == null || now - computer.last_seen_at >= HUNG_DEAD_BRAIN_MS;
+    if (activityStale && seenStale && (effectiveLastActiveAt == null || now - effectiveLastActiveAt >= HUNG_DEAD_BRAIN_MS)) {
+      return true;
+    }
+    const awakeMs = Math.min(
+      now - Math.max(computer.status_changed_at ?? computer.awake_since!, computer.update_started_at ?? 0),
+      now - (computer.last_awake_at ?? computer.awake_since!),
+    );
+    const staleHumanWork = effectiveLastActiveAt == null || now - effectiveLastActiveAt >= HUNG_IDLE_NO_AGENTS_MS;
+    // Free computers that already hit the 24h unattended timed-wake cap with 90m+ of zero human
+    // activity are put to sleep even if their cron loop still holds `running_agents > 0`.
+    if (
+      !paidUsers.has(computer.user_id)
+      && awakeMs >= HUNG_IDLE_NO_AGENTS_MS
+      && staleHumanWork
+      && effectiveTimedWakeStreak(guard, now) >= TIMED_WAKE_CAP_FREE
+    ) {
+      return true;
+    }
+    if (
+      awakeMs >= HUNG_IDLE_NO_AGENTS_MS
+      && staleHumanWork
+      && activity != null
+      && activity.running_agents === 0
+      && !activeWorkFresh
+      && now - (activity.agents_quiet_since ?? activity.reported_at) >= HUNG_IDLE_NO_AGENTS_MS
+    ) {
+      return true;
+    }
+    return false;
+  });
+  if (hung.length === 0) return;
+  const signingIn = new Set(await computersSigningIn(env, now));
+  await runWithConcurrency(hung.filter((computer) => !signingIn.has(computer.instance_id)), 4, async (computer) => {
+    try {
+      if (isMacRow(computer)) {
+        await stopMac(env, computer, now, "hung_backstop");
+      } else {
+        const status = await provider.sleepInstance(computer.instance_id, "hung_backstop");
+        const statements = statusChangeStatements(env, computer, status, now, "hung_backstop");
+        if (statements.length) await env.DB.batch(statements);
+      }
+      logCloud("cloud.slept_hung_backstop", { instanceId: computer.instance_id, mac: isMacRow(computer) });
+    } catch (error) {
+      reportCloudFailure("cloud.hung_backstop_sleep_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
+    }
+  });
+}
+
 /** Finds the computers that lost their sign-in while they are still awake to say so (`ASK_SIGN_IN_AFTER_MS`). */
 async function askSilentSignIns(env: CloudEnv, provider: CloudProvider, computers: TickComputer[], now: number): Promise<void> {
   const silent = computers.filter((computer) => {
@@ -721,10 +857,13 @@ async function updateKeptAwakeByTimer(env: CloudEnv, provider: CloudProvider, co
     where instance_id in (select value from json_each(?)) and busy = 1 and running_agents = 0 and coalesce(agents_quiet_since, reported_at) <= ?
   `).bind(JSON.stringify(awake.map((computer) => computer.instance_id)), now - NO_AGENT_WORK_MS).all<{ instance_id: string }>()).results ?? [];
   const quiet = new Set(rows.map((row) => row.instance_id));
+  const eligible = await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none");
+  if (!eligible.length) return;
   const targets = await readUpdateTargets(env);
+  const tracks = await resolveCloudAccountTracks(env, eligible.map((computer) => computer.user_id), now);
   const behind: Array<{ computer: TickComputer; target: string }> = [];
-  for (const computer of await withoutJoiningOrInJob(env, awake.filter((entry) => quiet.has(entry.instance_id)), now, "none")) {
-    await followAccountTrack(env, computer, now, { targets });
+  for (const computer of eligible) {
+    await followAccountTrack(env, computer, now, { targets, tracks });
     const target = automaticUpdateTarget(computer, targets, now);
     if (target) behind.push({ computer, target });
   }
@@ -870,13 +1009,22 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   await writeSetting(env, "daily_claim_at", String(now), now);
 
   await settleOpenStretches(env, computers, now);
+  const macCheck = unexplainedMacMinutes(env, last, today, now).catch((error: unknown) => {
+    reportCloudFailure("cloud.mac_reconcile_failed", { message: error instanceof Error ? error.message : "unknown" }, "cloud-mac");
+    return { complete: false, unexplained: [] };
+  });
   const unexplained = await reconcileDays(env, provider, last, today, now);
+  const mac = await macCheck;
+  unexplained.push(...mac.unexplained);
+  let told = true;
   if (unexplained.length) {
     const lines = unexplained.map((entry) => `${entry.instanceId} on ${entry.day}: ${entry.minutes} minutes`);
     // A billing mismatch: the provider counted awake time ADE didn't.
     reportCloudFailure("cloud.reconcile_unexplained", { count: unexplained.length });
-    await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud minutes the power log can't explain", text: lines.join("\n") });
+    told = await sendCloudEmail(env, { owner: true, subject: "DAEX Cloud minutes the power log can't explain", text: lines.join("\n") }) !== "failed";
   }
+  // Mac minutes whose email didn't go out are read and told again by the next run.
+  if (mac.complete && (told || !mac.unexplained.length)) await writeSetting(env, MAC_RECONCILED_DAY, today, now);
   const yesterday = utcDay(Date.parse(`${today}T00:00:00Z`) - 86_400_000);
   // Each step stands alone: one failing must not cost the others or the day's mark.
   const step = async (name: string, run: () => Promise<void>) => {
@@ -893,7 +1041,7 @@ async function runDaily(env: CloudEnv, provider: CloudProvider, computers: TickC
   const revylDays = Array.from({ length: REVYL_COST_DAYS_BACK }, (_, index) => utcDay(Date.parse(`${today}T00:00:00Z`) - (REVYL_COST_DAYS_BACK - index) * 86_400_000));
   await step("revyl_day_costs", () => recordRevylDayCosts(env, revylDays, now));
   await step("snapshot_storage", () => refreshSnapshotStorage(env, provider, now));
-  await step("cost_report", () => runDailyCostReport(env, yesterday));
+  await step("cost_report", async () => { await runDailyCostReport(env, yesterday, { provider, waitUntil, now }); });
   // Done from here: the owner has the report's email. PostHog sends to every account can outlast this
   // run, and a day not marked would send that email again.
   await writeSetting(env, "last_daily_day", today, now);

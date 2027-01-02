@@ -17,6 +17,7 @@ import Foundation
 enum ChatLaunchKind: String, Codable, Equatable {
   case chat
   case cli
+  case lane
 
   init(from decoder: Decoder) throws {
     let raw = try decoder.singleValueContainer().decode(String.self)
@@ -347,11 +348,24 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
   var shapeId: String?
   /// Why the computer is bigger than the size asked for, ready to show.
   var sizeNote: String?
+  /// The new computer waits for the chat's provider sign-in, or for the person
+  /// to approve that it joins. False from an older brain.
+  var waitsForSignIn = false
+  var waitsForApproval = false
+  /// The computer is gone; on a launch that did not fail, its lane was deleted.
+  var computerGone: Bool?
+  /// Its prompt may have run on a computer that is gone: no Retry works.
+  var retryRefused: Bool?
+  /// Its computer doesn't answer, and the server has not said how the launch stands.
+  var checking: Bool?
 
   /// The key of that size (`cloudSizeKey`).
   var sizeKey: String? { cloudSizeKey(shapeId: shapeId, sizeId: sizeId) }
 
-  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote }
+  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote, computerGone, retryRefused, checking }
+
+  private enum WaitKeys: String, CodingKey { case signIn, approvalUrl }
+  private struct Presence: Decodable {}
 
   init(instanceId: String? = nil, computerInUse: Bool? = nil) {
     self.instanceId = instanceId
@@ -365,6 +379,12 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
     sizeId = try? c.decodeIfPresent(String.self, forKey: .sizeId)
     shapeId = try? c.decodeIfPresent(String.self, forKey: .shapeId)
     sizeNote = try? c.decodeIfPresent(String.self, forKey: .sizeNote)
+    let waits = try decoder.container(keyedBy: WaitKeys.self)
+    waitsForSignIn = ((try? waits.decodeIfPresent(Presence.self, forKey: .signIn)) ?? nil) != nil
+    waitsForApproval = nonEmptyTrimmed((try? waits.decodeIfPresent(String.self, forKey: .approvalUrl)) ?? nil) != nil
+    computerGone = try? c.decodeIfPresent(Bool.self, forKey: .computerGone)
+    retryRefused = try? c.decodeIfPresent(Bool.self, forKey: .retryRefused)
+    checking = try? c.decodeIfPresent(Bool.self, forKey: .checking)
   }
 }
 
@@ -411,6 +431,12 @@ struct ChatLaunchSnapshot: Codable, Equatable, Identifiable {
   /// The Workstream Group the chat joins, so its row is in the group from the
   /// start; nil outside a group and from an older brain.
   var workGroup: SessionWorkGroup? = nil
+  /// The Lead role the chat starts with, and the chat that started it with the
+  /// kind of that link, so its row is in its place from the first frame. Nil
+  /// when nobody did, and from an older brain.
+  var lead: SessionLeadConfig? = nil
+  var orchestrationParentSessionId: String? = nil
+  var spawnKind: AgentChatSpawnKind? = nil
   /// This phone runs the start itself, step by step (`WorkPhoneLaunch.swift`):
   /// no host knows the launch id, so no host command ever names it. Local
   /// only; never encoded or decoded.
@@ -482,12 +508,16 @@ struct ChatLaunchSnapshot: Codable, Equatable, Identifiable {
     case worktreePath, templateName, title, prompt, modelId, phase, stages, error
     case laneCreated, sessionCreated, agentStarted, queuedMessages, originClientId
     case startedAt, endedAt, updatedAt, sequence, cloud, workGroup
+    case lead, orchestrationParentSessionId, spawnKind
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     cloud = try? c.decodeIfPresent(ChatLaunchCloudFacts.self, forKey: .cloud)
     workGroup = try? c.decodeIfPresent(SessionWorkGroup.self, forKey: .workGroup)
+    lead = try? c.decodeIfPresent(SessionLeadConfig.self, forKey: .lead)
+    orchestrationParentSessionId = nonEmptyTrimmed((try? c.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)) ?? nil)
+    spawnKind = try? c.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
     launchId = try c.decode(String.self, forKey: .launchId)
     kind = (try? c.decodeIfPresent(ChatLaunchKind.self, forKey: .kind)) ?? .chat
     mode = (try? c.decodeIfPresent(ChatLaunchMode.self, forKey: .mode)) ?? .foreground
@@ -594,6 +624,116 @@ struct ChatLaunchLossy<Value: Decodable>: Decodable {
   }
 }
 
+/// The choice captured at Send, including the computer whose accounts were
+/// shown. A retry checks this same choice, never the current default.
+struct NewChatConnectionChoice: Codable, Hashable, Sendable {
+  let target: ConnectionTarget
+  let selection: ConnectionSelection
+
+  /// These CLIs normally allow a fallback credential. A named login must
+  /// either use that sign-in or stop.
+  var requiresCliLogin: Bool {
+    let harness = target.harness
+    return (harness == .antigravity || harness == .copilot)
+      && selection == .account(harness, instanceId: harness.accountSource)
+  }
+
+  var openCodeSelection: ConnectionSelection? {
+    target.harness == .opencode && selection.isOpenCodeSelection ? selection : nil
+  }
+
+  /// Direct routes carry their revision in the preset. Native Cloud keys
+  /// use cloudKeyVersion instead. The host refuses duplicate pins.
+  var connectionKeyVersion: String? {
+    if selection.id.hasPrefix("api:") && target.harness == .opencode { return selection.keyVersion }
+    if selection.id.hasPrefix("key:") && !target.isCloud { return selection.keyVersion }
+    return nil
+  }
+}
+
+/// Mirrors shared/connectionRoute.ts. The reserved prefix is never a user
+/// preset, including when the reference is malformed or no longer resolves.
+struct ConnectionRoute: Equatable, Sendable {
+  let harness: ConnectionHarness
+  let id: String
+  let revision: String
+  let model: String
+  let presetId: String?
+  let modelId: String
+
+  static func isConnectionRoute(_ presetId: String?) -> Bool {
+    guard let presetId else { return false }
+    // Match trimStart().startsWith(...) even for a BOM or a malformed
+    // combining mark immediately after the reserved dot.
+    return presetId.unicodeScalars.drop(while: ApiConnectionValidation.isTrimWhitespace)
+      .starts(with: "connection.".unicodeScalars)
+  }
+
+  /// Preset-only interface. OpenCode uses the full route's registry modelId.
+  static func encode(harness: ConnectionHarness, id: String, revision: String, model: String) -> String? {
+    Self(harness: harness, id: id, revision: revision, model: model)?.presetId
+  }
+
+  static func decode(_ presetId: String?) -> (harness: ConnectionHarness, id: String, revision: String, model: String)? {
+    guard let route = Self(presetId: presetId) else { return nil }
+    return (route.harness, route.id, route.revision, route.model)
+  }
+
+  static func isRoute(_ presetId: String?) -> Bool { isConnectionRoute(presetId) }
+
+  static func validId(_ id: String) -> Bool {
+    id.range(of: #"\A[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\z"#,
+             options: .regularExpression) != nil
+  }
+
+  init?(harness: ConnectionHarness, id: String, revision: String, model: String, openCodeConsole: Bool = false) {
+    guard harness != .antigravity, Self.validId(id),
+          revision.range(of: #"\A[A-Za-z0-9_.:+-]{1,128}\z"#, options: .regularExpression) != nil else { return nil }
+    if openCodeConsole {
+      guard harness == .opencode, ApiConnectionValidation.openCodeConsoleModelSource(model) != nil else { return nil }
+      modelId = model
+    } else {
+      guard ApiConnectionValidation.isValidModelId(model) else { return nil }
+      modelId = harness == .opencode ? openCodeRegistryId(source: "daex-\(id)", modelId: model) : model
+    }
+    self.harness = harness
+    self.id = id
+    self.revision = revision
+    self.model = model
+    if harness == .opencode {
+      presetId = nil
+    } else {
+      let route = "connection.\(harness.rawValue).\(id).\(Self.field(revision)).\(Self.field(model))"
+      guard route.utf8.count <= 512 else { return nil }
+      presetId = route
+    }
+  }
+
+  init?(presetId: String?) {
+    guard let presetId, Self.isConnectionRoute(presetId), presetId.utf8.count <= 512 else { return nil }
+    let parts = presetId.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count == 5, let harness = ConnectionHarness(rawValue: parts[1]),
+          let revision = Self.readField(parts[3]), let model = Self.readField(parts[4]) else { return nil }
+    self.init(harness: harness, id: parts[2], revision: revision, model: model)
+    // Re-encoding also rejects padding, alternate alphabets and nonzero pad bits.
+    guard self.presetId?.utf8.elementsEqual(presetId.utf8) == true else { return nil }
+  }
+
+  private static func field(_ text: String) -> String {
+    Data(text.utf8).base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+
+  private static func readField(_ text: String) -> String? {
+    let value = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+    let padded = value + String(repeating: "=", count: (4 - value.utf8.count % 4) % 4)
+    guard let data = Data(base64Encoded: padded) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
+
 /// Session settings for the chat a launch creates: the same fields
 /// `chat.create` takes today, minus the lane and session ids the launch owns.
 struct ChatLaunchChatConfig: Equatable {
@@ -604,6 +744,10 @@ struct ChatLaunchChatConfig: Equatable {
   /// Saved Custom harness the launch runs under; the host resolves it against
   /// its own account-scoped list and machine stores.
   var presetId: String? = nil
+  var credentialId: String? = nil
+  var cloudKeyVersion: CloudKeyVersion? = nil
+  var disableAutomaticApiKey: Bool? = nil
+  var connectionChoice: NewChatConnectionChoice? = nil
   var piProfileId: String? = nil
   var piProviderId: String? = nil
   var piModelId: String? = nil
@@ -620,7 +764,6 @@ struct ChatLaunchChatConfig: Equatable {
   var copilotContextTier: String? = nil
   var copilotAutoTier: String? = nil
   var devinPermissionMode: String? = nil
-  var cursorModeId: String? = nil
   /// The provider account the host should launch on (Claude/Codex). The id is
   /// resolved against the host's own account store, like `chat.create`.
   var instanceId: String? = nil
@@ -651,15 +794,13 @@ struct ChatLaunchRequest: Equatable {
 /// Whether a new-chat send goes through the host-owned launch
 /// (`chat.startLaunch`) rather than the chained lanes.create → chat.create →
 /// chat.send flow. One gate for every composer (Work new chat, Hub drawer):
-/// only a plain chat into an auto-created lane, never a Cursor Cloud launch
-/// (that has its own cloud-agent flow), and only when the host takes it.
+/// only a plain chat into an auto-created lane on a host that supports it.
 func chatLaunchComposerShouldUseLaunch(
   isAutoCreateLane: Bool,
   isChatSession: Bool,
-  cursorCloudMode: Bool,
   hostCanStartLaunch: Bool
 ) -> Bool {
-  isAutoCreateLane && isChatSession && !cursorCloudMode && hostCanStartLaunch
+  isAutoCreateLane && isChatSession && hostCanStartLaunch
 }
 
 extension ChatLaunchRequest {
@@ -675,6 +816,10 @@ extension ChatLaunchRequest {
     reasoningEffort: String,
     codexFastMode: Bool?,
     presetId: String? = nil,
+    credentialId: String? = nil,
+    cloudKeyVersion: CloudKeyVersion? = nil,
+    disableAutomaticApiKey: Bool = false,
+    connectionChoice: NewChatConnectionChoice? = nil,
     piMetadata: WorkPiModelMetadata?,
     wire: WorkRuntimeWireFields,
     projectId: String?,
@@ -682,7 +827,6 @@ extension ChatLaunchRequest {
     originClientId: String?,
     isAutoCreateLane: Bool,
     isChatSession: Bool,
-    cursorCloudMode: Bool,
     hostCanStartLaunch: Bool,
     instanceId: String? = nil,
     lead: SessionLeadConfig? = nil
@@ -690,7 +834,6 @@ extension ChatLaunchRequest {
     guard chatLaunchComposerShouldUseLaunch(
       isAutoCreateLane: isAutoCreateLane,
       isChatSession: isChatSession,
-      cursorCloudMode: cursorCloudMode,
       hostCanStartLaunch: hostCanStartLaunch
     ) else { return nil }
     let reasoning = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -707,6 +850,10 @@ extension ChatLaunchRequest {
         reasoningEffort: reasoning.isEmpty ? nil : reasoning,
         codexFastMode: codexFastMode,
         presetId: presetId,
+        credentialId: credentialId,
+        cloudKeyVersion: cloudKeyVersion,
+        disableAutomaticApiKey: disableAutomaticApiKey ? true : nil,
+        connectionChoice: connectionChoice,
         piProfileId: piMetadata?.profileId,
         piProviderId: piMetadata?.providerId,
         piModelId: piMetadata?.modelId,
@@ -723,7 +870,6 @@ extension ChatLaunchRequest {
         copilotContextTier: wire.copilotContextTier,
         copilotAutoTier: wire.copilotAutoTier,
         devinPermissionMode: wire.devinPermissionMode,
-        cursorModeId: wire.cursorModeId,
         instanceId: instanceId,
         lead: lead
       ),
@@ -774,7 +920,8 @@ func chatLaunchCommandArgs(
   if !attachmentPayload.isEmpty {
     args["attachments"] = attachmentPayload
   }
-  let modelId = request.chat.model.trimmingCharacters(in: .whitespacesAndNewlines)
+  let modelId = ConnectionRoute.isConnectionRoute(request.chat.presetId)
+    ? request.chat.model : request.chat.model.trimmingCharacters(in: .whitespacesAndNewlines)
   if !modelId.isEmpty {
     args["modelId"] = modelId
   }
@@ -798,7 +945,7 @@ func chatLaunchOptimisticSnapshot(
   now: Date = Date()
 ) -> ChatLaunchSnapshot {
   let timestamp = chatLaunchTimestampFormatter.string(from: now)
-  return ChatLaunchSnapshot(
+  var snapshot = ChatLaunchSnapshot(
     launchId: request.launchId,
     kind: .chat,
     mode: .foreground,
@@ -820,6 +967,8 @@ func chatLaunchOptimisticSnapshot(
     updatedAt: timestamp,
     sequence: -1
   )
+  snapshot.lead = request.chat.lead
+  return snapshot
 }
 
 let chatLaunchTimestampFormatter: ISO8601DateFormatter = {
@@ -856,7 +1005,11 @@ func mergeChatLaunchSnapshot(
   _ next: ChatLaunchSnapshot
 ) -> ChatLaunchSnapshot {
   guard let current, current.launchId == next.launchId else { return next }
-  return next.sequence >= current.sequence ? next : current
+  guard next.sequence >= current.sequence else { return current }
+  var merged = next
+  // An older computer does not say the role that this phone asked for.
+  merged.lead = next.lead ?? current.lead
+  return merged
 }
 
 /// Session id → launch id, for an `ade_card` whose cardId is `lane-setup:<launchId>`.

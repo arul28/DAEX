@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
+import { overflowMissingBuildData } from "../ios/buildDataOverflow";
 import { sharedXcodeBuildGate, type XcodeBuildGateOwner } from "../ios/xcodeBuildGate";
 import { runCommandWithLimit } from "../ios/xcodebuildProcess";
 import { appleWorkspacePath } from "./appleWorkspace";
@@ -426,6 +427,7 @@ export async function buildUnsignedIpaLocally(
     onWaiting: options.onBuildWaiting,
   });
   try {
+    overflowMissingBuildData(derivedData);
     await (options.execCommand ?? runCommandWithLimit)("xcodebuild", xcodeArgs, {
       cwd: buildDir,
       timeout: options.timeoutMs ?? LOCAL_BUILD_TIMEOUT_MS,
@@ -550,7 +552,7 @@ export function previewAppleShare(projectRoot: string, args: {
 /**
  * Builds an unsigned ARM64 device `.ipa`: runs locally on macOS (0 cloud
  * credits) unless `preferCloud` is set, and delegates to DAEX Cloud's Revyl
- * runner on Windows/Linux (0 cloud iPhone minutes, 0 Apple Developer account).
+ * runner on Windows/Linux (no credits, no Apple Developer account).
  */
 export async function buildUnsignedIpa(
   input: UnsignedIpaBuildInput,

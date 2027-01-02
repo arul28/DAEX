@@ -27,7 +27,6 @@ const REQUIRED_SHIPPING_PACKAGES = [
   "@anthropic-ai/claude-agent-sdk",
   "@openai/codex",
   "@opencode/cli",
-  "@cursor/sdk",
   "node-pty",
 ];
 
@@ -201,7 +200,6 @@ test("matchesRuntimeFetchedToolPackage does not swallow the JS entry points", ()
   assert.equal(matchesRuntimeFetchedToolPackage("node_modules/@anthropic-ai/claude-agent-sdk/**"), false);
   assert.equal(matchesRuntimeFetchedToolPackage("node_modules/@openai/codex/**"), false);
   assert.equal(matchesRuntimeFetchedToolPackage("node_modules/@opencode/cli/**"), false);
-  assert.equal(matchesRuntimeFetchedToolPackage("node_modules/@cursor/sdk-darwin-arm64/**"), false);
 
   assert.equal(matchesRuntimeFetchedToolPackage("node_modules/@openai/codex-darwin-arm64/**"), true);
   assert.equal(matchesRuntimeFetchedToolPackage("!node_modules/@opencode/cli-windows-x64-baseline/**"), true);

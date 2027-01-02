@@ -8,14 +8,12 @@ import type { SdkWorkerName } from "../../../desktop/src/main/services/chat/sdkW
 
 const SDK_WORKER_BUNDLE_FILES: Record<SdkWorkerName, string> = {
   copilot: "copilotSdkWorker.cjs",
-  cursor: "cursorSdkWorker.cjs",
   droid: "droidSdkWorker.cjs",
   pi: "piSdkWorker.cjs",
 };
 
 const SDK_WORKER_SOURCE_FILES: Record<SdkWorkerName, string> = {
   copilot: "copilotSdkWorker.ts",
-  cursor: "cursorSdkWorker.ts",
   droid: "droidSdkWorker.ts",
   pi: "piSdkWorker.ts",
 };
@@ -38,7 +36,12 @@ function executeCjsBundleSource(source: string, assetName: string, bundleRequire
   const compiled = vm.compileFunction(
     source,
     ["exports", "require", "module", "__filename", "__dirname"],
-    { filename },
+    {
+      // Native import() ignores NODE_PATH. Resolve external SDKs from the same
+      // runtime as the SEA bootstrap's require, even when the binary lives elsewhere.
+      filename: path.join(process.env.ADE_RESOLVED_RUNTIME_ROOT || dirname, assetName),
+      importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+    },
   );
   compiled.call(mod.exports, mod.exports, bundleRequire, mod, filename, dirname);
   return mod.exports;
@@ -46,7 +49,7 @@ function executeCjsBundleSource(source: string, assetName: string, bundleRequire
 
 /**
  * Loads one of the isolated SDK worker bundles (`droidSdkWorker.cjs`,
- * `copilotSdkWorker.cjs`, `cursorSdkWorker.cjs`, `piSdkWorker.cjs`) on demand
+ * `copilotSdkWorker.cjs`, `piSdkWorker.cjs`) on demand
  * without inlining their megabytes of provider SDKs (`@factory/droid-sdk`,
  * `libsodium-sumo`, `@microsoft/copilot-sdk`, etc.) into `cli.cjs`.
  *

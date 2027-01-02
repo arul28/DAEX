@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 import { readArtifactByteRange } from "../../../../desktop/src/main/services/computerUse/artifactByteRange";
 import type { createFileService } from "../../../../desktop/src/main/services/files/fileService";
 import { hasNullByte, normalizeRelative, resolvePathWithinRoot, toOptionalString } from "../../../../desktop/src/main/services/shared/utils";
-import { CURSOR_CLOUD_ARTIFACT_MAX_BYTES } from "../../../../desktop/src/shared/cursorCloudArtifactLimits";
 import type {
   FileContent,
   FilesWorkspace,
@@ -30,6 +29,13 @@ export function isSyncFileWriteRequest(payload: SyncFileRequest): boolean {
     default:
       return false;
   }
+}
+
+/** Proof-file reads (`readArtifact`, `readArtifactRange`), jailed to a project's artifacts folder. */
+export function isSyncArtifactReadRequest(
+  payload: Partial<SyncFileRequest> | null | undefined,
+): payload is Extract<SyncFileRequest, { action: "readArtifact" | "readArtifactRange" }> {
+  return payload?.action === "readArtifact" || payload?.action === "readArtifactRange";
 }
 
 export function syncFileRequestWorkspaceId(payload: SyncFileRequest): string | null {
@@ -199,7 +205,7 @@ export function fileContentToBlob(filePath: string, content: FileContent): SyncF
 }
 
 /** The largest proof file one whole-file `readArtifact` returns; larger ones are read in slices. */
-const MAX_SYNC_ARTIFACT_BYTES = CURSOR_CLOUD_ARTIFACT_MAX_BYTES;
+const MAX_SYNC_ARTIFACT_BYTES = 8 * 1024 * 1024;
 
 function createBlobFromBuffer(filePath: string, buf: Buffer): SyncFileBlob {
   const mimeType = inferMimeType(filePath);
@@ -234,8 +240,8 @@ export function createSyncArtifactReads(deps: {
   function resolveArtifactPath(
     request: Extract<SyncFileRequest, { action: "readArtifact" | "readArtifactRange" }>["args"],
   ): string {
-    const artifactId = toOptionalString(request.artifactId);
-    const explicitUri = toOptionalString(request.uri) ?? toOptionalString(request.path);
+    const artifactId = toOptionalString(request?.artifactId);
+    const explicitUri = toOptionalString(request?.uri) ?? toOptionalString(request?.path);
     let candidate = explicitUri;
     if (artifactId) {
       candidate = deps.findArtifactUri(artifactId) ?? candidate;
@@ -307,7 +313,7 @@ export function createSyncArtifactReads(deps: {
     request: Extract<SyncFileRequest, { action: "readArtifactRange" }>["args"],
   ): Promise<SyncArtifactRange> {
     const artifactPath = resolveArtifactPath(request);
-    const range = await readArtifactByteRange(artifactPath, request.offset, request.length);
+    const range = await readArtifactByteRange(artifactPath, request?.offset, request?.length);
     return {
       path: normalizeRelative(path.relative(deps.projectRoot, artifactPath)),
       totalSize: range.totalSize,

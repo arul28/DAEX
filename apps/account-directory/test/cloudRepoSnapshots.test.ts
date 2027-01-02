@@ -68,6 +68,7 @@ type FakeA37State = {
   nextId: number;
   failTemplateCreateOnce?: string;
   failDeleteInstanceId?: string;
+  failDeleteStatus?: number;
   timeoutCreateOnce524?: boolean;
   timeoutForkOnceAndCreateStatus?: "provisioning" | "running";
   failAllForks?: boolean;
@@ -157,7 +158,7 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
       }
       if (method === "DELETE" && !sub) {
         if (state.failDeleteInstanceId && state.failDeleteInstanceId === id) {
-          return jsonRes({ error: { code: "internal_error", message: "provider delete failed" } }, 500);
+          return jsonRes({ error: { code: "internal_error", message: "provider delete failed" } }, state.failDeleteStatus ?? 500);
         }
         state.deletedInstances.push(id);
         state.instances.delete(id);
@@ -360,17 +361,22 @@ describe("Agent37 per-repo cloud snapshots", () => {
       { instanceId, repoOrigin, lockfileChanged: true });
     expect((await refresh(OWNER_B, project.remote)).status).toBe(404);
     expect(await (await refresh(OWNER_A, project.published)).json()).toMatchObject({ queued: false });
+    // Legacy computers without `snapshot_deps` keep lockfile-only snapshots; upgraded ones enable DAEX_DEPS harvest.
     const build = await refresh(OWNER_A, project.remote);
     expect(build.status).toBe(202);
     const { snapshotId } = await build.json() as { snapshotId: string };
     let tick = Date.now();
-    for (let i = 0; i < 6; i++) {
-      for (const tpl of h.state.templates.values()) tpl.status = "ready";
-      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick });
-      tick += 60_000;
-    }
+    const drain = async () => { for (let i = 0; i < 6; i++) { for (const tpl of h.state.templates.values()) tpl.status = "ready"; await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick }); tick += 60_000; } };
+    await drain();
+    expect(h.state.execs.at(-1)?.command ?? "").not.toContain("DAEX_DEPS");
     const snapshot = () => h.rows("select repo_key, status, snapshot_name from cloud_repo_snapshots where id = ?", snapshotId)[0];
     expect(snapshot()).toMatchObject({ repo_key: project.origin, status: "ready" });
+    h.exec("update cloud_computers set ade_features = ? where instance_id = ?", "chat_queue,snapshot_deps", instanceId);
+    h.exec("update cloud_repo_snapshots set updated_at = ? where id = ?", Date.now() - 15 * 60_000, snapshotId);
+    expect((await refresh(OWNER_A, project.remote)).status).toBe(202);
+    tick = Date.now();
+    await drain();
+    expect(h.state.execs.at(-1)?.command ?? "").toContain("DAEX_DEPS");
     const template = snapshot()!.snapshot_name;
     expect((await launch(OWNER_A, project.origin)).status).toBe(201);
     expect(h.state.creates.at(-1)?.template).toBe(template);
@@ -725,7 +731,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
   });
 
   it.skipIf(process.platform === "win32")(
-    "scrub script removes all planted secrets, harvests lean worktree node_modules, keeps .npm cache, and enforces entrypoint pre-check",
+    "scrub script removes all planted secrets, rejects unverified lean worktree node_modules, keeps .npm cache, and enforces entrypoint pre-check",
     () => {
       const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "daex-scrub-test-")));
       tempDirs.push(root);
@@ -736,6 +742,10 @@ describe("Agent37 per-repo cloud snapshots", () => {
       fs.mkdirSync(path.join(home, ".ade", "secrets"), { recursive: true });
       fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
       fs.mkdirSync(path.join(home, ".config", "gh"), { recursive: true });
+      const agy = path.join(home, ".gemini", "antigravity-cli");
+      fs.mkdirSync(agy, { recursive: true });
+      fs.writeFileSync(path.join(agy, "antigravity-oauth-token"), "private");
+      fs.writeFileSync(path.join(agy, "antigravity-oauth-token-unified"), "private");
       fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
       fs.mkdirSync(path.join(home, ".npm", "_cacache", "content-v2"), { recursive: true });
 
@@ -770,6 +780,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
       git("config", "--local", "credential.https://github.com.helper", "/home/node/.ade/bin/ade git credential");
       git("checkout", "-q", "-b", "feat/secret-branch");
       git("checkout", "-q", "main");
+      fs.writeFileSync(path.join(repo, "src", "index.ts"), "dirty local state");
       fs.writeFileSync(path.join(repo, ".env"), "DATABASE_URL=postgres://secret\n");
       fs.writeFileSync(path.join(repo, ".ade", "local.yaml"), "secretToken: runtime-only\n");
       fs.writeFileSync(path.join(repo, ".git", "hooks", "post-checkout"), "#!/bin/sh\necho leaked\n", { mode: 0o755 });
@@ -780,21 +791,6 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
       // Pre-check refusal when entrypoint lacks brain.snapshot-hold support (exit 4).
       fs.writeFileSync(entrypoint, "#!/bin/sh\n# old entrypoint without hold marker\n");
-      const oldScript = buildSnapshotScrubScript({
-        homeDir: home,
-        entrypointPath: entrypoint,
-        gateWaitSeconds: 0,
-        skipSystemLayer: true,
-      });
-      let exitCode = 0;
-      try {
-        execFileSync("/bin/sh", ["-c", oldScript], { encoding: "utf8" });
-      } catch (err: unknown) {
-        exitCode = (err as { status?: number }).status ?? 1;
-      }
-      expect(exitCode).toBe(4);
-
-      fs.writeFileSync(entrypoint, `#!/bin/sh\n# supports ${SNAPSHOT_HOLD_MARKER}\n`);
       const script = buildSnapshotScrubScript({
         expectedOrigin: "https://github.com/acme/webapp.git",
         homeDir: home,
@@ -802,6 +798,15 @@ describe("Agent37 per-repo cloud snapshots", () => {
         gateWaitSeconds: 0,
         skipSystemLayer: true,
       });
+      let exitCode = 0;
+      try {
+        execFileSync("/bin/sh", ["-c", script], { encoding: "utf8" });
+      } catch (err: unknown) {
+        exitCode = (err as { status?: number }).status ?? 1;
+      }
+      expect(exitCode).toBe(4);
+
+      fs.writeFileSync(entrypoint, `#!/bin/sh\n# supports ${SNAPSHOT_HOLD_MARKER}\n`);
       const stdout = execFileSync("/bin/sh", ["-c", script], { encoding: "utf8" });
       const parsed = parseSnapshotScrubResult({ exitCode: 0, stdout, stderr: "" });
       expect(parsed.gateOk).toBe(true);
@@ -817,16 +822,15 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
       expect(fs.readdirSync(path.join(home, ".ade"))).toEqual([SNAPSHOT_HOLD_MARKER]);
       for (const secretPath of [
-        path.join(home, ".gitconfig"),
-        path.join(home, ".git-credentials"),
-        path.join(home, ".npmrc"),
-        path.join(home, ".ssh"),
-        path.join(home, ".config"),
-        path.join(home, ".claude"),
+        ...[".gitconfig", ".git-credentials", ".npmrc", ".ssh", ".config", ".gemini", ".claude"]
+          .map((file) => path.join(home, file)),
         path.join(repo, ".env"),
         path.join(repo, ".ade", "local.yaml"),
         path.join(repo, ".ade", "worktrees"),
         path.join(repo, ".git", "hooks", "post-checkout"),
+        path.join(repo, ".git", "daex-snapshot-deps"),
+        path.join(repo, "src", "index.ts"),
+        path.join(repo, "node_modules"),
       ]) {
         expect(fs.existsSync(secretPath)).toBe(false);
       }
@@ -884,9 +888,6 @@ describe("Agent37 per-repo cloud snapshots", () => {
       expect(localCfg).not.toContain("credential.");
       expect(localCfg).not.toContain("user.email");
       expect(localCfg).toContain("daex.leanprimary=true");
-
-      expect(fs.readFileSync(path.join(repo, "node_modules", "left-pad", "index.js"), "utf8")).toBe("module.exports = 42;\n");
-      expect(fs.existsSync(path.join(repo, "node_modules", "left-pad", ".env"))).toBe(false);
       expect(fs.readFileSync(path.join(home, ".npm", "_cacache", "content-v2", "cached-pkg"), "utf8")).toBe("ok-cache\n");
 
       // Full production scrub script must parse cleanly under POSIX /bin/sh and its
@@ -1479,7 +1480,7 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
     // 4. Failed launch retry preserves snapshot_info_json if delete fails, and clears it once released.
     h.exec("update cloud_launches set state = 'failed', error = 'setup failed' where launch_id = ?", warmLaunchId);
-    h.state.failDeleteInstanceId = warmInstId;
+    Object.assign(h.state, { failDeleteInstanceId: warmInstId, failDeleteStatus: 400 });
     const retryDeleteFailed = await reqWithWait(OWNER_B, "POST", CLOUD_PATHS.launches, h.launchBody(warmLaunchId, { retry: true }));
     expect(retryDeleteFailed.status).toBe(503);
     expect(h.rows("select state, snapshot_info_json from cloud_launches where launch_id = ?", warmLaunchId)[0]).toEqual({

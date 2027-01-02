@@ -4,7 +4,7 @@ import type { LaneDirectiveShell } from "./laneAndroidDeviceDirective";
 
 /**
  * The turn-time hint that tells an agent its lane is an iOS or Expo app, so
- * "run the app" starts with the plan card instead of raw `xcodebuild`.
+ * "run the app" starts with a read-only plan.
  *
  * The device hint (`laneAppleDeviceDirective`) only exists once a simulator is
  * bound to the lane. In a fresh app project there is none, so a small model
@@ -74,10 +74,10 @@ export function laneCliPrefix(shell: LaneDirectiveShell): string {
   return shell === "powershell" ? "& \"$env:DAEX_CLI_PATH\"" : "\"$DAEX_CLI_PATH\"";
 }
 
-/** The one line that sends app work through the plan card first. */
+/** Inspect the plan before requesting any missing approval. */
 export function buildLaneAppProjectLine(kind: LaneAppProjectKind, shell: LaneDirectiveShell): string {
   const cli = laneCliPrefix(shell);
   const what = kind === "expo" ? "an Expo app" : "an iOS app";
   const direct = kind === "expo" ? "`npx expo start`, `xcodebuild`, `xcrun simctl`" : "`xcodebuild`, `xcrun simctl`";
-  return `This lane is ${what}. To run, preview, test, put it on a phone, share or ship it, first run \`${cli} apple plan <preview|test|my-iphone|share|ship> --ask --text\` and let the person pick on the card; their pick is their approval, so never ask again with your own question tool; then run the steps it returns (skill \`daex-apple\`). If a step fails, fix that failure and run the step again; don't plan with --ask again for it. Never start with ${direct} or a generic run skill: they skip the person's choice.`;
+  return `This lane is ${what}. Follow \`daex-apple\` and inspect \`${cli} apple plan <preview|test|my-iphone|share|ship> --text\`. Follow ready steps within the person's limits. Route actions with \`--machine\` and keep the active session for retries and proof. Explain any missing decision or permission before adding \`--ask\`. Follow the plan's wait instruction. Never start with ${direct} or a generic run skill.`;
 }

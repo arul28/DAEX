@@ -5,6 +5,7 @@ import path from "node:path";
 import { providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import { claudeConfigDir } from "../externalSessions/discoverClaude";
 import type { Logger } from "../logging/logger";
+import { offThreadSpawnEnabled, spawnOffThread, terminateOffThreadChildTree, type OffThreadChild } from "../shared/offThreadSpawn";
 import { terminateChildProcessTree } from "../shared/utils";
 import { isExecutablePath, resolveClaudeCodeExecutable } from "./claudeCodeExecutable";
 
@@ -100,21 +101,27 @@ export function ensureClaudeAccountSkillsSynced(args: { logger: Logger; env?: No
   started = true;
 
   const startedAt = Date.now();
-  let child: ReturnType<typeof spawn>;
+  let child: ReturnType<typeof spawn> | OffThreadChild;
   try {
-    child = spawn(
-      executable.path,
-      SYNC_ARGS,
-      {
-        // A neutral folder: no project files and no home tree to read.
-        cwd: os.tmpdir(),
-        env: { ...env, ...providerSelfUpdateEnv("claude") },
+    const options = {
+      // A neutral folder: no project files and no home tree to read.
+      cwd: os.tmpdir(),
+      env: { ...env, ...providerSelfUpdateEnv("claude") },
+    };
+    if (offThreadSpawnEnabled(env)) {
+      // Windows process creation itself can block a provider status request.
+      child = spawnOffThread(executable.path, SYNC_ARGS, { ...options, keepStdinOpen: true });
+      child.stdout.resume();
+      child.stderr.resume();
+    } else {
+      child = spawn(executable.path, SYNC_ARGS, {
+        ...options,
         stdio: ["pipe", "ignore", "ignore"],
         // Its own process group, so a stop reaches anything it started.
         detached: process.platform !== "win32",
         windowsHide: true,
-      },
-    );
+      });
+    }
   } catch (error) {
     args.logger.warn("claude.account_skill_sync_failed", { error: String(error) });
     return;
@@ -140,7 +147,9 @@ export function ensureClaudeAccountSkillsSynced(args: { logger: Logger; env?: No
     // Closing stdin ends a session that never got a prompt.
     try { child.stdin?.end(); } catch { /* already closed */ }
     setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) terminateChildProcessTree(child).unref();
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      if ("killTree" in child) terminateOffThreadChildTree(child);
+      else terminateChildProcessTree(child).unref();
     }, SYNC_EXIT_GRACE_MS).unref();
   };
   let skillsDoneAt: number | null = null;

@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { describe, expect, it, vi } from "vitest";
 import { CloudApiError } from "../../../../desktop/src/shared/cloudApiClient";
 import fs from "node:fs";
@@ -36,6 +37,7 @@ describe("kept lane restore", () => {
   const CLI_BOX = "boxid12345";
   const setup = (options: {
     laneFails?: boolean; chatFailsOnce?: string; alsoOnAnotherMachine?: boolean; asleep?: Asleep; cliOn?: CliBox;
+    notBack?: string; cliTool?: string;
     originUrl?: string; keptOrigin?: string; provedRepositoryKeys?: (own: string) => readonly string[];
   } = {}) => {
     const steps: string[] = [];
@@ -57,7 +59,10 @@ describe("kept lane restore", () => {
         computer: machineKey === "key-old" ? { state: "deleted", deletedAt: 1, reason: "idle" } : null,
       };
     };
-    const cliCopy = { sessionId: "cli-1", laneId: LANE, kind: "cli", toolType: "claude-code", title: "cli-1", machineKey: "key-box", instanceId: CLI_BOX, updatedAt: 15 };
+    const cliCopy = {
+      sessionId: "cli-1", laneId: LANE, kind: "cli", toolType: options.cliTool ?? "opencode", title: "cli-1",
+      machineKey: "key-box", instanceId: CLI_BOX, updatedAt: 15, cliRoute: { credentialId: "default" },
+    };
     const api = {
       listComputers: async () => [],
       savedSession: async (machineKey: string, sessionId: string) => (options.cliOn && machineKey === cliCopy.machineKey && sessionId === cliCopy.sessionId ? { session: cliCopy } : null),
@@ -108,9 +113,11 @@ describe("kept lane restore", () => {
       restoreLane: async () => {
         steps.push("lane");
         if (options.laneFails) throw new Error("This computer can't get the commits the lane's saved work builds on from GitHub.");
-        return { localLaneId: LANE, keepBackups: false };
+        return { localLaneId: LANE, keepBackups: false, notBack: options.notBack ?? null };
       },
       hasSession: async (sessionId) => here.has(sessionId),
+      preflightChat: async () => {},
+      preflightCli: async () => {},
       restore: async (args) => {
         if (failing === args.sessionId) {
           failing = null;
@@ -230,6 +237,28 @@ describe("kept lane restore", () => {
     }
   });
 
+  it("keeps the kept lane, whose forget deletes its saved copies, while some of its files didn't come back", async () => {
+    const { store, project, finished, keptOnServer } = setup({ notBack: "One file that Git ignores didn't come back." });
+    const record = await finished((await store.start(project, { laneId: LANE })).restoreId);
+    expect([record.state, record.localLaneId, keptOnServer()]).toEqual(["failed", LANE, true]);
+    expect(record.error).toMatch(/^One file that Git ignores didn't come back\. The lane stays on /);
+  });
+
+  it("reports a detached restore defect once and keeps the source, ignoring release refusals", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const refusal = setup({ asleep: { saved: true, refuse: "computer_awake" } });
+      const start = await refusal.store.start(refusal.project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } });
+      expect((await refusal.finished(start.restoreId)).wakeInstead).toBe(true);
+      expect(issues).toHaveLength(0);
+      const { store, project, finished, keptOnServer } = setup();
+      project.restore = async () => { throw new TypeError("private chat title"); };
+      const result = await finished((await store.start(project, { laneId: LANE })).restoreId);
+      expect(result.state).toBe("failed");
+      expect(keptOnServer()).toBe(true);
+      expect(issues).toEqual([["brain", "cloud_restore", "kept_chat_defect"]]);
+    });
+  });
+
   it("restores no chat and forgets nothing when the lane can't come in", async () => {
     const { steps, store, project, finished, keptOnServer } = setup({ laneFails: true });
     const record = await finished((await store.start(project, { laneId: LANE })).restoreId);
@@ -250,6 +279,30 @@ describe("kept lane restore", () => {
       `release ${kept.formerInstanceId} only if saved`, "lane", "move c1", "restore c1", "move c2", "restore c2", "move c1:sub:a", `forget ${LANE} keeping key-mac`,
     ]);
     expect([computerDeleted(), keptOnServer()]).toEqual([true, false]);
+  });
+
+  it.each(["chat", "cli"])("leaves the sleeping computer intact when a %s cannot use its saved route here", async (kind) => {
+    const { store, project, steps, computerDeleted, keptOnServer } = setup({ asleep: { saved: true }, cliOn: "deleted" });
+    project.preflightChat = async () => {
+      if (kind === "chat") throw new Error("This key is unavailable");
+    };
+    project.preflightCli = async (tool, route) => {
+      if (kind === "cli" && tool === "opencode" && route?.credentialId === "default") throw new Error("This key is unavailable");
+    };
+    await expect(store.start(project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/key is unavailable/);
+    expect([steps, computerDeleted(), keptOnServer()]).toEqual([[], false, false]);
+  });
+
+  it("keeps the sleeping computer when the Codex screen has a route but no resumable history", async () => {
+    const { store, project, steps, computerDeleted, keptOnServer } = setup({ asleep: { saved: true }, cliOn: "deleted", cliTool: "codex" });
+    await expect(store.start(project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/conversation/);
+    expect([steps, computerDeleted(), keptOnServer()]).toEqual([[], false, false]);
+  });
+
+  it("refuses to move an asleep computer whose lane has a chat on another computer of the person's, and deletes nothing", async () => {
+    const { steps, store, project, computerDeleted, keptOnServer } = setup({ asleep: { saved: true }, alsoOnAnotherMachine: true });
+    await expect(store.start(project, { laneId: LANE, fromComputer: { instanceId: kept.formerInstanceId } })).rejects.toThrow(/on another computer of yours now/);
+    expect([steps, computerDeleted(), keptOnServer()]).toEqual([[], false, false]);
   });
 
   it.each<[string, Asleep, string[]]>([

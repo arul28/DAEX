@@ -188,6 +188,15 @@ const LANE_SHARE_DEFAULT_MESSAGES_PER_DAY = 50;
 /** The longest line a guest may type into a CLI session, line end not counted. The host refuses a longer one. */
 export const LANE_SHARE_GUEST_MAX_TYPED_LINE_CHARS = 4_000;
 
+/** Check before filtering guest arguments. Silently dropping an explicit
+ * choice could start a session on a different account or key. */
+export function laneShareGuestConnectionRefusal(args: Record<string, unknown>): string | null {
+  const selectsConnection = args.disableAutomaticApiKey === true ||
+    ["connection", "connectionKeyVersion", "openCodeSelection", "credentialId", "instanceId",
+      "presetId", "presetSnapshot", "cloudApiKey", "cloudKeyVersion"].some(key => args[key] != null);
+  return selectsConnection ? "A shared lane can only use the connection its owner configured." : null;
+}
+
 export function laneSharePresetRights(preset: LaneSharePresetName): LaneShareRights {
   const rights = laneShareRightsNone();
   rights.see = { chats: true, subagentChats: true, cliSessions: true, shells: true, historyBeforeShare: false };

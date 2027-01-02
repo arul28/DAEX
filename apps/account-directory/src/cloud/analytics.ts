@@ -1,9 +1,10 @@
+import * as Sentry from "@sentry/cloudflare";
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
-import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
+import type { CloudBackupFailurePhase, CloudRestoreResult, CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
 import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { readClerkUser } from "./email";
-import { logCloud, type CloudEnv } from "./store";
+import { admitThrottledReport, logCloud, registerRateLimitTelemetry, reportOutage, sendCloudFailure, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * ADE Cloud's server-side product analytics (docs/logging.md, "ADE Cloud
@@ -26,6 +27,7 @@ export type CloudActionOrigin = "person" | "agent" | "system" | "stripe_backstop
 /** The refusals worth counting, as the codes and reasons the routes answer with. */
 export type CloudRefusal =
   | "out_of_hours"
+  | "free_github_hold"
   /** Past the hidden cap on computers awake at once (never a plan limit). */
   | "awake_cap"
   /** Past the plan's computer limit (Pricing v2, `computer_limit`). */
@@ -64,15 +66,16 @@ export type CloudWaitUntil = ((promise: Promise<unknown>) => void) | undefined;
 
 const CAPTURE_TIMEOUT_MS = 2_000;
 const HOUR_MS = 60 * 60_000;
+const BUILD_ATTEMPT_MS = 10 * 60_000;
 const MINUTE_MS = 60_000;
 
 /** What a capture reads: PostHog's token and host, and Clerk's key for `is_internal`. */
 type AnalyticsEnv = Pick<CloudEnv, "POSTHOG_PROJECT_TOKEN" | "POSTHOG_HOST" | "CLERK_SECRET_KEY">;
 
 /** One event to PostHog's capture API; nothing without a token. Throws when PostHog can't be reached. */
-export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string, unknown>): Promise<void> {
+export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string, unknown>): Promise<boolean> {
   const token = env.POSTHOG_PROJECT_TOKEN?.trim();
-  if (!token) return;
+  if (!token) return true;
   const host = (env.POSTHOG_HOST?.trim() || "https://us.i.posthog.com").replace(/\/+$/, "");
   const response = await fetch(`${host}/i/v0/e/`, {
     method: "POST",
@@ -80,7 +83,11 @@ export async function sendAnalyticsEvent(env: AnalyticsEnv, body: Record<string,
     body: JSON.stringify({ api_key: token, ...body }),
     signal: AbortSignal.timeout(CAPTURE_TIMEOUT_MS),
   });
-  if (!response.ok) logCloud("cloud.analytics_capture_failed", { status: response.status });
+  if (!response.ok) {
+    logCloud("cloud.analytics_capture_failed", { status: response.status });
+    return false;
+  }
+  return true;
 }
 
 /** The distinct id for an owner-wide event that belongs to no account (a cap threshold). */
@@ -121,9 +128,9 @@ async function sendAccountEvent(
   env: AnalyticsEnv,
   userId: string | null,
   event: { event: string; uuid: string; timestamp: string; properties: Record<string, unknown> },
-): Promise<void> {
+): Promise<boolean> {
   const internal = userId ? await isInternalAccount(env, userId) : null;
-  await sendAnalyticsEvent(env, {
+  return sendAnalyticsEvent(env, {
     ...event,
     distinct_id: userId ? await accountDistinctId(userId) : SERVER_DISTINCT_ID,
     properties: { ...event.properties, ...(internal === null ? {} : { is_internal: internal }) },
@@ -137,6 +144,9 @@ async function sendAccountEvent(
 let runtimeWaitUntil: CloudWaitUntil;
 export function holdAnalyticsWith(waitUntil: NonNullable<CloudWaitUntil>): void {
   runtimeWaitUntil = waitUntil;
+  registerRateLimitTelemetry((env, userId, bucket, now) => {
+    captureCloudSafety(env as AnalyticsEnv, undefined, userId === "*" ? null : userId, "bucket_rate_limited", bucket, now, { bucket });
+  });
 }
 
 function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
@@ -145,6 +155,97 @@ function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
     logCloud("cloud.analytics_capture_failed", { message: error instanceof Error ? error.name : "unknown" });
   });
   (waitUntil ?? runtimeWaitUntil)?.(quiet);
+}
+
+type WorkReason = CloudRestoreResult | "backup_not_current" | "backup_never_saved" | "backup_incomplete"
+  | "prepare_stop_failed" | "backup_unsupported" | "computer_awake" | "computer_deleting" | "work_changed"
+  | "other" | "too_large" | "read_failed" | "save_failed" | "older_version" | "ignored_not_saved"
+  | "free_check" | "free_push" | "free_recheck"
+  | "not_found" | "exception" | "without_copy" | "gone" | "without_computer" | "after_retry";
+
+export type BackupSaveFailure =
+  | { code: "lane_failed"; step: Exclude<CloudBackupFailurePhase, "interrupted"> }
+  | { code: "report_incomplete"; step: "report" }
+  | { code: "fingerprint_missing" | "backup_missing" | "fingerprint_mismatch"; step: "verify" };
+
+// The cached SDK compares consecutive messages without tags or a time limit. A later hourly report
+// can be identical, so alternate between two fixed forms when the same failure recurs.
+let lastBackupTitle = "";
+
+export function workPlatform(owner: { type?: string | null; provider?: string | null }) {
+  return owner.provider === "nomac" || owner.type === "mac" ? "mac" : owner.type ? "linux" : "unknown";
+}
+
+/** Closed values only. A report id deduplicates upload retries. No paths, instance ids or exception text in properties. */
+export function captureCloudWork(
+  env: CloudDb & AnalyticsEnv, owner: { user_id: string; type?: string | null; provider?: string | null },
+  action: "save" | "save_before_delete" | "delete" | "free" | "restore_listing" | "restore_files" | "restore_extras",
+  outcome: "completed" | "failed" | "held" | "pending" | "partial" | "current",
+  reason: WorkReason | null, now: number, reportId?: string, saveFailures?: readonly BackupSaveFailure[],
+): void {
+  // Even a synchronous SDK or waitUntil error must leave the original result intact.
+  try {
+    if (isDeletedAccountKey(owner.user_id)) return;
+    const platform = workPlatform(owner);
+    if (action === "save" && outcome === "failed" && saveFailures) {
+      const event = "cloud.backup_save_failed";
+      for (const { code, step } of saveFailures) {
+        if (!admitThrottledReport([event, platform, code, step].join(":"), now)) continue;
+        try {
+          const title = `${event}: ${platform} ${code} (${step})`;
+          lastBackupTitle = lastBackupTitle === title ? `${title} (repeat)` : title;
+          const tags = { area: "cloud", component: platform, failure_code: code, failure_step: step };
+          Sentry.withScope(scope => {
+            scope.addEventProcessor(({ event_id, timestamp, platform, release, dist, environment }, hint) => {
+              // Attachments travel beside the event. Leave the caller's scope intact for other captures.
+              hint.attachments = [];
+              return {
+                event_id, timestamp, platform, release, dist, environment,
+                message: event, level: "warning", fingerprint: [event],
+                tags: { worker: "ade-account-directory", ...tags },
+              };
+            });
+            Sentry.captureMessage(lastBackupTitle, { level: "warning", fingerprint: [event], tags });
+          });
+        } catch {
+          // A broken SDK must not prevent the existing PostHog report or the other phases.
+        }
+      }
+    }
+    // A blocked deletion is normally the safety check doing its job. Count bursts even without PostHog.
+    if (outcome === "held" && (reason === "backup_never_saved" || reason === "backup_not_current" || reason === "backup_incomplete" || reason === "backup_unsupported")) {
+      // The window may mix causes and operations. These tags describe only the triggering refusal.
+      hold(undefined, reportOutage(env, "cloud.backup_refusals_spike", { component: platform, code: reason, step: action }, now,
+        { key: "cloud_backup_refusals_" + platform, windowMs: 10 * MINUTE_MS }));
+    }
+    if (action.startsWith("restore_") && (outcome === "failed" || outcome === "partial")) {
+      const event = outcome === "partial" ? "cloud.restore_incomplete" : "cloud.restore_failed";
+      const meta = { component: platform, step: action, code: reason };
+      logCloud(event, meta);
+      if (admitThrottledReport([event, platform, action, reason].join(":"))) sendCloudFailure(event, meta);
+    }
+    if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+    hold(undefined, (async () => {
+      await sendAccountEvent(env, owner.user_id, {
+        event: "ade_cloud_work",
+        uuid: reportId ? await uuidFromSeed(["cloud-work", owner.user_id, action, outcome, reason, reportId].join(":")) : crypto.randomUUID(),
+        timestamp: new Date(now).toISOString(),
+        properties: { client: "account", action, outcome, platform, ...(reason ? { reason } : {}), $geoip_disable: true },
+      });
+    })());
+  } catch {
+    logCloud("cloud.work_capture_failed", { action, outcome });
+  }
+}
+
+/** Never forward an open-ended error code from the provider. */
+export function workRefusal(code: string): WorkReason {
+  switch (code) {
+    case "backup_not_current": case "backup_never_saved": case "backup_incomplete":
+    case "prepare_stop_failed": case "backup_unsupported": case "computer_awake":
+    case "computer_deleting": case "work_changed": return code;
+    default: return "other";
+  }
 }
 
 /**
@@ -458,7 +559,7 @@ export function captureGithubAppConnect(
  * - `cancelled`: the person cancelled the start in the step.
  * - `free_model`: the chat started on DAEX Free Models instead.
  */
-export type CloudSignInStep = "shown" | "code_sent" | "code_refused" | "signed_in" | "timed_out" | "cancelled" | "free_model";
+export type CloudSignInStep = "shown" | "code_sent" | "code_refused" | "signed_in" | "timed_out" | "cancelled" | "free_model" | "switched_model";
 /** Which screen acted; `computer` for the computer's own reports. */
 export type CloudSignInClient = "desktop" | "web" | "ios" | "computer";
 
@@ -562,13 +663,29 @@ export type CloudSafetyStep =
   | "blocked" | "unblocked" | "card_reused" | "blocked_returned"
   | "rate_limited" | "creates_paused" | "signup_burst" | "small_cloud_look" | "ad_cloud_request" | "ad_cloud_network"
   | "unverified_backstop_warn" | "unverified_backstop_tripped"
-  | "free_github_gate_admitted" | "unverified_ip_rate_limited";
+  | "free_github_gate_admitted" | "unverified_ip_rate_limited"
+  | "burst_hold" | "blocked_email_domain" | "blocked_route_hit"
+  | "scripted_ad_scraper" | "synthetic_chat_cap" | "bucket_rate_limited"
+  | "zero_fill_cooldown" | "zero_fill_sustained_pause" | "zero_fill_recovered"
+  | "ad_price_zero_fill_refused"
+  | "fallback_spend_warn" | "fallback_hard_cap";
+
+export type CloudSafetyOperation =
+  | "hosted_create" | "cloud_create" | "free_model_turn"
+  | "cloud_launch" | "cloud" | "automation" | "phone_build"
+  | "account_projects" | "git_proxy" | "voice" | "surveys" | "updates"
+  | "ad_proof" | "gravity" | "free_models" | "signup" | "secondary_account";
 
 export type CloudSafetyExtra = {
   spendMicros?: number;
   activeAccountCount?: number;
-  operation?: "hosted_create" | "cloud_create" | "free_model_turn";
+  operation?: CloudSafetyOperation;
+  bucket?: string;
 };
+
+/** In-isolate hourly dedup for `captureCloudSafety` so busy minutes or retry floods never emit redundant PostHog fetches. */
+const safetySent = new Set<string>();
+const SAFETY_SENT_MAX = 1_000;
 
 /** One `ade_cloud_safety` per account (or the server), step, `key` (hashed into the uuid, never sent) and hour. */
 export function captureCloudSafety(
@@ -582,23 +699,35 @@ export function captureCloudSafety(
 ): void {
   if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const dedupKey = `${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`;
+  if (safetySent.has(dedupKey)) return;
+  if (safetySent.size >= SAFETY_SENT_MAX) safetySent.clear();
+  safetySent.add(dedupKey);
   // A deleted account's key is no person: its event counts for nobody.
   const person = userId && isDeletedAccountKey(userId) ? null : userId;
   hold(waitUntil, (async () => {
-    await sendAccountEvent(env, person, {
-      event: "ade_cloud_safety",
-      uuid: await uuidFromSeed(`ade-cloud-safety-v1:${userId ?? SERVER_DISTINCT_ID}:${step}:${key}:${bucket}`),
-      timestamp: new Date(now).toISOString(),
-      properties: {
-        client: "account",
-        step,
-        ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
-        ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
-        ...(extra?.operation ? { operation: extra.operation } : {}),
-        ...(person ? {} : { $process_person_profile: false }),
-        $geoip_disable: true,
-      },
-    });
+    try {
+      const ok = await sendAccountEvent(env, person, {
+        event: "ade_cloud_safety",
+        uuid: await uuidFromSeed(`ade-cloud-safety-v1:${dedupKey}`),
+        // The bucket's own time: PostHog drops a repeat across isolates by its uuid and its time.
+        timestamp: new Date(bucket).toISOString(),
+        properties: {
+          client: "account",
+          step,
+          ...(extra?.spendMicros != null && Number.isFinite(extra.spendMicros) ? { spend_micros: Math.max(0, Math.round(extra.spendMicros)) } : {}),
+          ...(extra?.activeAccountCount != null && Number.isFinite(extra.activeAccountCount) ? { active_account_count: Math.max(0, Math.round(extra.activeAccountCount)) } : {}),
+          ...(extra?.operation ? { operation: extra.operation } : {}),
+          ...(extra?.bucket ? { bucket: extra.bucket } : {}),
+          ...(person ? {} : { $process_person_profile: false }),
+          $geoip_disable: true,
+        },
+      });
+      if (!ok) safetySent.delete(dedupKey);
+    } catch (error) {
+      safetySent.delete(dedupKey);
+      throw error;
+    }
   })());
 }
 
@@ -649,6 +778,33 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
         ...(event.route ? { route: event.route } : {}),
         $geoip_disable: true,
       },
+    });
+  })());
+}
+
+/** The month's install link and TestFlight builds are used up (`deviceBuildAllowance`): what was asked, and the money (micro-dollars). */
+export type BuildAllowanceHit = {
+  plan: CloudPlanId;
+  kind: "release" | "unsigned_ipa";
+  free: boolean;
+  /** `upload`: refused before its app was sent. `start`: at the build itself. */
+  stage: "upload" | "start";
+  allowance_micros: number;
+  spent_micros: number;
+  reserved_micros: number;
+};
+
+/** One `cloud_build_allowance_hit` per account, kind and ten minutes: an upload refused and its start, or a retry, are one attempt. */
+export function captureBuildAllowanceHit(env: CloudEnv, waitUntil: CloudWaitUntil, userId: string, hit: BuildAllowanceHit, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const bucket = Math.floor(now / BUILD_ATTEMPT_MS) * BUILD_ATTEMPT_MS;
+  hold(waitUntil, (async () => {
+    await sendAccountEvent(env, userId, {
+      event: "cloud_build_allowance_hit",
+      uuid: await uuidFromSeed(`cloud-build-allowance-hit-v1:${userId}:${hit.kind}:${bucket}`),
+      // The bucket's own time: PostHog drops a repeat by its uuid and its time.
+      timestamp: new Date(bucket).toISOString(),
+      properties: { client: "account", ...hit, $geoip_disable: true },
     });
   })());
 }
@@ -706,7 +862,7 @@ export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_li
 /**
  * Which rule refused, for the codes that several rules share:
  * - `gate`: a rule before any limit (switch, GitHub lock, yes, watcher, country);
- * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
+ * - `paused` / `slowed`: no card requested for too long, a background turn or an upstream per-user slowdown;
  * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
  * - `daily`: the account's daily bar is used up (`free_models_limit`, a 403);
  * - `unverified_daily`: the own-key day of an account with neither GitHub nor a card is used up (`free_models_connect_github`);
@@ -727,6 +883,8 @@ export type FreeModelsRefusalEvent = {
   /** The account's plan when the refusal read it (`planIdOf`); absent before that read. */
   plan?: CloudPlanId;
   comp?: boolean;
+  /** Closed ISO-3166 alpha-2 viewer country or `"unknown"`; never raw IPs. */
+  country?: string;
 };
 
 /** Events one account sends a UTC day for one code and scope: enough to say which refusal fired, never a retry loop's every call. */
@@ -774,6 +932,243 @@ export function captureFreeModelsRefusal(
         ...(event.upstream ? { upstream: event.upstream } : {}),
         ...(event.plan ? { plan: event.plan } : {}),
         ...(event.comp ? { comp: true } : {}),
+        ...(event.country ? { country: event.country } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/** Seed prefix for the nightly owner P&L and operational rollup (`ade_owner_day`). */
+export const OWNER_DAY_UUID_PREFIX = "ade-owner-day-v1";
+
+/**
+ * One fleet-wide owner daily P&L, spend, income, ad delivery, partner balance,
+ * and backlog summary emitted once per completed UTC day (`costReport.ts`).
+ * Aggregate totals only: never user IDs, emails, prompts, replies, or per-user billing.
+ * Money is USD (`null` when unreadable or unavailable, never a silent zero).
+ */
+export type OwnerDaySummary = {
+  computedAtMs: number;
+  // Spend by provider (USD)
+  spendCloudflareUsd: number | null;
+  spendAgent37Usd: number | null;
+  spendNomacUsd: number | null;
+  spendRevylUsd: number | null;
+  spendOpenrouterUsd: number | null;
+  spendTypesafeUsd: number | null;
+  spendComposioUsd: number | null;
+  spendVoiceUsd: number | null;
+  spendDiskEstimateUsd: number | null;
+  // Existing usage breakdown (USD)
+  spendComputeUsd: number;
+  spendDiskUsd: number;
+  spendSnapshotsUsd: number;
+  spendPhoneUsd: number;
+  spendFreeModelsUsd: number;
+  // Totals & fixed costs (USD)
+  spendTotalUsd: number;
+  fixedCostsMonthUsd: number | null;
+  fixedCostsDayUsd: number | null;
+  fixedCostsToDateUsd: number | null;
+  // Stripe (USD, excluding owner & test accounts)
+  stripeGrossUsd: number | null;
+  stripeFeesUsd: number | null;
+  stripeRefundsUsd: number | null;
+  stripeNetUsd: number | null;
+  stripeExcludedOwnerAndTestUsd: number | null;
+  // Gravity (USD)
+  gravityPublisherAdsUsd: number | null;
+  gravityPublisherIndexUsd: number | null;
+  gravityAdvertiseSpendUsd: number | null;
+  // Income & net (USD)
+  incomeTotalUsd: number | null;
+  netUsd: number | null;
+  // Ad delivery (total + Free Models vs Cloud/Phone where available)
+  adImpressions: number | null;
+  adClicks: number | null;
+  adHides: number;
+  adRequestsTotal: number;
+  adFilledTotal: number;
+  cloudPhoneAdRequests: number;
+  cloudPhoneAdFilled: number;
+  freeModelsAdRevenueUsd: number | null;
+  freeModelsAdImpressions: number | null;
+  freeModelsAdClicks: number | null;
+  cloudPhoneAdRevenueUsd: number | null;
+  cloudPhoneAdImpressions: number | null;
+  cloudPhoneAdClicks: number | null;
+  // Partner balances (point-in-time USD snapshots at nightly run time; never sum across days)
+  balanceAgent37Usd: number | null;
+  balanceNomacUsd: number | null;
+  balanceOpenrouterUsd: number | null;
+  balanceRevylCreditsUsd: number | null;
+  // Idle cleanup failed-save backlog
+  idleFailedSaveBacklog: number | null;
+  idleFailedSaveDiskUsd: number | null;
+  // Cost by account type (mutually exclusive USD partition of cloud_account_days)
+  ownerCostUsd: number;
+  giftedCostUsd: number;
+  testCostUsd: number;
+  freeCostUsd: number;
+  paidStripeCostUsd: number;
+  // Unreadable or estimated source names
+  sourceGaps: string[];
+};
+
+const nullableUsd = (value: number | null): number | null =>
+  value != null && Number.isFinite(value) ? Math.round(value * 1_000_000) / 1_000_000 : null;
+const finiteUsd = (value: number): number =>
+  Number.isFinite(value) ? Math.round(value * 1_000_000) / 1_000_000 : 0;
+const nullableInt = (value: number | null): number | null =>
+  value != null && Number.isFinite(value) ? Math.max(0, Math.round(value)) : null;
+const nonNegInt = (value: number): number =>
+  Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+
+/**
+ * Builds the PostHog capture payload for `ade_owner_day`.
+ * Pure helper so both the nightly cron and an optional dry-run/backfill script
+ * produce the exact same event shape and deterministic UUID.
+ */
+export async function buildOwnerDayEventPayload(
+  day: string,
+  summary: OwnerDaySummary,
+  revision?: string,
+): Promise<{
+  event: "ade_owner_day";
+  distinct_id: typeof SERVER_DISTINCT_ID;
+  uuid: string;
+  timestamp: string;
+  properties: Record<string, unknown>;
+}> {
+  const seed = revision ? `${OWNER_DAY_UUID_PREFIX}:${day}:${revision}` : `${OWNER_DAY_UUID_PREFIX}:${day}`;
+  return {
+    event: "ade_owner_day",
+    distinct_id: SERVER_DISTINCT_ID,
+    uuid: await uuidFromSeed(seed),
+    timestamp: `${day}T12:00:00.000Z`,
+    properties: {
+      client: "account",
+      activity_day: day,
+      computed_at_ms: nonNegInt(summary.computedAtMs),
+      spend_cloudflare_usd: nullableUsd(summary.spendCloudflareUsd),
+      spend_agent37_usd: nullableUsd(summary.spendAgent37Usd),
+      spend_nomac_usd: nullableUsd(summary.spendNomacUsd),
+      spend_revyl_usd: nullableUsd(summary.spendRevylUsd),
+      spend_openrouter_usd: nullableUsd(summary.spendOpenrouterUsd),
+      spend_typesafe_usd: nullableUsd(summary.spendTypesafeUsd),
+      spend_composio_usd: nullableUsd(summary.spendComposioUsd),
+      spend_voice_usd: nullableUsd(summary.spendVoiceUsd),
+      spend_disk_estimate_usd: nullableUsd(summary.spendDiskEstimateUsd),
+      spend_compute_usd: finiteUsd(summary.spendComputeUsd),
+      spend_disk_usd: finiteUsd(summary.spendDiskUsd),
+      spend_snapshots_usd: finiteUsd(summary.spendSnapshotsUsd),
+      spend_phone_usd: finiteUsd(summary.spendPhoneUsd),
+      spend_free_models_usd: finiteUsd(summary.spendFreeModelsUsd),
+      spend_total_usd: finiteUsd(summary.spendTotalUsd),
+      fixed_costs_month_usd: nullableUsd(summary.fixedCostsMonthUsd),
+      fixed_costs_day_usd: nullableUsd(summary.fixedCostsDayUsd),
+      fixed_costs_to_date_usd: nullableUsd(summary.fixedCostsToDateUsd),
+      stripe_gross_usd: nullableUsd(summary.stripeGrossUsd),
+      stripe_fees_usd: nullableUsd(summary.stripeFeesUsd),
+      stripe_refunds_usd: nullableUsd(summary.stripeRefundsUsd),
+      stripe_net_usd: nullableUsd(summary.stripeNetUsd),
+      stripe_excluded_owner_and_test_usd: nullableUsd(summary.stripeExcludedOwnerAndTestUsd),
+      gravity_publisher_ads_usd: nullableUsd(summary.gravityPublisherAdsUsd),
+      gravity_publisher_index_usd: nullableUsd(summary.gravityPublisherIndexUsd),
+      gravity_advertise_spend_usd: nullableUsd(summary.gravityAdvertiseSpendUsd),
+      income_total_usd: nullableUsd(summary.incomeTotalUsd),
+      net_usd: nullableUsd(summary.netUsd),
+      ad_impressions: nullableInt(summary.adImpressions),
+      ad_clicks: nullableInt(summary.adClicks),
+      ad_hides: nonNegInt(summary.adHides),
+      ad_requests_total: nonNegInt(summary.adRequestsTotal),
+      ad_filled_total: nonNegInt(summary.adFilledTotal),
+      cloud_phone_ad_requests: nonNegInt(summary.cloudPhoneAdRequests),
+      cloud_phone_ad_filled: nonNegInt(summary.cloudPhoneAdFilled),
+      free_models_ad_revenue_usd: nullableUsd(summary.freeModelsAdRevenueUsd),
+      free_models_ad_impressions: nullableInt(summary.freeModelsAdImpressions),
+      free_models_ad_clicks: nullableInt(summary.freeModelsAdClicks),
+      cloud_phone_ad_revenue_usd: nullableUsd(summary.cloudPhoneAdRevenueUsd),
+      cloud_phone_ad_impressions: nullableInt(summary.cloudPhoneAdImpressions),
+      cloud_phone_ad_clicks: nullableInt(summary.cloudPhoneAdClicks),
+      balance_agent37_usd: nullableUsd(summary.balanceAgent37Usd),
+      balance_nomac_usd: nullableUsd(summary.balanceNomacUsd),
+      balance_openrouter_usd: nullableUsd(summary.balanceOpenrouterUsd),
+      balance_revyl_credits_usd: nullableUsd(summary.balanceRevylCreditsUsd),
+      idle_failed_save_backlog: nullableInt(summary.idleFailedSaveBacklog),
+      idle_failed_save_disk_usd: nullableUsd(summary.idleFailedSaveDiskUsd),
+      owner_cost_usd: finiteUsd(summary.ownerCostUsd),
+      gifted_cost_usd: finiteUsd(summary.giftedCostUsd),
+      test_cost_usd: finiteUsd(summary.testCostUsd),
+      free_cost_usd: finiteUsd(summary.freeCostUsd),
+      paid_stripe_cost_usd: finiteUsd(summary.paidStripeCostUsd),
+      source_gaps: [...new Set(summary.sourceGaps)].sort(),
+      $process_person_profile: false,
+      $geoip_disable: true,
+    },
+  };
+}
+
+export function captureOwnerDay(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  day: string,
+  summary: OwnerDaySummary,
+  revision?: string,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    const payload = await buildOwnerDayEventPayload(day, summary, revision);
+    await sendAccountEvent(env, null, {
+      event: payload.event,
+      uuid: payload.uuid,
+      timestamp: payload.timestamp,
+      properties: payload.properties,
+    });
+  })());
+}
+
+/** One fleet-wide Free Models & ad-fill daily summary emitted once per completed UTC day (`costReport.ts`). */
+export type FreeModelsDaySummary = {
+  requests: number;
+  gravityCalls: number;
+  fallbackCalls: number;
+  fallbackMicros: number;
+  adFilled: number;
+  adRequests: number;
+  adSuppressed: number;
+  zeroFillStreak10: number;
+  zeroFillStreak25: number;
+};
+
+export function captureFreeModelsDay(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  day: string,
+  summary: FreeModelsDaySummary,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const nonNeg = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0);
+  hold(waitUntil, (async () => {
+    await sendAccountEvent(env, null, {
+      event: "ade_free_models_day",
+      uuid: await uuidFromSeed(`ade-free-models-day-v1:${day}`),
+      timestamp: `${day}T12:00:00.000Z`,
+      properties: {
+        client: "account",
+        activity_day: day,
+        requests: nonNeg(summary.requests),
+        gravity_calls: nonNeg(summary.gravityCalls),
+        fallback_calls: nonNeg(summary.fallbackCalls),
+        fallback_micros: nonNeg(summary.fallbackMicros),
+        ad_filled: nonNeg(summary.adFilled),
+        ad_requests: nonNeg(summary.adRequests),
+        ad_suppressed: nonNeg(summary.adSuppressed),
+        zero_fill_streak_10: nonNeg(summary.zeroFillStreak10),
+        zero_fill_streak_25: nonNeg(summary.zeroFillStreak25),
+        $process_person_profile: false,
         $geoip_disable: true,
       },
     });

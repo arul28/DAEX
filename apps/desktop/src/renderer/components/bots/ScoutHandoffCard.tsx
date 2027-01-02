@@ -143,7 +143,7 @@ function handoffNote(handoff: ScoutHandoff, name: string, gone: boolean): string
   if (gone) return `This ${BRAND.BOT_NOUN} is no longer on your account.`;
   switch (handoff.state) {
     case "needs_you": {
-      const waiting = `${name} is waiting on you; it answers once you reply in its thread.`;
+      const waiting = `${name} is waiting on you; it answers once you reply in its chat.`;
       return handoff.reason ? `${waiting} ${handoff.reason}` : waiting;
     }
     case "waking":
@@ -211,7 +211,7 @@ export function ScoutHandoffCard({ entry }: { entry: ChatWorkLogEntry }) {
   const answer = handoff.state === "replied" ? handoff.answer ?? "" : "";
   const long = answer.length > ANSWER_PREVIEW_CHARS || answer.split("\n").length > ANSWER_PREVIEW_LINES;
   const words = stale ? STALE_WORDS : STATE_LOOK[handoff.state].words;
-  const note = stale ? "No answer after a day. Its thread has where it stands." : handoffNote(handoff, name, gone);
+  const note = stale ? "No answer after a day. Its chat has where it stands." : handoffNote(handoff, name, gone);
   const small = "text-[length:calc(var(--chat-font-size)*11.5/14)]";
   const toggle = () => setOpen((value) => !value);
 
@@ -259,7 +259,7 @@ export function ScoutHandoffCard({ entry }: { entry: ChatWorkLogEntry }) {
               "ml-1.5 inline-flex h-[22px] shrink-0 items-center gap-1 rounded-md bg-warning/[0.16] px-2 font-medium text-warning transition-colors hover:bg-warning/[0.24] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-warning/50",
               small,
             )}
-            aria-label={`${name} needs you: answer it in its thread`}
+            aria-label={`${name} needs you: answer it in its chat`}
           >
             <WarningCircle size={11} weight="fill" aria-hidden />
             Answer
@@ -270,8 +270,8 @@ export function ScoutHandoffCard({ entry }: { entry: ChatWorkLogEntry }) {
             type="button"
             onClick={() => openThread(registryBotId!)}
             className="ml-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg/35 transition-colors hover:bg-fg/[0.06] hover:text-fg/75 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg/25"
-            aria-label={`Open ${name}'s thread`}
-            title="Open thread"
+            aria-label={`Open ${name}'s chat`}
+            title="Open chat"
           >
             <ArrowSquareOut size={11} weight="regular" aria-hidden />
           </button>

@@ -18,7 +18,7 @@ export { packagedCliNodeModulePaths };
  *
  * Two brains can run on one machine (the installed ADE and ADE Alpha, or a
  * lane's dev brain next to either). Some agent hosts strip ADE_HOME and the
- * socket variables from the env (the Cursor SDK worker does, on purpose), and
+ * socket variables from the env, and
  * with nothing left the CLI falls back to `~/.ade`, which is the stable brain.
  * The `ade` shim a brain writes carries these two values as defaults so the
  * agent still reaches the brain that launched it.

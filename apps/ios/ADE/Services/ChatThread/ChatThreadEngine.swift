@@ -170,6 +170,8 @@ actor ChatThreadEngine {
   var visibleTimelineCount = workTimelinePageSize
   var overlays = ChatThreadOverlays()
   var activityPresentationCache: (revision: Int, value: WorkActivityIndicator.Presentation?)?
+  var activeTurnStartCache: (revision: Int, value: String?, usedFallback: Bool)?
+  var activeTurnStartRevision = 0
 
   /// True when a visible view is attached (or for standalone test engines).
   /// When false, `ingest` still appends to `sequenced`, persists to `ChatLogStore`,
@@ -456,7 +458,7 @@ actor ChatThreadEngine {
       work = .rebuild
     }
     if next.optimisticPendingSteers != previous.optimisticPendingSteers
-      || next.optimisticallyAnsweredInputIds != previous.optimisticallyAnsweredInputIds {
+      || next.answeredOccurrenceByItemId != previous.answeredOccurrenceByItemId {
       work = max(work, .presentationOnly)
       urgent = true
     }
@@ -786,6 +788,19 @@ actor ChatThreadEngine {
             timelineFold.invalidate(reason: "self-healed fold, transcript changed above the tail")
           }
           transcriptRevision &+= 1
+          let affectsTurnStart = activeTurnStartCache == nil
+            || activeTurnStartCache?.usedFallback == true
+            || mapped.contains(where: { envelope in
+              switch envelope.event {
+              case .status, .done, .userMessage:
+                return true
+              default:
+                return false
+              }
+            })
+          if affectsTurnStart {
+            activeTurnStartRevision &+= 1
+          }
           if mapped.contains(where: chatThreadEnvelopeFeedsContextUsage) { usageRevision &+= 1 }
           if !transcriptHasSelfHealedSignals, mapped.contains(where: workEnvelopeHasSelfHealedSignal) {
             transcriptHasSelfHealedSignals = true
@@ -803,7 +818,7 @@ actor ChatThreadEngine {
     // `buildWorkChatTimelineSnapshot`, so every change takes it.
     if timelineWork == .rebuild {
       rebuildTimeline()
-      toolActivity = workTurnToolActivityIndex(from: snapshot.timeline)
+      toolActivity = workTurnToolActivityIndex(from: snapshot.timeline, leadTurns: snapshot.leadTurns)
     }
 
     // 3. Presentation + frame.
@@ -842,6 +857,7 @@ actor ChatThreadEngine {
     timelineFold.invalidate(reason: "transcript rebuilt")
     transcriptHasSelfHealedSignals = transcript.contains(where: workEnvelopeHasSelfHealedSignal)
     transcriptRevision &+= 1
+    activeTurnStartRevision &+= 1
     usageRevision &+= 1
     goalState = .untouched
     chatGoalState = .untouched
@@ -880,7 +896,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     } else {
       let healed = workFoldSelfHealedFailures(transcript)
@@ -893,7 +910,8 @@ actor ChatThreadEngine {
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
         usageLimitTurnId: overlays.summary.usageLimitTurnId,
-        isLead: overlays.summary.isLead
+        isLead: overlays.summary.isLead,
+        hasOlderHistory: hasOlderHistory || diskHoldsOlderRows
       )
     }
   }
@@ -924,46 +942,28 @@ actor ChatThreadEngine {
       ? snapshot.latestMessageAssistantId
       : nil
 
-    let presented = workPresentedTimelineEntries(
+    // A Lead keeps its tools in the activity index, but draws only the conversation.
+    // A change in the host's live hint can reveal a short answer without a new event.
+    let lead = summary.isLead ? WorkLeadConversation(snapshot: snapshot, isStreaming: isStreaming) : nil
+    let presented = summary.isLead ? snapshot.timeline : workPresentedTimelineEntries(
       snapshot.timeline,
       provider: summary.effectiveProvider,
       toolActivity: toolActivity,
       isStreaming: isStreaming
     )
     let windowStart = presentationWindowStart()
-    var next = makeWorkTimelinePresentation(
+    let next = makeWorkTimelinePresentation(
       timeline: presented,
       visibleCount: visibleTimelineCount,
       assistantPreviewCache: assistantPreviewCache,
       streamingAssistantMessageId: streamingAssistantMessageId,
+      lead: lead,
       expandedTurnIds: overlays.expandedTurnIds,
       toolActivity: toolActivity,
-      windowStart: windowStart
+      windowStart: windowStart,
+      previous: presentation
     )
     visibleTimelineCount = max(visibleTimelineCount, next.visibleCount)
-    // Older history landed above the window: grow the window by what was
-    // prepended so the rows on screen stay the rows on screen.
-    let timelineDelta = next.timelineCount - presentation.timelineCount
-    if timelineDelta > 0,
-       presentation.timelineFirstId != nil,
-       presentation.timelineLastId != nil,
-       presentation.timelineLastId == next.timelineLastId,
-       presentation.timelineFirstId != next.timelineFirstId {
-      visibleTimelineCount = workTimelineVisibleCountAfterHistoryPrepend(
-        currentVisibleCount: visibleTimelineCount,
-        prependedCount: timelineDelta
-      )
-      next = makeWorkTimelinePresentation(
-        timeline: presented,
-        visibleCount: visibleTimelineCount,
-        assistantPreviewCache: assistantPreviewCache,
-        streamingAssistantMessageId: streamingAssistantMessageId,
-        expandedTurnIds: overlays.expandedTurnIds,
-        toolActivity: toolActivity,
-        windowStart: windowStart
-      )
-      visibleTimelineCount = max(visibleTimelineCount, next.visibleCount)
-    }
     presentation = next
     let openingRowId = openingPlace?.rowId
     if !next.renderEntries.isEmpty, let place = openingPlace {
@@ -1025,15 +1025,28 @@ actor ChatThreadEngine {
     }
 
     let canonicalPending = snapshot.pendingInputQueue.resolved(hostPendingInputItemId: summary.pendingInputItemId)
-    let pending = overlays.optimisticallyAnsweredInputIds.isEmpty
-      ? canonicalPending
-      : canonicalPending.filter { !overlays.optimisticallyAnsweredInputIds.contains($0.itemId) }
+    let pending = canonicalPending.filter { item in
+      guard let answered = overlays.answeredOccurrenceByItemId[item.itemId] else { return true }
+      return snapshot.pendingInputQueue.occurrenceByItemId[item.itemId] != answered
+    }
     let steers = mergeWorkPendingSteers(
       optimistic: overlays.optimisticPendingSteers,
       canonical: snapshot.pendingSteers
     )
 
     let activity: WorkActivityIndicator.Presentation?
+    let activeTurnStart: String?
+    if isStreaming || snapshot.transcriptIndicatesActiveTurn {
+      if let cached = activeTurnStartCache, cached.revision == activeTurnStartRevision {
+        activeTurnStart = cached.value
+      } else {
+        let computed = WorkActivityIndicator.activeTurnStartAnchor(fromSortedTranscript: transcript)
+        activeTurnStartCache = (activeTurnStartRevision, computed.timestamp, computed.usedFallback)
+        activeTurnStart = computed.timestamp
+      }
+    } else {
+      activeTurnStart = nil
+    }
     if isStreaming {
       let derived: WorkActivityIndicator.Presentation?
       if let cached = activityPresentationCache, cached.revision == transcriptRevision {
@@ -1115,6 +1128,7 @@ actor ChatThreadEngine {
       isStreamingTurn: isStreaming,
       streamingAssistantMessageId: streamingAssistantMessageId,
       activityPresentation: activity,
+      activeTurnStartTimestamp: activeTurnStart,
       claudeGoal: goal,
       chatGoal: chatGoal,
       latestReasoningCardId: latestReasoningCardId,

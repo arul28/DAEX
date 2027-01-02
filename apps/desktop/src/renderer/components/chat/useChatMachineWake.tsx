@@ -216,7 +216,7 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
       setFailure(null);
       if (machineKey) clearCloudMachineWakeFailure(machineKey);
       // A person's own button: the proof first (at most 1.5 s, never fails the wake).
-      if (options?.pressed) await noteCloudPersonStart(wakeInstanceId);
+      if (options?.pressed) await noteCloudPersonStart(wakeInstanceId, scope.sessionId);
       try {
         if (machineKey && connectCloud) {
           await connectMachine(machineKey);
@@ -246,7 +246,7 @@ export function ChatMachineWakeProvider({ children }: { children: ReactNode }) {
       if (inFlightTargetRef.current === targetId) inFlightTargetRef.current = null;
       setWakingTargetId((current) => (current === targetId ? null : current));
     }
-  }, [isScout, mac, machineKey, refreshMachines, restart, settle, targetId, wakeInstanceId]);
+  }, [isScout, mac, machineKey, refreshMachines, restart, scope.sessionId, settle, targetId, wakeInstanceId]);
 
   const wakeThen = useCallback(async (run: () => void, options?: ChatMachineWakeOptions): Promise<boolean> => {
     const woke = await wake(options);

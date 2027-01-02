@@ -14,7 +14,6 @@
     "providers": [
       "claude",
       "codex",
-      "cursor",
       "droid",
       "opencode"
     ],
@@ -54,7 +53,7 @@
     {
       "id": "provider-lifecycle-matrix",
       "stage": "pre-tag",
-      "requirements": ["claude-authenticated", "claude-unauthenticated", "claude-fresh", "claude-resume", "claude-recovery-metadata", "claude-recovery-instructions", "claude-redaction", "codex-authenticated", "codex-unauthenticated", "codex-fresh", "codex-resume", "codex-recovery-metadata", "codex-recovery-instructions", "codex-redaction", "cursor-authenticated", "cursor-unauthenticated", "cursor-fresh", "cursor-resume", "cursor-recovery-metadata", "cursor-recovery-instructions", "cursor-redaction", "opencode-authenticated", "opencode-unauthenticated", "opencode-fresh", "opencode-resume", "opencode-recovery-metadata", "opencode-recovery-instructions", "opencode-redaction", "droid-authenticated", "droid-unauthenticated", "droid-fresh", "droid-resume", "droid-recovery-metadata", "droid-recovery-instructions", "droid-redaction"]
+      "requirements": ["claude-authenticated", "claude-unauthenticated", "claude-fresh", "claude-resume", "claude-recovery-metadata", "claude-recovery-instructions", "claude-redaction", "codex-authenticated", "codex-unauthenticated", "codex-fresh", "codex-resume", "codex-recovery-metadata", "codex-recovery-instructions", "codex-redaction", "opencode-authenticated", "opencode-unauthenticated", "opencode-fresh", "opencode-resume", "opencode-recovery-metadata", "opencode-recovery-instructions", "opencode-redaction", "droid-authenticated", "droid-unauthenticated", "droid-fresh", "droid-resume", "droid-recovery-metadata", "droid-recovery-instructions", "droid-redaction"]
     },
     {
       "id": "standalone-cli-brain",
@@ -221,7 +220,7 @@
       "coverage": {
         "operatingSystems": ["windows-10-22h2-x64", "windows-11-x64"],
         "shells": ["powershell-5-1", "powershell-7"],
-        "providers": ["claude", "codex", "cursor", "droid", "opencode"],
+        "providers": ["claude", "codex", "droid", "opencode"],
         "clients": ["windows-desktop", "ade-cli"],
         "routes": [],
         "journeys": ["windows-regressions"]
@@ -241,7 +240,7 @@
       "coverage": {
         "operatingSystems": ["windows-10-22h2-x64", "windows-11-x64"],
         "shells": ["cmd"],
-        "providers": ["claude", "codex", "cursor", "droid", "opencode"],
+        "providers": ["claude", "codex", "droid", "opencode"],
         "clients": ["windows-desktop", "ade-cli"],
         "routes": [],
         "journeys": ["windows-regressions"]
@@ -610,12 +609,12 @@
       "id": "explicit-provider-lifecycle-matrix",
       "title": "Real provider authentication and recovery matrix",
       "hosts": ["windows-10-22h2-x64", "windows-11-x64"],
-      "coverage": {"operatingSystems": ["windows-10-22h2-x64", "windows-11-x64"], "shells": ["powershell-5-1", "powershell-7", "cmd"], "providers": ["claude", "codex", "cursor", "droid", "opencode"], "clients": ["windows-desktop", "ade-cli"], "routes": [], "journeys": ["windows-regressions"]},
+      "coverage": {"operatingSystems": ["windows-10-22h2-x64", "windows-11-x64"], "shells": ["powershell-5-1", "powershell-7", "cmd"], "providers": ["claude", "codex", "droid", "opencode"], "clients": ["windows-desktop", "ade-cli"], "routes": [], "journeys": ["windows-regressions"]},
       "acceptanceGateIds": ["provider-lifecycle-matrix"],
-      "acceptanceRequirementIds": ["claude-authenticated", "claude-unauthenticated", "claude-fresh", "claude-resume", "claude-recovery-metadata", "claude-recovery-instructions", "claude-redaction", "codex-authenticated", "codex-unauthenticated", "codex-fresh", "codex-resume", "codex-recovery-metadata", "codex-recovery-instructions", "codex-redaction", "cursor-authenticated", "cursor-unauthenticated", "cursor-fresh", "cursor-resume", "cursor-recovery-metadata", "cursor-recovery-instructions", "cursor-redaction", "opencode-authenticated", "opencode-unauthenticated", "opencode-fresh", "opencode-resume", "opencode-recovery-metadata", "opencode-recovery-instructions", "opencode-redaction", "droid-authenticated", "droid-unauthenticated", "droid-fresh", "droid-resume", "droid-recovery-metadata", "droid-recovery-instructions", "droid-redaction"],
+      "acceptanceRequirementIds": ["claude-authenticated", "claude-unauthenticated", "claude-fresh", "claude-resume", "claude-recovery-metadata", "claude-recovery-instructions", "claude-redaction", "codex-authenticated", "codex-unauthenticated", "codex-fresh", "codex-resume", "codex-recovery-metadata", "codex-recovery-instructions", "codex-redaction", "opencode-authenticated", "opencode-unauthenticated", "opencode-fresh", "opencode-resume", "opencode-recovery-metadata", "opencode-recovery-instructions", "opencode-redaction", "droid-authenticated", "droid-unauthenticated", "droid-fresh", "droid-resume", "droid-recovery-metadata", "droid-recovery-instructions", "droid-redaction"],
       "requiredEvidenceKinds": ["gui", "log", "process", "db"],
       "passConditions": [
-        "Claude, Codex, Cursor, OpenCode, and Droid each prove authenticated and unauthenticated states plus fresh and resumed real sessions.",
+        "Claude, Codex, OpenCode, and Droid each prove authenticated and unauthenticated states plus fresh and resumed real sessions.",
         "Each provider proves crash/interruption recovery metadata and actionable recovery instructions without silently fabricating resume success.",
         "Provider evidence is independently redacted for account identifiers, prompts, transcripts, tokens, command arguments, and local paths."
       ],

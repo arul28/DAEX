@@ -1,3 +1,4 @@
+import * as capture from "../../../shared/sentry/capture";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2024,11 +2025,17 @@ describe("iosSimulatorService boot contract", () => {
       expect(service.hasLocalViewer("lane-a")).toBe(true);
       expect(captureStarts()).toBe(1);
 
-      helper.emit({ type: "helper-exited", pid: 4321, code: null, signal: "SIGKILL" });
+      const active = vi.spyOn(capture, "isSentryActive").mockReturnValue(true);
+      const report = vi.spyOn(capture, "captureProblem").mockImplementation(() => {});
+      try {
+        helper.emit({ type: "helper-exited", hadPending: false, pid: 4321, code: null, signal: "SIGKILL" });
+        expect(report.mock.calls.map(([, context]) => context?.fingerprint)).toEqual([["brain", "child_exit", "simulator_signal"]]);
+      } finally {
+        report.mockRestore();
+        active.mockRestore();
+      }
 
-      const after = service.getStreamStatus({ laneId: "lane-a" });
-      expect(after.running).toBe(false);
-      expect(after.helperPid).toBeNull();
+      expect(service.getStreamStatus({ laneId: "lane-a" })).toMatchObject({ running: false, helperPid: null });
       expect(service.hasLocalViewer("lane-a")).toBe(false);
       expect(events).toContainEqual(expect.objectContaining({
         type: "stream-stopped",

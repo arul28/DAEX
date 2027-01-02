@@ -7,10 +7,12 @@ import {
   type SetSessionLeadArgs,
 } from "../../../shared/lead";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
-import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
-import { isSessionSnoozed } from "../../../shared/sessionCanonicalState";
-import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
-import { staysWithSpawner, subagentKeepsParentBusy, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
+import {
+  deriveLeadOperationalState,
+  type LeadOperationalLiveContext,
+  type LeadOperationalState,
+} from "../../../shared/leadOperationalState";
+import { staysWithSpawner, unwrapParentSessionId } from "../../../shared/sessionSpawnNesting";
 import type {
   LaneSummary,
   OpenProjectBinding,
@@ -19,11 +21,6 @@ import type {
 import { plainErrorText } from "../../lib/plainError";
 import { primarySessionLabel } from "../../lib/sessions";
 import { isStructurallyEqual } from "../../lib/stableIdentity";
-import {
-  canonicalInputFromSummary,
-  sessionCanonicalUiState,
-  sessionNeedsYou,
-} from "../../lib/terminalAttention";
 import {
   subscribeAdeCloudLaneComputers,
   adeCloudLaneComputersNow,
@@ -35,6 +32,7 @@ import {
   useAppStore,
 } from "../../state/appStore";
 import { isSavedChatsMachineId } from "../../state/cloudSavedChats";
+import { claimSessionsLiveFirst } from "../../state/cloudRestingRows";
 import { cloudComputerGone, machineOnline, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
@@ -416,7 +414,14 @@ const ALWAYS_NULL = () => null;
 const NO_CHILDREN: readonly TerminalSessionSummary[] = [];
 const NO_LANES: readonly LaneSummary[] = [];
 const childrenBySessions = new WeakMap<readonly TerminalSessionSummary[], ChildIndex>();
-const childrenBySlices = new WeakMap<object, ChildIndex>();
+type MachineSessionSlice = Pick<LeadCrossMachineSlice, "sessions" | "computerGone" | "binding">;
+type MachineSessionSlices = Readonly<Record<string, MachineSessionSlice>> | readonly MachineSessionSlice[];
+type LeadMachineIndex = {
+  children: ChildIndex;
+  owners: Map<string, MachineSessionSlice>;
+  goneAsks: Set<TerminalSessionSummary>;
+};
+const childrenBySlices = new WeakMap<object, LeadMachineIndex>();
 
 /**
  * The active tab's effective project binding and state key (`null` when `enabled` is false).
@@ -521,100 +526,73 @@ export function childIndexOfSessions(sessions: readonly TerminalSessionSummary[]
   return index;
 }
 
-/** The same over the other machines' lists. Every open chat asks, so each store update is indexed once. */
-export function childIndexOfMachines(slices: Readonly<Record<string, Pick<LeadCrossMachineSlice, "sessions">>>): ChildIndex {
+/** Index each immutable roster once. Prefer a live session, then a sleeping computer's copy, then history. */
+function leadMachineIndex(slices: MachineSessionSlices): LeadMachineIndex {
   let index = childrenBySlices.get(slices);
-  if (!index) childrenBySlices.set(slices, index = managedChildrenByParent(Object.values(slices).flatMap((slice) => slice.sessions)));
+  if (!index) {
+    const rows = Object.values<MachineSessionSlice>(slices);
+    const owners = new Map<string, MachineSessionSlice>();
+    const goneAsks = new Set<TerminalSessionSummary>();
+    const sessions = claimSessionsLiveFirst(rows.filter((row) => !row.computerGone)).map(({ entry, session }) => {
+      owners.set(session.id, entry);
+      return session;
+    });
+    const gone = rows.filter((row) => row.computerGone);
+    for (const { entry, session } of claimSessionsLiveFirst(gone)) {
+      if (owners.has(session.id)) continue;
+      owners.set(session.id, entry);
+      sessions.push(session);
+      if (session.pendingInputItemId || session.attentionRequestedAt || session.attentionSource === "provider_structured") {
+        goneAsks.add(session);
+      }
+    }
+    index = { children: managedChildrenByParent(sessions), owners, goneAsks };
+    childrenBySlices.set(slices, index);
+  }
   return index;
 }
 
-export type LeadCrewSummary = {
-  isLeadRunning: boolean;
-  /** Child chats at work, in any lane, and the subagents running inside the Lead's own session. One that only waits is not at work. */
-  activeCrewCount: number;
-  totalCrewCount: number;
-  /** The child chats among the active crew. */
-  activeThreads: readonly TerminalSessionSummary[];
-  /** The first child chat that waits for the person. */
-  waitingThread: TerminalSessionSummary | null;
-  /** How many child chats wait for the person. */
-  waitingThreadCount: number;
-  needsYou: boolean;
-  /** Something failed and nobody works on: a crew at work outranks an old failure. */
-  hasFailed: boolean;
-  /** At rest with nothing left to do. */
-  isDone: boolean;
-  /** It, or a child of it, is parked on a scheduled wake or only watches a pull request or a monitor. */
-  isWaiting: boolean;
-  /** What it waits for then, in words; null when there is nothing to name. */
-  waitsFor: string | null;
-};
+export function childIndexOfMachines(slices: MachineSessionSlices): ChildIndex {
+  return leadMachineIndex(slices).children;
+}
+
+export function leadChildBinding(slices: MachineSessionSlices, sessionId: string): OpenProjectBinding | null {
+  return leadMachineIndex(slices).owners.get(sessionId)?.binding ?? null;
+}
+
+/** Of `crew`, the chats whose request went with their deleted computer: nothing there waits for an answer. */
+export function crewAsksOnGoneComputers(
+  crew: readonly TerminalSessionSummary[],
+  slices: MachineSessionSlices,
+): readonly TerminalSessionSummary[] {
+  const { goneAsks } = leadMachineIndex(slices);
+  if (!goneAsks.size) return NO_CHILDREN;
+  const asks = crew.filter((child) => goneAsks.has(child));
+  return asks.length ? asks : NO_CHILDREN;
+}
+
+export type LeadCrewSummary = LeadOperationalState;
+
+/** What a chat that needs the person asks, in its agent's own words. */
+export function askWordsOf(session: Pick<TerminalSessionSummary, "attentionMessage" | "signInNeeded">): string {
+  return session.attentionMessage?.replace(/\s+/g, " ").trim() || (session.signInNeeded ? "Sign in needed" : "Open to answer");
+}
 
 /**
- * One reading of a Lead and its crew for every place that shows it. What it
- * says is ranked: needs you, then at work, then failed. `live` is what an open
- * chat pane knows before the session list does.
+ * One reading of a Lead and its crew for every place that shows it, backed by
+ * the shared `deriveLeadOperationalState` engine so sidebar, tooltip, header,
+ * and thread footer cannot disagree.
  */
 export function summarizeLeadCrew(
   lead: TerminalSessionSummary | null,
   children: readonly TerminalSessionSummary[],
   nowMs: number,
-  live: { isTurnRunning?: boolean; needsInput?: boolean; nativeSubagentCount?: number } = {},
+  live: Omit<LeadOperationalLiveContext, "labelForSession"> = {},
 ): LeadCrewSummary {
-  const leadInput = lead ? canonicalInputFromSummary(lead, nowMs) : null;
-  const leadState = leadInput ? sessionCanonicalUiState(leadInput) : null;
-  const phase = leadState?.phase ?? null;
-  // The canonical phase calls a watch on a pull request or a monitor `running` too.
-  const watching = leadState?.liveness === "pr_watch" || leadState?.liveness === "monitoring";
-  const isLeadRunning = live.isTurnRunning
-    ?? ((phase === "running" || phase === "starting") && !watching);
-
-  const activeThreads: TerminalSessionSummary[] = [];
-  const restingThreads: TerminalSessionSummary[] = [];
-  let waitingThread: TerminalSessionSummary | null = null;
-  let waitingThreadCount = 0;
-  let anyFailed = phase === "failed";
-  for (const child of children) {
-    const input = canonicalInputFromSummary(child, nowMs);
-    const { phase: childPhase, liveness } = sessionCanonicalUiState(input);
-    if (childPhase === "needs_you" || sessionNeedsYou(input)) {
-      waitingThread ??= child;
-      waitingThreadCount += 1;
-      continue;
-    }
-    if (childPhase === "failed") anyFailed = true;
-    // `stale` is none: its turn or its background job has said nothing for hours.
-    if ((childPhase === "running" || childPhase === "starting") && liveness !== "pr_watch" && liveness !== "monitoring") {
-      activeThreads.push(child);
-    } else if (subagentKeepsParentBusy(child, nowMs)) {
-      restingThreads.push(child);
-    }
-  }
-
-  const activeCrewCount = activeThreads.length + (live.nativeSubagentCount ?? 0);
-  const atWork = isLeadRunning || activeCrewCount > 0;
-  const needsYou = live.needsInput === true
-    || waitingThread != null
-    || phase === "needs_you"
-    || Boolean(leadInput && sessionNeedsYou(leadInput));
-  const hasFailed = anyFailed && !needsYou && !atWork;
-  const isWaiting = lead != null && !isLeadRunning
-    && (watching || restingThreads.length > 0 || isSessionSnoozed(lead, nowMs) || scheduledWakeState(lead.nextWakeAt, nowMs) === "pending");
-  return {
-    isLeadRunning,
-    activeCrewCount,
-    totalCrewCount: children.length,
-    activeThreads,
-    waitingThread,
-    waitingThreadCount,
-    needsYou,
-    hasFailed,
-    isDone: !atWork && !needsYou && !hasFailed && !isWaiting
-      && (phase === "ready" || phase === "idle" || phase === "ended"),
-    isWaiting,
-    waitsFor: (lead && leadWaitsForLine(lead, nowMs)) ?? crewWaitsForLine(restingThreads, nowMs)
-      ?? (leadState?.liveness === "monitoring" ? "Waiting for a background job" : null),
-  };
+  return deriveLeadOperationalState(lead, children, nowMs, {
+    ...live,
+    labelForSession: primarySessionLabel,
+  });
 }
 
 /* ── Cross-lane / cross-machine Lead crew discovery (store reads only, zero polling) ── */
@@ -668,10 +646,12 @@ export function collectLeadManagedChildren(args: {
   }
 
   if (args.crossMachineSlices) {
+    const { owners } = leadMachineIndex(args.crossMachineSlices);
     for (const slice of Object.values(args.crossMachineSlices)) {
       const sliceLaneById = new Map<string, LaneSummary>();
       for (const lane of slice.lanes) sliceLaneById.set(lane.id, lane);
       for (const session of slice.sessions) {
+        if (owners.get(session.id) !== slice) continue;
         consider(
           session,
           sliceLaneById.get(session.laneId) ?? null,

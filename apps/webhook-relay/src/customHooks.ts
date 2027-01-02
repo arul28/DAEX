@@ -11,6 +11,7 @@
 //   * A hibernating topic object sends a wake-up hint per delivery; D1 stays
 //     the durable stream.
 
+import { deliveryFailed } from "./deliveryIssues";
 import * as Sentry from "@sentry/cloudflare";
 import { authenticateAccount } from "./auth";
 import { subscribeLinearTopic } from "./linearAgent";
@@ -31,16 +32,33 @@ import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/cry
 import { customHookFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
 import { pruneEventsAfterDelivery, retentionCutoff } from "./eventRetention";
 import { bytesToBinary, parseHookEmailAddress, parseInboundEmail } from "./inboundEmail";
+import {
+  admitWebhookByKey,
+  isWebhookDistinctTargetsThrottled,
+  isWebhookKnownTarget,
+  isWebhookTargetThrottled,
+  markWebhookKnownTarget,
+  noteWebhookDistinctTargetFailure,
+  noteWebhookTargetFailure,
+} from "./ipRateLimit";
 
 export const MAX_CUSTOM_HOOK_BODY_BYTES = 1024 * 1024;
 const MAX_CUSTOM_HOOK_REGISTRATION_BYTES = 8 * 1024;
 /** Undelivered requests per hook. Beyond this the sender gets 503 inbox_full. */
 export const MAX_HELD_REQUESTS_PER_HOOK = 200;
+/** Undelivered stored payload bytes (body + headers + query) per hook (16 MiB) and per account (64 MiB). */
+export const MAX_HELD_BYTES_PER_HOOK = 16 * 1024 * 1024;
+export const MAX_HELD_BYTES_PER_ACCOUNT = 64 * 1024 * 1024;
+const INLINE_EXPIRED_SWEEP_LIMIT = 500;
+const UTF8_ENCODER = new TextEncoder();
 /** Hooks one account may register. */
 const MAX_HOOKS_PER_ACCOUNT = 100;
 const MIN_HOOK_TOKEN_LENGTH = 32;
 const MAX_HOOK_TOKEN_LENGTH = 128;
 const HOOK_ID_PATTERN = /^[a-z0-9][a-z0-9-]{7,63}$/;
+const CUSTOM_HOOK_PER_HOOK_IP_LIMIT_PER_MIN = 300;
+const CUSTOM_HOOK_NOTFOUND_PER_HOOK_LIMIT_PER_MIN = 30;
+const CUSTOM_HOOK_NOTFOUND_DISTINCT_IDS_PER_MIN = 30;
 const ACCEPTED_METHODS = new Set(["GET", "POST", "PUT", "PATCH"]);
 /** Never stored or forwarded: transport, proxy and cookie headers. */
 const DROPPED_HEADER_PREFIXES = ["cf-", "x-forwarded-", "proxy-"];
@@ -141,10 +159,13 @@ async function refusalCode(response: Response): Promise<string | null> {
  * brain points the hook again or the hold ends, and the next one goes on), or
  * `later` (5xx, 429, a stale signature, the network).
  */
-async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hook_id" | "forward_url" | "forward_secret">>, row: CustomHookEventRow): Promise<"sent" | "gone" | "dropped" | "skipped" | "later"> {
+async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hook_id" | "forward_url" | "forward_secret">>, row: CustomHookEventRow, retry: boolean): Promise<"sent" | "gone" | "dropped" | "skipped" | "later"> {
   const body = JSON.stringify(hookRowToEvent(row));
   const timestamp = String(Date.now());
+  let productionRetry = false;
+  let accepted = false;
   try {
+    productionRetry = retry && HOOK_FORWARD_DIRECTORIES[new URL(hook.forward_url!).origin] === "ACCOUNT_DIRECTORY_PRODUCTION";
     const send = forwardSender(env, hook.forward_url!);
     const response = await send(hook.forward_url!, {
       method: "POST",
@@ -158,6 +179,7 @@ async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hoo
       redirect: "manual",
       signal: AbortSignal.timeout(HOOK_FORWARD_TIMEOUT_MS),
     });
+    accepted = response.ok || response.status === 400 || response.status === 413;
     const code = response.status === 401 ? await refusalCode(response) : null;
     await response.body?.cancel().catch(() => {});
     if (response.status >= 200 && response.status < 300) {
@@ -170,6 +192,7 @@ async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hoo
       // rotated, or the rule was registered again): kept, so it lands once the
       // brain points the hook again, until the hold ends. Later ones go on.
       console.warn(JSON.stringify({ kind: "hook_forward_key_refused", status: response.status }));
+      if (productionRetry) deliveryFailed("hook_forward", "deliver", "signature_refused", "held");
       return "skipped";
     }
     if (response.status === 400 || response.status === 413) {
@@ -180,16 +203,21 @@ async function forwardOne(env: RelayEnv, hook: Required<Pick<CustomHookRow, "hoo
       Sentry.captureMessage("hook_forward_dropped", { level: "warning", extra: fields });
       return "dropped";
     }
+    if (productionRetry && response.status === 503) {
+      const transient = response.headers.has("retry-after");
+      deliveryFailed("hook_forward", "deliver", transient ? "unavailable" : "unconfigured", "held", transient);
+    }
     console.warn(JSON.stringify({ kind: "hook_forward_refused", status: response.status, code }));
     return "later";
   } catch (error) {
+    if (productionRetry) deliveryFailed("hook_forward", accepted ? "cleanup" : "deliver", accepted ? "database" : "transport", "held", true);
     console.warn(JSON.stringify({ kind: "hook_forward_failed", error: error instanceof Error ? error.name : "unknown" }));
     return "later";
   }
 }
 
 /** Forwards a hook's held deliveries, oldest first, until one isn't taken. */
-async function forwardHeld(env: RelayEnv, hook: CustomHookRow): Promise<void> {
+async function forwardHeld(env: RelayEnv, hook: CustomHookRow, retry = false): Promise<void> {
   if (!hook.forward_url || !hook.forward_secret) return;
   const rows = (await env.DB
     .prepare(`
@@ -199,7 +227,7 @@ async function forwardHeld(env: RelayEnv, hook: CustomHookRow): Promise<void> {
     .bind(hook.hook_id, retentionCutoff(env, "custom_hook_events"), HOOK_FORWARDS_PER_PASS)
     .all<CustomHookEventRow>()).results ?? [];
   for (const row of rows) {
-    const outcome = await forwardOne(env, { hook_id: hook.hook_id, forward_url: hook.forward_url, forward_secret: hook.forward_secret }, row);
+    const outcome = await forwardOne(env, { hook_id: hook.hook_id, forward_url: hook.forward_url, forward_secret: hook.forward_secret }, row, retry);
     if (outcome === "later") return;
     if (outcome === "gone") {
       // The rule left ADE Cloud: its computer drains what is held, from now on.
@@ -225,7 +253,7 @@ export async function retryHookForwards(env: RelayEnv): Promise<void> {
     `)
     .bind(HOOK_FORWARD_RETRY_HOOKS)
     .all<CustomHookRow>()).results ?? [];
-  for (const hook of hooks) await forwardHeld(env, hook);
+  for (const hook of hooks) await forwardHeld(env, hook, true);
 }
 
 /**
@@ -319,14 +347,6 @@ function decodeBody(bytes: Uint8Array): { body: string; encoding: "utf8" | "base
   }
 }
 
-async function heldHookRequests(env: RelayEnv, hookId: string): Promise<number> {
-  const held = await env.DB
-    .prepare("select count(*) as held from custom_hook_events where hook_id = ?")
-    .bind(hookId)
-    .first<{ held: number }>();
-  return Number(held?.held ?? 0);
-}
-
 /**
  * The public doorbell. Answers 404 for an unknown hook and a wrong token alike,
  * so the URL space does not reveal which hooks exist.
@@ -338,9 +358,22 @@ export async function handleCustomHookDelivery(
   ctx?: ExecutionContext,
 ): Promise<Response> {
   if (!ACCEPTED_METHODS.has(request.method)) return text("not found", 404);
-  const notFound = () => json({ ok: false, error: "not_found" }, { status: 404 });
+  const knownHook = isWebhookKnownTarget("hooks:id", route.hookId);
+  if (
+    (!knownHook && isWebhookDistinctTargetsThrottled(request, "hooks:notfound-ids", CUSTOM_HOOK_NOTFOUND_DISTINCT_IDS_PER_MIN))
+    || isWebhookTargetThrottled(request, "hooks:notfound", route.hookId, CUSTOM_HOOK_NOTFOUND_PER_HOOK_LIMIT_PER_MIN)
+    || !admitWebhookByKey(request, "hooks:id", route.hookId, CUSTOM_HOOK_PER_HOOK_IP_LIMIT_PER_MIN)
+  ) {
+    return json({ ok: false, error: "rate_limited" }, { status: 429, headers: { "retry-after": "60" } });
+  }
+  const notFound = () => {
+    noteWebhookTargetFailure(request, "hooks:notfound", route.hookId);
+    noteWebhookDistinctTargetFailure(request, "hooks:notfound-ids", route.hookId);
+    return json({ ok: false, error: "not_found" }, { status: 404 });
+  };
   const hook = await findHookByToken(env, route);
   if (!hook) return notFound();
+  markWebhookKnownTarget("hooks:id", route.hookId);
 
   if (contentLengthExceedsLimit(request.headers, MAX_CUSTOM_HOOK_BODY_BYTES)) {
     return json({ ok: false, error: "payload_too_large" }, { status: 413 });
@@ -383,30 +416,60 @@ async function holdHookDelivery(
   delivery: { method: string; query: string; headers: Record<string, string>; bytes: Uint8Array },
   ctx?: ExecutionContext,
 ): Promise<{ ok: true; eventId: string } | { ok: false }> {
-  let held = await heldHookRequests(env, hook.hook_id);
-  if (held >= MAX_HELD_REQUESTS_PER_HOOK) {
-    // Expired requests count until a sweep removes them, and the sweep runs
-    // after a stored delivery. Clear this hook's own before refusing, so an
-    // inbox full of expired requests does not stay full.
-    await env.DB
-      .prepare("delete from custom_hook_events where hook_id = ? and received_at < ?")
-      .bind(hook.hook_id, retentionCutoff(env, "custom_hook_events"))
-      .run();
-    held = await heldHookRequests(env, hook.hook_id);
-  }
-  if (held >= MAX_HELD_REQUESTS_PER_HOOK) return { ok: false };
-
   const { headers, query } = delivery;
   const { body, encoding } = decodeBody(delivery.bytes);
   const eventId = crypto.randomUUID();
   const receivedAt = new Date().toISOString();
-  await env.DB
-    .prepare(`
-      insert into custom_hook_events(event_id, hook_id, account_id, method, query, headers_json, body, body_encoding, received_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-    .bind(eventId, hook.hook_id, hook.account_id, delivery.method, query, JSON.stringify(headers), body, encoding, receivedAt)
-    .run();
+  const headersJson = JSON.stringify(headers);
+  // Count every sender-controlled stored field in UTF-8 bytes so headers/query
+  // cannot bypass storage caps, and persist the total in `payload_bytes` so the
+  // per-hook and per-account sums read off covering indexes only.
+  const bodyBytes = encoding === "utf8" ? delivery.bytes.byteLength : body.length;
+  const payloadBytes = bodyBytes + UTF8_ENCODER.encode(headersJson).byteLength + UTF8_ENCODER.encode(query).byteLength;
+  const tryInsert = () => env.DB.prepare(`
+    insert into custom_hook_events(event_id, hook_id, account_id, method, query, headers_json, body, body_encoding, received_at, payload_bytes)
+    select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+    where (select count(*) from custom_hook_events where hook_id = ?2) < ?11
+      and (select coalesce(sum(payload_bytes), 0) from custom_hook_events where hook_id = ?2) + ?10 <= ?12
+      and (select coalesce(sum(payload_bytes), 0) from custom_hook_events where account_id = ?3) + ?10 <= ?13
+  `).bind(
+    eventId,
+    hook.hook_id,
+    hook.account_id,
+    delivery.method,
+    query,
+    headersJson,
+    body,
+    encoding,
+    receivedAt,
+    payloadBytes,
+    MAX_HELD_REQUESTS_PER_HOOK,
+    MAX_HELD_BYTES_PER_HOOK,
+    MAX_HELD_BYTES_PER_ACCOUNT,
+  ).run();
+
+  let inserted = await tryInsert();
+  if ((inserted.meta?.changes ?? 0) === 0) {
+    // Expired requests count until a sweep removes them, and the sweep runs
+    // after a stored delivery. Clear a bounded batch of this account's expired
+    // rows before refusing, and retry only when something actually expired.
+    const deleted = await env.DB
+      .prepare(`
+        delete from custom_hook_events
+        where seq in (
+          select seq from custom_hook_events
+          where account_id = ? and received_at < ?
+          order by received_at asc
+          limit ?
+        )
+      `)
+      .bind(hook.account_id, retentionCutoff(env, "custom_hook_events"), INLINE_EXPIRED_SWEEP_LIMIT)
+      .run();
+    if ((deleted.meta?.changes ?? 0) > 0) {
+      inserted = await tryInsert();
+    }
+  }
+  if ((inserted.meta?.changes ?? 0) !== 1) return { ok: false };
 
   await runAfterResponse(ctx, async () => {
     await Promise.all([

@@ -5,7 +5,7 @@ import type {
   ChatLaunchSnapshot,
   TerminalSessionSummary,
 } from "../../../../shared/types";
-import { LAUNCH_DELIVERY_ERROR_METADATA_KEY } from "../../../../shared/chatUserMessageStatus";
+import { LAUNCH_DELIVERY_ERROR_METADATA_KEY, LAUNCH_MESSAGE_LOST_SENTENCE } from "../../../../shared/chatUserMessageStatus";
 import type { AdeCardPayload } from "../../../../shared/adeCard";
 import { getModelById, resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { buildLaneSetupCard, isChatLaunchPending, laneSetupCardId } from "../../../../shared/chatLaunch";
@@ -16,6 +16,7 @@ import {
   getChatLaunchLocalRecord,
   type ChatLaunchRowSource,
 } from "../../../state/chatLaunchStore";
+import { cloudLaunchPromptAttachments } from "./cloudLaunchAttachmentSources";
 
 /**
  * Stand-ins a pending chat launch renders before the host has created the
@@ -109,8 +110,7 @@ export function buildChatLaunchSessionRow(
   const effectiveWorkGroup = pendingWorkGroup ? pendingWorkGroup.workGroup : snapshot.workGroup;
   const failed = snapshot.phase === "failed";
   const parentId = snapshot.orchestrationParentSessionId?.trim() || null;
-  const asks = !parentId ? null
-    : failed ? "Setup failed. Open the chat to try again."
+  const asks = !parentId || failed ? null
     : snapshot.cloud?.signIn ? "Setup waits for a sign-in. Open the chat to finish it."
     : snapshot.cloud?.approvalUrl ? "Setup waits for your approval. Open the chat to approve it."
     : null;
@@ -146,7 +146,8 @@ export function buildChatLaunchSessionRow(
     ...(parentId ? { orchestrationParentSessionId: parentId, ...(snapshot.spawnKind ? { spawnKind: snapshot.spawnKind } : {}) } : {}),
     // Nobody can have taken over a chat that isn't there yet.
     ...(parentId && snapshot.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
-    // Folded under its Lead, a setup that stopped shows only through the Lead: it asks for the person there.
+    // Folded under its Lead, a setup that waits for the person shows only through the Lead: it asks for them there.
+    // One that failed says "failed", as every chat does.
     ...(asks ? { attentionRequestedAt: snapshot.endedAt ?? snapshot.updatedAt, attentionMessage: asks } : {}),
   };
 }
@@ -195,6 +196,9 @@ export function buildLaneSetupCardPayload(snapshot: ChatLaunchSnapshot, nowMs = 
 
 /** `user_message.metadata` key carrying a queued launch message's delivery failure. */
 export { LAUNCH_DELIVERY_ERROR_METADATA_KEY };
+
+/** `user_message.metadata` key of the stand-in opening prompt: true until the agent starts and gets it. */
+export const LAUNCH_PROMPT_PENDING_METADATA_KEY = "launchPromptPending";
 
 /**
  * Queued messages the thread shows. Before the agent starts, all of them.
@@ -372,6 +376,7 @@ export function buildChatLaunchThreadEvents(
     // An older host drops the opening message's issues; this window still has what it sent.
     const contextAttachments = snapshot.prompt.contextAttachments
       ?? getChatLaunchLocalRecord(snapshot.launchId)?.args.chat?.message.contextAttachments;
+    const attachments = cloudLaunchPromptAttachments(snapshot);
     out.push({
       sessionId,
       timestamp: snapshot.startedAt,
@@ -379,9 +384,10 @@ export function buildChatLaunchThreadEvents(
         type: "user_message",
         text: snapshot.prompt.text,
         ...(snapshot.prompt.displayText ? { displayText: snapshot.prompt.displayText } : {}),
-        ...(snapshot.prompt.attachments.length ? { attachments: snapshot.prompt.attachments } : {}),
+        ...(attachments.length ? { attachments } : {}),
         ...(contextAttachments?.length ? { contextAttachments } : {}),
         messageId: `launch-prompt:${snapshot.launchId}`,
+        metadata: { [LAUNCH_PROMPT_PENDING_METADATA_KEY]: !snapshot.agentStarted },
       },
     });
     if (syntheticCard) out.push(syntheticCard);
@@ -396,7 +402,8 @@ export function buildChatLaunchThreadEvents(
     out.push(...realEvents);
   }
   for (const queued of visibleQueuedMessages(snapshot)) {
-    const deliveryError = queued.deliveryError?.trim() || null;
+    const problem = queued.deliveryError?.trim() || null;
+    const deliveryError = problem && snapshot.cloud?.computerGone ? LAUNCH_MESSAGE_LOST_SENTENCE : problem;
     out.push({
       sessionId,
       timestamp: queued.createdAt,

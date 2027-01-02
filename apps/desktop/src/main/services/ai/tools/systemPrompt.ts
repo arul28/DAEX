@@ -45,15 +45,9 @@ type HarnessPermissionMode = "plan" | "edit" | "full-auto";
  * ADE supports and whether autonomous wake-ups are possible.
  */
 export type AdeRuntimeKind =
-  | "claude-agent-sdk-query"
-  | "claude-code-cli"
-  | "codex-app-server"
-  | "codex-cli"
-  | "cursor-sdk"
-  | "droid-sdk"
-  | "copilot-sdk"
-  | "pi-sdk"
-  | "opencode";
+  "claude-agent-sdk-query" | "claude-code-cli" | "codex-app-server" | "codex-cli" | "droid-sdk" | "copilot-sdk" | "pi-sdk" | "opencode";
+
+const commandWatchGuidance = "Run quick checks directly. Reuse a job’s terminal with `daex terminal watch <id>`. For remote jobs add `--machine <name>` to avoid a second local wrapper shell.";
 
 /**
  * The runtime block is paid on every chat by every provider, so it names each
@@ -69,7 +63,7 @@ function buildAdeScheduledWorkGuidance(isNonGithub: boolean): string {
   const eventsClause = isNonGithub
     ? "for callbacks/events use `daex chat wait-event <event>` (see `daex chat events-list`)"
     : "for GitHub/Linear/callbacks use `daex chat wait-event <event>` (see `daex chat events-list`)";
-  return `**Waking this chat:** ${prClause}for same-session multi-minute commands use \`daex terminal watch --command "<cmd>"\` (output-based, does not survive a restart — verify exit status on wake), ${eventsClause}, and for a durable timer that survives restarts use \`daex chat scheduled-work create --in 12m --prompt "<task>" --text\`. End the turn after arming — never poll with \`sleep\` or background \`.output\` loops. Details: **daex-cli-control-plane**.`;
+  return `**Waking this chat:** ${prClause}for local same-session multi-minute commands use \`daex terminal watch --command "<cmd>"\` (output-based, does not survive a restart — verify exit status on wake), ${eventsClause}, and for a durable timer that survives restarts use \`daex chat scheduled-work create --in 12m --prompt "<task>" --text\`. End the turn after arming — never poll with \`sleep\` or background \`.output\` loops. ${commandWatchGuidance} Details: **daex-cli-control-plane**.`;
 }
 
 const openCodeBackgroundWorkGuidance = "**Background work:** `shell` with `background: true` and background subagents are fine: DAEX shows each job, keeps the session open, and wakes you when it ends. They stop if DAEX restarts, so for a wait that must survive a restart use `daex chat scheduled-work create`.";
@@ -79,14 +73,13 @@ const openCodeSessionToolGuidance = "**Other chats:** start one with `daex new c
 
 const adeProviderSubagentGuidance = "Another provider's model: `daex new chat --mode chat --provider <p> --model <m> --prompt \"<task>\"` (it reports back).";
 
-type NativeSubagentFamily = "claude" | "codex" | "cursor" | "droid" | "copilot" | "opencode" | "pi";
+type NativeSubagentFamily = "claude" | "codex" | "droid" | "copilot" | "opencode" | "pi";
 
 const nativeSubagentFamilyByRuntime: Record<AdeRuntimeKind, NativeSubagentFamily> = {
   "claude-agent-sdk-query": "claude",
   "claude-code-cli": "claude",
   "codex-app-server": "codex",
   "codex-cli": "codex",
-  "cursor-sdk": "cursor",
   "droid-sdk": "droid",
   "copilot-sdk": "copilot",
   opencode: "opencode",
@@ -96,7 +89,6 @@ const nativeSubagentFamilyByRuntime: Record<AdeRuntimeKind, NativeSubagentFamily
 const nativeSubagentGuidanceByFamily: Record<NativeSubagentFamily, string> = {
   claude: "Prefer the native `Agent` tool for Claude models.",
   codex: "Prefer your native subagent tool.",
-  cursor: "Prefer Cursor's native task tool.",
   droid: "Prefer Droid's native subagent tool.",
   copilot: "Prefer Copilot's native subagent tool.",
   opencode: "Prefer OpenCode's native `subagent` tool.",
@@ -125,7 +117,7 @@ function describeRuntime(runtime: AdeRuntimeKind, isNonGithub = false): string[]
       return [
         "**Runtime:** DAEX Work chat on the Claude Agent SDK.",
         describeSubagentRouting(runtime),
-        `**Wake-ups:** \`ScheduleWakeup\`, \`CronCreate\` and \`/loop\` use DAEX's durable scheduler (survives restarts). ${prClause}${isNonGithub ? "For" : "for"} same-session multi-minute builds/tests prefer \`daex terminal watch --command "<cmd>"\` (not background \`Bash\` + \`.output\` polling; verify exit status on wake), and end the turn after arming — never run \`sleep\` loops. Details: **daex-cli-control-plane**.`,
+        `**Wake-ups:** \`ScheduleWakeup\`, \`CronCreate\` and \`/loop\` use DAEX's durable scheduler (survives restarts). ${prClause}${isNonGithub ? "For" : "for"} local same-session multi-minute builds/tests prefer \`daex terminal watch --command "<cmd>"\` (not background \`Bash\` + \`.output\` polling; verify exit status on wake), and end the turn after arming — never run \`sleep\` loops. ${commandWatchGuidance} Details: **daex-cli-control-plane**.`,
       ];
     }
     case "claude-code-cli":
@@ -143,12 +135,6 @@ function describeRuntime(runtime: AdeRuntimeKind, isNonGithub = false): string[]
     case "codex-app-server":
       return [
         "**Runtime:** DAEX Work chat on the Codex app-server; DAEX hosts slash commands, attachments and the lane.",
-        describeSubagentRouting(runtime),
-        scheduledWorkGuidance,
-      ];
-    case "cursor-sdk":
-      return [
-        "**Runtime:** DAEX Work chat on the Cursor SDK.",
         describeSubagentRouting(runtime),
         scheduledWorkGuidance,
       ];
@@ -341,7 +327,7 @@ export function buildCodingAgentSystemPrompt(args: {
           "## Workflow Tools",
           "You have workflow tools for managing development lifecycle:",
           ...(hasCreateLane
-            ? ["- **createLane**: Create a lane (git worktree + branch) when the user asks for one or the work is unrelated to the current lane."]
+            ? ["- **createLane**: Create a lane (git worktree + branch) when the user asks for one, or a part of the work needs its own branch or PR."]
             : []),
           ...(hasCreatePr
             ? ["- **createPrFromLane**: Open a GitHub pull request from a lane once its changes are committed and pushed. Open it as a draft only when the user asks or the work is unfinished."]

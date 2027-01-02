@@ -95,6 +95,7 @@ enum WorkToolCardStatus: String, Equatable {
 }
 
 struct WorkToolCardModel: Identifiable, Hashable {
+  var isGeneratedMedia = false
   let id: String
   let toolName: String
   let status: WorkToolCardStatus
@@ -272,6 +273,11 @@ struct WorkLocalEchoMessage: Identifiable, Equatable {
   var attachments: [AgentChatFileRef]? = nil
 }
 
+struct WorkSingleUseApproval: Hashable {
+  let fingerprint: Data
+  let timeLimit: WorkAgentCardTimeLimit?
+}
+
 struct WorkPendingApprovalModel: Identifiable, Equatable {
   let id: String
   let description: String
@@ -282,8 +288,9 @@ struct WorkPendingApprovalModel: Identifiable, Equatable {
   var title: String? = nil
   /// The agent card descriptor (`providerMetadata.agentCard`): any provider's
   /// tool, command or file approval, or an MCP sign-in link, drawn on the
-  /// agent card frame. Nil on an older host: the strip above.
+  /// agent card frame. Older requests use a display-only fallback.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// The agent card descriptor (`providerMetadata.agentCard`, v1), the shape
@@ -430,6 +437,19 @@ struct WorkPendingQuestion: Identifiable, Hashable {
   var placeholder: String? = nil
 
   var id: String { questionId }
+  var acceptsText: Bool { allowsFreeform || options.isEmpty }
+  /// A value on DAEX's MCP server card: "Leave empty to add it later in Settings."
+  /// Ids from `mcpServerSecretQuestionId` (desktop `shared/mcpServerRequest.ts`).
+  var canStayEmpty: Bool { isSecret && questionId.hasPrefix("mcp_secret_") }
+
+  func validSelections(_ selected: Set<String>) -> Set<String> {
+    guard !selected.isEmpty else { return [] }
+    let valid = selected.intersection(options.map(\.value)).filter {
+      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    // A multi-select draft may reopen as single-select. Never pick a winner.
+    return multiSelect || valid.count <= 1 ? valid : []
+  }
 }
 
 /// One secondary always-allow option on a DAEX Cloud lane-start approval card.
@@ -455,21 +475,47 @@ struct WorkCloudLaneApprovalCardModel: Hashable {
   var isIphone: Bool { os == "iphone" }
 }
 
+/// What a connect card says beside its questions.
+struct WorkConnectCardModel: Hashable {
+  /// The agent's one line on why it needs the integration.
+  let reason: String?
+  /// Linear, and the host takes Linear's own sign-in.
+  let offersLinearSignIn: Bool
+  /// The connection will stay on the chat's computer (`savedNote`).
+  let staysOnComputer: Bool
+}
+
+/// Resolved by the owning session, launch or card action, never by answering a question.
+enum WorkPendingSessionCard: Equatable {
+  case openSession(String)
+  case signIn(Launch)
+  case display(WorkAdeCardModel)
+  case unavailable
+
+  struct Launch: Decodable, Equatable {
+    let launchId: String
+    let instanceId: String?
+    let machineKey: String?
+    let laneName: String?
+    let signIn: CloudLaunchSignIn
+  }
+}
+
 struct WorkPendingQuestionModel: Identifiable, Hashable {
   let id: String
-  let questions: [WorkPendingQuestion]
+  var questions: [WorkPendingQuestion]
   var title: String? = nil
   /// What the agent card says it asks (agentCard's `answer` headline), and
   /// the MCP server that asks, for the frame's header. Nil from an older host.
   var cardHeadline: String? = nil
   var serverName: String? = nil
   var body: String? = nil
-  /// Provider/source that asked the question ("claude", "codex", "cursor"…),
+  /// Provider/source that asked the question ("claude", "codex", "copilot"…),
   /// threaded through from the approval/tool-call detail so the card header can
   /// render "{Provider} asks" and tint per-provider. Optional because some
   /// legacy `structured_question` envelopes don't carry it.
   var source: String? = nil
-  /// Codex `isBlocking: false` steering. Missing/true locks the composer.
+  /// A non-blocking question leaves the composer available. Older hosts default to blocking.
   var blocking: Bool = true
   /// The host marked this card throw-away-able (`providerMetadata.dismissible`).
   ///
@@ -481,10 +527,13 @@ struct WorkPendingQuestionModel: Identifiable, Hashable {
   var isCloudApproval: Bool = false
   /// Native DAEX Cloud approval card metadata, when present.
   var cloudLaneApproval: WorkCloudLaneApprovalCardModel? = nil
+  var claudeCloudSignIn: [String: String]? = nil
   /// The Apple plan card (`providerMetadata.applePlanChoice`), when present.
   var applePlanCard: WorkApplePlanCardModel? = nil
   /// A scout's texting setup card (`providerMetadata.scoutTextingRequest`), when present.
   var scoutTextingCard: WorkScoutTextingCardModel? = nil
+  /// An integration's connect card (`providerMetadata.integrationConnectRequest`), when present.
+  var connectCard: WorkConnectCardModel? = nil
 
   var primary: WorkPendingQuestion { questions.first ?? WorkPendingQuestion(questionId: "response", question: "", options: [], allowsFreeform: true) }
   var questionId: String { primary.questionId }
@@ -527,12 +576,12 @@ enum WorkQuestionAnswerBuilder {
     var answers: [String: AgentChatInputAnswerValue] = [:]
     var answeredIds: [String] = []
     for question in questions {
-      let selected = selections[question.questionId] ?? []
+      let selected = question.validSelections(selections[question.questionId] ?? [])
       let ordered = question.options.map(\.value).filter { selected.contains($0) }
       var values = ordered
       let note = (freeformByQuestion[question.questionId] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      if !note.isEmpty { values.append(note) }
+      if question.acceptsText, !note.isEmpty { values.append(note) }
       guard !values.isEmpty else { continue }
       answers[question.questionId] = values.count == 1 ? .string(values[0]) : .strings(values)
       answeredIds.append(question.questionId)
@@ -540,14 +589,15 @@ enum WorkQuestionAnswerBuilder {
 
     let shared = sharedFreeform.trimmingCharacters(in: .whitespacesAndNewlines)
     if isPaged {
-      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId {
+      if !shared.isEmpty, let targetId = answeredIds.last ?? questions.first?.questionId,
+         questions.first(where: { $0.questionId == targetId })?.acceptsText == true {
         appendSharedNote(shared, to: targetId, in: &answers)
       }
       return WorkQuestionAnswerPayload(answers: answers, sharedFreeform: nil)
     }
     return WorkQuestionAnswerPayload(
       answers: answers,
-      sharedFreeform: shared.isEmpty ? nil : shared
+      sharedFreeform: !shared.isEmpty && questions.first?.acceptsText == true ? shared : nil
     )
   }
 
@@ -571,9 +621,9 @@ enum WorkQuestionAnswerBuilder {
 
 /// Shared provider-display-name mapping for chat-surface card headers, mirroring
 /// the desktop redesign's `chatSurfaceProviderName`:
-///   claude/anthropic → "Claude", codex/openai → "Codex", cursor → "Cursor",
+///   claude/anthropic → "Claude", codex/openai → "Codex", grok → "Grok Build",
 ///   droid/factory → "Droid", opencode → "OpenCode", pi → "Pi", else Title-case the source.
-/// Distinct from `providerLabel(_:)` (which says "Anthropic" / "Cursor Composer"
+/// Distinct from `providerLabel(_:)` (which says "Anthropic"
 /// / "OpenAI") so the question/plan header verbs read with the short brand name.
 /// The provider a card names (desktop `cardAskerFamily`). Every ACP agent
 /// (Grok, Qwen, Kimi, Devin, Antigravity) raises its cards under the one
@@ -594,14 +644,13 @@ func workChatSurfaceProviderName(_ source: String?) -> String {
   case "acp": return "Agent"
   case "claude", "anthropic": return "Claude"
   case "codex", "openai": return "Codex"
-  case "cursor": return "Cursor"
   case "droid", "factory": return "Droid"
   case "opencode": return "OpenCode"
   case "pi": return "Pi"
   case "muse": return "Muse"
   case "qwen": return "Qwen"
   case "kimi", "moonshot": return "Kimi"
-  case "grok", "xai": return "Grok"
+  case "grok", "xai": return "Grok Build"
   case "copilot", "github-copilot": return "Copilot"
   case "ade": return Brand.name
   default:
@@ -618,6 +667,13 @@ func workChatSurfaceProviderName(_ source: String?) -> String {
 func workCardAskerName(_ scout: CtoBotAvatarContext?, provider: String?) -> String {
   if let name = scout?.name, !name.isEmpty { return name }
   return workChatSurfaceProviderName(provider)
+}
+
+/// Approval and Apple Plan cards share the same attribution in both header sizes.
+func workCardAskerLine(_ scout: CtoBotAvatarContext?, provider: String?) -> String {
+  let name = workCardAskerName(scout, provider: provider)
+  if (scout?.name ?? "").isEmpty && name == "Agent" { return "Your agent asks" }
+  return "\(name) asks"
 }
 
 func workModelHandoffNoticeMessage(fromProvider: String, toProvider: String) -> String {
@@ -668,14 +724,22 @@ func workCombineSteeringInput(session: Bool?, chatSummary: Bool?) -> Bool {
 }
 
 extension WorkPendingQuestionModel {
+  /// Apple plans come from the DAEX service. The session identifies the
+  /// requesting agent when the wire source only identifies that service.
+  var askerSource: String? {
+    let source = self.source?.trimmingCharacters(in: .whitespacesAndNewlines)
+    if applePlanCard != nil, let source, ["ade", "daex"].contains(source.lowercased()) { return nil }
+    return source
+  }
+
   /// Header verb shown beside the provider logo: "{Provider} asks".
   var providerHeaderVerb: String {
-    workChatPendingInputHeaderVerb(source: source, fallbackProvider: nil, kind: "question", blocking: blocking)
+    workChatPendingInputHeaderVerb(source: askerSource, fallbackProvider: nil, kind: "question", blocking: blocking)
   }
 
   func providerHeaderVerb(fallbackProvider: String?, scout: CtoBotAvatarContext? = nil) -> String {
     workChatPendingInputHeaderVerb(
-      source: source,
+      source: askerSource,
       fallbackProvider: fallbackProvider,
       kind: "question",
       blocking: blocking,
@@ -702,6 +766,7 @@ struct WorkPendingPermissionModel: Identifiable, Hashable {
   /// sent one: the permission draws on the agent card frame. Nil on an older
   /// host, which keeps `WorkPermissionCard`.
   var agentCard: WorkAgentCardModel? = nil
+  var singleUseApproval: WorkSingleUseApproval? = nil
 }
 
 /// Plan-approval pending input. The agent has emitted an `approval_request`
@@ -844,23 +909,13 @@ enum WorkActiveSendMode: String, Equatable {
 /// `src/shared/types/chat.ts` — iOS cannot import the TS table, so the two are
 /// kept in step by hand. Modes are in menu order; the first is the default.
 ///
-/// Claude folds a message into the live query, so it has all three. Codex takes
-/// the app-server's `turn/steer` request into the running turn, so it has "send
-/// during turn" — but no cancel-and-resend, so it stops there. Cursor has all
-/// three too since `@cursor/sdk` 1.0.31 added `Run.steer()`, but its interrupt
-/// keeps its own meaning — it cancels the run and resends on the same agent
-/// thread — so its button still says "continue". OpenCode 2.0 admits
-/// `delivery: "steer"` into the live agent loop, so it also has "send during
-/// turn" and no interrupt. Everything else is queue-only,
-/// which leaves nothing to pick between, so the picker stays hidden.
+/// Hosts with provider profiles use the wider mode table in forProfileHost.
 struct WorkActiveSendCapability: Equatable {
   let modes: [WorkActiveSendMode]
   let agentLabel: String
   let interruptContinues: Bool
   /// Hand mirror of desktop `activeTurnInlineCarriesAttachments`: false when the
-  /// provider's "send during turn" channel takes text only. Cursor's
-  /// `Run.steer(text)` does, so a Cursor message with attachments can only wait
-  /// for the turn or interrupt it.
+  /// provider only accepts text during an active turn.
   var inlineCarriesAttachments: Bool = true
 
   var defaultMode: WorkActiveSendMode { modes.first ?? .queue }
@@ -899,10 +954,6 @@ struct WorkActiveSendCapability: Equatable {
   /// - OpenCode on a host without the `openCodeInboxSteer` feature: an older
   ///   host only queues, and an inline send would fail.
   ///
-  /// A Cursor run in cloud keeps `.inline` (SDK 1.5.2 steers cloud runs; an
-  /// account without it, or an older brain, stages the message and says so),
-  /// matching the desktop pane. `runsInCloud` stays for callers that pass it.
-  ///
   /// `hostHasProviderProfiles`: the chat's brain reads its steer table from the
   /// provider profiles (`shared/providerCapabilities.ts`), so it takes every
   /// mode `forProfileHost` lists. Read as "the chat's machine advertises
@@ -928,7 +979,7 @@ struct WorkActiveSendCapability: Equatable {
 
   static func forProvider(_ provider: String) -> WorkActiveSendCapability {
     // Normalized through the same family collapse the rest of Work uses, so a
-    // session labelled "claude-code" or "cursor-agent" is not silently demoted
+    // session labelled "claude-code" is not silently demoted
     // to the queue-only default.
     switch providerFamilyKey(provider) {
     case "claude":
@@ -937,23 +988,8 @@ struct WorkActiveSendCapability: Equatable {
       return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Codex", interruptContinues: false)
     case "muse":
       // `turn/steer` joins the live turn, `turn/start` with `ifBusy: queue`
-      // stages it, and interrupt is `turn/interrupt` then a fresh turn, so it
-      // continues the way Cursor's does.
+      // stages it. Interrupt cancels and starts a new turn on the same thread.
       return WorkActiveSendCapability(modes: [.inline, .queue, .interrupt], agentLabel: "Muse", interruptContinues: true)
-    case "cursor":
-      // Cursor gained `.inline` when `@cursor/sdk` 1.0.31 added `Run.steer()`.
-      // `interruptContinues` stays true: its interrupt still cancels the run and
-      // resends on the same thread, which Claude's does not.
-      //
-      // This arm is provider-keyed, matching desktop's table. The cloud
-      // carve-out is a SESSION fact, so it lives in `forSession` and is
-      // applied by the caller that knows the session.
-      return WorkActiveSendCapability(
-        modes: [.inline, .queue, .interrupt],
-        agentLabel: "Cursor",
-        interruptContinues: true,
-        inlineCarriesAttachments: false
-      )
     case "opencode":
       // Matches desktop's `ACTIVE_TURN_DISPATCH_MODES`: OpenCode 2.0 admits a
       // mid-turn message to its session inbox, delivered at the next step
@@ -978,7 +1014,7 @@ struct WorkActiveSendCapability: Equatable {
     case "qwen":
       return WorkActiveSendCapability(modes: [.queue], agentLabel: "Qwen", interruptContinues: false)
     // Kimi adds an interrupt ADE runs itself: stop the turn, then send the
-    // message as the next one, so it continues the way Cursor's does.
+    // message as the next one.
     case "kimi":
       return WorkActiveSendCapability(modes: [.queue, .interrupt], agentLabel: "Kimi", interruptContinues: true)
     // Desktop's table gives Grok (`_x.ai/interject`) and Devin (mid-turn
@@ -986,7 +1022,7 @@ struct WorkActiveSendCapability: Equatable {
     // before that change rejects an inline send for them, and no host feature
     // flag tells the phone which brain it has yet.
     case "grok":
-      return WorkActiveSendCapability(modes: [.queue], agentLabel: "Grok", interruptContinues: false)
+      return WorkActiveSendCapability(modes: [.queue], agentLabel: "Grok Build", interruptContinues: false)
     case "antigravity":
       return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Antigravity", interruptContinues: false)
     default:
@@ -1008,8 +1044,6 @@ struct WorkActiveSendCapability: Equatable {
     // as the next turn on the thread.
     case "codex":
       return WorkActiveSendCapability(modes: all, agentLabel: "Codex", interruptContinues: true)
-    case "cursor":
-      return WorkActiveSendCapability(modes: all, agentLabel: "Cursor", interruptContinues: true, inlineCarriesAttachments: false)
     // droid-sdk `addUserMessage` into the running loop (text only), and
     // `interruptSession` then the message as the next turn.
     case "droid", "factory":
@@ -1029,7 +1063,7 @@ struct WorkActiveSendCapability: Equatable {
       return WorkActiveSendCapability(modes: [.queue, .interrupt], agentLabel: "Kimi", interruptContinues: true)
     // `_x.ai/interject`, text only. No interrupt yet (checked on Kimi only).
     case "grok":
-      return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Grok", interruptContinues: false, inlineCarriesAttachments: false)
+      return WorkActiveSendCapability(modes: [.inline, .queue], agentLabel: "Grok Build", interruptContinues: false, inlineCarriesAttachments: false)
     case "copilot":
       return WorkActiveSendCapability(modes: all, agentLabel: "GitHub Copilot", interruptContinues: true)
     // A concurrent `session/prompt` folded into the running turn.
@@ -1108,11 +1142,10 @@ func workBoardColumnLabel(_ column: String) -> String {
 ///
 /// Deliberately separate from `WorkActiveSendCapability` above, exactly as it is
 /// on the desktop. That table governs the composer's staged-message menu; this
-/// is the CTO's own eligibility contract: Cursor qualifies through
-/// interrupt-and-resend, OpenCode through its inbox (an inline message lands
+/// is the CTO eligibility contract. OpenCode uses its inbox (an inline message lands
 /// at the next step) and Copilot through an immediate send. Pi and Muse steer in
 /// a plain chat but are not CTO providers until they pass the CTO's live check.
-let ctoLiveRedirectProviders: [String] = ["claude", "codex", "cursor", "opencode", "copilot", "antigravity"]
+let ctoLiveRedirectProviders: [String] = ["claude", "codex", "opencode", "copilot", "antigravity"]
 
 /// True when `provider` can redirect a turn already in flight, so it is allowed
 /// to be the CTO.
@@ -1181,7 +1214,6 @@ struct WorkChatStopCapability: Equatable {
     case "claude": return "Claude"
     case "codex": return "Codex"
     case "opencode": return "OpenCode"
-    case "cursor": return "Cursor"
     case "droid": return "Droid"
     case "pi": return "Pi"
     case "muse": return "Muse"
@@ -1194,7 +1226,7 @@ struct WorkChatStopCapability: Equatable {
 
   /// Mirrors desktop `providerStopModeSupport`. Background work: Claude,
   /// OpenCode, Codex, Muse, Copilot, Droid, Grok and Qwen can stop it. Keeping
-  /// the queue: every provider can (DAEX holds it for Cursor, Droid, Pi and
+  /// the queue: every provider can (DAEX holds it for Droid, Pi and
   /// the ACP agents). Child chats are ADE chats, so every provider can stop
   /// them. Nil reason means supported.
   static func unsupportedReason(provider: String?, mode: AgentChatStopMode) -> String? {
@@ -1202,7 +1234,7 @@ struct WorkChatStopCapability: Equatable {
     let name = providerLabel(provider)
     let canStopBackground = ["claude", "opencode", "codex", "muse", "copilot", "droid", "grok", "qwen"].contains(key)
     let keepsQueue = [
-      "claude", "opencode", "codex", "muse", "cursor", "droid", "copilot",
+      "claude", "opencode", "codex", "muse", "droid", "copilot",
       "pi", "qwen", "kimi", "grok", "devin", "antigravity",
     ].contains(key)
     if stopsBackground(mode) && !canStopBackground {
@@ -2148,7 +2180,7 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   let description: String
   let background: Bool
   let label: String?
-  let model: String?
+  var model: String?
   let reasoningEffort: String?
   var status: Status
   let lastToolName: String?
@@ -2179,8 +2211,16 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// from the child's own Work row, not the parent's transcript, so the row
   /// says "Needs you" even after the spawn result landed.
   var needsInput: Bool = false
+  /// What that chat asks, in its agent's words (`workChildAskWords`).
+  var childAsk: String? = nil
+  /// The ask has its card open in this chat: no other line has to say it.
+  var hasOpenCard: Bool = false
   /// The child chat's own status line, from its Work row.
   var childStatusNote: String? = nil
+  /// What the row's child chat waits for while it does not work; nil else.
+  var childWaitsLine: String? = nil
+  /// When the row's child chat failed, while it reads failed; nil else.
+  var childFailedAt: String? = nil
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
@@ -2287,22 +2327,24 @@ struct WorkSubagentSelection: Identifiable, Equatable {
 /// dedicated `chat.setSpawnKind` advertise check is the gate.
 func workCanDemoteChatToPeer(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .subagent else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .subagent else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }
 
 func workCanPromoteChatToSubagent(
   isChat: Bool,
+  isAgentCli: Bool = false,
   spawnKind: AgentChatSpawnKind?,
   parentSessionId: String?,
   hostSupportsSpawnKindUpdate: Bool
 ) -> Bool {
-  guard hostSupportsSpawnKindUpdate, isChat, spawnKind == .peer else { return false }
+  guard hostSupportsSpawnKindUpdate, isChat || isAgentCli, spawnKind == .peer else { return false }
   let parent = parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   return !parent.isEmpty
 }
@@ -2411,6 +2453,7 @@ struct WorkChatTimelineSnapshot: Equatable {
   /// The tool card of the call that started the chat's team, once per chat
   /// (desktop's transcript team card): it offers the team board.
   var firstTeamStartToolCardId: String? = nil
+  var leadTurns: WorkLeadTurns? = nil
 
   static let empty = WorkChatTimelineSnapshot(
     signature: 0,
@@ -2588,8 +2631,8 @@ struct WorkEventCardModel: Identifiable, Hashable {
   var offersModelSwitch = false
   /// Connecting GitHub is a way out (a free model's smaller day without it): the failure block shows its button.
   var offersGitHubConnect = false
-  /// Every DAEX Free Model stopped, not only this chat's: the card wears their gift, not the model's mark.
-  var stopsEveryFreeModel = false
+  /// Keep the refusal separate from the localized text so the card can offer the right recovery.
+  var freeModelRefusal: WorkAdeFreeHeldRefusal? = nil
   /// `kind == "error"`: how often this same failure came in a row, this one
   /// included (desktop `repeatCount`).
   var failureCount = 1
@@ -2821,8 +2864,20 @@ func workDecodedProofImageOffMain(_ data: Data) async -> UIImage? {
   await Task.detached(priority: .userInitiated) { workDecodedProofImage(data) }.value
 }
 
-func workProofImageCacheKey(_ artifact: ComputerUseArtifactSummary) -> String {
-  "work-artifact::\(artifact.id)::\(artifact.uri)"
+/// Stable owner namespace (`machineKey|ownerScope`) shared by proof image and
+/// video caches so two machines/checkouts never collide on the same artifact id
+/// and relative URI, while cross-chat citations in the same owner still hit cache.
+func workProofMediaOwnerNamespace(_ ownerKey: WorkChatProofOwnerKey?) -> String? {
+  guard let ownerKey else { return nil }
+  return "\(ownerKey.machineKey)|\(ownerKey.ownerScope)"
+}
+
+func workProofImageCacheKey(
+  _ artifact: ComputerUseArtifactSummary,
+  ownerKey: WorkChatProofOwnerKey? = nil
+) -> String {
+  let ownerPrefix = workProofMediaOwnerNamespace(ownerKey).map { "\($0)::" } ?? ""
+  return "work-artifact::\(ownerPrefix)\(artifact.id)::\(artifact.uri)::\(artifact.createdAt)"
 }
 
 /// The decoded picture if it is still in memory. No disk and no decoding, so a
@@ -2838,12 +2893,18 @@ func workSavedProofImage(_ cacheKey: String) async -> UIImage? {
 
 /// Saves a proof's bytes and decodes them, off the main thread. Nil, and
 /// nothing saved, when they are not a picture.
-func workStoredProofImage(_ data: Data, cacheKey: String) async -> UIImage? {
+/// `wipesAtStart` is `ADEImageCache.shared.wipes` from before the download: an
+/// account that left since then gets nothing saved.
+func workStoredProofImage(
+  _ data: Data,
+  cacheKey: String,
+  wipesAtStart: Int = ADEImageCache.shared.wipes
+) async -> UIImage? {
   await Task.detached(priority: .userInitiated) { () -> UIImage? in
     guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-          CGImageSourceGetCount(source) > 0
+          CGImageSourceGetCount(source) > 0,
+          ADEImageCache.shared.store(data, for: cacheKey, wipesAtStart: wipesAtStart)
     else { return nil }
-    ADEImageCache.shared.store(data, for: cacheKey)
     return await workSavedProofImage(cacheKey) ?? workDecodedProofImage(data)
   }.value
 }
@@ -2898,11 +2959,169 @@ func workArtifactSizeLabel(_ sizeBytes: Int) -> String {
 }
 
 /// Loads started under one scope stop when the chat view that started them
-/// goes away, so a download does not finish into a view that is gone.
+/// goes away, so a download does not finish into a view that is gone. Also
+/// bounds concurrent remote proof-media downloads so multiple proof cards do
+/// not saturate weak links or trip the host's WebSocket backpressure cap.
 @MainActor
 final class WorkArtifactLoadScope {
   private(set) var isActive = true
-  func end() { isActive = false }
+  private var activeNetworkDownloads = 0
+  private var queuedNetworkWaiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+  func end() {
+    guard isActive else { return }
+    isActive = false
+    let waiters = queuedNetworkWaiters
+    queuedNetworkWaiters.removeAll()
+    for waiter in waiters {
+      waiter.continuation.resume(throwing: CancellationError())
+    }
+  }
+
+  /// Runs one remote proof download under the concurrency cap (1 under reduced
+  /// sync load, 2 otherwise). Cache hits bypass this gate entirely; cancelled
+  /// waiters drop out of the queue immediately without stalling visible cards.
+  func withNetworkDownloadSlot<T>(
+    maxConcurrent: @MainActor () -> Int,
+    operation: @MainActor () async throws -> T
+  ) async throws -> T {
+    try await acquireNetworkSlot(maxConcurrent: maxConcurrent)
+    defer { releaseNetworkSlot(maxConcurrent: maxConcurrent) }
+    guard isActive, !Task.isCancelled else { throw CancellationError() }
+    return try await operation()
+  }
+
+  private func acquireNetworkSlot(maxConcurrent: @MainActor () -> Int) async throws {
+    guard isActive, !Task.isCancelled else { throw CancellationError() }
+    let limit = max(1, maxConcurrent())
+    if activeNetworkDownloads < limit {
+      activeNetworkDownloads += 1
+      return
+    }
+    let waiterId = UUID()
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        guard isActive, !Task.isCancelled else {
+          continuation.resume(throwing: CancellationError())
+          return
+        }
+        let currentLimit = max(1, maxConcurrent())
+        if activeNetworkDownloads < currentLimit, queuedNetworkWaiters.isEmpty {
+          activeNetworkDownloads += 1
+          continuation.resume()
+          return
+        }
+        queuedNetworkWaiters.append((waiterId, continuation))
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        self?.cancelNetworkWaiter(waiterId)
+      }
+    }
+  }
+
+  private func cancelNetworkWaiter(_ id: UUID) {
+    guard let index = queuedNetworkWaiters.firstIndex(where: { $0.id == id }) else { return }
+    let waiter = queuedNetworkWaiters.remove(at: index)
+    waiter.continuation.resume(throwing: CancellationError())
+  }
+
+  private func releaseNetworkSlot(maxConcurrent: @MainActor () -> Int) {
+    activeNetworkDownloads = max(0, activeNetworkDownloads - 1)
+    guard isActive else { return }
+    let limit = max(1, maxConcurrent())
+    while activeNetworkDownloads < limit, !queuedNetworkWaiters.isEmpty {
+      let next = queuedNetworkWaiters.removeFirst()
+      activeNetworkDownloads += 1
+      next.continuation.resume()
+    }
+  }
+}
+
+/// Main-actor coalesced handle for one in-flight proof media load. Individual
+/// callers (e.g. a recycled SwiftUI row) cancel only their own wait without
+/// aborting a sibling view's load. The last waiter stops the download,
+/// including the remaining slices of an in-progress video.
+@MainActor
+final class WorkArtifactInFlightLoad {
+  let token: UUID
+  let uri: String
+  let ownerKey: WorkChatProofOwnerKey?
+  let intent: WorkArtifactLoadIntent
+  private var task: Task<Void, Never>?
+  private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+  private var finished = false
+  var isCancelled: Bool { task?.isCancelled == true }
+
+  init(
+    token: UUID = UUID(),
+    uri: String,
+    ownerKey: WorkChatProofOwnerKey?,
+    intent: WorkArtifactLoadIntent
+  ) {
+    self.token = token
+    self.uri = uri
+    self.ownerKey = ownerKey
+    self.intent = intent
+  }
+
+  func attach(_ task: Task<Void, Never>) {
+    self.task = task
+  }
+
+  func wait() async {
+    if finished { return }
+    if Task.isCancelled {
+      cancelIfUnused()
+      return
+    }
+    let waiterId = UUID()
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if finished {
+          continuation.resume()
+          return
+        }
+        if Task.isCancelled {
+          cancelIfUnused()
+          continuation.resume()
+          return
+        }
+        waiters[waiterId] = continuation
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        self?.cancelWaiter(waiterId)
+      }
+    }
+  }
+
+  private func cancelWaiter(_ id: UUID) {
+    guard let continuation = waiters.removeValue(forKey: id) else { return }
+    continuation.resume()
+    cancelIfUnused()
+  }
+
+  private func cancelIfUnused() {
+    if waiters.isEmpty, !finished {
+      task?.cancel()
+    }
+  }
+
+  func cancel() {
+    task?.cancel()
+    finish()
+  }
+
+  func finish() {
+    guard !finished else { return }
+    finished = true
+    let pending = waiters
+    waiters.removeAll()
+    for continuation in pending.values {
+      continuation.resume()
+    }
+  }
 }
 
 /// Lets go of a loaded video: deletes a one-load temp file, and unpins a file
@@ -2969,6 +3188,12 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var textPhase: String? = nil
   /// True for a user message that ADE wrote for the user, not the reader.
   var userMessageWrittenByAde = false
+  /// A child result carries its own turn id. Keep the enclosing wake on the parent too.
+  var userMessageTurnId: String? = nil
+  /// The host can name the same generated result after any provider tool.
+  var isGeneratedMedia = false
+  /// True for a user message that DAEX or another agent put in the chat.
+  var userMessageIsAutomatic = false
   /// True for a user message a side chat sent to this chat (`metadata.sideChat`).
   var userMessageFromSideChat = false
   /// Why ADE wrote this user message (`metadata.hostContinuation.reason`); nil
@@ -2986,6 +3211,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var leadInternal = false
   /// True on explicit user-facing updates emitted by a Lead.
   var leadUserUpdate = false
+  /// True on a row that a fork copied from the original chat.
+  var isForkHistory = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil

@@ -1,3 +1,4 @@
+import { deliveryFailed } from "./deliveryIssues";
 import type { RelayEnv } from "./shared";
 import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
 import { clipRoutineEventFacts, workflowRunWaitFact, type RoutineEventFacts } from "../../desktop/src/shared/routineEventFilter";
@@ -27,7 +28,7 @@ import { buildLinearAutomationDispatches, linearWaitFacts } from "../../desktop/
  * in far more often than the others, so the quiet-topic memory below is what
  * keeps a repository nobody listens to from costing a call per delivery.
  *
- * Runs after the response (`runAfterResponse`). A failed call only logs,
+ * Runs after the response (`runAfterResponse`). A failed call is tried once,
  * except for an event a chat can wait for: that delivery may be the only one,
  * so a directory that failed to answer is asked twice more within seconds.
  */
@@ -96,8 +97,11 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
       if (!binding) continue;
       const key = `${name}\n${topic}`;
       if (isQuiet(`unavailable:${key}`, now) || (!canMatchWait && isQuiet(key, now))) continue;
+      const production = name === "ACCOUNT_DIRECTORY_PRODUCTION";
+      let lastFailure: "unavailable" | "transport" | null = null;
       /** Asks once. True when it failed in a way a later try can pass. */
       const ask = async (timeoutMs: number): Promise<boolean> => {
+        lastFailure = null;
         const signal = AbortSignal.timeout(timeoutMs);
         try {
           const response = await binding.fetch(EVENT_WAKE_URL, {
@@ -114,6 +118,13 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
             // One that fails for a moment is quiet only for events no chat waits for.
             if (response.status === 404 || response.status === 503) markQuiet(passing ? key : `unavailable:${key}`, now);
             console.warn(JSON.stringify({ kind: "cloud_event_wake_refused", directory: name, status: response.status }));
+            if (production) {
+              if (response.status === 503 && !passing) deliveryFailed("cloud_event_wake", "deliver", "unconfigured", "none");
+              else if ([401, 403, 404].includes(response.status)) deliveryFailed("cloud_event_wake", "deliver", "access_refused", "none");
+              else if (response.status === 400) deliveryFailed("cloud_event_wake", "deliver", "invalid_request", "none");
+              else if (response.status === 503) lastFailure = "unavailable";
+              // Other 5xx errors are reported by the directory.
+            }
             return passing;
           }
           const body = await response.json().catch(() => null) as { subscribed?: unknown; woken?: unknown } | null;
@@ -126,6 +137,7 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
         } catch (error) {
           console.warn(JSON.stringify({ kind: "cloud_event_wake_failed", directory: name, error: error instanceof Error ? error.name : "unknown" }));
           // Past the timeout the directory has the call and finishes it on its own.
+          if (production && !signal.aborted) lastFailure = "transport";
           return !signal.aborted;
         }
       };
@@ -133,7 +145,11 @@ export async function wakeCloudComputersForTopics(env: RelayEnv, entries: CloudE
         const deadline = Date.now() + EVENT_WAKE_WINDOW_MS;
         for (const delay of [...(canMatchWait ? EVENT_WAKE_RETRY_DELAYS_MS : []), null]) {
           const failed = await ask(Math.max(1, Math.min(EVENT_WAKE_TIMEOUT_MS, deadline - Date.now())));
-          if (!failed || delay === null || Date.now() + delay >= deadline) return;
+          if (!failed) return;
+          if (delay === null || Date.now() + delay >= deadline) {
+            if (lastFailure) deliveryFailed("cloud_event_wake", "deliver", lastFailure, canMatchWait ? "exhausted" : "none", !canMatchWait);
+            return;
+          }
           await new Promise((resolve) => setTimeout(resolve, delay));
         }
       })());

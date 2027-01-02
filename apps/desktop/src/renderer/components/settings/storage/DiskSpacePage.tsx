@@ -1,13 +1,21 @@
 import React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { ArrowClockwise, Broom, CaretDown } from "@phosphor-icons/react";
+import { ArrowLeft, CheckCircle, ArrowClockwise, Broom, CaretDown } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
-import { pluralCount } from "../../../../shared/formatting";
+import { formatStorageBytes, pluralCount } from "../../../../shared/formatting";
+import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../../shared/machineIdentity";
 import { resolveLaneCleanupPolicy } from "../../../../shared/laneCleanup";
-import type { StorageCategoryId, StorageItem, StorageVolumeRootKind } from "../../../../shared/types/storage";
+import { isUrgentDiskPressure, type StorageCategoryId, type StorageItem, type StorageVolumeRootKind } from "../../../../shared/types/storage";
 import { relativeWhen } from "../../../lib/format";
-import { isMacRuntimeTarget } from "../../../lib/platform";
+import { isMacRuntimeTarget, rendererRuntimeTarget } from "../../../lib/platform";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
+import { projectRouteKey, settingsReturnRoute } from "../../app/projectSidebar/settingsReturnRoute";
+import { useAppStore } from "../../../state/appStore";
+import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
+import { copyMachineName, useActiveRepositoryCopies, useTabCopyPin } from "../../../state/repositoryScope";
+import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
+import { useMachineFacts } from "../machines/machineFacts";
+import { settingsCopyScope, useProjectCopyPage } from "../ProjectCopyScope";
 import { Banner } from "../../ui/notice";
 import { AndroidRecordingsWarning } from "../AndroidRecordingsWarning";
 import { AppleRecordingsWarning } from "../AppleRecordingsWarning";
@@ -15,10 +23,11 @@ import { devToolsSizes, useDevToolsStorage, type DevToolsPartSize } from "../dev
 import { HealthCleanupHistory, HealthCleanupRules } from "../health/HealthCleanups";
 import { useHealthData, type HealthData } from "../health/useHealthData";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
+import { useThisComputerFacts } from "../machines/useThisComputerFacts";
 import { SettingsLead, SettingsMore, SettingsMoreRow, SettingsSegmented } from "../primitives";
 import { requestRemoveCopy, retryProjectList } from "../projects/projectEntries";
 import { decodeSettingsHash } from "../settingsHash";
-import { useSettingsMachineScope } from "../SettingsMachineScope";
+import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope } from "../SettingsMachineScope";
 import { resolveSettingsHash, settingsRouteFor } from "../settingsManifest";
 import { SpaceFolder } from "./SpaceFolder";
 import {
@@ -32,7 +41,7 @@ import {
   ProofDetails,
   ProviderHistoryDetails,
 } from "./storageDetails";
-import { formatShare, freeSpaceLevel, groupLaneItems, journalEntries } from "./storageView";
+import { formatMeasuredBytes, formatShare, freeSpaceLevel, groupLaneItems, journalEntries } from "./storageView";
 import { useProjectSpace, type ProjectSpace } from "./useProjectSpace";
 import { useStorageActions } from "./useStorageActions";
 import { StoragePlatformContext, useStorageBytes } from "./useStorageBytes";
@@ -69,6 +78,8 @@ type SpaceView = {
   sub: React.ReactNode;
   action?: React.ReactNode;
   rows: SpaceRow[];
+  /** Keep the affected drive visible even when a computer-wide row is expanded. */
+  warningRoot?: string;
   /** The card a link to these lines scrolls to. */
   anchor?: string;
   /** Lines drawn before "Show N more". */
@@ -101,22 +112,201 @@ const LINKED_ROWS: Readonly<Record<string, { scope: Scope; row: string | null }>
  * the whole computer, and the way to clear each part. Every read and removal
  * goes to the computer the page shows (`useSettingsMachineScope().pin`).
  */
-export function DiskSpacePage() {
+export function DiskSpacePage({ wholeComputer = false, onReading }: { wholeComputer?: boolean; onReading?: (free: string) => void }) {
   const { pin, isThisMachine } = useSettingsMachineScope();
   const data = useHealthData(pin, isThisMachine, { storage: true });
+  const { snapshot, pressure } = data.storage;
+  const volume = pressure && pressure.state !== "normal" ? pressure : snapshot?.volume;
+  const platform = snapshot?.platform ?? (isThisMachine ? rendererRuntimeTarget().platform : undefined);
+  const free = volume && volume.totalBytes > 0 ? formatStorageBytes(volume.freeBytes, platform) : null;
+  React.useEffect(() => {
+    if (free) onReading?.(free);
+  }, [free, onReading]);
   return (
     // Sizes print in the units of the machine measured.
-    <StoragePlatformContext.Provider value={data.storage.snapshot?.platform}>
-      <DiskSpaceBody data={data} />
+    <StoragePlatformContext.Provider value={platform}>
+      <DiskSpaceBody data={data} wholeComputer={wholeComputer} />
     </StoragePlatformContext.Provider>
   );
 }
 
-function DiskSpaceBody({ data }: { data: HealthData }) {
+/** Only an explicit choice changes the saved copy. A warning targets this
+ * desktop for one visit, including while repository copies are loading. */
+export function DesktopDiskSpacePage() {
+  const { key, search } = useLocation();
+  return <DiskComputerPicker key={key} local={new URLSearchParams(search).get("machine") === THIS_MACHINE_ID} />;
+}
+
+function DiskComputerPicker({ local }: { local: boolean }) {
+  const navigate = useNavigate();
+  const tab = useTabCopyPin();
+  const routeKey = useAppStore((s) => projectRouteKey(s.projectBinding?.key, s.project?.rootPath));
+  const { machines, machineNames, thisMachineName, openMachine } = useSettingsMachines();
+  const copies = useActiveRepositoryCopies();
+  const cloud = useAdeCloudLaneComputers();
+  const facts = useMachineFacts(machines, null);
+  const avatar = (id: string, name: string, online: boolean) => {
+    const fact = facts.get(id);
+    return (
+      <MachineAvatar colorKey={fact?.colorKey ?? id} name={name} platform={fact?.platform ?? "unknown"}
+        formFactor={machineFormFactor({ name })} size={46} dimmed={!online} />
+    );
+  };
+  const { pick, page } = useProjectCopyPage(settingsCopyScope("storage"));
+  const localPin = page?.pin?.kind === "local" ? page.pin : pick.pins.find((pin) => pin.kind === "local");
+  const [choice, setChoice] = React.useState<string | null>(null);
+  // Offer one copy per personal computer, preferring the saved copy. Cloud
+  // drives and their management actions live in DAEX Cloud.
+  const remotes = pick.pins.filter((pin) => pin.kind === "remote").flatMap((pin) => {
+    const copy = copies.find((item) => item.address?.key === pin.key);
+    const machine = machines.find((m) => m.pin?.key === pin.key || m.binding?.key === pin.key)
+      ?? machines.find((m) => m.machineId === (copy?.machineId ?? pin.targetId));
+    const id = machine?.machineId ?? copy?.machineId ?? pin.targetId;
+    if (machine?.isAdeCloud || isAdeCloudComputer({ machineKey: id, targetId: pin.targetId, hostname: pin.hostname }, cloud)) return [];
+    return [{ key: pin.key, pin, id, online: machine?.online ?? copy?.online ?? true, name: machineNames.get(id) ?? copyMachineName(pin, copy?.machineName) }];
+  });
+  const saved = remotes.find((option) => option.key === page?.pin?.key);
+  const current = choice ?? (local ? THIS_MACHINE_ID : saved?.key ?? THIS_MACHINE_ID);
+  // Only readings the person has already opened, never poll inactive computers.
+  const [readings, setReadings] = React.useState<Record<string, string>>({});
+  const remember = React.useCallback((free: string) => {
+    if (current) setReadings((seen) => seen[current] === free ? seen : { ...seen, [current]: free });
+  }, [current]);
+  const options = [
+    { key: THIS_MACHINE_ID, pin: localPin, id: THIS_MACHINE_ID, online: true, name: machineNames.get(THIS_MACHINE_ID) ?? thisMachineName ?? THIS_MACHINE_NAME },
+    ...remotes.filter((option) => option === (saved?.id === option.id ? saved : remotes.find((r) => r.id === option.id))),
+  ];
+  const selected = options.find((item) => item.key === current);
+  const isLocal = current === THIS_MACHINE_ID;
+  const pin = selected?.pin;
+  const scope = selected && settingsMachineScope({
+    machineId: selected.id,
+    machineName: selected.name,
+    target: pin ? { kind: "pinned", binding: pin } : null,
+    isThisMachine: isLocal,
+    isActiveBinding: !!pin && tab?.key === pin.key,
+    online: selected.online,
+  });
+  const others = machines.filter((m) => !m.isThisMachine && !m.isAdeCloud && !options.some((o) => o.id === m.machineId));
+  return (
+    <div className="ade-sp">
+      <div className="ade-sp-nav">
+        <button type="button" className="ade-modern-btn" data-variant="ghost"
+          onClick={() => navigate(settingsReturnRoute(routeKey))}>
+          <ArrowLeft size={14} /> Back
+        </button>
+        <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={() => openMachine(null, "machines")}>Your computers</button>
+      </div>
+      <div className="ade-sp-computers" role="group" aria-label="Show disk space on">
+        {options.map((option) => (
+          <button key={option.key} type="button" aria-pressed={current === option.key} disabled={!option.online}
+            onClick={() => {
+              if (current === option.key) return;
+              setChoice(option.key);
+              if (option.pin) pick.pick(option.pin.key);
+            }}>
+            {avatar(option.id, option.name, option.online)}
+            <span><b data-ph-mask="">{option.name}</b>
+              <small>{option.key === THIS_MACHINE_ID ? "This computer" : option.online ? "Online" : "Offline"}</small>
+              {current !== option.key && readings[option.key] ? <small>Last checked · {readings[option.key]} free</small> : null}
+            </span>
+            {current === option.key ? <CheckCircle size={18} weight="fill" /> : null}
+          </button>
+        ))}
+        {others.map((machine) => (
+          <button type="button" disabled key={machine.machineId}>
+            {avatar(machine.machineId, machine.machineName, machine.online)}
+            <span><b data-ph-mask="">{machineNames.get(machine.machineId) ?? machine.machineName}</b>
+              <small>{machine.online ? "No available copy" : "Offline"}</small>
+            </span>
+          </button>
+        ))}
+      </div>
+      {scope?.online ? (
+        <SettingsMachineScopeProvider key={pin?.key ?? current} scope={scope}>
+          {pin ? <DiskSpacePage wholeComputer={local} onReading={remember} /> : <LocalDiskSummary onReading={remember} />}
+        </SettingsMachineScopeProvider>
+      ) : <p className="ade-modern-muted">This computer is unavailable. Choose another computer above.</p>}
+    </div>
+  );
+}
+
+/** The desktop monitor and the account's local folders need no project binding.
+ * Never send an unpinned project request through the active remote tab. */
+function LocalDiskSummary({ onReading }: { onReading: (free: string) => void }) {
+  const { pressure, error, retry } = useThisComputerFacts();
+  const { platform } = rendererRuntimeTarget();
+  const { openTab } = useSettingsMachines();
+  const space = useProjectSpace(THIS_MACHINE_ID, true, true);
+  const [open, setOpen] = React.useState<string | null>(null);
+  const measured = pressure && !error.pressure && pressure.totalBytes > 0 ? pressure : null;
+  const free = measured ? formatStorageBytes(measured.freeBytes, platform) : null;
+  React.useEffect(() => {
+    if (free) onReading(free);
+  }, [free, onReading]);
+  return (
+    <div id="storage" className="ade-sp" data-settings-anchor="storage">
+      <SpaceTop
+        open={open}
+        onOpen={setOpen}
+        waiting={false}
+        gauge={{ volume: measured, low: !!measured && measured.state !== "normal", paused: !!measured && isUrgentDiskPressure(measured.state) }}
+        view={{
+          fact: free ? `${free} free` : error.pressure || pressure ? "Couldn't measure the disk" : "Checking disk space…",
+          sub: measured ? `of ${formatStorageBytes(measured.totalBytes, platform)} on this computer` : null,
+          action: <CheckAgain busy={!pressure && !error.pressure} onClick={() => { retry(); space.refresh(); }} />,
+          warningRoot: measured && measured.state !== "normal" && measured.perRoot.length > 1 ? measured.limitingRoot : undefined,
+          rows: (space.projects ?? []).map(({ key, entry, state }, index) => {
+            const ready = state.kind === "ready" ? state.size : null;
+            const bytes = ready ? ready.repoBytes + ready.adeBytes : null;
+            return {
+              key, label: entry.name, hue: HUES[index % HUES.length]!, bytes,
+              size: ready && bytes != null ? formatMeasuredBytes(bytes, ready.repoPartial || ready.adePartial, platform)
+                : state.kind === "waiting" ? "Measuring…" : "Unavailable",
+              about: ready
+                ? `${formatMeasuredBytes(ready.repoBytes, ready.repoPartial, platform)} in its folder, ${formatMeasuredBytes(ready.adeBytes, ready.adePartial, platform)} in lanes and chats`
+                : "No size available yet.",
+            };
+          }),
+        }}
+      />
+      <section className="ade-sp-local">
+        <h3>Projects on this computer</h3>
+        <p>This project has no available local copy. Select a computer with a copy to see its files and lanes.</p>
+        {space.listState === "failed" ? <button className="ade-modern-btn" type="button" onClick={retryProjectList}>Retry project list</button> : null}
+        {space.listState === "signed_out" ? <p>Sign in to see your local projects.</p> : null}
+        {space.listState === "reading" ? <p>Checking for local projects…</p> : null}
+        <button type="button" className="ade-modern-btn" onClick={() => openTab("projects")}>View your projects</button>
+      </section>
+    </div>
+  );
+}
+
+function DiskGauge({ volume, low, paused }: {
+  volume: { freeBytes: number; totalBytes: number } | null;
+  low: boolean;
+  paused: boolean;
+}) {
+  const used = volume && volume.totalBytes > 0 ? Math.max(0, Math.min(100, 100 * (1 - volume.freeBytes / volume.totalBytes))) : null;
+  return (
+    <div className="ade-sp-gauge" data-low={low || undefined}>
+      {used !== null ? <div className="ade-sp-track"><i style={{ width: `${used}%` }} /></div> : null}
+      <p role="status">
+        {low ? <b>{paused ? "Almost full" : "Low disk space"}</b> : null}
+        {used !== null ? `${Math.min(100, Math.round(used * 10) / 10)}% used` : null}
+        {paused ? ` · ${BRAND.NAME} pauses heavy work until there is more room.` : null}
+      </p>
+    </div>
+  );
+}
+
+const WHOLE_COMPUTER = { scope: "computer", row: null } as const;
+
+function DiskSpaceBody({ data, wholeComputer }: { data: HealthData; wholeComputer: boolean }) {
   const navigate = useNavigate();
   const { hash, key: visit } = useLocation();
   const linkedId = hash ? resolveSettingsHash(decodeSettingsHash(hash))?.id : undefined;
-  const linked = linkedId ? LINKED_ROWS[linkedId] : undefined;
+  const linked = wholeComputer ? WHOLE_COMPUTER : linkedId ? LINKED_ROWS[linkedId] : undefined;
   const [scope, setScope] = React.useState<Scope>(linked?.scope ?? "project");
   const [open, setOpen] = React.useState<string | null>(linked?.row ?? null);
   // `visit`: the same link again opens a line the person closed.
@@ -126,14 +316,15 @@ function DiskSpaceBody({ data }: { data: HealthData }) {
     setOpen(linked.row);
   }, [linked, visit]);
 
-  const { snapshot, loading, error } = data.storage;
+  const { snapshot, loading, error, pressure } = data.storage;
   const { platform } = useStorageBytes();
+  const warning = pressure && pressure.state !== "normal" ? pressure : null;
   const { isThisMachine, machineId, pin } = useSettingsMachineScope();
   const actions = useStorageActions(data, pin);
   const project = useProjectView(data, actions, () => navigate(settingsRouteFor("lanes-git.lanes")));
   const space = useProjectSpace(machineId, isThisMachine, scope !== "project");
   const projects = useProjectsView(space);
-  const computer = useComputerView(data, actions, space, platform, scope === "computer", () => {
+  const computer = useComputerView(data, actions, space, platform, scope === "computer", warning, () => {
     setScope("projects");
     setOpen(null);
   });
@@ -141,7 +332,7 @@ function DiskSpaceBody({ data }: { data: HealthData }) {
 
   const runs = React.useMemo(() => journalEntries(snapshot?.extras, 30), [snapshot]);
   const level = snapshot ? freeSpaceLevel(snapshot.volume.freeBytes, snapshot.volume.totalBytes) : undefined;
-  const paused = data.storage.pressureState === "critical" || data.storage.pressureState === "exhausted";
+  const paused = pressure && isUrgentDiskPressure(pressure.state);
 
   return (
     <div className="ade-settings-stack" id="storage" data-settings-anchor="storage">
@@ -169,18 +360,14 @@ function DiskSpaceBody({ data }: { data: HealthData }) {
           />
         ) : (
           <>
-            {paused || level === "crit" ? (
-              <Banner
-                layout="inline"
-                model={{
-                  id: "disk-space-low",
-                  tone: "warning",
-                  title: "This drive is almost full",
-                  detail: paused ? `${BRAND.NAME} pauses heavy work until there is more room.` : undefined,
-                }}
-              />
+            {scope !== "computer" && (warning || level === "crit") ? (
+              <button type="button" className="ade-sp-low" onClick={() => { setScope("computer"); setOpen(null); }}>
+                {paused ? "Almost full · Heavy work paused" : "Low disk space"} · View whole computer
+              </button>
             ) : null}
-            <SpaceTop view={view} waiting={!snapshot && loading} open={open} onOpen={setOpen} />
+            <SpaceTop gauge={scope === "computer" && snapshot ? {
+              volume: warning ?? snapshot.volume, low: !!warning || level === "crit", paused: !!paused,
+            } : undefined} view={view} waiting={!snapshot && loading} open={open} onOpen={setOpen} />
           </>
         )}
       </div>
@@ -217,7 +404,8 @@ function rulesWord(data: HealthData): string {
 }
 
 /** The folder, the fact beside it, and the lines. An open line lifts its sheet and takes over the fact. */
-function SpaceTop({ view, waiting, open, onOpen }: {
+function SpaceTop({ view, waiting, open, onOpen, gauge }: {
+  gauge?: React.ComponentProps<typeof DiskGauge>;
   view: SpaceView | null;
   waiting: boolean;
   open: string | null;
@@ -239,7 +427,15 @@ function SpaceTop({ view, waiting, open, onOpen }: {
         fact={waiting || !view ? "Measuring…" : selected ? `${selected.label}: ${selected.size}` : view.fact}
         sub={waiting || !view ? `${BRAND.NAME} adds up what is on this drive.` : selected ? selected.about : view.sub}
         action={waiting || !view ? undefined : selected ? selected.action : view.action}
-      />
+      >
+        {gauge && !selected ? <DiskGauge {...gauge} /> : null}
+      </SettingsLead>
+      {view?.warningRoot ? (
+        <p className="ade-modern-muted" style={{ overflowWrap: "anywhere" }}>
+          The drive containing <strong data-ph-mask="">{view.warningRoot}</strong> is low on space.
+          {rows.length > 0 ? " The sizes below cover all drives. Only clearing files on this drive will help." : null}
+        </p>
+      ) : null}
       {rows.length > 0 ? (
         <div className="ade-modern-rows" id={view?.anchor} data-settings-anchor={view?.anchor}>
           {shown.map((row) => (
@@ -500,6 +696,7 @@ function useComputerView(
   space: ReturnType<typeof useProjectSpace>,
   platform: string | null | undefined,
   active: boolean,
+  warning: HealthData["storage"]["pressure"],
   openProjects: () => void,
 ): SpaceView | null {
   const { bytes, measured } = useStorageBytes();
@@ -511,7 +708,9 @@ function useComputerView(
   const sizes = devToolsSizes(tools, active);
   const { snapshot, refreshing } = data.storage;
   if (!snapshot || !active) return null;
-  const { volume } = snapshot;
+  // The monitor reports immediately free bytes on the tightest drive. The
+  // project snapshot can be on another drive and includes macOS purgeable space.
+  const volume = warning ?? snapshot.volume;
   const volumes = snapshot.volumes ?? [];
   const where = scope.isThisMachine ? "this computer" : scope.machineName;
 
@@ -563,7 +762,11 @@ function useComputerView(
   const settled = known.every((row) => row.bytes != null) && space.waiting === 0 && !projectsPartial;
   const used = volume.totalBytes - volume.freeBytes;
   const rest = used - known.reduce((sum, row) => sum + (row.bytes ?? 0), 0);
-  const rows = settled && volumes.length <= 1 && volume.totalBytes > 0 && rest > 0 ? [...known, {
+  const affected = warning?.limitingRoot;
+  const affectedVolume = affected ? volumes.find((entry) => entry.roots.some((root) => root.path === affected)) : undefined;
+  const oneDrive = volumes.length <= 1 && volume.totalBytes === snapshot.volume.totalBytes
+    && (!affected || affectedVolume != null);
+  const rows = settled && oneDrive && volume.totalBytes > 0 && rest > 0 ? [...known, {
     key: "rest",
     label: "Everything else",
     hue: HUE.database,
@@ -571,13 +774,18 @@ function useComputerView(
     size: bytes(rest),
     about: `Apps, files and the system. ${BRAND.NAME} does not look inside.`,
   }] : known;
-  const purgeable = volume.purgeableBytes ?? 0;
+  const purgeable = snapshot.volume.purgeableBytes ?? 0;
+  const affectedKind = affectedVolume?.roots.find((root) => root.path === affected)?.kind;
+  const drive = oneDrive ? where : !warning ? "the project's drive"
+    : affectedKind === "project" ? "the project's drive"
+    : affectedKind === "ade_home" ? `the drive holding ${BRAND.NAME} data` : "the monitored drive";
   const measuring = known.some((row) => row.size === "Measuring…");
   return {
     fact: `${bytes(volume.freeBytes)} free`,
     sub: [
-      volume.totalBytes > 0 ? `of ${bytes(volume.totalBytes)} on ${volumes.length > 1 ? "the project's drive" : where}.` : null,
-      purgeable > 0 ? `About ${bytes(purgeable)} of it is space macOS clears when it needs to.` : null,
+      volume.totalBytes > 0 ? `of ${bytes(volume.totalBytes)} on ${drive}.` : null,
+      warning && oneDrive && purgeable > 0 ? `macOS can free about ${bytes(purgeable)} more if needed.` : null,
+      !warning && purgeable > 0 ? `About ${bytes(purgeable)} of it is space macOS clears when it needs to.` : null,
     ].filter(Boolean).join(" "),
     action: (
       <CheckAgain
@@ -591,6 +799,7 @@ function useComputerView(
       />
     ),
     rows,
+    warningRoot: oneDrive ? undefined : affected,
     anchor: "storage-dev-tools",
     after: volumes.length > 1 ? (
       <section className="ade-ap-section" aria-label="Drives">
@@ -599,7 +808,7 @@ function useComputerView(
           {volumes.map((entry) => (
             <ItemRow
               key={entry.roots.map((root) => root.path).join("|")}
-              label={entry.roots.map((root) => VOLUME_ROOT_LABEL[root.kind]).join(", ")}
+              label={(entry === affectedVolume ? "Low space · " : "") + entry.roots.map((root) => VOLUME_ROOT_LABEL[root.kind]).join(", ")}
               size={entry.totalBytes > 0 ? `${bytes(entry.freeBytes)} free of ${bytes(entry.totalBytes)}` : `${bytes(entry.freeBytes)} free`}
               path={entry.roots.map((root) => root.path).join(" · ")}
             />

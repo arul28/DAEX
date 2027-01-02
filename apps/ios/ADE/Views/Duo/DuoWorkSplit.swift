@@ -323,7 +323,7 @@ func duoWorkBoardColumns(
   for session in sessions where !archivedSessionIds.contains(session.id) {
     if workIsPendingChatCreationSession(session) {
       buckets[.waiting, default: []].append(session)
-      reasons[session.id] = .pendingSync
+      reasons[session.id] = workIsUnconfirmedChatCreationSession(session) ? .unconfirmedCreation : .pendingSync
       continue
     }
     let phase = workCanonicalSessionState(
