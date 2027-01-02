@@ -156,6 +156,20 @@ export const GITHUB_ATTACHMENT_MEDIA_SOURCES = [
   "https://private-user-images.githubusercontent.com",
 ] as const;
 
+/**
+ * Hosted PR & Verify proof media (`account-directory/src/cloud/prProof.ts`):
+ * public unguessable `/pr-proof/<32-hex>.<ext>` objects served from R2 with
+ * `nosniff` and `default-src 'none'; sandbox`. Scoped to `/pr-proof/` only.
+ */
+export const HOSTED_PROOF_MEDIA_SOURCES = [
+  "https://account.ade-app.dev/pr-proof/",
+  "https://account.daex.dev/pr-proof/",
+  "https://ade-account-directory-production.arulsharma1028.workers.dev/pr-proof/",
+  "https://ade-account-directory.arulsharma1028.workers.dev/pr-proof/",
+  "https://api.daex.dev/pr-proof/",
+  "https://api.ade-app.dev/pr-proof/",
+] as const;
+
 export function buildRendererCspPolicy(
   isDevMode: boolean,
   options: {
@@ -250,8 +264,8 @@ export function buildRendererCspPolicy(
     `frame-src ${cspFrameSources}`,
     `script-src ${cspScriptSources}`,
     `style-src ${cspSources} 'unsafe-inline'`,
-    `img-src ${cspImageSources} ade-artifact: data: blob:`,
-    `media-src ${cspSources}${cspLocalSources} ${GITHUB_ATTACHMENT_MEDIA_SOURCES.join(" ")} ade-artifact: blob: data:`,
+    `img-src ${cspImageSources} ${HOSTED_PROOF_MEDIA_SOURCES.join(" ")} ade-artifact: data: blob:`,
+    `media-src ${cspSources}${cspLocalSources} ${GITHUB_ATTACHMENT_MEDIA_SOURCES.join(" ")} ${HOSTED_PROOF_MEDIA_SOURCES.join(" ")} ade-artifact: blob: data:`,
     `font-src ${cspSources} data:`,
     `connect-src ${cspSources}${cspConnectLocalSources}${cspWsSources}${cspReplaySources}${cspRelaySources}${cspCloudPhoneSources}`,
     `worker-src 'self' blob:`,

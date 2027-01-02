@@ -84,3 +84,28 @@ export function shuffledFor<T extends { path: string }>(files: readonly T[], see
   const rank = (file: T) => createHash("sha256").update(`${seed}\0${file.path}`).digest("hex");
   return files.map((file) => ({ file, at: rank(file) })).sort((a, b) => (a.at < b.at ? -1 : 1)).map(({ file }) => file);
 }
+
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|fixtures?|mocks?|stories)\/|\.(?:test|spec|stories|story)\.[a-z0-9]+$|Tests?\.swift$/i;
+const LOW_PRIORITY_FILE_RE = /(?:^|\/)docs\/|(?:^|\/)(?:changelog|license|copying|notice)(?:\.(?:md|txt|rst))?$|(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|Podfile\.lock|Gemfile\.lock|poetry\.lock|uv\.lock|go\.sum|composer\.lock|Package\.resolved|vitest\.durations\.json)$|\.(?:md|txt|rst|snap|lock|min\.js|min\.css)$/i;
+
+/** 0 = production code, 1 = tests/fixtures/stories, 2 = docs/lockfiles/snapshots. */
+export function verifyDiffFilePriority(filePath: string): 0 | 1 | 2 {
+  const normalized = filePath.replace(/\\/g, "/").trim();
+  if (LOW_PRIORITY_FILE_RE.test(normalized)) return 2;
+  if (TEST_FILE_RE.test(normalized)) return 1;
+  return 0;
+}
+
+/**
+ * Orders diff files so production code is sharded and reviewed before tests, docs, and lockfiles.
+ * Preserves the caller's chosen intra-tier order (`forward`, `reversed`, or deterministic `shuffled`)
+ * so large PRs never starve production code behind lockfiles or doc churn.
+ */
+export function prioritizeVerifyDiffFiles<T extends { path: string }>(
+  files: readonly T[],
+  withinTier: (tierFiles: T[]) => T[] = (tierFiles) => tierFiles,
+): T[] {
+  const tiers: [T[], T[], T[]] = [[], [], []];
+  for (const file of files) tiers[verifyDiffFilePriority(file.path)].push(file);
+  return [...withinTier(tiers[0]), ...withinTier(tiers[1]), ...withinTier(tiers[2])];
+}

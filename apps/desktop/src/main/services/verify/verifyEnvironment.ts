@@ -150,6 +150,116 @@ async function pageProblem(response: Response | null): Promise<string | null> {
   return body ? null : "The page is empty.";
 }
 
+const pause = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolve) => {
+  if (signal?.aborted) {
+    resolve();
+    return;
+  }
+  const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+  const timer = setTimeout(done, ms);
+  timer.unref?.();
+  signal?.addEventListener("abort", done, { once: true });
+});
+
+export type VerifyAppBootResult =
+  | { ok: true; app: VerifyApp | null; tiers: VerifyBootTier[]; detail: null }
+  | { ok: false; app: null; tiers: VerifyBootTier[]; detail: string | null };
+
+/**
+ * Starts the app with the full four-tier readiness check (`port`, `content`, `health`, `smoke`),
+ * keeping strict port/process tracking and guaranteed teardown whenever any tier fails, times out,
+ * or is aborted. Callers that receive `{ ok: true, app }` with a non-null `app` own `app.stop()`.
+ */
+export async function bootVerifyApp(options: {
+  cwd: string;
+  /** Goes to every command (`VerifyCheckout.env`). */
+  env: Record<string, string>;
+  environment: Pick<VerifyEnvironmentConfig, "bootRecipe" | "readyCheckUrl">;
+  secrets: Record<string, string>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  /** Run `bootRecipe.install` commands before booting (used by `testVerifyBoot`; pipeline installs once per checkout). */
+  runInstall?: boolean;
+}): Promise<VerifyAppBootResult> {
+  const { cwd, environment: { bootRecipe: recipe, readyCheckUrl }, signal, runInstall = false } = options;
+  const until = Date.now() + options.timeoutMs;
+  const left = () => Math.max(1_000, until - Date.now());
+  const tiers: VerifyBootTier[] = [];
+  const finish = (app: VerifyApp | null, detail: string | null = null): VerifyAppBootResult => {
+    const filled: VerifyBootTier[] = TIERS.map((tier) => tiers.find((entry) => entry.tier === tier) ?? { tier, status: "skipped", detail: null });
+    const ok = detail === null && filled.every((tier) => tier.status !== "failed");
+    return ok ? { ok: true, app, tiers: filled, detail: null } : { ok: false, app: null, tiers: filled, detail };
+  };
+  if (signal?.aborted) return finish(null, "Stopped.");
+  const during = signal ? { signal } : {};
+  if (runInstall) {
+    for (const command of recipe?.install ?? []) {
+      const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: options.env, ...during });
+      if (run.exitCode !== 0) return finish(null, `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${run.output.slice(-800)}`);
+    }
+  }
+  if (!recipe?.start || !recipe.port) return finish(null, recipe?.start ? "Say which port the app uses." : null);
+
+  let app: VerifyApp;
+  try {
+    app = await startVerifyApp({ cwd, env: options.env, command: recipe.start, port: recipe.port, readyUrl: null, secrets: options.secrets, timeoutMs: left(), ...during });
+  } catch (error) {
+    tiers.push({ tier: "port", status: "failed", detail: error instanceof Error ? error.message : String(error) });
+    return finish(null);
+  }
+  let handedOff = false;
+  try {
+    tiers.push({ tier: "port", status: "passed", detail: `The app listens on port ${recipe.port}.` });
+    // A dev server listens before its first page is built.
+    let problem: string | null = null;
+    for (let turn = 0; turn < 5; turn += 1) {
+      if (signal?.aborted) {
+        problem = "Stopped.";
+        break;
+      }
+      problem = await pageProblem(await readVerifyPage(app.url, signal));
+      if (!problem || Date.now() >= until) break;
+      await pause(Math.min(2_000, Math.max(100, until - Date.now())), signal);
+    }
+    tiers.push({ tier: "content", status: problem ? "failed" : "passed", detail: problem ?? "The first page has content." });
+    if (problem) return finish(null, signal?.aborted ? "Stopped." : null);
+    if (readyCheckUrl) {
+      let ready: Response | null = null;
+      for (let turn = 0; turn < 5; turn += 1) {
+        if (signal?.aborted) break;
+        ready = await readVerifyPage(readyCheckUrl, signal);
+        if (ready?.ok || Date.now() >= until) break;
+        await pause(Math.min(1_000, Math.max(100, until - Date.now())), signal);
+      }
+      const healthy = !signal?.aborted && Boolean(ready?.ok);
+      tiers.push({
+        tier: "health",
+        status: healthy ? "passed" : "failed",
+        detail: signal?.aborted ? "Stopped." : ready ? `${readyCheckUrl} answered ${ready.status}.` : `${readyCheckUrl} did not answer.`,
+      });
+      if (!healthy) return finish(null, signal?.aborted ? "Stopped." : null);
+    }
+    for (const command of recipe.smoke) {
+      if (signal?.aborted) {
+        tiers.push({ tier: "smoke", status: "failed", detail: "Stopped." });
+        return finish(null);
+      }
+      const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: { ...options.env, DAEX_VERIFY_URL: app.url }, ...during });
+      if (run.exitCode !== 0) {
+        // The app holds the project's secrets and may have answered the command with one.
+        tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${withoutSecrets(run.output, options.secrets).slice(-800)}` });
+        return finish(null);
+      }
+    }
+    if (recipe.smoke.length) tiers.push({ tier: "smoke", status: "passed", detail: "The smoke commands passed." });
+    if (signal?.aborted) return finish(null, "Stopped.");
+    handedOff = true;
+    return finish(app);
+  } finally {
+    if (!handedOff) await app.stop().catch(() => undefined);
+  }
+}
+
 /**
  * Starts the app the way a review would and checks it in four steps, each only after the one before:
  * it listens, it answers with something, its ready address says yes, and its smoke commands pass.
@@ -163,56 +273,10 @@ export async function testVerifyBoot(options: {
   timeoutMs: number;
   signal?: AbortSignal;
 }): Promise<VerifyBootTest> {
-  const { cwd, environment: { bootRecipe: recipe, readyCheckUrl }, signal } = options;
-  const until = Date.now() + options.timeoutMs;
-  const left = () => Math.max(1_000, until - Date.now());
-  const tiers: VerifyBootTier[] = [];
-  const result = (detail: string | null = null): VerifyBootTest => ({
-    ok: detail === null && tiers.every((tier) => tier.status !== "failed"),
-    tiers: TIERS.map((tier) => tiers.find((entry) => entry.tier === tier) ?? { tier, status: "skipped", detail: null }),
-    detail,
-  });
-  const during = signal ? { signal } : {};
-  for (const command of recipe?.install ?? []) {
-    const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: options.env, ...during });
-    if (run.exitCode !== 0) return result(`\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${run.output.slice(-800)}`);
-  }
-  if (!recipe?.start || !recipe.port) return result(recipe?.start ? "Say which port the app uses." : null);
-
-  let app: VerifyApp;
+  const booted = await bootVerifyApp({ ...options, runInstall: true });
   try {
-    app = await startVerifyApp({ cwd, env: options.env, command: recipe.start, port: recipe.port, readyUrl: null, secrets: options.secrets, timeoutMs: left(), ...during });
-  } catch (error) {
-    tiers.push({ tier: "port", status: "failed", detail: error instanceof Error ? error.message : String(error) });
-    return result();
-  }
-  try {
-    tiers.push({ tier: "port", status: "passed", detail: `The app listens on port ${recipe.port}.` });
-    // A dev server listens before its first page is built.
-    let problem: string | null = null;
-    for (let turn = 0; turn < 5; turn += 1) {
-      problem = await pageProblem(await readVerifyPage(app.url, signal));
-      if (!problem || Date.now() >= until) break;
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-    }
-    tiers.push({ tier: "content", status: problem ? "failed" : "passed", detail: problem ?? "The first page has content." });
-    if (problem) return result();
-    if (readyCheckUrl) {
-      const ready = await readVerifyPage(readyCheckUrl, signal);
-      tiers.push({ tier: "health", status: ready?.ok ? "passed" : "failed", detail: ready ? `${readyCheckUrl} answered ${ready.status}.` : `${readyCheckUrl} did not answer.` });
-      if (!ready?.ok) return result();
-    }
-    for (const command of recipe.smoke) {
-      const run = await runVerifyCommand(command, { cwd, timeoutMs: left(), env: { ...options.env, DAEX_VERIFY_URL: app.url }, ...during });
-      if (run.exitCode !== 0) {
-        // The app holds the project's secrets and may have answered the command with one.
-        tiers.push({ tier: "smoke", status: "failed", detail: `\`${command}\` ${run.timedOut ? "took too long" : "failed"}.\n${withoutSecrets(run.output, options.secrets).slice(-800)}` });
-        return result();
-      }
-    }
-    if (recipe.smoke.length) tiers.push({ tier: "smoke", status: "passed", detail: "The smoke commands passed." });
-    return result();
+    return { ok: booted.ok, tiers: booted.tiers, detail: booted.detail };
   } finally {
-    await app.stop();
+    await booted.app?.stop().catch(() => undefined);
   }
 }

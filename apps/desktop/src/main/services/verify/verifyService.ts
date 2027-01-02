@@ -20,6 +20,7 @@ import type {
   AgentChatCreateArgs, AgentChatInterruptArgs, AgentChatSession, AgentChatTranscriptEntry, CreateLaneArgs, DeleteLaneArgs, LaneTemplate, ModelConfig,
 } from "../../../shared/types";
 import { defaultBackgroundModelId } from "../../../shared/backgroundModel";
+import { verifyConfigMayBootApp } from "../../../shared/verify/verifyPolicy";
 import { verifyRepoRefOf } from "../../../shared/verify/verifyRoutes";
 import {
   VERIFY_SHA, parseVerifyRepoConfig,
@@ -31,6 +32,7 @@ import { sideChatReadOnlySettings } from "../chat/sideChatService";
 import { runGit } from "../git/git";
 import { runGitWithGithubAuthFallbackOrThrow } from "../git/gitTransportAuth";
 import type { Logger } from "../logging/logger";
+import type { HostedPrProofUploader } from "../prs/prBodyProofStaging";
 import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import type { AdeDb } from "../state/kvDb";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -82,6 +84,8 @@ export type VerifyServiceDeps = {
   defaultBranch(): string;
   /** Whether this runtime may take reviews by itself: the computer's own one, not an embedded one. */
   takesReviews: boolean;
+  /** Uploads verified proof screenshots/videos to DAEX's hosted proof store (`POST /cloud/pr-proof`). */
+  uploadProofMedia?: HostedPrProofUploader | null;
   subscribeToSignIn?(listener: () => void): () => void;
   onRunEnded?(outcome: "completed" | "cancelled" | "failed"): void;
 };
@@ -366,7 +370,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
     const client = deps.api();
     if (!client || live.has(run.id)) return;
     const abort = new AbortController();
-    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort, usesApp: assignment.config.environmentConfig.mode === "code_and_ui" };
+    const entry: Live = { runId: run.id, prNumber: run.prNumber, startedAt: Date.now(), step: null, abort, usesApp: verifyConfigMayBootApp(assignment.config) };
     live.set(run.id, entry);
     let workDir: string | null = null;
     const reporter = createReporter((update) => client.verifyUpdate(run.id, update), abort, (error) => warn("verify.update_failed", error, { runId: run.id }));
@@ -392,6 +396,7 @@ export function createVerifyService(deps: VerifyServiceDeps) {
         projectRoot, workDir: dir, commits, report, signal: abort.signal,
         agents: agentsOf(assignment, lane.id, report),
         readSecrets: (names) => Object.fromEntries(names.flatMap((name) => { const value = deps.readProjectSecret(name); return value === null ? [] : [[name, value]]; })),
+        uploadProofMedia: deps.uploadProofMedia ?? null,
         log: (event, meta) => logger.warn(event, meta),
       }, board);
       board.set("publish", "running");

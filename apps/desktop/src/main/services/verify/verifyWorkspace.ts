@@ -241,13 +241,50 @@ const answers = async (url: string, signal?: AbortSignal): Promise<Response | nu
 };
 
 const pause = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolve) => {
+  if (signal?.aborted) {
+    resolve();
+    return;
+  }
   const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
   const timer = setTimeout(done, ms);
+  timer.unref?.();
   signal?.addEventListener("abort", done, { once: true });
 });
 
 /** The ports that apps under test have, or are about to have: two reviews must never look at the same one. */
 const portsTaken = new Set<number>();
+
+/** Diagnostic helper for tests & leak checks: whether Verify currently holds a port lease. */
+export function isVerifyPortReserved(port: number): boolean {
+  return portsTaken.has(port);
+}
+
+function waitForChildExit(child: ChildProcess, timeoutMs = 2_500): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.off("exit", finish);
+      child.off("close", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    child.once("exit", finish);
+    child.once("close", finish);
+  });
+}
+
+async function waitForPortRelease(port: number, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await probeLocalhostPort(port).catch(() => false))) return;
+    await pause(100);
+  }
+}
 
 /**
  * Starts the app and waits until it listens (and, with a ready address, until that says yes). The only
@@ -257,14 +294,17 @@ const portsTaken = new Set<number>();
 export async function startVerifyApp(options: {
   cwd: string; env: Record<string, string>; command: string; port: number; readyUrl: string | null; secrets: Record<string, string>; timeoutMs: number; signal?: AbortSignal;
 }): Promise<VerifyApp> {
+  if (options.signal?.aborted) throw new Error("Stopped.");
   const until = Date.now() + options.timeoutMs;
   while (portsTaken.has(options.port) && Date.now() < until && !options.signal?.aborted) await pause(500, options.signal);
+  if (options.signal?.aborted) throw new Error("Stopped.");
   const taken = `Something else on this computer already uses port ${options.port}.`;
   if (portsTaken.has(options.port)) throw new Error(taken);
   portsTaken.add(options.port);
   let child: ChildProcess;
   try {
     if (await probeLocalhostPort(options.port)) throw new Error(taken);
+    if (options.signal?.aborted) throw new Error("Stopped.");
     const shell = shellOf(options.command);
     child = spawn(shell.file, shell.args, {
       cwd: options.cwd, env: verifyCommandEnv({ ...options.secrets, ...options.env, PORT: String(options.port), BROWSER: "none" }), stdio: ["ignore", "pipe", "pipe"],
@@ -286,11 +326,18 @@ export async function startVerifyApp(options: {
   let stopped: Promise<void> | null = null;
   // Also when the review is stopped: DAEX may close before the review gets to it, and on macOS and Linux the app would stay.
   const onAbort = () => void stop();
-  const stop = () => stopped ??= terminateProcessTreeAsync(child, "SIGKILL").then(() => undefined, () => undefined).finally(() => {
-    options.signal?.removeEventListener("abort", onAbort);
-    portsTaken.delete(options.port);
-  });
+  const stop = () => stopped ??= terminateProcessTreeAsync(child, "SIGKILL")
+    .then(() => waitForChildExit(child, 2_500), () => waitForChildExit(child, 2_500))
+    .then(() => waitForPortRelease(options.port, 2_000), () => undefined)
+    .finally(() => {
+      options.signal?.removeEventListener("abort", onAbort);
+      portsTaken.delete(options.port);
+    });
   options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (options.signal?.aborted) {
+    await stop();
+    throw new Error("Stopped.");
+  }
   while (Date.now() < until && ended === null && !options.signal?.aborted) {
     if (await probeLocalhostPort(options.port)) {
       const ready = options.readyUrl ? await answers(options.readyUrl, options.signal) : null;

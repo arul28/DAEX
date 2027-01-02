@@ -1,5 +1,6 @@
 /** What DAEX Verify asks its agents. The answers are read by `verifyFindings.ts`. */
-import type { VerifyFinding, VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
+import type { VerifyFinding, VerifyProofMode, VerifyRunAssignment } from "../../../shared/verify/verifyTypes";
+import type { VerifyVisualProofSurface } from "../../../shared/verify/verifyPolicy";
 import type { VerifyShard } from "./verifyDiff";
 import { VERIFY_RESULT_MARK, type ScriptRun, type ScriptVerdict, type VerifyCandidate } from "./verifyFindings";
 
@@ -68,7 +69,18 @@ export const keepLookingPrompt = (missing: readonly string[]): string =>
 
 export const WRAP_UP_PROMPT = "Time is up. Do not read anything more. Write what you have now, in the form you were asked for.";
 
-export function scientistPrompt(assignment: VerifyRunAssignment, candidate: VerifyCandidate, place: { platform: NodeJS.Platform; installed: boolean; appUrl: boolean; chrome: boolean }): string {
+export function scientistPrompt(
+  assignment: VerifyRunAssignment,
+  candidate: VerifyCandidate,
+  place: {
+    platform: NodeJS.Platform;
+    installed: boolean;
+    appUrl: boolean;
+    chrome: boolean;
+    proofMode?: VerifyProofMode;
+    visualSurface?: VerifyVisualProofSurface | null;
+  },
+): string {
   const { config, sandbox } = assignment;
   const verifyMd = config.environmentConfig.verifyMd?.trim();
   const bug = `${candidate.file}:${candidate.line}\n${candidate.title}\n${candidate.explanation}`;
@@ -81,6 +93,17 @@ export function scientistPrompt(assignment: VerifyRunAssignment, candidate: Veri
       answer(`{"verdict":"static|refuted","explanation":"What you traced, step by step, and what happens."}`),
     ].join("\n\n");
   }
+  const proofMode = place.proofMode ?? config.proofMode ?? "auto";
+  const wantsVisual = proofMode !== "code_only" && Boolean(place.visualSurface && (place.visualSurface === "ios_simulator" || (place.appUrl && place.chrome)));
+  const visualGuidance = !wantsVisual ? [] : [
+    proofMode === "always"
+      ? "Visual proof mode is ALWAYS: when this bug has a visible UI effect, always include a `visualProof` object so DAEX captures live screenshots (and a short video when interaction/animation matters) on HEAD and BASE. Attaching visual proof lets the machine and model run a little longer."
+      : "Visual proof mode is AUTO: include a `visualProof` object ONLY when live screenshots or a short video of the running UI add real proof for this bug (skip `visualProof` for pure backend/logic bugs). Attaching visual proof lets the machine and model run a little longer.",
+    place.visualSurface === "ios_simulator"
+      ? `Optional \`visualProof\` fields for iOS Simulator: {"surface":"ios_simulator","recordVideo":false,"caption":"What the screenshot shows"}`
+      : `Optional \`visualProof\` fields for the booted web app (DAEX runs these steps in headless Chromium on HEAD and BASE): {"surface":"browser","path":"/","steps":[{"kind":"fill","selector":"#email","value":"test@example.com"},{"kind":"click","selector":"button[type=submit]"},{"kind":"wait","text":"Error"}],"captureBefore":true,"recordVideo":false,"caption":"Stale state remains after submit"}. Supported step kinds: goto (relative path), click (selector), fill (selector, value), press (key), wait (ms/selector/text), scroll (x, y).`,
+    "- Your script may also save PNG/JPEG/WebP screenshots or MP4/WebM clips into `process.env.DAEX_VERIFY_PROOF_DIR` when available.",
+  ];
   return [
     "Another reviewer suspects this bug in a pull request. Write one small script that shows it. DAEX runs your script, twice with the pull request and twice without it, in other checkouts. You can't run it.",
     ground(assignment), quoted("bug", bug),
@@ -100,11 +123,14 @@ export function scientistPrompt(assignment: VerifyRunAssignment, candidate: Veri
         ...(place.chrome ? ["- may open it in a headless Chromium whose program is in DAEX_VERIFY_CHROME, through the project's own Playwright or Puppeteer, or with `--headless=new --dump-dom`."] : []),
         ...(place.platform === "darwin" ? ["- may look at an app in the iOS simulator with `xcrun simctl`, when the project's start command put it there."] : []),
       ] : []),
+      ...visualGuidance,
     ].join("\n"),
     ...(verifyMd ? ["How this project runs (VERIFY.md):", quoted("verify_md", verifyMd)] : []),
     "If reading the code shows there is no bug, say `refuted`. If it is real but no script can show it, say `static` and explain what you traced.",
     WRITING,
-    answer(`{"verdict":"repro|static|refuted","explanation":"What goes wrong and why, for the pull request's author.","fileName":"path/of/new/file","content":"the whole file","command":"node path/of/new/file"}`),
+    answer(wantsVisual
+      ? `{"verdict":"repro|static|refuted","explanation":"What goes wrong and why, for the pull request's author.","fileName":"path/of/new/file","content":"the whole file","command":"node path/of/new/file","visualProof":{"surface":"${place.visualSurface}","path":"/","steps":[],"caption":"Short caption"}}`
+      : `{"verdict":"repro|static|refuted","explanation":"What goes wrong and why, for the pull request's author.","fileName":"path/of/new/file","content":"the whole file","command":"node path/of/new/file"}`),
   ].join("\n\n");
 }
 

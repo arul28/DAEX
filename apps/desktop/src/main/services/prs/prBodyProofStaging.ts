@@ -185,7 +185,11 @@ export function stagePrBodyProof(args: {
 }
 
 /** Hosted PR proof uploader: puts one file in DAEX Cloud's proof store and returns its public HTTPS URL. */
-export type HostedPrProofUploader = (filePath: string, contentType: string) => Promise<string>;
+export type HostedPrProofUploader = (
+  filePath: string,
+  contentType: string,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+) => Promise<string>;
 
 /** The hosted proof store's per-file limit; GitHub's own video limit is larger. */
 export const HOSTED_PR_PROOF_MAX_BYTES = 10 * 1024 * 1024;
@@ -219,8 +223,10 @@ export async function uploadHostedPrProofFile(
     fetchImpl?: typeof fetch;
     onMissingToken?: () => never;
     timeoutMs?: number;
+    signal?: AbortSignal;
   },
 ): Promise<string> {
+  auth.signal?.throwIfAborted();
   const token = (await auth.getAccessToken())?.trim() || "";
   if (!token) {
     if (auth.onMissingToken) auth.onMissingToken();
@@ -229,6 +235,7 @@ export async function uploadHostedPrProofFile(
   const bytes = await fs.promises.readFile(filePath);
   const fetchFn = auth.fetchImpl ?? fetch;
   const endpoint = `${auth.baseUrl.replace(/\/+$/, "")}${CLOUD_PATHS.prProof}`;
+  const timeoutSignal = AbortSignal.timeout(auth.timeoutMs ?? HOSTED_PR_PROOF_TIMEOUT_MS);
   const response = await fetchFn(endpoint, {
     method: "POST",
     headers: {
@@ -236,7 +243,7 @@ export async function uploadHostedPrProofFile(
       "content-type": contentType,
     },
     body: bytes,
-    signal: AbortSignal.timeout(auth.timeoutMs ?? HOSTED_PR_PROOF_TIMEOUT_MS),
+    signal: auth.signal ? AbortSignal.any([auth.signal, timeoutSignal]) : timeoutSignal,
   });
   const payload = await response.json().catch(() => null) as (CloudPrProofUploadResponse & { error?: { message?: string } }) | null;
   if (!response.ok) {

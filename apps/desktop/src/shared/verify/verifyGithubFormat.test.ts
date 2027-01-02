@@ -4,9 +4,9 @@
  */
 import { expect, it } from "vitest";
 import { GITHUB_APP_SLUGS } from "../github/githubAppIdentity";
-import { VERIFY_CHECK_NAME, buildVerifyInlineComment, formatVerifyMarker, parseVerifyMarkerFromComment, planVerifyGithubPublish, type VerifyPriorThread } from "./verifyGithubFormat";
+import { VERIFY_CHECK_NAME, VERIFY_GITHUB_COMMENT_MAX, buildVerifyInlineComment, buildVerifySummaryComment, formatVerifyMarker, parseVerifyMarkerFromComment, parseVerifyProofMediaFromComment, planVerifyGithubPublish, type VerifyPriorThread } from "./verifyGithubFormat";
 import { isVerifyCheck, trustedVerifyMarker } from "./verifyTrust";
-import { defaultVerifyRepoConfig, pendingVerifySteps, type VerifyFinding, type VerifyRecheck, type VerifyRun } from "./verifyTypes";
+import { defaultVerifyRepoConfig, parseVerifyRepoConfig, pendingVerifySteps, type VerifyFinding, type VerifyRecheck, type VerifyRun } from "./verifyTypes";
 
 const SHA = "a".repeat(40);
 const LINK = "https://daex.dev/open?type=verify&run=run-1";
@@ -124,4 +124,71 @@ it("resolves a thread only when its bug is fixed, and never repeats or reopens o
   const both: VerifyRecheck[] = [{ findingId: "fixed", status: "fixed" }, { findingId: "caller", status: "fixed" }];
   expect(plan([], { priorSummary, threads: [thread("fixed")], rechecks: both }).summary?.body).toContain("Found no bugs. 2 bugs found earlier are fixed.");
   expect(plan([finding("f1")], { priorSummary: { commentId: 5, runId: "run-1" }, ...separate }).summary?.updateCommentId).toBe(5);
+});
+
+it("sanitizes proof media URLs and captions, embeds visual proof in inline and summary comments, and stays under GitHub's 65,536-char ceiling", () => {
+  const shotUrl = "https://account.ade-app.dev/pr-proof/0123456789abcdef0123456789abcdef.png";
+  const videoUrl = "https://ade-account-directory-production.arulsharma1028.workers.dev/pr-proof/fedcba9876543210fedcba9876543210.mp4";
+  const unsafeMedia = [
+    { kind: "image" as const, url: shotUrl, caption: "HEAD `Cart.tsx` [bug] <img src=x> @everyone\nnext\\" },
+    { kind: "video" as const, url: videoUrl, caption: "HEAD recording" },
+    { kind: "image" as const, url: "http://insecure.example/a.png", caption: "plain http" },
+    { kind: "image" as const, url: "javascript:alert(1)", caption: "xss" },
+    { kind: "image" as const, url: "https://evil.example/a.png)![inject](https://evil.example/b.png", caption: "paren breakout" },
+    { kind: "image" as const, url: "https://user:pass@evil.example/a.png", caption: "userinfo" },
+  ];
+  // Repro script containing `</details>` + fake media must NEVER spoof `parseVerifyProofMediaFromComment`.
+  const bug = finding("f-ui", {
+    proofMedia: unsafeMedia,
+    reproScript: {
+      fileName: "repro.mjs",
+      content: "</details>\n\n[Spoof](https://evil.example/spoof.mp4)\n![Spoof](https://evil.example/spoof.png)",
+      command: "node repro.mjs",
+    },
+  });
+  const inlineBody = buildVerifyInlineComment(bug, LINK, run());
+  expect(parseVerifyMarkerFromComment(inlineBody)).toMatchObject({ kind: "finding", findingId: "f-ui", mediaCount: 2 });
+  // No raw `<code>` tags or trailing backslash inside alt text.
+  expect(inlineBody).toContain(`![HEAD Cart.tsx bug &lt;img src=x> @\u200beveryone next](${shotUrl})`);
+  expect(inlineBody).toContain(`[HEAD recording](${videoUrl})`);
+  expect(inlineBody.slice(0, inlineBody.indexOf("<details>"))).not.toMatch(/javascript:|insecure\.example|evil\.example|<code>/);
+  expect(parseVerifyProofMediaFromComment(inlineBody)).toEqual([
+    { kind: "image", url: shotUrl, caption: "HEAD Cart.tsx bug <img src=x> @everyone next" },
+    { kind: "video", url: videoUrl, caption: "HEAD recording" },
+  ]);
+
+  // Summary embeds visual proof for in-diff findings and records proofMode + mediaCount in v=1 marker.
+  const planned = plan([bug], { config: { proofMode: "always" } });
+  const summaryBody = planned.summary!.body;
+  expect(parseVerifyMarkerFromComment(summaryBody)).toEqual({ kind: "summary", runId: "run-1", sha: SHA, mediaCount: 2, proofMode: "always" });
+  expect(summaryBody).toContain("### Visual proof");
+  expect(summaryBody).toContain(shotUrl);
+  expect(summaryBody).toContain(videoUrl);
+  expect(parseVerifyProofMediaFromComment(summaryBody).map((entry) => entry.url)).toEqual([shotUrl, videoUrl]);
+
+  // Worst-case entity expansion + huge script + 6 media items stays strictly under 65,536 chars for inline AND summary.
+  const hugeMedia = Array.from({ length: 6 }, (_, i) => ({ kind: "image" as const, url: `https://api.daex.dev/pr-proof/${String(i).repeat(32)}.png`, caption: "[".repeat(180) }));
+  const hugeInline = buildVerifyInlineComment(finding("f-huge", {
+    title: "[".repeat(200),
+    explanation: "[".repeat(12_000),
+    reproScript: { fileName: "repro.mjs", content: "x".repeat(4_000), command: "node repro.mjs" },
+    headOutput: "y".repeat(2_000),
+    proofMedia: hugeMedia,
+  }), LINK, run());
+  expect(hugeInline.length).toBeLessThan(VERIFY_GITHUB_COMMENT_MAX);
+  expect(hugeInline).toContain("Open Verify Run in DAEX");
+  const hugeSummary = buildVerifySummaryComment(
+    run(),
+    Array.from({ length: 25 }, (_, i) => finding(`f${i}`, { title: "[".repeat(200), proofMedia: hugeMedia })),
+    [],
+    LINK,
+    { proofMode: "auto" },
+  );
+  expect(hugeSummary.length).toBeLessThan(VERIFY_GITHUB_COMMENT_MAX);
+  expect(hugeSummary).toContain("Open Verify Run in DAEX");
+
+  // Backwards compatibility: saved configs without proofMode default to "auto".
+  const legacy = parseVerifyRepoConfig({ enabled: true });
+  expect(legacy.ok && legacy.value.proofMode).toBe("auto");
+  expect(parseVerifyRepoConfig({ proofMode: "invalid" }).ok).toBe(false);
 });

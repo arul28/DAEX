@@ -241,6 +241,7 @@ import { createProjectSecretService } from "../../desktop/src/main/services/secr
 import type { createGithubService } from "../../desktop/src/main/services/github/githubService";
 import { createJiraCredentialService } from "../../desktop/src/main/services/jira/jiraCredentialService";
 import { createVerifyService, type VerifyService } from "../../desktop/src/main/services/verify/verifyService";
+import { uploadHostedPrProofFile } from "../../desktop/src/main/services/prs/prBodyProofStaging";
 import { createJiraService } from "../../desktop/src/main/services/jira/jiraService";
 import { createIssueTrackerService } from "../../desktop/src/main/services/issueTrackers/issueTrackerService";
 import {
@@ -5547,6 +5548,16 @@ export async function createAdeRuntime(args: {
       },
       defaultBranch: () => baseRef,
       takesReviews: resolvedArgs.chatRuntime === "agent" && !isAdeCloudComputer(),
+      uploadProofMedia: async (filePath, contentType, options) => {
+        const baseUrl = getSharedAccountDirectoryBaseUrl()?.trim() || "";
+        if (!baseUrl) throw new Error("DAEX Cloud proof upload requires an account directory URL.");
+        return await uploadHostedPrProofFile(filePath, contentType, {
+          baseUrl,
+          getAccessToken: async () => (await getAccountAccessToken().catch(() => null)) ?? null,
+          timeoutMs: options?.timeoutMs ?? 30_000,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+      },
       subscribeToSignIn: (listener) => accountAuthService.onSignedIn(listener),
       onRunEnded: (outcome) => captureVerifyRunEndedAnalytics({ analytics: productAnalyticsService, outcome }),
     });

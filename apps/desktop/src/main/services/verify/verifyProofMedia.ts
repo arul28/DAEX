@@ -1,0 +1,397 @@
+/**
+ * Visual proof spec parsing, secret/path scrubbing, file validation, and hosted proof upload
+ * for DAEX Verify. Kept separate from the browser/simulator capture drivers (`verifyProof.ts`)
+ * so each module stays compact and focused.
+ */
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  VERIFY_LIMITS,
+  sanitizeVerifyProofMedia,
+  type VerifyProofMedia,
+} from "../../../shared/verify/verifyTypes";
+import { redactSecrets } from "../../utils/redaction";
+import { redactBuiltInBrowserConsoleMessage } from "../builtInBrowser/builtInBrowserCapabilities";
+import {
+  HOSTED_PR_PROOF_MAX_BYTES,
+  hostedPrProofMimeForFile,
+  type HostedPrProofUploader,
+} from "../prs/prBodyProofStaging";
+import { isPathInside } from "../shared/pathCompare";
+import { withoutSecrets } from "./verifyWorkspace";
+
+/* ---- Constants & Bounds ---- */
+
+export const MAX_VISUAL_STEPS = 12;
+export const MAX_IMAGE_PROOF_BYTES = 5 * 1024 * 1024;
+export const MAX_VIDEO_PROOF_BYTES = HOSTED_PR_PROOF_MAX_BYTES;
+export const VERIFY_PROOF_UPLOAD_TIMEOUT_MS = 30_000;
+/** Total proof files uploaded across all findings of a single review run (well below the 50/day R2 quota). */
+export const VERIFY_MAX_RUN_PROOF_UPLOADS = 18;
+
+const SAFE_RELATIVE_PATH_RE = /^\/(?!\/)[^\s\\]{0,499}$/;
+const SIMULATOR_UDID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const VIEWPORT_DEFAULTS = { width: 1280, height: 800 } as const;
+const VIEWPORT_BOUNDS = { minWidth: 320, maxWidth: 1920, minHeight: 480, maxHeight: 1440 } as const;
+
+/* ---- Types ---- */
+
+export type VerifyVisualAction =
+  | { kind: "goto"; path: string }
+  | { kind: "click"; selector: string }
+  | { kind: "fill"; selector: string; value: string }
+  | { kind: "press"; key: string }
+  | { kind: "wait"; ms?: number; selector?: string; text?: string }
+  | { kind: "scroll"; x?: number; y?: number };
+
+export type VerifyVisualProofSpec = {
+  surface: "browser" | "ios_simulator";
+  path: string;
+  viewport: { width: number; height: number };
+  steps: VerifyVisualAction[];
+  captureBefore: boolean;
+  recordVideo: boolean;
+  caption: string;
+};
+
+export type CapturedProofArtifact = {
+  kind: "image" | "video";
+  filePath: string;
+  contentType: string;
+  caption: string;
+  side?: "head" | "base";
+  stage?: "before" | "after" | "recording" | "script";
+};
+
+export type VerifyVisualCaptureResult = {
+  artifacts: CapturedProofArtifact[];
+  pageText: string;
+  consoleErrors: string[];
+  networkErrors: string[];
+  note: string | null;
+};
+
+/* ---- Scrubbing ---- */
+
+/** A folder as any tool writes it: either slash, escaped or not, and on Windows in any case or as Git Bash's `/c/...`. */
+function anySpellingOf(folder: string): RegExp {
+  const drive = /^([a-z]):(?=[\\/])/i.exec(folder);
+  const rest = folder
+    .slice(drive?.[0].length ?? 0)
+    .split(/[\\/]+/)
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("[\\\\/]{1,4}");
+  return new RegExp(
+    `${drive ? `(?:${drive[1]}(?::|%3A)|/${drive[1]}(?=/))` : ""}${rest}`,
+    process.platform === "win32" ? "gi" : "g",
+  );
+}
+
+/**
+ * Text from an agent or a script, fit for a pull request anyone may read: no key shapes, and no
+ * folder or account name of this computer.
+ */
+export function publicText(text: string, folders: readonly string[]): string {
+  const places: Array<readonly [string, string]> = [
+    ...[...folders].sort((a, b) => b.length - a.length).map((folder) => [folder, "<repo>"] as const),
+    [os.homedir(), "~"] as const,
+  ];
+  return redactSecrets(
+    places.reduce((shown, [folder, name]) => (folder.length > 3 ? shown.replace(anySpellingOf(folder), () => name) : shown), text),
+  );
+}
+
+/**
+ * Scrubs local paths, account homedir, project secrets, and token/credential patterns from text
+ * that may appear on GitHub comments or proof captions/traces.
+ */
+export function scrubVerifyProofText(
+  text: string,
+  options: { folders?: readonly string[]; secrets?: Readonly<Record<string, string>> } = {},
+): string {
+  const withoutAppSecrets = withoutSecrets(text, options.secrets ?? {});
+  return redactBuiltInBrowserConsoleMessage(publicText(withoutAppSecrets, options.folders ?? []));
+}
+
+/** Scrubs and normalizes a proof media caption for Markdown alt/link text. */
+export function scrubVerifyProofCaption(
+  caption: string,
+  options: { folders?: readonly string[]; secrets?: Readonly<Record<string, string>> } = {},
+): string {
+  return scrubVerifyProofText(caption, options)
+    // eslint-disable-next-line no-control-regex -- strip control characters from captions
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/[[\]`\\]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
+}
+
+/* ---- Spec Parsing & URL Validation ---- */
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+export const clampInt = (value: unknown, fallback: number, min: number, max: number): number => {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+};
+
+export function safeRelativePath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return "/";
+  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  // eslint-disable-next-line no-control-regex -- control characters are invalid in URL paths
+  if (/[\u0000-\u001f\u007f]/.test(normalized) || !SAFE_RELATIVE_PATH_RE.test(normalized)) return null;
+  return normalized;
+}
+
+export function isValidSimulatorUdid(value: string | null | undefined): value is string {
+  return typeof value === "string" && SIMULATOR_UDID_RE.test(value.trim());
+}
+
+function parseVisualAction(raw: unknown): VerifyVisualAction | null {
+  if (!isRecord(raw) || typeof raw.kind !== "string") return null;
+  const selectorOf = (value: unknown): string | null => {
+    if (typeof value !== "string") return null;
+    // eslint-disable-next-line no-control-regex -- control chars have no place in CSS selectors
+    const clean = value.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+    return clean && clean.length <= 300 ? clean : null;
+  };
+  switch (raw.kind) {
+    case "goto": {
+      const target = safeRelativePath(raw.path);
+      return target ? { kind: "goto", path: target } : null;
+    }
+    case "click": {
+      const selector = selectorOf(raw.selector);
+      return selector ? { kind: "click", selector } : null;
+    }
+    case "fill": {
+      const selector = selectorOf(raw.selector);
+      if (!selector || typeof raw.value !== "string" || raw.value.length > 1_000) return null;
+      return { kind: "fill", selector, value: raw.value };
+    }
+    case "press": {
+      if (typeof raw.key !== "string") return null;
+      // eslint-disable-next-line no-control-regex -- control chars are not key names
+      const key = raw.key.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+      return key && key.length <= 40 ? { kind: "press", key } : null;
+    }
+    case "wait": {
+      const ms = raw.ms !== undefined ? clampInt(raw.ms, 500, 50, 5_000) : undefined;
+      const selector = raw.selector !== undefined ? selectorOf(raw.selector) ?? undefined : undefined;
+      const text = typeof raw.text === "string" && raw.text.trim() ? raw.text.trim().slice(0, 200) : undefined;
+      return ms === undefined && !selector && !text
+        ? { kind: "wait", ms: 400 }
+        : { kind: "wait", ...(ms !== undefined ? { ms } : {}), ...(selector ? { selector } : {}), ...(text ? { text } : {}) };
+    }
+    case "scroll": {
+      const x = raw.x !== undefined ? clampInt(raw.x, 0, -20_000, 20_000) : 0;
+      const y = raw.y !== undefined ? clampInt(raw.y, 0, -20_000, 20_000) : 0;
+      return { kind: "scroll", x, y };
+    }
+    default:
+      return null;
+  }
+}
+
+/** Parses an agent-supplied `visualProof` object into a strictly bounded, loopback-only spec, or null. */
+export function parseVerifyVisualProofSpec(raw: unknown): VerifyVisualProofSpec | null {
+  if (!isRecord(raw)) return null;
+  const surface: VerifyVisualProofSpec["surface"] = raw.surface === "ios_simulator" ? "ios_simulator" : "browser";
+  const targetPath = raw.path === undefined ? "/" : safeRelativePath(raw.path);
+  if (!targetPath) return null;
+  const vp = isRecord(raw.viewport) ? raw.viewport : {};
+  const viewport = {
+    width: clampInt(vp.width, VIEWPORT_DEFAULTS.width, VIEWPORT_BOUNDS.minWidth, VIEWPORT_BOUNDS.maxWidth),
+    height: clampInt(vp.height, VIEWPORT_DEFAULTS.height, VIEWPORT_BOUNDS.minHeight, VIEWPORT_BOUNDS.maxHeight),
+  };
+  const steps = Array.isArray(raw.steps)
+    ? raw.steps.map(parseVisualAction).filter((step): step is VerifyVisualAction => step !== null).slice(0, MAX_VISUAL_STEPS)
+    : [];
+  const captureBefore = typeof raw.captureBefore === "boolean" ? raw.captureBefore : steps.length > 0;
+  const recordVideo = raw.recordVideo === true;
+  const caption = typeof raw.caption === "string"
+    // eslint-disable-next-line no-control-regex -- strip control chars from caption
+    ? raw.caption.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/[[\]`\\]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 180)
+    : "";
+  return { surface, path: targetPath, viewport, steps, captureBefore, recordVideo, caption };
+}
+
+/** True only for loopback HTTP/HTTPS/WS URLs (no credentials) or browser-internal `data:`/`blob:`/`about:` URLs. */
+export function isAllowedVerifyBrowserUrl(rawUrl: string): boolean {
+  if (rawUrl.startsWith("data:") || rawUrl.startsWith("blob:") || rawUrl.startsWith("about:")) return true;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) return false;
+    const protocolOk = parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "ws:" || parsed.protocol === "wss:";
+    const hostOk = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "::1";
+    return protocolOk && hostOk;
+  } catch {
+    return false;
+  }
+}
+
+/* ---- Magic-Byte & Containment Validation ---- */
+
+/** Verifies file header magic bytes match the claimed media MIME type so spoofed/empty files are never uploaded. */
+export async function hasValidMediaMagicBytes(filePath: string, contentType: string): Promise<boolean> {
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, "r");
+    const header = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(header, 0, 16, 0);
+    if (bytesRead < 8) return false;
+    switch (contentType) {
+      case "image/png":
+        return header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47
+          && header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a;
+      case "image/jpeg":
+        return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+      case "image/gif":
+        return header.subarray(0, 4).toString("ascii") === "GIF8";
+      case "image/webp":
+        return bytesRead >= 12 && header.subarray(0, 4).toString("ascii") === "RIFF" && header.subarray(8, 12).toString("ascii") === "WEBP";
+      case "video/mp4":
+      case "video/quicktime":
+        return header.subarray(4, 8).toString("ascii") === "ftyp";
+      case "video/webm":
+        return header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3;
+      default:
+        return false;
+    }
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Collects valid image/video files written by a repro script into `proofDir` (`DAEX_VERIFY_PROOF_DIR`).
+ * Refuses symlinks, hardlinks, path escapes, invalid magic bytes, and files above size/count limits.
+ */
+export async function collectVerifyProofFiles(
+  proofDir: string,
+  options: {
+    side: "head" | "base";
+    folders?: readonly string[];
+    secrets?: Readonly<Record<string, string>>;
+    maxFiles?: number;
+  },
+): Promise<CapturedProofArtifact[]> {
+  let rootReal: string;
+  try {
+    rootReal = await fs.promises.realpath(proofDir);
+  } catch {
+    return [];
+  }
+  const entries = await fs.promises.readdir(rootReal).catch(() => [] as string[]);
+  const limit = Math.min(options.maxFiles ?? VERIFY_LIMITS.proofMedia, VERIFY_LIMITS.proofMedia);
+  const collected: CapturedProofArtifact[] = [];
+  const sideLabel = options.side === "head" ? "HEAD" : "BASE";
+
+  for (const name of [...entries].sort()) {
+    if (collected.length >= limit) break;
+    const candidate = path.join(rootReal, name);
+    const lstat = await fs.promises.lstat(candidate).catch(() => null);
+    if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.nlink !== 1) continue;
+    const real = await fs.promises.realpath(candidate).catch(() => null);
+    if (!real || real === rootReal || !isPathInside(real, rootReal)) continue;
+    const contentType = hostedPrProofMimeForFile(real);
+    if (!contentType) continue;
+    const kind: "image" | "video" = contentType.startsWith("video/") ? "video" : "image";
+    const maxBytes = kind === "video" ? MAX_VIDEO_PROOF_BYTES : MAX_IMAGE_PROOF_BYTES;
+    if (lstat.size === 0 || lstat.size > maxBytes) continue;
+    if (!(await hasValidMediaMagicBytes(real, contentType))) continue;
+    const stem = path.basename(name, path.extname(name)).replace(/[_-]+/g, " ").trim();
+    const caption = scrubVerifyProofCaption(stem ? `${sideLabel}: ${stem}` : `${sideLabel} proof`, options);
+    collected.push({ kind, filePath: real, contentType, caption, side: options.side, stage: "script" });
+  }
+  return collected;
+}
+
+/* ---- Proof Upload with Bounds & Safe Fallback ---- */
+
+async function sha256File(filePath: string): Promise<string | null> {
+  try {
+    const bytes = await fs.promises.readFile(filePath);
+    return createHash("sha256").update(bytes).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Uploads captured local proof files through DAEX's hosted PR proof uploader, enforcing magic-byte,
+ * symlink/hardlink, size, per-finding, and per-run upload bounds, deduplicating identical captures,
+ * forwarding cancellation signals with a bounded timeout, and falling back safely on any error.
+ */
+export async function uploadVerifyProofMedia(options: {
+  artifacts: readonly CapturedProofArtifact[];
+  uploader: HostedPrProofUploader | null | undefined;
+  /** Shared mutable per-run budget so a review with many findings stays within account R2 quotas. */
+  runBudget?: { remaining: number };
+  folders?: readonly string[];
+  secrets?: Readonly<Record<string, string>>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  log?: (event: string, meta: Record<string, unknown>) => void;
+}): Promise<VerifyProofMedia[]> {
+  if (!options.uploader || !options.artifacts.length || options.signal?.aborted) return [];
+  const uploaded: VerifyProofMedia[] = [];
+  const seenHashes = new Set<string>();
+  const budget = options.runBudget ?? { remaining: VERIFY_MAX_RUN_PROOF_UPLOADS };
+  const timeoutMs = options.timeoutMs ?? VERIFY_PROOF_UPLOAD_TIMEOUT_MS;
+
+  for (const artifact of options.artifacts) {
+    if (options.signal?.aborted) break;
+    if (uploaded.length >= VERIFY_LIMITS.proofMedia || budget.remaining <= 0) break;
+    const lstat = await fs.promises.lstat(artifact.filePath).catch(() => null);
+    if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.nlink !== 1) continue;
+    const maxBytes = artifact.kind === "video" ? MAX_VIDEO_PROOF_BYTES : MAX_IMAGE_PROOF_BYTES;
+    if (lstat.size === 0 || lstat.size > maxBytes) continue;
+    if (!(await hasValidMediaMagicBytes(artifact.filePath, artifact.contentType))) continue;
+    const digest = await sha256File(artifact.filePath);
+    if (!digest || seenHashes.has(digest)) continue;
+    seenHashes.add(digest);
+
+    try {
+      const url = await options.uploader(artifact.filePath, artifact.contentType, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeoutMs,
+      });
+      const caption = scrubVerifyProofCaption(artifact.caption, { folders: options.folders, secrets: options.secrets });
+      const [safe] = sanitizeVerifyProofMedia([{ kind: artifact.kind, url, ...(caption ? { caption } : {}) }]);
+      if (safe) {
+        uploaded.push(safe);
+        budget.remaining -= 1;
+      }
+    } catch (error) {
+      if (options.signal?.aborted) break;
+      options.log?.("verify.proof_upload_failed", {
+        kind: artifact.kind,
+        contentType: artifact.contentType,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return uploaded;
+}
+
+/** Formats scrubbed console/network errors from browser proof capture into a compact diagnostic block. */
+export function formatVerifyBrowserTrace(capture: Pick<VerifyVisualCaptureResult, "consoleErrors" | "networkErrors">): string {
+  const lines: string[] = [];
+  if (capture.consoleErrors.length) {
+    lines.push("Browser console errors:", ...capture.consoleErrors.slice(0, 8).map((line) => `- ${line}`));
+  }
+  if (capture.networkErrors.length) {
+    lines.push("Browser network errors:", ...capture.networkErrors.slice(0, 8).map((line) => `- ${line}`));
+  }
+  return lines.join("\n");
+}
