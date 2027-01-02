@@ -1,6 +1,6 @@
 import { runtimeCatalogModelIds } from "./runtimeCatalogModelIds";
 import { isPlanProvider } from "../../../shared/providerPlans";
-import { useProviderPlans } from "../../lib/providerPlanSwitch";
+import { planConnection, useProviderPlans } from "../../lib/providerPlanSwitch";
 import { isProviderSubscriptionSource } from "../../../shared/harnessPresets";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
@@ -10591,6 +10591,9 @@ function AgentChatPaneContent({
   }, [selectedSessionId, selectedSession, modelSelectionDiffersFromSession, modelId, modelCatalogScopeKey, preferRestingAccountDescriptors, draftLaunchTarget, draftOpenCode, sessionRoutePick, activeLaunchTarget]);
   const plans = useProviderPlans();
   const planRunsInCloudChat = (provider: string | null) => isPlanProvider(provider) && plans[provider].enabled;
+  // An open chat keeps its API key until it moves to another provider, or the person picks an account.
+  const planRunsInOpenChat = (provider: string | null) => planRunsInCloudChat(provider)
+    && (!selectedSession?.credentialId || selectedSession.provider !== provider);
   const cloudSubscriptionProvider: "claude" | "codex" | null =
     (sessionProvider === "claude" || sessionProvider === "codex")
     && (selectedSessionId || !draftCredentialId || draftCredentialId === "default")
@@ -22600,7 +22603,7 @@ function AgentChatPaneContent({
       ? sessionRoutePick.cloudKeyVersion ?? "unverified" : null,
     visible: isTileVisible,
     provider: sessionProvider,
-    nativePick: cloudSubscriptionProvider !== null && !(planRunsInCloudChat(cloudSubscriptionProvider) && !selectedSession?.credentialId),
+    nativePick: cloudSubscriptionProvider !== null && !planRunsInOpenChat(cloudSubscriptionProvider),
     machineRoute: Boolean(cloudWorkChat && cloudSubscriptionProvider
       && (!cloudWorkChat.instanceId || isDefaultProviderInstanceId(cloudWorkChat.instanceId))
       && connectionsByProvider?.[cloudSubscriptionProvider]?.authMethod === "custom"),
@@ -22615,6 +22618,7 @@ function AgentChatPaneContent({
   const recovery = pendingCloudChoice && (pendingCloudChoice.id.startsWith("api:")
     || pendingCloudChoice.id === "account:google" || pendingCloudChoice.id === "account:github"
     || pendingCloudChoice.id === "account:grok"
+    || (pendingCloudChoice.id.startsWith("account:") && planRunsInCloudChat(pendingCloudChoice.harness))
     || (pendingCloudChoice.id === "key:xai:default" && !cloudRecovery.grokBlock))
     ? { ...cloudRecovery, blocked: null, geminiBlock: null, grokBlock: null, reason: null }
     : cloudRecovery;
@@ -27787,6 +27791,9 @@ function AgentChatPaneContent({
       connection: nativeKeyConnection(billingProvider, draftKeyVersion), by: "person", machineKey: DAEX_CLOUD_WHERE_KEY,
     }));
   }, [billingProvider, draftKeyVersion]);
+  const chooseDraftPlan = (provider: "claude" | "codex") => setDraftPayer(payerForChoice({
+    connection: planConnection(provider), machineKey: DAEX_CLOUD_WHERE_KEY, by: "person",
+  }));
   const showCloudBilling = Boolean(billingProvider && (useCloudKey || ((googleDraft || grokDraft) && (canUseKey || nativeSignInKeyBlocked))));
   const directMachineRoute = directCloudDraft && nativeCloudDraft && !draftAccountId && !activeHarnessPresetId
     && connectionsByProvider?.[nativeCloudDraft]?.authMethod === "custom";
@@ -27815,7 +27822,7 @@ function AgentChatPaneContent({
     // on: its next message goes through the account to a new computer.
     if (!signInProvider || awaitingTerminalSignIn === signInProvider || turnActive || subagentView || chatScope || draftSkipsLocalSignIn || chatComputerDeleted) return null;
     // Keep paid key recovery separate from the interactive subscription flow.
-    if (cloudWorkChat && cloudSubscriptionProvider === signInProvider && !(planRunsInCloudChat(signInProvider) && !selectedSession?.credentialId)) return null;
+    if (cloudWorkChat && cloudSubscriptionProvider === signInProvider && !planRunsInOpenChat(signInProvider)) return null;
     const machineKey = activeComposerRuntimeBinding?.key ?? "tab";
     // A failed sign-in asks for a login only when this chat runs on that login:
     // a custom provider or a key brings its own, so the harness's sign-out is
@@ -27831,15 +27838,15 @@ function AgentChatPaneContent({
     }
     if (
       !sessionRunsInACloud
-      && !(cloudWorkChat && planRunsInCloudChat(signInProvider) && !selectedSession?.credentialId && !activeHarnessPresetId)
+      && !(cloudWorkChat && planRunsInOpenChat(signInProvider) && !activeHarnessPresetId)
       && signInLoginProvider
       && providerLoginMissing(signInLoginProvider, connectionsByProvider?.[signInLoginProvider])
     ) {
       return { provider: signInLoginProvider, reason: "no-login", key: `${machineKey}:${signInLoginProvider}:no-login` };
     }
     return null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `plans` stands for `planRunsInCloudChat`
-  }, [plans, activeHarnessPresetId, selectedSession?.credentialId, activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, cloudWorkChat, cloudSubscriptionProvider, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `plans` stands for `planRunsInOpenChat`
+  }, [plans, activeHarnessPresetId, selectedSession?.credentialId, selectedSession?.provider, activeComposerRuntimeBinding?.key, awaitingTerminalSignIn, chatComputerDeleted, chatSignInFailure, chatSignInOwnerOff, cloudWorkChat, cloudSubscriptionProvider, draftSkipsLocalSignIn, chatScope, sessionRunsInACloud, connectionsByProvider, signInLoginProvider, signInProvider, subagentView, turnActive]);
   /**
    * The same card for a draft bound for ADE Cloud, asked of the account's ADE
    * Cloud sign-ins (`useAdeCloudSignInNeed`), not of this computer. Send stays
@@ -28563,6 +28570,9 @@ function AgentChatPaneContent({
               setCloudKeySheet({ provider, scope: keySheetScope });
             }
           }}
+          onPlan={planRunsInCloudChat(provider) ? () => setSessionRoutePick({
+            sessionId: cloudWorkChat.sessionId, presetId: null, connection: planConnection(provider),
+          }) : undefined}
           onCli={ready && !cloudWorkChat.orchestrationParentSessionId && !cloudWorkChat.launchedBySessionId && !cloudWorkChat.automationId ? () => {
             cliPickRequest.current++;
             setCliHandoff({ sessionId: cloudWorkChat.sessionId, provider, modelId });
@@ -28651,13 +28661,11 @@ function AgentChatPaneContent({
                 ? chooseCloudKey()
                 : setCloudKeySheet({ scope: keySheetScope, provider: billingProvider === "grok" ? "grok" : "antigravity" }) : undefined}
               canUseKey={canUseKey}
-              onChange={billingProvider !== "antigravity" && billingProvider !== "grok" && !onShowCliDraft ? undefined : () => {
+              planInChat={planRunsInCloudChat(billingProvider)}
+              onChange={billingProvider !== "antigravity" && billingProvider !== "grok" && !onShowCliDraft && !planRunsInCloudChat(billingProvider) ? undefined : () => {
               if (useCloudKey && billingProvider !== "antigravity" && billingProvider !== "grok") {
-                setDraftPayer(payerForChoice({
-                  connection: { harness: billingProvider, id: `account:${billingProvider}`, source: billingProvider === "claude" ? "claude" : "chatgpt" },
-                  machineKey: DAEX_CLOUD_WHERE_KEY, by: "person",
-                }));
-                onShowCliDraft?.();
+                chooseDraftPlan(billingProvider);
+                if (!planRunsInCloudChat(billingProvider)) onShowCliDraft?.();
               } else if (billingProvider === "grok") {
                 setSeenAutoGrokKey(null);
                 if (useCloudKey || grokKeyBlocked) setDraftPayer({ brain: {}, grokAccount: true, grokMachineKey: DAEX_CLOUD_WHERE_KEY });
@@ -28680,6 +28688,7 @@ function AgentChatPaneContent({
                 else setCloudKeySheet({ provider: nativeCloudDraft, scope: keySheetScope });
               }}
               paused={cloudClaudePaused}
+              onPlan={planRunsInCloudChat(nativeCloudDraft) ? () => chooseDraftPlan(nativeCloudDraft) : undefined}
               onCli={() => onShowCliDraft?.()}
               onOffload={() => offloadDraft(
                 adeCloud.os === "mac" ? "@cloud:mac" : `@cloud:linux?size=${adeCloud.tierId}`,
@@ -28827,6 +28836,7 @@ function AgentChatPaneContent({
     signInMachineName,
     signInRunsHere,
     stripTerminalSignInKey,
+    plans,
   ]);
   const providerSignInSlot = useMemo(() => {
     const session = selectedSession;

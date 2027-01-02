@@ -5499,7 +5499,8 @@ describe("ADE Cloud automations", () => {
     });
   });
 
-  it("carries only the approved key route from a Cloud rule to the triggered computer", async () => {
+  it("with the plan off, carries only the approved key route from a Cloud rule to the triggered computer", async () => {
+    Object.assign(harness.env, { CLOUD_CODEX_SUBSCRIPTION: "0" });
     const rule = spec([{ kind: "manual" }]);
     const chat = { ...rule.chat, provider: "codex", modelId: "gpt-5" };
     const put = (useKey: boolean) => register("keyed", {
@@ -5532,6 +5533,13 @@ describe("ADE Cloud automations", () => {
     const [launch] = harness.rows("select request_json from cloud_launches") as Array<{ request_json: string }>;
     expect(JSON.parse(launch!.request_json)).toMatchObject({ chat: { provider: "codex", credentialId: "default" }, madeBy: { kind: "automation" } });
     expect(launch!.request_json).not.toContain("fixture-only-value");
+    // With the plan on, the rule that names no key runs on the subscription.
+    Object.assign(harness.env, { CLOUD_CODEX_SUBSCRIPTION: undefined });
+    expect((await put(false)).status).toBe(200);
+    expect(await (await harness.send(OWNER, "POST", "/cloud/automations/legacy/run")).json()).toMatchObject({ state: "running" });
+    const [onPlan] = (harness.rows("select request_json from cloud_launches") as Array<{ request_json: string }>)
+      .map((row) => JSON.parse(row.request_json) as { chat: Record<string, unknown> }).filter(({ chat: started }) => !started.credentialId);
+    expect(onPlan).toMatchObject({ chat: { provider: "codex", modelId: "gpt-5" } });
   });
 
   it("starts one run at a time with one waiting, and pauses a rule past its runs an hour", async () => {
@@ -5624,7 +5632,8 @@ describe("ADE Cloud automations", () => {
     expect((await again.json() as { runId: string }).runId).toBe((await first.json() as { runId: string }).runId);
     expect(runs("hooked")).toHaveLength(1);
 
-    // A legacy rule awaiting a key must not queue a delivery behind the live run.
+    // With the plan off, a rule awaiting a key must not queue a delivery behind the live run.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
     harness.exec("update cloud_automations set spec_json = json_set(spec_json, '$.chat.provider', 'claude', '$.chat.modelId', 'claude-sonnet') where rule_id = 'hooked'");
     const rule = spec([{ kind: "webhook", hookId: "hook-abcdef12" }]);
     const rejected = await register("hooked", { spec: { ...rule, chat: { ...rule.chat, provider: "claude", modelId: "claude-sonnet" } } });

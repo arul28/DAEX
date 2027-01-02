@@ -36554,7 +36554,9 @@ export function createAgentChatService(args: {
         : provider === "antigravity" ? "Google" : "The provider";
       const next = managed.session.presetId ? "Check the key for this custom provider."
         : isAdeCloudComputer() && isProviderInstanceProvider(provider)
-          ? "Test or replace it in Provider settings, choose a different model, or start a CLI session with a subscription."
+          ? providerPlanOn(provider)
+            ? "Test or replace it in Provider settings, use your subscription, or choose a different model."
+            : "Test or replace it in Provider settings, choose a different model, or start a CLI session with a subscription."
           : "Test or replace it in Provider settings, or choose another model.";
       event = {
         type: "error", turnId: event.turnId, itemId: event.itemId,

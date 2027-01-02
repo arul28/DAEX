@@ -2231,9 +2231,9 @@ const NEW_CLOUD_HELP = `    --machine cloud        Start it in a new lane on its
                            --memory <GB>, or --os mac. --lane-name names the lane.
                            --no-wait answers once it started, so several can start at
                            once. From an agent's chat it reports back when it is done.
-                           --mode cli runs a tracked CLI session there. On ${BRAND.CLOUD_NAME}
-                           a Claude or ChatGPT/Codex subscription runs only as a CLI
-                           session; a chat needs an API key or another model.
+                           --mode cli runs a tracked CLI session there. A Claude or
+                           ChatGPT/Codex subscription runs in both, unless daex
+                           providers status says cli_only for that computer.
                            Everything else: daex help chat.
 `;
 
@@ -2261,8 +2261,9 @@ const CHAT_CLOUD_HELP =`    $ daex chat create --machine cloud --size medium --p
                                                     same --launch-id <id> again follows it or goes on from a
                                                     failed step. daex chat launch-status|launch-cancel <id>
                                                     --machine cloud checks it or stops it.
-                                                    Claude and ChatGPT subscriptions require a CLI session here.
-                                                    To start one on a new computer, use daex new cli --machine cloud.
+                                                    Claude and ChatGPT subscriptions run here too, unless daex
+                                                    providers status says cli_only. Then start a CLI session:
+                                                    daex new cli --machine cloud, on a new computer.
                                                     For an existing computer, use daex new cli --machine "<computer>" --lane <lane-id>.
 `;
 
@@ -5978,10 +5979,12 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
 
   See the accounts, OpenCode sign-ins and keys available to each harness.
   A Claude account works only in Claude Code, on the computer signed in.
-  On DAEX Cloud, a Claude or ChatGPT subscription runs only as a CLI session.
-  Use daex new cli --machine "<computer>" --lane <lane-id> --provider claude --model <id> --prompt "…".
-  Use --machine cloud only to create a new computer. Chats, automations and
-  Cloud scouts there use an API key or another provider.
+  On DAEX Cloud, a Claude or ChatGPT subscription runs in chats, CLI sessions,
+  automations and Cloud scouts. The person signs in once for every Cloud
+  computer in Settings › Providers › DAEX Cloud. Where daex providers status
+  says cli_only, it runs only as a CLI session:
+  daex new cli --machine "<computer>" --lane <lane-id> --provider claude --model <id> --prompt "…".
+  Use --machine cloud only to create a new computer.
     $ daex harness routes --provider claude --text
 
   Launch any of them with nothing saved (chat or CLI):

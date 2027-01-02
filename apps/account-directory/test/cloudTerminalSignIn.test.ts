@@ -169,9 +169,9 @@ describe("Claude CLI launch sign-in", () => {
     expect((await start(automation)).status).toBe(201);
   });
 
-  it.each(["claude", "codex", "antigravity"])("checks %s key consent before allocating a computer", async provider => {
-    // Claude plans off: the CLI-only rule, as for Codex.
-    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+  it.each(["claude", "codex", "antigravity"])("with the plans off, checks %s key consent before allocating a computer", async provider => {
+    // Plans off: both go back to the CLI-only rule.
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0", CLOUD_CODEX_SUBSCRIPTION: "0" });
     const vendor = provider === "codex" ? "openai" : provider === "antigravity" ? "antigravity-gemini" : "anthropic";
     const launchId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const body = {
@@ -1101,7 +1101,7 @@ describe("Claude CLI launch sign-in", () => {
   });
 
   it.each(["claude", "codex", "antigravity", "grok"] as const)("checks the %s key and preserves explicit billing on a waiting chat switch", async provider => {
-    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0" });
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: "0", CLOUD_CODEX_SUBSCRIPTION: "0" });
     const chatId = "1c8d3e5f-0b62-4e1f-9d2b-4a7c3e0f8b21";
     const chatPath = "/cloud/launches/" + chatId;
     const made = { id: "chatbox0001", status: "running", type: "default", metadata: {}, resources: { cpu: 2, memory: 4, disk: 4 } };
@@ -1151,16 +1151,14 @@ describe("Claude CLI launch sign-in", () => {
     expect(switched.status).toBe(200);
     expect(await switched.json()).toMatchObject({ request: { chat: { ...choice, credentialId: "default", cloudKeyVersion: "vault:" + keyRevision } } });
     // Switching back from explicit key to subscription on the same model must clear key billing fields instead of short-circuiting as a no-op.
-    if (provider === "claude") Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined });
-    if (provider !== "codex") {
-      const backToSub = await change(false);
-      expect(backToSub.status).toBe(200);
-      const bodyAfter = await backToSub.json() as { request: { chat: Record<string, unknown> } };
-      expect(bodyAfter.request.chat).toMatchObject(choice);
-      expect(bodyAfter.request.chat).not.toHaveProperty("credentialId");
-      expect(bodyAfter.request.chat).not.toHaveProperty("cloudKeyVersion");
-      expect(bodyAfter.request.chat).not.toHaveProperty("automaticCloudKey");
-    }
+    Object.assign(harness.env, { CLOUD_CLAUDE_SUBSCRIPTION: undefined, CLOUD_CODEX_SUBSCRIPTION: undefined });
+    const backToSub = await change(false);
+    expect(backToSub.status).toBe(200);
+    const bodyAfter = await backToSub.json() as { request: { chat: Record<string, unknown> } };
+    expect(bodyAfter.request.chat).toMatchObject(choice);
+    expect(bodyAfter.request.chat).not.toHaveProperty("credentialId");
+    expect(bodyAfter.request.chat).not.toHaveProperty("cloudKeyVersion");
+    expect(bodyAfter.request.chat).not.toHaveProperty("automaticCloudKey");
   });
 
   it("switches Claude models on a lane CLI without ending its terminal wait", async () => {

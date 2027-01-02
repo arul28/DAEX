@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeCloudSignIn } from "../../../shared/cloudSignIns";
 import { readCloudKeyToken } from "../providerLogins/providerLoginSyncShared";
 import { cloudClaudeSetupToken, setCloudClaudeFirstRun } from "./cloudClaudeSetup";
+import { codexPlanHomes, createCloudCodexPlans } from "./cloudCodexPlan";
 import { setProviderPlanReader } from "./providerPlanSwitch";
 import { applyCloudSignIns } from "./cloudSignInBoot";
 import { buildCloudSignInActions } from "./cloudSignInActions";
@@ -195,5 +197,93 @@ describe("Claude setup tokens on a Cloud computer", () => {
     fs.writeFileSync(file(), "{ half");
     setCloudClaudeFirstRun(env, true);
     expect(fs.readFileSync(file(), "utf8")).toBe("{ half");
+  });
+});
+
+describe("ChatGPT sign-ins on a Cloud computer", () => {
+  const HOUR = 3_600_000;
+  function fixture() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-codex-"));
+    tempDirs.push(root);
+    let at = 1_000_000;
+    let made = 0;
+    let refuse: number | null = null;
+    const asked: Array<{ id: string; rejected?: string }> = [];
+    const signedOut = vi.fn();
+    const plans = createCloudCodexPlans({
+      now: () => at,
+      onSignedOut: signedOut,
+      fetchToken: async (id, rejected) => {
+        asked.push({ id, ...(rejected ? { rejected } : {}) });
+        if (refuse) throw Object.assign(new Error("refused"), { status: refuse });
+        return { accessToken: `${id}-access-${++made}`, idToken: "id", chatgptAccountId: `chatgpt-${id}`, issuedAt: at, renewAt: at + HOUR, expiresAt: at + 2 * HOUR };
+      },
+    });
+    const home = (name: string) => {
+      const dir = path.join(root, name);
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    };
+    const read = (dir: string) => {
+      const file = path.join(dir, "auth.json");
+      return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) as { tokens: { access_token: string; refresh_token: string } } : null;
+    };
+    return { plans, asked, signedOut, home, read, pass: (ms: number) => { at += ms; }, refuseWith: (status: number | null) => { refuse = status; } };
+  }
+
+  it("never changes or removes a Codex login made on the computer", async () => {
+    const { plans, asked, home, read } = fixture();
+    const own = home("own");
+    fs.writeFileSync(path.join(own, "auth.json"), JSON.stringify({ tokens: { access_token: "mine", refresh_token: "my-refresh" } }));
+    await plans.signIn([{ id: "codex-plan", home: own, savedAt: 1 }]);
+    await plans.replaceRejected(own);
+    await plans.signOut([own]);
+    expect(read(own)?.tokens).toEqual({ access_token: "mine", refresh_token: "my-refresh" });
+    expect(asked).toEqual([]);
+  });
+
+  it("gives each account its own token, renews it, and removes it when the account is gone or switched off", async () => {
+    const { plans, asked, signedOut, home, read, pass, refuseWith } = fixture();
+    const [main, added] = [home("main"), home("added")];
+    const homes = codexPlanHomes({
+      main: { id: "codex-plan", name: "", savedAt: 1 },
+      accounts: [{ id: "codex-cloud-aaaaaaaa", name: "", savedAt: 1 }, { id: "codex-cloud-bbbbbbbb", name: "", savedAt: 1, needsSignIn: true }],
+    }, main, (id) => (id === "codex-cloud-aaaaaaaa" ? added : home("ended")));
+    await plans.signIn(homes);
+    expect(read(main)?.tokens.access_token).toBe("codex-plan-access-1");
+    expect(read(added)?.tokens.access_token).toBe("codex-cloud-aaaaaaaa-access-2");
+    // The part that renews the sign-in never reaches this computer.
+    expect(read(main)?.tokens.refresh_token).toBe("daex-cloud-managed");
+    expect(asked.map(({ id }) => id)).toEqual(["codex-plan", "codex-cloud-aaaaaaaa"]);
+
+    expect(await plans.renewDue()).toBe(false);
+    pass(HOUR + 1);
+    refuseWith(503);
+    // A server that can't answer leaves a token that still works.
+    expect(await plans.renewDue()).toBe(false);
+    expect(read(main)?.tokens.access_token).toBe("codex-plan-access-1");
+    expect(plans.usable(main)).toBe(true);
+    pass(61_000);
+    refuseWith(null);
+    expect(await plans.renewDue()).toBe(true);
+    expect(read(main)?.tokens.access_token).toBe("codex-plan-access-3");
+
+    await plans.signOut([added]);
+    expect(read(added)).toBeNull();
+    expect(signedOut).not.toHaveBeenCalled();
+    pass(HOUR + 1);
+    refuseWith(410);
+    expect(await plans.renewDue()).toBe(true);
+    expect(read(main)).toBeNull();
+    expect(signedOut).toHaveBeenCalledOnce();
+  });
+
+  it("names the token ChatGPT refused when it asks for another", async () => {
+    const { plans, asked, home, read } = fixture();
+    const main = home("main");
+    await plans.signIn([{ id: "codex-plan", home: main, savedAt: 1 }]);
+    expect(await plans.replaceRejected(main)).toBe(true);
+    expect(asked[1]).toEqual({ id: "codex-plan", rejected: createHash("sha256").update("codex-plan-access-1").digest("hex") });
+    expect(read(main)?.tokens.access_token).toBe("codex-plan-access-2");
   });
 });

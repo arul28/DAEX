@@ -30,6 +30,8 @@ export type CloudChatRecoveryProps = {
   /** Other accounts of this provider. Shown only with `onAccount`. */
   accounts?: CloudChatRecoveryAccount[];
   onAccount?: (id: string) => void;
+  /** Goes on here with the plan instead of the key. Only while the plan runs in Cloud Chat. */
+  onPlan?: () => void;
   /** Opens the CLI choices (resume, fork or handoff). It starts nothing by itself. */
   onCli?: () => void;
   onKey?: () => void;
@@ -53,6 +55,13 @@ function cliOnlyWords(provider: CloudChatRecoveryProvider): { title: string; why
     title: `${plan} sign-in runs in ${cli} on ${BRAND.CLOUD_NAME}`,
     why: "To stay in Chat, use an API key or switch models.",
   };
+}
+
+function planWay(provider: CloudChatRecoveryProvider, run: (() => void) | undefined): CloudWay | null {
+  return run ? {
+    id: "plan", label: "Use subscription", hint: `Stay in this chat with your ${PROVIDERS[provider].plan} plan.`,
+    icon: <UserSwitch aria-hidden />, run,
+  } : null;
 }
 
 const keyBilling = (provider: CloudChatRecoveryProvider) => `${PROVIDERS[provider].maker} bills API use separately from your plan.`;
@@ -250,7 +259,7 @@ const KEY_LABEL: Record<CloudChatRecoveryKeyAction, string> = {
  * without a callback does not show), places it, and removes it.
  */
 export function CloudChatRecovery({
-  provider, reason, keyAction, accounts, onAccount, onCli, onKey, onLocal, onSwitchModel, onDismiss, busy = false, error = null,
+  provider, reason, keyAction, accounts, onAccount, onPlan, onCli, onKey, onLocal, onSwitchModel, onDismiss, busy = false, error = null,
 }: CloudChatRecoveryProps) {
   const { cli } = PROVIDERS[provider];
   const onKeyNow = keyAction === "replace" || keyAction === "review";
@@ -288,9 +297,11 @@ export function CloudChatRecovery({
     opensDialog: true,
     run: onSwitchModel,
   };
+  // With the plan in Chat, the CLI is no way out of a bad key.
+  const plan = planWay(provider, onPlan) ?? cliWay;
   // A chat on an API key that failed is fixed at the key.
-  const ways = (onKeyNow && reason !== "cli-only" ? [keyWay, cliWay, localWay, modelWay]
-    : [cliWay, keyWay, localWay, modelWay]).filter((way) => way !== null);
+  const ways = (onKeyNow && reason !== "cli-only" ? [keyWay, plan, localWay, modelWay]
+    : [plan, keyWay, localWay, modelWay]).filter((way) => way !== null);
 
   return (
     <CloudWaysStrip
@@ -308,11 +319,15 @@ export function CloudChatRecovery({
   );
 }
 
-/** A new DAEX Cloud chat on a plan sign-in, before anything is sent. */
-export function CloudDraftSignInStrip({ provider, paused, keyStatus, onCli, onOffload, onSwitchModel, onKey }: {
+/**
+ * A new DAEX Cloud chat that can't start as picked: its plan runs only in the
+ * CLI, or (with `onPlan`, when the plan runs in Chat) its API key can't be used.
+ */
+export function CloudDraftSignInStrip({ provider, paused, keyStatus, onPlan, onCli, onOffload, onSwitchModel, onKey }: {
   provider: CloudChatRecoveryProvider;
   paused: boolean;
   keyStatus?: import("../../lib/readCloudKeys").CloudKeyStatus;
+  onPlan?: () => void;
   onCli: () => void;
   onOffload: () => void;
   onSwitchModel: () => void;
@@ -321,13 +336,13 @@ export function CloudDraftSignInStrip({ provider, paused, keyStatus, onCli, onOf
   const { plan, cli, maker } = PROVIDERS[provider];
   const hasKey = keyStatus === "manual" || keyStatus === "saved";
   const rejected = keyStatus === "rejected";
-  const cliWay: CloudWay | null = paused ? {
+  const cliWay: CloudWay | null = planWay(provider, onPlan) ?? (paused ? {
     id: "cli",
     label: "Switch to CLI",
     hint: `Start this in ${cli} on ${BRAND.CLOUD_NAME} with your ${plan} plan.`,
     icon: <TerminalWindow aria-hidden />,
     run: onCli,
-  } : null;
+  } : null);
   const keyWay: CloudWay | null = onKey ? {
     id: "key",
     label: hasKey ? "Use API key" : keyStatus === "absent" ? "Add API key" : "Manage API key",
@@ -352,12 +367,13 @@ export function CloudDraftSignInStrip({ provider, paused, keyStatus, onCli, onOf
   }];
   const words = rejected
     ? { title: `${maker} rejected the saved API key`, why: "Test or replace it, or continue another way." }
+    : onPlan ? { title: `Check the selected ${maker} key`, why: "Choose how to continue." }
     : cliOnlyWords(provider);
   return (
     <CloudWaysStrip
       {...words}
       provider={provider}
-      help={<CliOnlyHelp provider={provider} />}
+      help={onPlan ? undefined : <CliOnlyHelp provider={provider} />}
       ways={[...(rejected ? [keyWay, cliWay] : [cliWay, keyWay]), ...rest].filter((way) => way !== null)}
       testId={`${provider}-cloud-cli`}
       dataAttributes={{ "data-cloud-cli": paused ? "paused" : "active" }}
@@ -412,11 +428,13 @@ export function GrokCloudKeyRecovery({ title, onKey, onSwitchModel, onUseSignIn 
 
 /** Payment route visible before Send, including when a provider default is on. */
 export function CloudDraftBilling({
-  provider, usingKey, onChange, blocked, onReview, canUseKey,
+  provider, usingKey, onChange, planInChat = false, blocked, onReview, canUseKey,
 }: {
   provider: CloudChatRecoveryProvider | "antigravity" | "grok";
   usingKey: boolean;
   onChange?: () => void;
+  /** Claude and Codex: the plan runs in Cloud Chat, so leaving the key keeps the draft a chat. */
+  planInChat?: boolean;
   blocked?: boolean;
   canUseKey?: boolean;
   onReview?: () => void;
@@ -426,7 +444,7 @@ export function CloudDraftBilling({
   const nativeSignIn = google || grok;
   const vendor = google ? "Gemini" : grok ? "xAI" : provider === "codex" ? "OpenAI" : "Anthropic";
   const signInName = google ? "Google sign-in" : "Grok Build sign-in";
-  const label = usingKey || blocked ? (nativeSignIn ? `Use ${signInName}` : "Switch to CLI") : `Use ${vendor} API key`;
+  const label = usingKey || blocked ? (nativeSignIn ? `Use ${signInName}` : planInChat ? "Use subscription" : "Switch to CLI") : `Use ${vendor} API key`;
   return (
     <CloudWaysStrip
       provider={provider}
@@ -437,7 +455,7 @@ export function CloudDraftBilling({
         id: "manage", label: canUseKey ? "Use current key" : "Manage key", icon: <Key aria-hidden />,
         opensDialog: !canUseKey, hint: canUseKey ? `Use the current ${vendor} API key, billed separately.` : "Test or replace the saved key.", run: onReview,
       }] : []), ...(onChange ? [{
-        id: "billing", label, icon: !usingKey && !blocked ? <Key aria-hidden /> : nativeSignIn ? <UserSwitch aria-hidden /> : <TerminalWindow aria-hidden />,
+        id: "billing", label, icon: !usingKey && !blocked ? <Key aria-hidden /> : nativeSignIn || planInChat ? <UserSwitch aria-hidden /> : <TerminalWindow aria-hidden />,
         hint: usingKey || blocked ? "Use your subscription for this draft." : `Use a separately billed ${vendor} key for this chat only.`,
         run: onChange,
       }] : [])]}

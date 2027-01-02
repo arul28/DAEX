@@ -80,6 +80,13 @@ export function savedPlanNow(provider: string | null | undefined): boolean {
   return isPlanProvider(provider) && savedPlanRuns(states[provider]);
 }
 
+/** The account a chat moves to when the person says "use my subscription": a saved one that works, else the computer's own. */
+export function planConnection(provider: PlanProvider): { harness: PlanProvider; id: `account:${string}`; source: "claude" | "chatgpt" } {
+  const state = states[provider];
+  const added = state.saved && !state.needsSignIn ? undefined : state.accounts.find((account) => !account.needsSignIn);
+  return { harness: provider, id: `account:${added?.id ?? provider}`, source: provider === "claude" ? "claude" : "chatgpt" };
+}
+
 const load = () => {
   void refreshProviderPlans().catch((error: unknown) => {
     console.warn("[provider-plans] switch read failed", error);
