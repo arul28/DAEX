@@ -453,6 +453,12 @@ describe("productAnalyticsService", () => {
       reason: "daily_budget",
     });
     expect(harness.messages).toHaveLength(25);
+    // A key step still gets through a day that routine events filled.
+    expect(harness.service.capture({
+      event: "ade_feature_used",
+      surface: "desktop",
+      properties: { feature: "home", action: "home_prompt_sent", outcome: "dest_cloud" },
+    }).accepted).toBe(true);
     fs.rmSync(harness.root, { recursive: true, force: true });
   });
 

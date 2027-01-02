@@ -97,6 +97,13 @@ const UTM_PARAMS = ["utm_source", "utm_medium", "utm_campaign"] as const;
 const SIGNUP_ENTRY_TTL_MS = 7 * 24 * 60 * 60_000;
 const FIRST_PARTY_HOSTS = new Set(["app.ade-app.dev", "app.daex.dev"]);
 const DAILY_LIMIT = 20;
+/** The key steps may go this far past `DAILY_LIMIT`, so a busy first day still shows whether the person got going. */
+const KEY_STEP_RESERVE = 20;
+const KEY_STEP_ACTIONS: ReadonlySet<unknown> = new Set([
+  "web_gate_viewed", "web_signed_in", "web_sign_in", "web_no_machine", "web_machine_picked", "web_cloud_started",
+  "home_landing_seen", "home_prompt_attempted", "home_prompt_blocked", "home_prompt_sent", "instant_project_created",
+  "cloud_computer_create", "free_plan_github_connect", "ads_answered", "delete_account",
+]);
 const FLUSH_DELAY_MS = 2_000;
 const HUMAN_POINTER_MOVES = 3;
 const HUMAN_SIGNALS = ["pointermove", "pointerdown", "touchstart", "keydown", "wheel"] as const;
@@ -257,7 +264,7 @@ async function hashAccount(userId: string): Promise<string | null> {
 }
 
 /** Reserves room in the day's budget and the step's dedupe window; false when it is spent or a repeat. */
-function reserve(key: string, dedupeMs: number, nowMs: number): boolean {
+function reserve(key: string, dedupeMs: number, nowMs: number, keyStep = false): boolean {
   const store = storage();
   if (!store) return false;
   const day = new Date(nowMs).toISOString().slice(0, 10);
@@ -273,7 +280,7 @@ function reserve(key: string, dedupeMs: number, nowMs: number): boolean {
   } catch {
     // A broken record starts over.
   }
-  if (state.sent >= DAILY_LIMIT) return false;
+  if (state.sent >= DAILY_LIMIT + (keyStep ? KEY_STEP_RESERVE : 0)) return false;
   const last = state.last[key];
   if (typeof last === "number" && nowMs - last < dedupeMs) return false;
   state.sent += 1;
@@ -552,7 +559,8 @@ function pushQueuedEvent(entry: PendingCapture, distinctId: string): void {
 
 async function admit(entry: PendingCapture): Promise<void> {
   if (!captureUrl() || !projectToken() || !allowed()) return;
-  if (!reserve(entry.key, entry.dedupeMs, entry.nowMs)) return;
+  const keyStep = entry.event === "ade_app_opened" || KEY_STEP_ACTIONS.has(entry.properties.action);
+  if (!reserve(entry.key, entry.dedupeMs, entry.nowMs, keyStep)) return;
   if (!entry.userId) {
     // Anonymous events enqueue synchronously so a sign-in click that navigates
     // immediately still flushes them on `pagehide`.
@@ -663,7 +671,7 @@ export function identifyWebClientAccount(userId: string | null): Promise<void> {
     const nowIso = new Date().toISOString();
     let sentAny = false;
     for (const anonId of unstitched) {
-      if (!reserve(`identify:${userHash}:${anonId}`, 60_000, Date.now())) continue;
+      if (!reserve(`identify:${userHash}:${anonId}`, 60_000, Date.now(), true)) continue;
       pendingIdentifyPairs.add(identifyPairKey(userHash, anonId));
       const replaySessionId = getActiveWebReplaySessionId();
       queue.push({
@@ -761,6 +769,36 @@ export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string
   ).catch(() => undefined);
 }
 
+/** How someone tried to sign in. `hosted`: Clerk's own page, when this card cannot run. */
+export type WebSignInMethod = "github" | "google" | "apple" | "email" | "existing_session" | "hosted";
+
+/**
+ * One step of a sign-in on the web card, as `web_sign_in`: the way pressed (`started`), an emailed code
+ * (`code_sent`), and how it ended. `code` is Clerk's or DAEX's own error name, never its message or the email.
+ */
+export function captureWebSignIn(
+  outcome: "started" | "code_sent" | "completed" | "failed" | "handed_off",
+  method: WebSignInMethod,
+  failure?: { reason: string; code: string },
+): void {
+  const errorCode = failure && /^[a-z0-9_]{1,64}$/.test(failure.code) ? failure.code : undefined;
+  void enqueue(
+    "ade_feature_used",
+    `web_sign_in:${outcome}:${method}:${failure?.reason ?? ""}`,
+    30_000,
+    {
+      feature: "onboarding",
+      action: "web_sign_in",
+      outcome,
+      source: "web_pre_connect",
+      auth_method: method,
+      ...(failure ? { reason: failure.reason } : {}),
+      ...(errorCode ? { error_code: errorCode } : {}),
+    },
+    null,
+  ).catch(() => undefined);
+}
+
 /**
  * Pre-connect / web-direct `ade_feature_used` for signed-in onboarding steps
  * that happen on `app.daex.dev` before any computer is connected (cloud
@@ -808,8 +846,11 @@ function webGithubConnectProps(extra: Record<string, string> | undefined): Recor
   return out;
 }
 
-const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts", "account"]);
+const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts", "account", "cloud_ads"]);
 const WEB_DIRECT_ACTIONS = new Set([
+  "ads_notice_shown",
+  "ads_question_shown",
+  "ads_answered",
   "delete_account",
   "home_landing_seen",
   "home_sample_prompt_used",
@@ -834,6 +875,8 @@ const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
     "opened", "started", "completed", "cancelled", "failed", "blocked",
     "timed_out",
     "dest_local", "dest_remote", "dest_cloud", "dest_personal",
+    // The ads notice, question and answer (`cloudAdsAnalytics.ts`).
+    "starts_on", "ask_first", "granted", "declined",
     // Web "no machine" Home surface impressions and CTA clicks (shared with productAnalyticsPolicy).
     ...WEB_NO_MACHINE_HOME_SURFACES,
     ...WEB_NO_MACHINE_HOME_CTAS,

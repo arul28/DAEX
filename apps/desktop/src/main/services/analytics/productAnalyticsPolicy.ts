@@ -133,6 +133,24 @@ export const SEPARATE_ALLOWANCE_EVENTS: ReadonlySet<ProductAnalyticsEventName> =
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
 ]);
 
+/**
+ * The steps that say whether someone got in and got going. A busy day's
+ * routine events must not use up their room, so these may go this far past
+ * the shared daily budget.
+ */
+export const KEY_STEP_DAILY_RESERVE = 40;
+const KEY_STEP_EVENTS: ReadonlySet<ProductAnalyticsEventName> = new Set([
+  "ade_app_installed", "ade_app_opened", "ade_activated",
+]);
+const KEY_STEP_ACTIONS: ReadonlySet<unknown> = new Set([
+  "sign_in", "provider_setup", "cloud_computer_create", "free_plan_github_connect", "ads_answered",
+  "home_prompt_attempted", "home_prompt_blocked", "home_prompt_sent", "instant_project_created",
+]);
+
+export function isKeyStep(event: ProductAnalyticsEventName, properties?: Record<string, unknown>): boolean {
+  return KEY_STEP_EVENTS.has(event) || (event === "ade_feature_used" && KEY_STEP_ACTIONS.has(properties?.action));
+}
+
 export const EVENT_DAILY_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   ade_app_installed: 1,
   ade_app_opened: 12,

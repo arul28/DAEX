@@ -1667,8 +1667,13 @@ final class AccountService: ObservableObject, PublishesOnlyChanges {
     }
     lastError = nil
     emailVerificationKind = nil
-    emailVerificationKind = try await signInStep {
-      try await AccountEmailAuthFlow.sendCode(to: trimmed, actions: emailAuthActions())
+    do {
+      emailVerificationKind = try await signInStep {
+        try await AccountEmailAuthFlow.sendCode(to: trimmed, actions: emailAuthActions())
+      }
+    } catch {
+      recordSignInFailure(provider: .email, error: error)
+      throw error
     }
   }
 

@@ -493,7 +493,9 @@ one transport of its own covers the way in, before any computer connects
 sign-in, no computer yet, the first computer picked, a DAEX Cloud chat started.
 It goes through `app.ade-app.dev/_t/batch/` (the Pages worker forwards that one
 path to PostHog), production only, under the same opt-out plus Do Not Track,
-20 events per browser a day, anonymous with no person profile until sign-in.
+20 events per browser a day (20 more for the key steps), anonymous with no
+person profile until sign-in. `web_sign_in` records the way pressed and, on a
+failure, a closed reason with the error's own name, never its message.
 
 The contract is `apps/desktop/src/shared/types/productAnalytics.ts`. Every
 event carries one `surface`: `desktop`, `mobile`, `cli`, `web` or `api` (older
@@ -992,7 +994,9 @@ Never versions (in feature payloads), URLs, ring notes, paths or raw errors.
 **Budgets.** Capture is lazy and batched, with a hard installation-wide budget
 of 200 events per UTC day (`DEFAULT_DAILY_BUDGET`), tighter per-event budgets
 (`EVENT_DAILY_BUDGETS`) and per-minute caps, deduplication windows and bounded
-queues. `ade_analytics_budget` summarizes what was dropped. Opting out and back
+queues. Key steps (an install or open, a sign-in, a first prompt: `isKeyStep`) may
+go 40 past the day's budget, so routine events cannot crowd them out.
+`ade_analytics_budget` summarizes what was dropped. Opting out and back
 in never resets the daily quota.
 
 ### Server-side events (account directory)
@@ -1096,7 +1100,8 @@ name; the file itself is missing on testers' phones. `review_context` marks
 Apple's review farm: a model Apple does not sell (`iPhone99,…`), or DAEX Beta
 without TestFlight's receipt name on a phone where nobody signed in or connected
 a computer. Ceiling: 20 events per UTC day
-(`dailyEventLimit`), with tighter per-event limits. Host-recorded phone
+(`dailyEventLimit`), with tighter per-event limits. Key steps (opens, sign-ins,
+pairing, errors) have only their own limits. Host-recorded phone
 mutations appear in the `ade_*` namespace with `surface: mobile` under the
 machine's 200-event budget. `PrivacyInfo.xcprivacy` files declare the shipped
 privacy surface.

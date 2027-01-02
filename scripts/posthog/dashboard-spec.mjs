@@ -187,6 +187,9 @@ export const PROPERTIES = Object.freeze({
   // 1.2.129. The distinct id is the person once they sign in, so it counts
   // people, not machines.
   MACHINE_ID: "machine_id",
+  ADE_CLOUD: "ade_cloud",
+  AUTH_METHOD: "auth_method",
+  DISTRIBUTION: "distribution",
   ERROR_CODE: "error_code",
   CODE: "code",
   // Which DAEX Free Models rule refused a call (`ade_free_models_refused`).
@@ -419,6 +422,23 @@ const EXCLUDE_LEGACY_SIGNED_OUT_CRON_EXPR =
   `not (event in (${hogqlList(LEGACY_CRON_EVENTS)}) and ifNull(toString(properties.${PROPERTIES.INTERACTIVE}), '') = '' and ifNull(toString(properties.${PROPERTIES.TRIGGER}), '') = '' and distinct_id not like 'ade_user_%')`;
 
 /**
+ * An iPhone install with no App Store receipt that nobody signed in to. Most
+ * are Apple's test phones: one or two events and never seen again. Judged here
+ * and not in the app, because a few are people, and hiding their events would
+ * hide a sign-in that failed.
+ */
+const EXCLUDE_UNKNOWN_IPHONE_EXPR =
+  `not (event like 'ade_mobile_%' and ifNull(toString(properties.${PROPERTIES.DISTRIBUTION}), '') = 'unknown' and distinct_id not like 'ade_user_%')`;
+const EXCLUDE_UNKNOWN_IPHONE = Object.freeze({ type: "hogql", key: EXCLUDE_UNKNOWN_IPHONE_EXPR, value: null });
+
+/** A DAEX Cloud computer records an install of its own; nobody installed anything. */
+const EXCLUDE_CLOUD_COMPUTER = Object.freeze({
+  type: "hogql",
+  key: `ifNull(toString(properties.${PROPERTIES.ADE_CLOUD}), '') != 'true'`,
+  value: null,
+});
+
+/**
  * Something a person did. A storage sweep, a regenerated chat title or a
  * daily rollup is sent by an install nobody opened, so counting it made
  * idle installs look active (208 "feature-active" installs in the week to
@@ -435,6 +455,7 @@ const PERSON_ACTIVITY = Object.freeze({
     `not (ifNull(properties.${PROPERTIES.FEATURE}, '') = 'automations' and event in (${hogqlList(AUTOMATION_RUN_EVENTS)}))`,
     EXCLUDE_SIGNED_OUT_WEB_LANDING_EXPR,
     EXCLUDE_LEGACY_SIGNED_OUT_CRON_EXPR,
+    EXCLUDE_UNKNOWN_IPHONE_EXPR,
   ].join(" and "),
   value: null,
 });
@@ -947,7 +968,7 @@ export const dashboardSpec = Object.freeze({
           "Fresh desktop install → project open (optional: a first chat outside a project activates too) → first completed work session within seven days. Existing installations are intentionally not backfilled as new installs.",
           funnel({
             series: [
-              eventNode(EVENTS.APP_INSTALLED, "Installed ADE"),
+              eventNode(EVENTS.APP_INSTALLED, "Installed ADE", { properties: [EXCLUDE_CLOUD_COMPUTER] }),
               { ...eventNode(EVENTS.PROJECT_OPENED, "Opened a project"), optionalInFunnel: true },
               eventNode(EVENTS.ACTIVATED, "Completed first work session"),
             ],
@@ -1176,7 +1197,7 @@ export const dashboardSpec = Object.freeze({
           "Weekly native mobile installations",
           "Unique anonymous iOS installation IDs that opened the app in each week. Host-executed mobile mutations remain in the product dashboards under the host installation ID.",
           trends({
-            series: [eventNode(EVENTS.MOBILE_APP_OPENED, "Native mobile installations", { math: "dau" })],
+            series: [eventNode(EVENTS.MOBILE_APP_OPENED, "Native mobile installations", { math: "dau", properties: [EXCLUDE_UNKNOWN_IPHONE] })],
           }),
         ),
         insight(
@@ -1390,10 +1411,10 @@ export const dashboardSpec = Object.freeze({
                 properties: [eventProperty(PROPERTIES.CTA_LABEL, DOWNLOAD_CTA_LABELS), NOT_OPEN_LINK],
               }),
               eventNode(EVENTS.APP_INSTALLED, "New installs", {
-                properties: [eventProperty(PROPERTIES.INSTALL_SOURCE, "development", "is_not")],
+                properties: [eventProperty(PROPERTIES.INSTALL_SOURCE, "development", "is_not"), EXCLUDE_CLOUD_COMPUTER],
               }),
               eventNode(EVENTS.MOBILE_APP_OPENED, "First iOS opens", {
-                properties: [eventProperty(PROPERTIES.FIRST_OPEN, "true")],
+                properties: [eventProperty(PROPERTIES.FIRST_OPEN, "true"), EXCLUDE_UNKNOWN_IPHONE],
               }),
               eventNode(EVENTS.SIGNED_UP, "Sign-ups"),
             ],
@@ -1829,6 +1850,21 @@ export const dashboardSpec = Object.freeze({
             interval: "week",
             dateFrom: "-90d",
             display: "ActionsBar",
+          }),
+        ),
+        insight(
+          "web-sign-in-failures",
+          "Why web sign-ins fail",
+          "Failed sign-ins on the web card each week, by the way pressed and the reason. Counted from the first web client deploy after 2027-01-02.",
+          trends({
+            series: [eventNode(EVENTS.FEATURE_USED, "Failed sign-ins", {
+              math: "dau",
+              properties: [
+                eventProperty(PROPERTIES.ACTION, "web_sign_in"),
+                eventProperty(PROPERTIES.OUTCOME, "failed"),
+              ],
+            })],
+            breakdowns: [PROPERTIES.AUTH_METHOD, PROPERTIES.REASON],
           }),
         ),
         insight(
