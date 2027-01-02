@@ -85,27 +85,36 @@ export function Group({ title, hint, aside, children }: { title: string; hint?: 
   );
 }
 
-/** Text that is saved when the person leaves it. A change from elsewhere shows unless they are typing. */
-export function useDraft(saved: string, commit: (text: string) => void): { value: string; onChange: (text: string) => void; onBlur: () => void; dirty: boolean } {
+/** Text that is saved when the person leaves it. A change from elsewhere shows unless they are typing, and text that could not be saved stays. */
+export function useDraft(saved: string, commit: (text: string) => Promise<boolean> | void): { value: string; onChange: (text: string) => void; onBlur: () => void; dirty: boolean } {
   const [draft, setDraft] = useState<string | null>(null);
   const latest = useRef({ draft, saved, commit });
   latest.current = { draft, saved, commit };
+  /** The text on its way to the account. */
+  const sending = useRef<string | null>(null);
   const flush = useRef(() => {
     const { draft: text, saved: before, commit: keep } = latest.current;
-    if (text !== null && text !== before) keep(text);
-    latest.current.draft = null;
+    if (text === null || text === sending.current) return;
+    const done = () => setDraft((now) => (now === text ? null : now));
+    const kept = text === before ? undefined : keep(text);
+    if (!kept) { done(); return; }
+    sending.current = text;
+    void kept.then((ok) => {
+      if (sending.current === text) sending.current = null;
+      if (ok) done();
+    });
   }).current;
   // Another tab or page opened with the field still focused: what was typed is kept.
   useEffect(() => flush, [flush]);
-  return { value: draft ?? saved, onChange: setDraft, onBlur: () => { flush(); setDraft(null); }, dirty: draft !== null && draft !== saved };
+  return { value: draft ?? saved, onChange: setDraft, onBlur: flush, dirty: draft !== null && draft !== saved };
 }
 
 /** A list written as text, one item a line or with commas. */
-export function ListField({ id, label, hint, value, placeholder, onSave, lines = false }: { id: string; label: string; hint?: string; value: readonly string[]; placeholder: string; onSave: (value: string[]) => void; lines?: boolean }) {
+export function ListField({ id, label, hint, value, placeholder, onSave, lines = false }: { id: string; label: string; hint?: string; value: readonly string[]; placeholder: string; onSave: (value: string[]) => Promise<boolean> | void; lines?: boolean }) {
   const text = value.join(lines ? "\n" : ", ");
   const field = useDraft(text, (next) => {
     const items = [...new Set(next.split(lines ? "\n" : /[\n,]/).map((item) => item.trim()).filter(Boolean))];
-    if (items.join("\n") !== value.join("\n")) onSave(items);
+    return items.join("\n") === value.join("\n") ? undefined : onSave(items);
   });
   return (
     <div className="vf-field">

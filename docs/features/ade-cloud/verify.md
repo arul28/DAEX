@@ -33,7 +33,7 @@ what it found. The iPhone screens are not built yet.
 3. Three reviewers read the change, each with its own question and its own order
    of files. A diff over 30,000 characters is split. The same bug found twice
    counts once.
-4. A scientist writes one script for each suspicion. The engine, not the agent,
+4. A scientist writes one script for each possible bug. The engine, not the agent,
    runs it twice with the pull request and twice without.
 5. A judge checks what is left.
 6. The server asks the relay to post: a check, at most eight comments on lines,

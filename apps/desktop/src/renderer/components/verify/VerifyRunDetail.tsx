@@ -3,21 +3,22 @@ import { Link, useNavigate } from "react-router-dom";
 import { ArrowClockwise, ArrowSquareOut, CaretRight, Check, CheckCircle, CircleNotch, Desktop, FlagBanner, Gavel, GithubLogo, GitCommit, MagnifyingGlass, Minus, Robot, StopCircle, TestTube, Timer, Warning, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
-import { verifyIsIncomplete, visibleVerifyFindings } from "../../../shared/verify/verifyGithubFormat";
+import { verifyIsIncomplete } from "../../../shared/verify/verifyGithubFormat";
 import { verifyChatRoute, verifyRepoRefOf, verifyRepoRoute, verifyRunRoute } from "../../../shared/verify/verifyRoutes";
-import { isVerifyRunLive, type VerifyFinding, type VerifyHome, type VerifyRun, type VerifyRunChat, type VerifyRunDetail as Detail, type VerifyRunStep, type VerifyStepId } from "../../../shared/verify/verifyTypes";
+import { isVerifyRunLive, type VerifyFinding, type VerifyHome, type VerifyRun, type VerifyRunChat, type VerifyRunDetail as Detail, type VerifyRunStep, type VerifyStepId, type VerifyTier } from "../../../shared/verify/verifyTypes";
 import { ipcErrorMessage } from "../../lib/format";
 import { openExternalUrl } from "../../lib/openExternal";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { noteVerifyLanes } from "../../state/verifyLanes";
+import { patchPostedFinding } from "../../state/postedVerifyRuns";
 import { patchVerifyRun } from "../../state/verifyHomeStore";
 import { cancelVerify, startVerify } from "./verifyActions";
 import { VerifyFindingCard } from "./VerifyFindingCard";
-import { VerifyBack, VerifyMessage, VerifyPill, useNow } from "./verifyParts";
+import { VerifyBack, VerifyMessage, VerifyPill, useMounted, useNow } from "./verifyParts";
 import type { VerifyPlaces } from "./verifyPlaces";
-import { STEP_WORDS, bugCounts, chatName, modelName, plural, runDurationMs, runNow, spanWords, triggerWords, verdictOf } from "./verifyWords";
+import { STEP_WORDS, TIER_WORDS, bugCounts, chatName, modelName, plural, reportedFindings, runDurationMs, runNow, spanWords, triggerWords, verdictOf } from "./verifyWords";
 
 const LIVE_POLL_MS = 3_000;
 const WAITING_POLL_MS = 10_000;
@@ -67,8 +68,13 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
   const live = run ? isVerifyRunLive(run.status) : false;
   const now = useNow(live);
   const [busy, setBusy] = useState(false);
+  const mounted = useMounted();
   const answered = useLatestCallback((next: VerifyFinding) => {
-    if (detail) set({ ...detail, findings: detail.findings.map((finding) => (finding.id === next.id ? next : finding)) });
+    if (!detail) return;
+    const findings = detail.findings.map((finding) => (finding.id === next.id ? next : finding));
+    set({ ...detail, findings });
+    patchVerifyRun({ ...detail.run, bugs: bugCounts(findings) });
+    patchPostedFinding(runId, next);
   });
   if (!run) {
     if (!error) return <div className="vf-loading" role="status">Loading the review…</div>;
@@ -80,7 +86,7 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
     );
   }
   const summary = home?.repos.find((entry) => entry.repo.toLowerCase() === run.repo.toLowerCase()) ?? null;
-  const policy = summary?.config.proofPolicy ?? "proven_and_verified";
+  const policy = summary?.config.proofPolicy ?? detail?.proofPolicy ?? "proven_and_verified";
   const machineKey = run.machineKey ?? (run.target.kind === "own_machine" ? run.target.machineKey : null);
   const place = places.of(run.repo).find((entry) => entry.machineKey === machineKey) ?? null;
   const verdict = verdictOf(run, detail ? bugCounts(detail.findings) : run.bugs ?? null, policy);
@@ -89,7 +95,7 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
     setBusy(true);
     const made = await startVerify(run.repo, run.prNumber, place?.pin ?? null);
     setBusy(false);
-    if (made) navigate(verifyRunRoute(made.id));
+    if (made && mounted.current) navigate(verifyRunRoute(made.id));
   };
   const cancel = async () => {
     setBusy(true);
@@ -118,7 +124,7 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
           {modelName(run.modelId) ? <span className="vf-fact"><Robot size={13} aria-hidden />{modelName(run.modelId)}</span> : null}
           <span className="vf-fact"><Desktop size={13} aria-hidden />{places.nameOf(machineKey)}</span>
           {took === null ? null : <span className="vf-fact"><Timer size={13} aria-hidden /><span className="kit-num" data-face="ui">{spanWords(took)}</span></span>}
-          <Credits milli={run.creditsMilli} />
+          {took === null ? null : <Credits milli={run.creditsMilli} />}
         </div>
       </header>
       {run.supersededBy ? <p className="vf-note">A newer commit replaced this review. <Link to={verifyRunRoute(run.supersededBy)}>Open the new one</Link></p> : null}
@@ -158,7 +164,9 @@ function Steps({ run, now, computer }: { run: VerifyRun; now: number; computer: 
   const [picked, setPicked] = useState<VerifyStepId | null>(null);
   const live = run.steps.find((step) => step.status === "running") ?? null;
   const broke = run.steps.find((step) => step.status === "failed") ?? null;
-  const shown = run.steps.find((step) => step.id === picked) ?? live ?? broke ?? null;
+  // A review that is over shows its judge's answer until another step is picked.
+  const last = run.status === "completed" ? run.steps.find((step) => step.id === "judge") : undefined;
+  const shown = run.steps.find((step) => step.id === picked) ?? live ?? broke ?? last ?? null;
   return (
     <section className="vf-steps" aria-label="Steps">
       <ol>
@@ -178,7 +186,7 @@ function Steps({ run, now, computer }: { run: VerifyRun; now: number; computer: 
       </ol>
       <p className="vf-step-line" role="status">
         {shown ? <><b>{STEP_WORDS[shown.id].hint}.</b> {shown.detail ?? (shown.status === "pending" ? "Not started." : "")}</>
-          : run.status === "completed" ? "Finished. Pick a step to see what it said." : runNow(run, computer)}
+          : runNow(run, computer)}
       </p>
     </section>
   );
@@ -198,16 +206,16 @@ function StepState({ step }: { step: VerifyRunStep }) {
 // ── bugs ───────────────────────────────────────────────────────────
 
 function Findings({ detail: { run, findings }, policy, onAnswered }: { detail: Detail; policy: "proven_only" | "proven_and_verified"; onAnswered: (finding: VerifyFinding) => void }) {
-  // One that was just called intended stays, with its answer and Undo.
-  const reported = findings.filter((finding) => finding.feedback === "intended_behavior" || visibleVerifyFindings([finding], { proofPolicy: policy }).length);
+  const reported = reportedFindings(findings, policy);
   const hidden = findings.length - reported.length;
   const fixed = run.rechecks.filter((entry) => entry.status === "fixed").length;
   const live = isVerifyRunLive(run.status);
-  const open = reported.filter((finding) => finding.feedback !== "intended_behavior").length;
+  const found = reported.filter((finding) => finding.feedback !== "intended_behavior").length;
   return (
     <>
-      <h2 className="vf-h2">{open ? plural(open, "bug") : "Bugs"}</h2>
+      <h2 className="vf-h2">{found ? plural(found, "bug") : "Bugs"}</h2>
       {fixed ? <p className="vf-note" data-tone="ok"><CheckCircle size={14} weight="fill" aria-hidden />{plural(fixed, "earlier bug")} fixed</p> : null}
+      {reported.length ? <dl className="vf-legend">{(Object.keys(TIER_WORDS) as VerifyTier[]).filter((tier) => reported.some((finding) => finding.tier === tier)).map((tier) => <div key={tier}><dt>{TIER_WORDS[tier].label}</dt><dd>{TIER_WORDS[tier].hint}</dd></div>)}</dl> : null}
       {reported.map((finding) => <VerifyFindingCard key={finding.id} finding={finding} run={run} onAnswered={onAnswered} />)}
       {reported.length ? null : live ? <Nothing icon={<MagnifyingGlass size={24} aria-hidden />} title="Still looking" text="Bugs show here when the judge has decided." />
         : run.status === "completed" && !verifyIsIncomplete(run, policy) ? <Nothing tone="ok" icon={<CheckCircle size={28} weight="fill" aria-hidden />} title="Clean" text="No bugs found in this change." />
@@ -235,7 +243,7 @@ export function ChatRows({ run, current }: { run: Pick<VerifyRun, "id" | "chats"
         const { role, about } = chatName(chat);
         return (
           <Link key={chat.sessionId} role="listitem" className="kit-row vf-chat-row" aria-current={current === chat.sessionId ? "page" : undefined} replace={current !== undefined} to={verifyChatRoute({ runId: run.id, sessionId: chat.sessionId })}>
-            <Glyph size={14} aria-hidden /><span className="vf-chat-name"><b>{role}</b>{about ? <span className="vf-cut">{about}</span> : null}</span><CaretRight size={11} aria-hidden />
+            <Glyph size={14} aria-hidden /><span className="vf-chat-name"><b>{role}</b>{about ? <span className="vf-cut">{about}</span> : null}</span>{current === undefined ? <CaretRight size={11} aria-hidden /> : null}
           </Link>
         );
       })}

@@ -54,7 +54,7 @@ export function VerifyHome({ home, places }: { home: Home; places: VerifyPlaces 
       <section aria-label="Your repositories">
         <h2 className="vf-h2">Your repositories</h2>
         {repos.length
-          ? <div className="vf-repos">{repos.map((entry) => <RepoCard key={entry.repo} summary={entry} places={places} now={now} />)}</div>
+          ? <div className="vf-repos">{repos.map((entry) => <RepoCard key={entry.repo} summary={entry} invite={home.recentRuns.length > 0} places={places} now={now} />)}</div>
           : <p className="vf-none">No repository matches “{filter.trim()}”.</p>}
       </section>
       <Dialog open={adding} onOpenChange={setAdding} title="Add a repository" width={560} maxHeight="76vh">
@@ -67,8 +67,8 @@ export function VerifyHome({ home, places }: { home: Home; places: VerifyPlaces 
 function Runs({ runs, home, places, now, filtered }: { runs: Home["recentRuns"]; home: Home; places: VerifyPlaces; now: number; filtered: boolean }) {
   const [show, setShow] = useState<Show>("all");
   const [all, setAll] = useState(false);
-  const policies = useMemo(() => new Map(home.repos.map((entry) => [entry.repo, entry.config.proofPolicy])), [home.repos]);
-  const policyOf = (repo: string) => policies.get(repo) ?? "proven_and_verified";
+  const policies = useMemo(() => new Map(home.repos.map((entry) => [entry.repo.toLowerCase(), entry.config.proofPolicy])), [home.repos]);
+  const policyOf = (repo: string) => policies.get(repo.toLowerCase()) ?? "proven_and_verified";
   const live = runs.filter((run) => isVerifyRunLive(run.status));
   const picked = show === "live" ? live : show === "bugs"
     ? runs.filter((run) => run.status === "completed" && (run.bugs?.proven || (policyOf(run.repo) !== "proven_only" && run.bugs?.read)))
@@ -77,9 +77,9 @@ function Runs({ runs, home, places, now, filtered }: { runs: Home["recentRuns"];
   return (
     <section className="kit-card ade-home-card vf-runs" aria-label="Reviews">
       <WelcomeCardHead icon={Pulse} title="Reviews" action={rows.length > RUNS_SHOWN ? { label: "See all", onClick: () => setAll(true) } : null}>
-        <div className="kit-seg vf-runs-show" data-case="sentence" role="group" aria-label="Show">
+        {home.recentRuns.length ? <div className="kit-seg vf-runs-show" data-case="sentence" role="group" aria-label="Show">
           {SHOW.map(([id, label]) => <button key={id} type="button" aria-pressed={show === id} onClick={() => setShow(id)}>{label}{id === "live" && live.length ? <span className="kit-num" data-face="ui">{live.length}</span> : null}</button>)}
-        </div>
+        </div> : null}
       </WelcomeCardHead>
       <div className="kit-card-body" data-flush="true">
         {rows.length ? <div role="list" aria-label="Reviews">{rows.slice(0, RUNS_SHOWN)}</div> : (
@@ -103,7 +103,7 @@ function Ready({ home, places }: { home: Home; places: VerifyPlaces }) {
     <div className="ade-home-empty vf-empty vf-ready">
       <CheckCircle size={26} weight="fill" aria-hidden />
       <strong>{summary.config.enabled ? `${BRAND.VERIFY_TAB_LABEL} is on for ${summary.repo.split("/")[1]}` : "No reviews yet"}</strong>
-      <span>{summary.config.trigger === "manual_only" ? "It starts when you ask." : "It checks the next pull request by itself."}</span>
+      <span>{!summary.config.enabled ? "Turn it on below to check your pull requests." : summary.config.trigger === "manual_only" ? "It starts when you ask." : "It checks the next pull request by itself."}</span>
       <div>
         <RunOnPrButton summary={summary} places={places} primary />
         {ref && summary.config.environmentConfig.mode === "code_only" ? <button type="button" className="kit-btn" data-size="sm" onClick={() => navigate(`${verifyRepoRoute(ref)}?tab=app`)}>Set up app testing</button> : null}
@@ -113,7 +113,10 @@ function Ready({ home, places }: { home: Home; places: VerifyPlaces }) {
 }
 
 function Stats({ home }: { home: Home }) {
-  const rules = home.repos.reduce((sum, entry) => sum + entry.config.memoryRules.length, 0);
+  const today = new Date();
+  // The account's month, as it counts the other two.
+  const month = Date.UTC(today.getUTCFullYear(), today.getUTCMonth());
+  const rules = home.repos.reduce((sum, entry) => sum + entry.config.memoryRules.filter((rule) => rule.createdAt >= month).length, 0);
   const rows = [
     { icon: Bug, count: home.stats.bugsProven, label: "Bugs proven", tone: "proven" },
     { icon: CheckCircle, count: home.stats.runsThisMonth, label: "Reviews run", tone: "done" },
@@ -135,7 +138,8 @@ function Stats({ home }: { home: Home }) {
   );
 }
 
-function RepoCard({ summary, places, now }: { summary: VerifyRepoSummary; places: VerifyPlaces; now: number }) {
+/** `invite`: offers to test the app too. The start card above offers it before the first review. */
+function RepoCard({ summary, invite, places, now }: { summary: VerifyRepoSummary; invite: boolean; places: VerifyPlaces; now: number }) {
   const navigate = useNavigate();
   const { repo, snapshot, lastRun } = summary;
   const target = summary.config.computeConfig.target;
@@ -159,9 +163,9 @@ function RepoCard({ summary, places, now }: { summary: VerifyRepoSummary; places
       </header>
       <div className="vf-repo-tags">
         <VerifyPill tone="muted">{withApp ? "Code + UI" : "Code"}</VerifyPill>
-        {withApp ? <VerifyPill tone={health.tone} title={snapshot.detail ?? undefined}>{health.label}</VerifyPill> : (
+        {withApp ? <VerifyPill tone={health.tone} title={snapshot.detail ?? undefined}>{health.label}</VerifyPill> : invite ? (
           <button type="button" className="vf-link" onClick={() => configure("app")}>Test the app too</button>
-        )}
+        ) : null}
         {unwell ? <RebuildButton summary={summary} places={places} /> : null}
       </div>
       <dl className="vf-facts">

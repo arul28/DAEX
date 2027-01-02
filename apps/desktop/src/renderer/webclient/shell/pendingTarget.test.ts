@@ -38,6 +38,7 @@ describe("the page kept across a sign-in", () => {
     [`${APP}/attention`, "/activity"],
     [`${APP}/upstream/owner/repo/12`, "/upstream/owner/repo/12"],
     [`${APP}/verify/repo/owner/repo`, "/verify/repo/owner/repo"],
+    [`${APP}/verify/repo/owner/repo?tab=app&code=SECRET`, "/verify/repo/owner/repo?tab=app"],
     [`${APP}/verify/run/run-1`, "/verify/run/run-1"],
   ])("keeps the page of %s until the time limit", (address, page) => {
     stashPendingPage(address, SAVED_AT);

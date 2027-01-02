@@ -5799,6 +5799,7 @@ function AgentChatPaneContent({
   hideModelControls = false,
   hideWorkspaceChrome = false,
   hideSurfaceHeader = false,
+  inspectOnly = false,
   machineChipAction = null,
   hideLaneToolDrawers = false,
   forceNewSession = false,
@@ -5892,6 +5893,8 @@ function AgentChatPaneContent({
   hideWorkspaceChrome?: boolean;
   /** Suppress the WorkSurfaceHeader row entirely (the host surface renders its own header, e.g. the CTO page). */
   hideSurfaceHeader?: boolean;
+  /** A chat that is only read, such as a reviewer's in DAEX Verify: no prompt box, and nothing can be dropped on it. */
+  inspectOnly?: boolean;
   /** Host-owned action for the composer's machine chip (the CTO's home machine). */
   machineChipAction?: ComposerMachineChipAction | null;
   /** Work owns these lane-scoped drawers; proof remains chat-scoped here. */
@@ -32978,16 +32981,16 @@ function AgentChatPaneContent({
         className={compactShell ? cn("border-0 shadow-none rounded-none bg-transparent") : undefined}
         canvasFill={embedDraft ? "transparent" : canvasFill}
         header={showsSurfaceHeader ? shellHeader : undefined}
-        footer={isEmptyState || appPanelOpen
+        footer={isEmptyState || appPanelOpen || inspectOnly
           ? undefined
           : composerWithTypographyRoot}
         // The pop-up's pane is its whole transparent window, so a pane-wide
         // drop target would tint the empty screen around the box. There only
         // the composer takes a drop.
-        onDragOver={popupDraftLayout ? undefined : handleChatPaneDragOver}
+        onDragOver={popupDraftLayout || inspectOnly ? undefined : handleChatPaneDragOver}
         onDragOverCapture={popupDraftLayout ? undefined : clearChatPaneDropActive}
         onDragLeave={popupDraftLayout ? undefined : handleChatPaneDragLeave}
-        onDrop={popupDraftLayout ? undefined : handleChatPaneDrop}
+        onDrop={popupDraftLayout || inspectOnly ? undefined : handleChatPaneDrop}
         onDropCapture={popupDraftLayout ? undefined : clearChatPaneDropActive}
         dropOverlay={chatPaneDropActive && !popupDraftLayout ? <ChatAttachmentDropOverlay variant="pane" /> : undefined}
         cover={(

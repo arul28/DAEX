@@ -7,7 +7,7 @@ import {
   upstreamChatOfRoute,
   upstreamIssueOfRoute,
 } from "../../../shared/upstreamRoutes";
-import { isVerifyRoute, VERIFY_ROUTE, verifyRouteOf, verifyTargetOfRoute } from "../../../shared/verify/verifyRoutes";
+import { isVerifyRoute, VERIFY_ROUTE, verifyRouteOf, verifyTabOf, verifyTargetOfRoute } from "../../../shared/verify/verifyRoutes";
 import { SETTINGS_PROJECT_PARAM, isAccountProjectId } from "../../../shared/settingsLinkParams";
 import { createLinkStash } from "./linkStash";
 
@@ -105,7 +105,8 @@ export function pendingPageOf(address: string): string | null {
   }
   if (isVerifyRoute(pathname)) {
     const known = verifyTargetOfRoute(pathname);
-    return known ? verifyRouteOf(known) : VERIFY_ROUTE;
+    const tab = known && verifyTabOf(known, url.searchParams);
+    return known ? `${verifyRouteOf(known)}${tab ? `?tab=${tab}` : ""}` : VERIFY_ROUTE;
   }
   switch (pathname) {
     case "/settings": {

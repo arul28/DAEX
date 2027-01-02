@@ -4,6 +4,7 @@ import { verifyFileLink } from "../../../shared/verify/verifyGithubFormat";
 import type { VerifyFeedback, VerifyFinding, VerifyProofMedia, VerifyRun } from "../../../shared/verify/verifyTypes";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { openExternalUrl } from "../../lib/openExternal";
+import { verifyHomeNow } from "../../state/verifyHomeStore";
 import { MediaLightbox } from "../ui/MediaLightbox";
 import { answerFinding } from "./verifyActions";
 import { VerifyPill } from "./verifyParts";
@@ -12,6 +13,12 @@ import { SEVERITY_WORDS, TIER_WORDS } from "./verifyWords";
 /** Text with its `code` drawn as code, and nothing else read into it: an agent wrote it. */
 export function CodeWords({ text }: { text: string }) {
   return <>{text.split(/(`[^`\n]+`)/).map((part, index) => (index % 2 ? <code key={index}>{part.slice(1, -1)}</code> : part))}</>;
+}
+
+/** False only when the repository's rules are known and this bug has none, such as when the list was full or the rule was deleted. */
+function ruleSaved(repo: string, findingId: string): boolean {
+  const rules = verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase())?.config.memoryRules;
+  return !rules || rules.some((rule) => rule.sourceFindingId === findingId);
 }
 
 /** One bug: how sure it is, where, what goes wrong, and how to see it again. Used on a review's page and in a pull request. */
@@ -37,12 +44,13 @@ export function VerifyFindingCard({ finding, run, onAnswered, compact = false }:
   return (
     <article className="kit-card vf-finding" data-tier={finding.tier} data-intended={intended || undefined} data-compact={compact || undefined} aria-label={finding.title}>
       <div className="vf-finding-head">
-        <span className="vf-pill vf-tier" data-tone={finding.tier === "PROVEN" ? "crit" : "warn"} title={tier.hint}>{tier.label}</span>
+        <span className="vf-pill vf-tier" data-tone={finding.tier === "PROVEN" ? "crit" : "warn"} title={tier.hint}>{tier.label}<span className="sr-only">. {tier.hint}</span></span>
         <span className="vf-sev">{severity.label}</span>
         <button type="button" className="vf-file" title={`Open ${finding.file} on GitHub`} onClick={() => openExternalUrl(verifyFileLink(run.repo, run.headSha, finding))}>
           <FileCode size={13} aria-hidden /><span className="vf-cut">{finding.file}</span><span>:{lines}</span><ArrowSquareOut size={11} aria-hidden />
         </button>
         {finding.inDiff ? null : <VerifyPill tone="muted" title="This pull request breaks a file that it does not change">Outside this change</VerifyPill>}
+        {finding.resolvedAt ? <VerifyPill tone="ok" title="A later review found it fixed">Fixed since</VerifyPill> : null}
       </div>
       <h3><CodeWords text={finding.title} /></h3>
       <p><CodeWords text={finding.explanation} /></p>
@@ -59,10 +67,10 @@ export function VerifyFindingCard({ finding, run, onAnswered, compact = false }:
         </div>
       ) : null}
       <Proof finding={finding} />
-      <footer>
+      {finding.resolvedAt && !intended ? null : <footer>
         {intended ? (
           <>
-            <span className="vf-learned" role="status"><CheckCircle size={14} weight="fill" aria-hidden />Saved as a rule. It won't flag this again.</span>
+            <span className="vf-learned" role="status"><CheckCircle size={14} weight="fill" aria-hidden />{ruleSaved(run.repo, finding.id) ? "Saved as a rule. It won't flag this again." : "Marked as intended."}</span>
             <button type="button" className="vf-link" disabled={busy} onClick={() => void answer(null)}>Undo</button>
           </>
         ) : (
@@ -70,7 +78,7 @@ export function VerifyFindingCard({ finding, run, onAnswered, compact = false }:
             {busy ? <CircleNotch size={12} className="animate-spin" aria-hidden /> : <HandPalm size={13} aria-hidden />}Intended behavior<span className="vf-btn-more">(don't flag again)</span>
           </button>
         )}
-      </footer>
+      </footer>}
       {viewed ? <MediaLightbox src={viewed.url} kind={viewed.kind} title={viewed.caption ?? finding.title} onClose={() => setViewed(null)} /> : null}
     </article>
   );

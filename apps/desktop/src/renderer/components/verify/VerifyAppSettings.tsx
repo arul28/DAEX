@@ -5,14 +5,14 @@ import { BRAND } from "../../../shared/brand";
 import type { OpenProjectBinding, ProjectSecretSummary } from "../../../shared/types";
 import { VERIFY_LIMITS, type VerifyBootRecipe, type VerifyBootTest, type VerifyBootTier, type VerifyEnvironmentConfig, type VerifyEnvironmentMode, type VerifySnapshotRefreshPolicy } from "../../../shared/verify/verifyTypes";
 import { ipcErrorMessage } from "../../lib/format";
-import { readVerifyHome } from "../../state/verifyHomeStore";
+import { readVerifyHome, verifyHomeNow } from "../../state/verifyHomeStore";
 import { ModernRow, ModernRows, SettingsSelect } from "../settings/primitives";
 import { CheckMark } from "../settings/providers/computers/AccountComputersMenu";
 import "../settings/providers/computers/computerSignIns.css";
 import { settingsRouteFor } from "../settings/settingsManifest";
 import { Group, ListField, useDraft, type VerifySettingsProps } from "./VerifyRepoConfig";
 import { CodeWords } from "./VerifyFindingCard";
-import { VerifyPill } from "./verifyParts";
+import { VerifyPill, onRadioKeys } from "./verifyParts";
 import { snapshotWords } from "./verifyWords";
 
 const MODES: Array<{ id: VerifyEnvironmentMode; title: string; text: string; icon: typeof Code }> = [
@@ -39,9 +39,9 @@ export function VerifyAppSettings(props: VerifySettingsProps) {
   return (
     <>
       <Group title="What to test">
-        <div className="vf-choices" data-count="2" role="radiogroup" aria-label="What to test">
+        <div className="vf-choices" data-count="2" role="radiogroup" aria-label="What to test" onKeyDown={onRadioKeys}>
           {MODES.map(({ id, title, text, icon: Glyph }) => (
-            <button key={id} type="button" role="radio" aria-checked={app.mode === id} onClick={() => { if (app.mode !== id) void set({ mode: id }); }}>
+            <button key={id} type="button" role="radio" aria-checked={app.mode === id} tabIndex={app.mode === id ? 0 : -1} onClick={() => { if (app.mode !== id) void set({ mode: id }); }}>
               <Glyph size={18} weight={app.mode === id ? "fill" : "regular"} aria-hidden /><b>{title}</b><span>{text}</span>
             </button>
           ))}
@@ -58,7 +58,7 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
   const recipe = app.bootRecipe ?? EMPTY_RECIPE;
   const setRecipe = (change: Partial<VerifyBootRecipe>) => {
     const next = { ...recipe, ...change };
-    void set({ bootRecipe: next.install.length || next.start || next.smoke.length || next.port ? next : null });
+    return set({ bootRecipe: next.install.length || next.start || next.smoke.length || next.port ? next : null });
   };
   const [busy, setBusy] = useState<"detect" | "test" | null>(null);
   const [found, setFound] = useState<string[] | null>(null);
@@ -75,19 +75,20 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
     setFound(evidence);
     if (!proposal.bootRecipe) return;
     // The person's own notes are never written over.
-    await set({ bootRecipe: proposal.bootRecipe, readyCheckUrl: proposal.readyCheckUrl, ...(app.verifyMd?.trim() ? {} : { verifyMd: proposal.verifyMd }) });
+    const notesNow = verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === summary.repo.toLowerCase())?.config.environmentConfig.verifyMd;
+    await set({ bootRecipe: proposal.bootRecipe, readyCheckUrl: proposal.readyCheckUrl, ...(notesNow?.trim() ? {} : { verifyMd: proposal.verifyMd }) });
   });
   const boot = () => run("test", async (at) => {
     setTest(null);
     setTest(await window.ade.verify.testBoot({ bootRecipe: app.bootRecipe, readyCheckUrl: app.readyCheckUrl, verifySecretNames: app.verifySecretNames }, at));
     await readVerifyHome({ available: false });
   });
-  const notes = useDraft(app.verifyMd ?? "", (text) => void set({ verifyMd: text.trim() ? text : null }));
+  const notes = useDraft(app.verifyMd ?? "", (text) => set({ verifyMd: text.trim() ? text : null }));
   const start = useDraft(recipe.start ?? "", (text) => setRecipe({ start: text.trim() || null }));
-  const ready = useDraft(app.readyCheckUrl ?? "", (text) => void set({ readyCheckUrl: text.trim() || null }));
+  const ready = useDraft(app.readyCheckUrl ?? "", (text) => set({ readyCheckUrl: text.trim() || null }));
   const port = useDraft(recipe.port ? String(recipe.port) : "", (text) => {
     const value = Number(text);
-    setRecipe({ port: Number.isInteger(value) && value > 0 && value < 65_536 ? value : null });
+    return setRecipe({ port: Number.isInteger(value) && value > 0 && value < 65_536 ? value : null });
   });
   const health = snapshotWords(summary.snapshot, Date.now());
   const offline = pin ? undefined : "Its computer is offline";
@@ -114,7 +115,7 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
             <div className="vf-field"><label htmlFor="vf-port">Port</label><input id="vf-port" className="kit-input vf-mono" inputMode="numeric" value={port.value} placeholder="5173" autoComplete="off" onChange={(event) => port.onChange(event.target.value)} onBlur={port.onBlur} /></div>
             <div className="vf-field"><label htmlFor="vf-ready">Ready address (optional)</label><input id="vf-ready" className="kit-input vf-mono" value={ready.value} placeholder="http://localhost:5173/" spellCheck={false} autoComplete="off" onChange={(event) => ready.onChange(event.target.value)} onBlur={ready.onBlur} /></div>
           </div>
-          <div className="vf-field" data-wide><label htmlFor="vf-notes">Notes for the agents (VERIFY.md)</label><textarea id="vf-notes" className="kit-input vf-area" rows={5} maxLength={VERIFY_LIMITS.verifyMd} value={notes.value} placeholder="Sign in as demo@example.com. The cart is at /cart." onChange={(event) => notes.onChange(event.target.value)} onBlur={notes.onBlur} /></div>
+          <div className="vf-field" data-wide><label htmlFor="vf-notes">How to use your app (VERIFY.md)</label><textarea id="vf-notes" className="kit-input vf-area" rows={5} maxLength={VERIFY_LIMITS.verifyMd} value={notes.value} placeholder="Sign in as demo@example.com. The cart is at /cart." onChange={(event) => notes.onChange(event.target.value)} onBlur={notes.onBlur} /></div>
         </div>
       </Group>
       <Group title="Saved setup" hint="Your main branch, installed and ready to start.">

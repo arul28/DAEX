@@ -280,7 +280,12 @@ export type VerifyRun = {
 };
 
 /** `GET /cloud/verify/runs/:runId`. */
-export type VerifyRunDetail = { run: VerifyRun; findings: VerifyFinding[] };
+export type VerifyRunDetail = {
+  run: VerifyRun;
+  findings: VerifyFinding[];
+  /** What the repository's settings let Verify show. Missing from an older server. */
+  proofPolicy?: VerifyProofPolicy;
+};
 
 /* ---- The page ---- */
 

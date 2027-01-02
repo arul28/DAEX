@@ -29,7 +29,7 @@ const MACHINE: VerifyMachineTarget = { kind: "own_machine", machineKey: "mock-ma
 const sha = (seed: string) => seed.repeat(40).slice(0, 40);
 
 const DONE: Record<VerifyStepId, string> = {
-  snapshot_boot: "The app runs", detectives: "7 suspicions", scientist: "2 proven, 1 read only, 4 ruled out", judge: "3 bugs kept", publish: "",
+  snapshot_boot: "The app runs", detectives: "7 possible bugs", scientist: "2 proven, 1 read only, 4 ruled out", judge: "3 bugs kept", publish: "",
 };
 
 /** Steps up to `at`, which is running (or `ends` there); null: all are done. */
@@ -103,7 +103,7 @@ function pageOf(state: string, now: number): { home: VerifyHome; findings: Map<s
     : [
       offline
         ? run(now, "mock-run-live", { ...sql, prNumber: 81, prTitle: "Stream large imports", status: "failed", error: "The computer stopped answering.", publish: null, steps: steps(now - 12 * MINUTE, "scientist", "failed") }, 13)
-        : run(now, "mock-run-live", { ...sql, prNumber: 81, prTitle: "Stream large imports", status: "running", endedAt: null, publish: null, steps: steps(now - 2 * MINUTE, "scientist", "running", "Testing 4 suspicions") }, 2, 4),
+        : run(now, "mock-run-live", { ...sql, prNumber: 81, prTitle: "Stream large imports", status: "running", endedAt: null, publish: null, steps: steps(now - 2 * MINUTE, "scientist", "running", "Testing 4 possible bugs") }, 2, 4),
       run(now, "mock-run-waiting", { ...sql, prNumber: 82, prTitle: "Faster indexes", status: "queued", startedAt: null, endedAt: null, machineKey: null, modelId: null, chats: [], publish: null, steps: pendingVerifySteps(), trigger: "opened" }, 1),
       run(now, "mock-run-bugs", { ...sql, prNumber: 79, prTitle: "Restore from a backup file", trigger: "ready_for_review" }, 55),
       run(now, "mock-run-old", { ...sql, prNumber: 79, prTitle: "Restore from a backup file", status: "cancelled", error: "A newer commit was pushed.", supersededBy: "mock-run-bugs", publish: null, steps: steps(now - 70 * MINUTE, "detectives", "failed") }, 71),
@@ -181,7 +181,7 @@ export function applyBrowserMockVerify(ade: any): void {
       return { ok: true, result: { ok: true } };
     }
     if (!found) return missing();
-    if (call.call === "verifyRun") return { ok: true, result: structuredClone({ run: found, findings: findings.get(found.id) ?? [] } satisfies VerifyRunDetail) };
+    if (call.call === "verifyRun") return { ok: true, result: structuredClone({ run: found, findings: findings.get(found.id) ?? [], ...(saved ? { proofPolicy: saved.config.proofPolicy } : {}) } satisfies VerifyRunDetail) };
     if (call.call === "verifyCancel") {
       Object.assign(found, { status: "cancelled", error: "Stopped by you.", endedAt: Date.now() });
       return { ok: true, result: { run: found } };

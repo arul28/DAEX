@@ -149,7 +149,9 @@ async function routeRun(request: Request, env: VerifyEnv, userId: string, runId:
   if (request.method === "GET" && !what) {
     await closeLost(env, userId, now);
     const row = await runRow(env, userId, runId);
-    return row ? json({ run: runOf(row), findings: await findingsOf(env, userId, runId) } satisfies VerifyRunDetail) : noRun();
+    if (!row) return noRun();
+    const [findings, saved] = await Promise.all([findingsOf(env, userId, runId), savedRepo(env, userId, row.repo)]);
+    return json({ run: runOf(row), findings, ...(saved ? { proofPolicy: saved.config.proofPolicy } : {}) } satisfies VerifyRunDetail);
   }
   if (request.method === "POST" && rest.length === 1) {
     if (what === "update") return updateRun(env, userId, runId, await readJson(request), now);
@@ -186,7 +188,8 @@ async function verifyHome(env: VerifyEnv, userId: string, now: number, listAvail
         count(distinct finding_id) as found, count(distinct case when tier = 'PROVEN' then finding_id end) as proven, count(distinct case when resolved_at is not null then finding_id end) as fixed
         from cloud_verify_findings where user_id = ?1 and created_at >= ?2`).bind(userId, month),
       env.DB.prepare(`select run_id, sum(tier = 'PROVEN') as proven, sum(tier <> 'PROVEN') as seen from cloud_verify_findings
-        where user_id = ?1 and coalesce(feedback, '') <> 'intended_behavior' and run_id in (select run_id from cloud_verify_runs where user_id = ?1 order by created_at desc, run_id limit ?2) group by run_id`).bind(userId, RECENT_RUNS),
+        where user_id = ?1 and coalesce(feedback, '') <> 'intended_behavior' and (run_id in (select run_id from cloud_verify_runs where user_id = ?1 order by created_at desc, run_id limit ?2)
+          or run_id in (select run_id from (select run_id, row_number() over (partition by repo_key order by created_at desc, run_id) as place from cloud_verify_runs where user_id = ?1) where place = 1)) group by run_id`).bind(userId, RECENT_RUNS),
     ]),
     listAvailable ? verifyAvailableRepos(env, userId) : null,
   ]) as [D1Result<never>[], Awaited<ReturnType<typeof verifyAvailableRepos>> | null];
@@ -201,7 +204,7 @@ async function verifyHome(env: VerifyEnv, userId: string, now: number, listAvail
     const last = lastRuns.get(row.repo_key);
     return {
       repo: row.repo, config: configOf(row, allRules.filter((rule) => rule.repo_key === row.repo_key)), snapshot: snapshotOf(row),
-      lastRun: last ? runOf(last) : null, openFindings: openBugs.get(row.repo_key)?.open ?? 0, creditsThisMonthMilli: spent.get(row.repo_key)?.credits ?? 0, updatedAt: row.updated_at,
+      lastRun: last ? { ...runOf(last), bugs: bugsOf.get(last.run_id) ?? { proven: 0, read: 0 } } : null, openFindings: openBugs.get(row.repo_key)?.open ?? 0, creditsThisMonthMilli: spent.get(row.repo_key)?.credits ?? 0, updatedAt: row.updated_at,
     };
   });
   const counted = rowsOf<{ runs: number; found: number; proven: number; fixed: number }>(stats)[0];

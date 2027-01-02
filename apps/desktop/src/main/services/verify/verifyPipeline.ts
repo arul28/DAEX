@@ -321,7 +321,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       const unread = [...read.values()].filter((count) => count === 0).length;
       // Not "done": a review that left something unread must not end as a clean one (`verifyIsIncomplete`).
       board.set("detectives", answered < jobs.length || stopped || unread ? "failed" : "done", [
-        plural(found.length, "suspicion"),
+        plural(found.length, "possible bug"),
         ...(answered < jobs.length ? [`${jobs.length - answered} of ${plural(jobs.length, "reviewer")} failed`] : []),
         ...(stopped ? [`${stopped} of ${plural(jobs.length, "reviewer")} ran out of time`] : []),
         ...(unread ? [`no reviewer finished ${plural(unread, "file")}`] : []),
@@ -349,7 +349,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     if (unheard) board.set("detectives", "failed", `${board.steps.find((step) => step.id === "detectives")?.detail}, ${unheard} too many to check`);
     const fresh: VerifyFinding[] = [];
     if (candidates.length) {
-      board.set("scientist", "running", `Testing ${plural(candidates.length, "suspicion")}`);
+      board.set("scientist", "running", `Testing ${plural(candidates.length, "possible bug")}`);
       const tested: Tested[] = unscripted.map((candidate) => ({ candidate, explanation: candidate.explanation, outcome: "static", script: null, head: null, untested: true }));
       const openBase = () => {
         const opening = openSide(assignment, io, "base", endOf("base")).catch((error: unknown) => {

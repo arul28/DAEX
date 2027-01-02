@@ -38,7 +38,7 @@ export function VerifyChat({ target, home, places }: { target: VerifyChatRef; ho
       ? <VerifyMessage title="Couldn't load the review" action={<button type="button" className="kit-btn kit-btn-primary" onClick={retry}>Try again</button>}>{error.message}</VerifyMessage>
       : <div className="vf-loading" role="status">Loading the chat…</div>;
   }
-  const policy = home?.repos.find((entry) => entry.repo === run.repo)?.config.proofPolicy ?? "proven_and_verified";
+  const policy = home?.repos.find((entry) => entry.repo.toLowerCase() === run.repo.toLowerCase())?.config.proofPolicy ?? detail?.proofPolicy ?? "proven_and_verified";
   const verdict = verdictOf(run, detail ? bugCounts(detail.findings) : run.bugs ?? null, policy);
   return (
     <div className="vf-chat">
@@ -139,6 +139,7 @@ function Pane({ run, summary, pin }: { run: VerifyRun; summary: AgentChatSession
           initialSessionSummary={summary}
           presentation={presentation}
           hideSessionTabs
+          inspectOnly
           hideLaneToolDrawers
           runtimePin={pin}
           isTileActive

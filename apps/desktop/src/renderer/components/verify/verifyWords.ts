@@ -21,8 +21,8 @@ export const STEP_WORDS: Record<VerifyStepId, { name: string; hint: string; now:
 };
 
 export const TIER_WORDS: Record<VerifyTier, { label: string; hint: string }> = {
-  PROVEN: { label: "PROVEN 2/2", hint: "Failed both times with this change, and passed both times without it." },
-  VERIFIED_STATIC: { label: "VERIFIED", hint: "Confirmed by reading the code. It was not run." },
+  PROVEN: { label: "PROVEN 2/2", hint: "A test failed twice with this change and passed twice without it." },
+  VERIFIED_STATIC: { label: "VERIFIED", hint: "Confirmed by reading the code, not by a test." },
 };
 export const SEVERITY_WORDS: Record<VerifySeverity, { label: string; tone: VerifyTone }> = {
   critical: { label: "Critical", tone: "crit" }, high: { label: "High", tone: "crit" }, medium: { label: "Medium", tone: "warn" },
@@ -46,6 +46,10 @@ export function verdictOf(run: VerifyRun, bugs: { proven: number; read: number }
   if (!bugs) return { label: "Done", tone: "muted" };
   return verifyIsIncomplete(run, proofPolicy) ? { label: "Incomplete", tone: "warn" } : { label: "Clean", tone: "ok" };
 }
+
+/** What a review reported under the repository's rules, with the bugs that were fixed or called intended since. */
+export const reportedFindings = (findings: readonly VerifyFinding[], proofPolicy: VerifyProofPolicy): VerifyFinding[] =>
+  findings.filter((finding) => finding.feedback === "intended_behavior" || proofPolicy !== "proven_only" || finding.tier === "PROVEN");
 
 export const bugCounts = (findings: readonly VerifyFinding[]): { proven: number; read: number } => {
   const open = findings.filter((finding) => finding.feedback !== "intended_behavior");
@@ -85,7 +89,7 @@ export function snapshotWords(snapshot: VerifySnapshotState, now: number): { lab
   const when = snapshot.checkedAt ? ` · ${formatAgo(snapshot.checkedAt, now)}` : "";
   if (snapshot.health === "fresh") return { label: `Fresh${when}`, tone: "ok" };
   if (snapshot.health === "stale") return { label: `Stale${when}`, tone: "warn" };
-  if (snapshot.health === "boot_failed") return { label: "App didn't start on main", tone: "crit" };
+  if (snapshot.health === "boot_failed") return { label: "Boot failed on main", tone: "crit" };
   return { label: "Not tested yet", tone: "muted" };
 }
 

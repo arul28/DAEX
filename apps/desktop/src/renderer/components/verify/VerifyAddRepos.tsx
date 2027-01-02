@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { CircleNotch, DownloadSimple, LockSimple, MagnifyingGlass } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import type { VerifyAvailableRepo, VerifyHome } from "../../../shared/verify/verifyTypes";
 import { requestAddProject } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
-import { readVerifyHome } from "../../state/verifyHomeStore";
+import { readVerifyHome, useVerifyListFailed } from "../../state/verifyHomeStore";
 import { enableVerify } from "./verifyActions";
 import { ConnectGithub, VerifyRepoAvatar } from "./verifyParts";
 import type { VerifyPlaces } from "./verifyPlaces";
@@ -15,11 +15,18 @@ const SEARCH_FROM = 6;
 /** The repositories that can be turned on, each with one click. Those that a computer has come first. */
 export function VerifyAddRepos({ home, places, onAdded }: { home: VerifyHome; places: VerifyPlaces; onAdded?: () => void }) {
   const [filter, setFilter] = useState("");
-  if (home.github !== "ok") {
+  const failed = useVerifyListFailed();
+  // The PRs tab reads the page without this list.
+  const unlisted = home.availableRead === false;
+  useEffect(() => {
+    if (unlisted && !failed) void readVerifyHome({ available: true });
+  }, [failed, unlisted]);
+  if (unlisted && !failed) return <div className="vf-loading" role="status"><CircleNotch size={14} className="animate-spin" aria-hidden /> Looking for your repositories…</div>;
+  if (unlisted || home.github !== "ok") {
     return (
       <div className="vf-add-none">
-        <p>{home.github === "not_connected" ? "Connect GitHub to see your repositories." : "GitHub didn't answer."}</p>
-        {home.github === "not_connected" ? <ConnectGithub /> : <button type="button" className="kit-btn" onClick={() => void readVerifyHome({ available: true })}>Try again</button>}
+        <p>{unlisted ? "Your repositories didn't load." : home.github === "not_connected" ? "Connect GitHub to see your repositories." : "GitHub didn't answer."}</p>
+        {!unlisted && home.github === "not_connected" ? <ConnectGithub /> : <button type="button" className="kit-btn" onClick={() => void readVerifyHome({ available: true })}>Try again</button>}
       </div>
     );
   }

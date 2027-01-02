@@ -21,9 +21,11 @@ export type VerifyHomeState = {
   readAt: number;
   /** When GitHub was last asked for the repositories that can be added. */
   listedAt: number;
+  /** The last read that asked for them failed. */
+  listFailed: boolean;
 };
 
-const EMPTY: VerifyHomeState = { home: null, status: "idle", code: null, message: null, readAt: 0, listedAt: 0 };
+const EMPTY: VerifyHomeState = { home: null, status: "idle", code: null, message: null, readAt: 0, listedAt: 0, listFailed: false };
 let state = EMPTY;
 const listeners = new Set<() => void>();
 function publish(next: Partial<VerifyHomeState>): void {
@@ -40,6 +42,23 @@ registerAccountOwnedCache("verify: home", () => {
   reading = null;
   publish(EMPTY);
 });
+
+/** Counts the person's changes. A read that one of them overtook says what was true before it. */
+let changes = 0;
+let lastChange: Promise<unknown> = Promise.resolve();
+let changing = 0;
+
+/** Every change goes through here, so that no read on its way puts the old answer back over it. */
+export function whileChangingVerify<T>(work: Promise<T>): Promise<T> {
+  changes += 1;
+  changing += 1;
+  const done = work.finally(() => {
+    changes += 1;
+    changing -= 1;
+  });
+  lastChange = Promise.allSettled([lastChange, done]);
+  return done;
+}
 
 let reading: { available: boolean; done: Promise<void> } | null = null;
 
@@ -58,26 +77,29 @@ export function readVerifyHome({ available }: { available: boolean }): Promise<v
   }
   const stamp = accountReadStamp();
   if (!state.home) publish({ status: "loading" });
+  const from = changes;
   const own = { available, done: Promise.resolve() };
   own.done = bridge.home({ available })
     .catch((error: unknown) => ({ ok: false as const, code: "network", status: 0, message: error instanceof Error && error.message ? error.message : `${BRAND.NAME} couldn't reach your account.` }))
-    .then((answer) => {
+    .then((answer): void | Promise<void> => {
       if (reading === own) reading = null;
-      if (!isAccountReadCurrent(stamp)) return;
+      if (!isAccountReadCurrent(stamp)) return undefined;
+      if (changing || changes !== from) return lastChange.then(() => (isAccountReadCurrent(stamp) ? readVerifyHome({ available }) : undefined));
       if (!answer.ok) {
-        publish({ status: "failed", code: answer.code, message: answer.message, readAt: Date.now() });
-        return;
+        publish({ status: "failed", code: answer.code, message: answer.message, readAt: Date.now(), ...(available ? { listFailed: true } : {}) });
+        return undefined;
       }
       if (!answer.result) {
         publish({ ...EMPTY, status: "old", readAt: Date.now() });
-        return;
+        return undefined;
       }
       const listed = answer.result.availableRead !== false;
       const kept = state.home;
       const next: VerifyHome = listed || !kept ? answer.result : { ...answer.result, availableRepos: kept.availableRepos, github: kept.github, availableRead: kept.availableRead };
       noteVerifyLanes(next.recentRuns);
       // The same answer keeps its object, so a page that follows a review does not draw again for nothing.
-      publish({ home: kept && isStructurallyEqual(kept, next) ? kept : next, status: "ready", code: null, message: null, readAt: Date.now(), ...(listed ? { listedAt: Date.now() } : {}) });
+      publish({ home: kept && isStructurallyEqual(kept, next) ? kept : next, status: "ready", code: null, message: null, readAt: Date.now(), ...(listed ? { listedAt: Date.now(), listFailed: false } : {}) });
+      return undefined;
     });
   reading = own;
   return own.done;
@@ -96,9 +118,15 @@ export function patchVerifyConfig(repo: string, config: VerifyRepoConfig): void 
 export function patchVerifyRun(run: VerifyRun): void {
   patchVerifyHome((home) => {
     const known = home.recentRuns.some((entry) => entry.id === run.id);
+    const key = run.repo.toLowerCase();
     return {
       ...home,
       recentRuns: known ? home.recentRuns.map((entry) => (entry.id === run.id ? { ...entry, ...run } : entry)) : [run, ...home.recentRuns],
+      repos: home.repos.map((entry) => {
+        const last = entry.lastRun;
+        if (entry.repo.toLowerCase() !== key || (last && last.id !== run.id && last.createdAt >= run.createdAt)) return entry;
+        return { ...entry, lastRun: last?.id === run.id ? { ...last, ...run } : run };
+      }),
     };
   });
 }
@@ -110,6 +138,9 @@ const FRESH_MS = 20_000;
 const LIVE_POLL_MS = 4_000;
 const WAITING_POLL_MS = 15_000;
 
+/** Whether the last try to list the repositories that can be added failed. */
+export const useVerifyListFailed = (): boolean => useSyncExternalStore(subscribe, () => state.listFailed);
+
 /** The Verify tab's read: when it opens, when the window comes back, and while a review runs. Nothing while the window is hidden. */
 export function useVerifyHome(): VerifyHomeState {
   const current = useSyncExternalStore(subscribe, snapshot, snapshot);
@@ -117,7 +148,8 @@ export function useVerifyHome(): VerifyHomeState {
   useEffect(() => {
     if (!visible) return;
     const now = Date.now();
-    if (now - state.listedAt > LIST_FRESH_MS) void readVerifyHome({ available: true });
+    // Back from connecting GitHub: its "not connected" is not an answer to keep.
+    if (now - state.listedAt > LIST_FRESH_MS || state.home?.github !== "ok") void readVerifyHome({ available: true });
     else if (now - state.readAt > FRESH_MS) void readVerifyHome({ available: false });
   }, [visible]);
   const runs = current.home?.recentRuns;

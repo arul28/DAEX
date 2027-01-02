@@ -8,7 +8,7 @@ import { deleteVerifyRule } from "./verifyActions";
 import { Group, useDraft, type VerifySettingsProps } from "./VerifyRepoConfig";
 
 export function VerifyMemorySettings({ summary, config, save, home }: VerifySettingsProps) {
-  const field = useDraft(config.customInstructions, (customInstructions) => void save({ customInstructions }));
+  const field = useDraft(config.customInstructions, (customInstructions) => save({ customInstructions }));
   const [text, setText] = useState("");
   const add = async () => {
     const rule = text.trim();

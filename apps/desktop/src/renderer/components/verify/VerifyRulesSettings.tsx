@@ -5,6 +5,7 @@ import { GITHUB_APP_INSTALL_URL } from "../../../shared/github/githubAppIdentity
 import { openExternalUrl } from "../../lib/openExternal";
 import { ModernRow, ModernRows, SettingsSegmented, SettingsSelect, SettingsToggle } from "../settings/primitives";
 import { Group, ListField, type VerifySettingsProps } from "./VerifyRepoConfig";
+import { onRadioKeys } from "./verifyParts";
 
 const TRIGGERS: Array<{ id: VerifyTriggerPreset; title: string; text: string; icon: typeof GitPullRequest }> = [
   { id: "ready_for_review", title: "Ready for review", text: "When a pull request leaves draft, and on new commits.", icon: Megaphone },
@@ -28,7 +29,7 @@ const FORKS: Array<{ value: VerifyForkPolicy; label: string }> = [
 
 export function VerifyRulesSettings({ summary, config, save }: VerifySettingsProps) {
   const { filters } = config;
-  const set = (change: Partial<typeof filters>) => void save({ filters: change });
+  const set = (change: Partial<typeof filters>) => save({ filters: change });
   const needsChecks = summary.lastRun?.publish?.checksPermissionMissing === true;
   const used = [filters.targetBranches, filters.branches, filters.labels, filters.authors, filters.pathInclude, filters.pathExclude].filter((list) => list.length).length
     + Number(!filters.ignoreDrafts) + Number(!filters.ignoreBots) + Number(filters.forkPolicy !== "skip");
@@ -36,9 +37,9 @@ export function VerifyRulesSettings({ summary, config, save }: VerifySettingsPro
   return (
     <>
       <Group title="When to check">
-        <div className="vf-choices" role="radiogroup" aria-label="When to check">
+        <div className="vf-choices" role="radiogroup" aria-label="When to check" onKeyDown={onRadioKeys}>
           {TRIGGERS.map(({ id, title, text, icon: Glyph }) => (
-            <button key={id} type="button" role="radio" aria-checked={config.trigger === id} onClick={() => { if (config.trigger !== id) void save({ trigger: id }); }}>
+            <button key={id} type="button" role="radio" aria-checked={config.trigger === id} tabIndex={config.trigger === id ? 0 : -1} onClick={() => { if (config.trigger !== id) void save({ trigger: id }); }}>
               <Glyph size={18} weight={config.trigger === id ? "fill" : "regular"} aria-hidden /><b>{title}</b><span>{text}</span>
             </button>
           ))}

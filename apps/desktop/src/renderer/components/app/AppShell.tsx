@@ -764,7 +764,7 @@ ${githubReaderPin.key}`;
 
   // The Verify tab too: a review, a repository's settings.
   const verifyPageRef = useRef(VERIFY_ROUTE);
-  if (isVerifyRoute) verifyPageRef.current = location.pathname;
+  if (isVerifyRoute) verifyPageRef.current = `${location.pathname}${location.search}`;
   const setVerifyTabOpen = useAppStore((s) => s.setVerifyTabOpen);
   useEffect(() => {
     if (isVerifyRoute) setVerifyTabOpen(true);

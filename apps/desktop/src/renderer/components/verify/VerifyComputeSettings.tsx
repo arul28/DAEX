@@ -21,6 +21,7 @@ import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPick
 import { resolveModelDescriptorWithRuntimeCatalog } from "../shared/ModelPicker/modelCatalog";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
 import { Group, ListField, type VerifySettingsProps } from "./VerifyRepoConfig";
+import { onRadioKeys } from "./verifyParts";
 import type { VerifyPlace, VerifyPlaces } from "./verifyPlaces";
 import { modelName } from "./verifyWords";
 
@@ -32,7 +33,7 @@ const CLOUD_ID = "daex-cloud";
 export function VerifyComputeSettings(props: VerifySettingsProps) {
   const { summary, config, save, home, places, pin } = props;
   const { target, pathBasedMachines, timeCapMinutes, maxConcurrentRuns, monthlyCreditCap } = config.computeConfig;
-  const set = (computeConfig: Partial<typeof config.computeConfig>) => void save({ computeConfig });
+  const set = (computeConfig: Partial<typeof config.computeConfig>) => save({ computeConfig });
   return (
     <>
       <Estimate target={target} minutes={timeCapMinutes} rates={home.cloudRates} extra={pathBasedMachines.some((entry) => entry.target.kind === "cloud")} />
@@ -200,8 +201,8 @@ function CloudSize({ target, onChange }: { target: VerifyMachineTarget; onChange
   return (
     <div className="vf-cloud-size">
       {VERIFY_CLOUD_COMPUTERS ? null : <p className="vf-note" data-tone="warn">{BRAND.VERIFY_TAB_LABEL} can't run on {BRAND.CLOUD_NAME} yet. Pick one of your own computers.</p>}
-      <div className="kit-seg" data-case="sentence" role="radiogroup" aria-label="Kind of computer">
-        {CLOUD_SHAPES.map(([kind, label]) => <button key={kind} type="button" role="radio" aria-checked={shape.kind === kind} onClick={() => pick(kind === "linux" ? { kind, size: "small" } : { kind })}>{label}</button>)}
+      <div className="kit-seg" data-case="sentence" role="radiogroup" aria-label="Kind of computer" onKeyDown={onRadioKeys}>
+        {CLOUD_SHAPES.map(([kind, label]) => <button key={kind} type="button" role="radio" aria-checked={shape.kind === kind} tabIndex={shape.kind === kind ? 0 : -1} onClick={() => pick(kind === "linux" ? { kind, size: "small" } : { kind })}>{label}</button>)}
       </div>
       {shape.kind === "linux" ? <ScoutCloudSizePick account={account} sizeId={shape.size} onChoose={(size: CloudSizeId) => pick({ kind: "linux", size })} /> : null}
     </div>
@@ -209,7 +210,7 @@ function CloudSize({ target, onChange }: { target: VerifyMachineTarget; onChange
 }
 
 /** Files that need another computer, such as an iPhone app that needs a Mac. The first match wins. */
-function PathMachines({ entries, fallback, repo, places, onChange }: { entries: readonly VerifyPathMachine[]; fallback: VerifyMachineTarget; repo: string; places: VerifyPlaces; onChange: (next: VerifyPathMachine[]) => void }) {
+function PathMachines({ entries, fallback, repo, places, onChange }: { entries: readonly VerifyPathMachine[]; fallback: VerifyMachineTarget; repo: string; places: VerifyPlaces; onChange: (next: VerifyPathMachine[]) => Promise<boolean> }) {
   const [adding, setAdding] = useState(false);
   const replace = (index: number, next: VerifyPathMachine | null) => onChange(entries.flatMap((entry, at) => (at === index ? (next ? [next] : []) : [entry])));
   return (
@@ -221,14 +222,14 @@ function PathMachines({ entries, fallback, repo, places, onChange }: { entries: 
       {entries.length || adding ? (
         <div className="kit-panel vf-paths">
           {entries.map((entry, index) => (
-            <div key={`${index}:${entry.paths.join()}`} className="vf-path">
+            <div key={index} className="vf-path">
               <ListField id={`vf-path-${index}`} label="Files" placeholder="apps/ios/**" value={entry.paths} onSave={(paths) => replace(index, paths.length ? { ...entry, paths } : null)} />
               <TargetPicker target={entry.target} repo={repo} places={places} onChange={(target) => replace(index, { ...entry, target })} />
               <button type="button" className="kit-icon-btn" aria-label={`Remove ${entry.paths.join(", ")}`} title="Remove" onClick={() => replace(index, null)}><Trash size={13} aria-hidden /></button>
               <CloudSize target={entry.target} onChange={(target) => replace(index, { ...entry, target })} />
             </div>
           ))}
-          {adding ? <NewPath fallback={fallback} repo={repo} places={places} onDone={(entry) => { setAdding(false); if (entry) onChange([...entries, entry]); }} /> : null}
+          {adding ? <NewPath fallback={fallback} repo={repo} places={places} onDone={(entry) => { setAdding(false); if (entry) void onChange([...entries, entry]); }} /> : null}
         </div>
       ) : null}
     </Group>

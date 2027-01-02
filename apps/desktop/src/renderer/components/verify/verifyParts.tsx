@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { CaretLeft, CircleNotch, GithubLogo, Lightning, Play } from "@phosphor-icons/react";
 import { cloudHoursLeftMilli } from "../../../shared/adeCloud";
@@ -86,12 +86,13 @@ export function RunOnPrButton({ summary, places, primary = false }: { summary: V
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const [starting, setStarting] = useState(false);
+  const mounted = useMounted();
   const { repo, config } = summary;
   const number = pullNumberOf(text, repo);
   const recent: VerifyRun[] = [];
   if (open) {
     for (const run of verifyHomeNow()?.recentRuns ?? []) {
-      if (run.repo === repo && !isVerifyRunLive(run.status) && recent.length < RECENT_PULLS && !recent.some((entry) => entry.prNumber === run.prNumber)) recent.push(run);
+      if (run.repo.toLowerCase() === repo.toLowerCase() && !isVerifyRunLive(run.status) && recent.length < RECENT_PULLS && !recent.some((entry) => entry.prNumber === run.prNumber)) recent.push(run);
     }
   }
   const start = async (prNumber: number) => {
@@ -101,7 +102,7 @@ export function RunOnPrButton({ summary, places, primary = false }: { summary: V
     const pin = target.kind === "own_machine" ? places.of(repo).find((place) => place.machineKey === target.machineKey)?.pin ?? null : null;
     const run = await startVerify(repo, prNumber, pin);
     setStarting(false);
-    if (!run) return;
+    if (!run || !mounted.current) return;
     setOpen(false);
     navigate(verifyRunRoute(run.id));
   };
@@ -150,7 +151,7 @@ export function VerifyRunRow({ run, proofPolicy, places, now }: { run: VerifyRun
       <VerifyRepoAvatar repo={run.repo} size={26} />
       <span className="ade-welcome-item-text">
         <span className="ade-welcome-item-title"><span className="kit-num vf-dim">#{run.prNumber}</span> {run.prTitle}</span>
-        <span className="ade-welcome-item-sub" data-live={run.status === "running" || undefined}>{live || run.status === "failed" ? runNow(run, computer) : `${run.repo} · ${formatAgo(run.endedAt ?? run.updatedAt, now)}`}</span>
+        <span className="ade-welcome-item-sub" data-live={run.status === "running" || undefined}>{live || run.status === "failed" ? `${run.repo.split("/")[1]} · ${runNow(run, computer)}` : `${run.repo} · ${formatAgo(run.endedAt ?? run.updatedAt, now)}`}</span>
       </span>
       <span className="vf-run-facts">
         {modelName(run.modelId) ? <span className="vf-chip">{modelName(run.modelId)}</span> : null}
@@ -167,6 +168,27 @@ export const VERIFY_GITHUB_SETTINGS = "/settings?tab=integrations#github-connect
 export function ConnectGithub() {
   const navigate = useNavigate();
   return <button type="button" className="kit-btn kit-btn-primary" onClick={() => navigate(VERIFY_GITHUB_SETTINGS)}><GithubLogo size={14} aria-hidden />Connect GitHub</button>;
+}
+
+/** The arrow keys of a group of `role="radio"` buttons: they move to the next one and pick it. */
+export function onRadioKeys(event: KeyboardEvent<HTMLElement>): void {
+  const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+  if (!step) return;
+  event.preventDefault();
+  const radios = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=radio]")];
+  const next = radios[(radios.indexOf(event.target as HTMLButtonElement) + step + radios.length) % radios.length];
+  next?.focus();
+  next?.click();
+}
+
+/** False once the person left: a late answer must not pull them back. */
+export function useMounted(): { readonly current: boolean } {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  return mounted;
 }
 
 /** The time now, moving once a second while something runs. */

@@ -12,6 +12,9 @@
 export const VERIFY_ROUTE = "/verify";
 
 export type VerifyRepoRef = { owner: string; repo: string };
+/** The tabs of a repository's settings, the first one shown when none is named. */
+export const VERIFY_REPO_TABS = ["rules", "compute", "app", "memory"] as const;
+export type VerifyRepoTab = (typeof VERIFY_REPO_TABS)[number];
 export type VerifyChatRef = { runId: string; sessionId: string };
 /** What a Verify route or link names. */
 export type VerifyTarget =
@@ -28,6 +31,11 @@ const ID = /^[A-Za-z0-9_-]{1,80}$/;
 export function verifyRepoRefOf(fullName: string): VerifyRepoRef | null {
   const [owner = "", repo = "", ...rest] = fullName.split("/");
   return !rest.length && OWNER.test(owner) && NAME.test(repo) && repo !== "." && repo !== ".." ? { owner, repo } : null;
+}
+
+/** The tab a target's `?tab=` names, kept when the web app opens that address again. */
+export function verifyTabOf(target: VerifyTarget, params: URLSearchParams): VerifyRepoTab | null {
+  return target.kind === "repo" ? VERIFY_REPO_TABS.find((entry) => entry === params.get("tab")) ?? null : null;
 }
 
 export function isVerifyRoute(pathname: string): boolean {

@@ -5,14 +5,18 @@ import type { OpenProjectBinding } from "../../../shared/types";
 import type { VerifyFeedback, VerifyFinding, VerifyRepoConfig, VerifyRepoConfigChange, VerifyRepoSummary, VerifyRun } from "../../../shared/verify/verifyTypes";
 import { ipcErrorMessage } from "../../lib/format";
 import { useLatestCallback } from "../../lib/stableIdentity";
-import { patchVerifyConfig, patchVerifyRun, readVerifyHome, verifyHomeNow } from "../../state/verifyHomeStore";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
+import { patchVerifyConfig, patchVerifyRun, readVerifyHome, verifyHomeNow, whileChangingVerify } from "../../state/verifyHomeStore";
 import { showToast } from "../app/toast/toastStore";
 
 /** What the person does on Verify's pages. Each answers what the account said, or null after it told the person why not. */
 
 async function told<T>(title: string, answer: Promise<AdeCloudAccountAnswer<T>>): Promise<T | null> {
+  const stamp = accountReadStamp();
   try {
-    const given = await answer;
+    const given = await whileChangingVerify(answer);
+    // Another account signed in meanwhile: this answer is not about it.
+    if (!isAccountReadCurrent(stamp)) return null;
     if (given.ok) return given.result;
     showToast({ tone: "error", report: false, title, message: given.message });
   } catch (error) {
@@ -47,6 +51,9 @@ export async function answerFinding(runId: string, findingId: string, feedback: 
   if (!given) return null;
   const config = repo ? verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase())?.config : null;
   if (repo && config) patchVerifyConfig(repo, { ...config, memoryRules: given.memoryRules });
+  if (feedback === "intended_behavior" && !given.memoryRules.some((rule) => rule.sourceFindingId === findingId)) {
+    showToast({ tone: "warning", title: "The rule list is full", message: "This bug is marked, but no rule was saved. Delete an old rule to make room." });
+  }
   return given.finding;
 }
 
@@ -91,17 +98,23 @@ export function useVerifySettings(summary: VerifyRepoSummary, pin: OpenProjectBi
   }, [state]);
 
   const { repo } = summary;
+  // Whose settings these are. Text left in a field is saved as the page closes, which another account's sign-in does too.
+  const [stamp] = useState(accountReadStamp);
   const save = useLatestCallback((change: VerifyRepoConfigChange): Promise<boolean> => {
-    const now = verifyHomeNow()?.repos.find((entry) => entry.repo === repo)?.config ?? summary.config;
-    patchVerifyConfig(repo, applyVerifyChange(now, change));
+    if (!isAccountReadCurrent(stamp)) return Promise.resolve(false);
+    const shown = () => verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase())?.config ?? summary.config;
+    patchVerifyConfig(repo, applyVerifyChange(shown(), change));
     waiting.current += 1;
     setState({ kind: "saving" });
     const done = queue.current.then(async () => {
-      const answer = await window.ade.verify.saveRepo({ repo, config: change }, pin).catch((error: unknown) => ({ ok: false as const, message: ipcErrorMessage(error) }));
+      if (!isAccountReadCurrent(stamp)) return false;
+      const answer = await whileChangingVerify(window.ade.verify.saveRepo({ repo, config: change }, pin)).catch((error: unknown) => ({ ok: false as const, message: ipcErrorMessage(error) }));
       waiting.current -= 1;
+      if (!isAccountReadCurrent(stamp)) return false;
       if (answer.ok) kept.current = answer.result.config;
       // Another change is on its way: the page shows that one already.
-      if (!waiting.current) patchVerifyConfig(repo, kept.current);
+      // Rules are learned and deleted by other calls, so a save that is not about them leaves them as they are.
+      if (!waiting.current) patchVerifyConfig(repo, change.memoryRules ? kept.current : { ...kept.current, memoryRules: shown().memoryRules });
       if (mounted.current) setState(answer.ok ? { kind: waiting.current ? "saving" : "saved" } : { kind: "error", message: answer.message });
       else if (!answer.ok) showToast({ tone: "error", report: false, title: "Couldn't save your change", message: answer.message });
       return answer.ok;
