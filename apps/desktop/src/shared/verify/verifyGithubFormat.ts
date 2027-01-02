@@ -63,6 +63,12 @@ function safeProse(text: string): string {
 }
 const oneLine = (text: string): string => safeProse(text.replace(/\s+/g, " ").trim());
 const cell = (text: string): string => oneLine(text).replace(/\|/g, "\\|");
+/** How many bugs in a summary comment's table are not among these, so an earlier review found them. */
+export function countOtherSummaryBugs(body: string, findings: readonly Pick<VerifyFinding, "title">[]): number {
+  const rows = body.split("\n\n").find((part) => part.startsWith(SUMMARY_HEAD))?.split("\n").slice(2) ?? [];
+  const own = findings.map((finding) => `| ${cell(finding.title)} |`);
+  return rows.filter((row) => !own.some((title) => row.includes(title))).length;
+}
 /** A code block that its own text can't end. */
 function fenced(text: string, language = ""): string {
   const fence = "`".repeat(Math.max(3, ...[...text.matchAll(/`+/g)].map(([run]) => run.length + 1)));
@@ -125,6 +131,7 @@ export function verifyIsIncomplete({ steps }: Pick<VerifyRun, "steps">, proofPol
     || (proofPolicy === "proven_only" && (!over("scientist") || (statusOf("detectives") === "done" && statusOf("snapshot_boot") !== "done")));
 }
 
+const SUMMARY_HEAD = "| Severity | Bug | Where | Proof |";
 const SUMMARY_ROWS = 25;
 const SUMMARY_DETAILS = 10;
 const bugs = (count: number): string => `${count} ${count === 1 ? "bug" : "bugs"}`;
@@ -155,7 +162,7 @@ export function buildVerifySummaryComment(
     formatVerifyMarker({ kind: "summary", runId: run.id, sha: run.headSha }),
     "### DAEX Verify",
     `${verdict}${fixed} Reviewed \`${run.headSha.slice(0, 7)}\`.`,
-    ...(rows.length ? [["| Severity | Bug | Where | Proof |", "| --- | --- | --- | --- |", ...rows].join("\n")] : []),
+    ...(rows.length ? [[SUMMARY_HEAD, "| --- | --- | --- | --- |", ...rows].join("\n")] : []),
     ...(findings.length > SUMMARY_ROWS ? [`${findings.length - SUMMARY_ROWS} more are in DAEX.`] : []),
     ...(written.length ? ["### Not on a changed line", ...written] : []),
     ...(outOfDiffFindings.length > SUMMARY_DETAILS ? [`${outOfDiffFindings.length - SUMMARY_DETAILS} more of these are in DAEX.`] : []),

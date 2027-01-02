@@ -445,6 +445,7 @@ import { isBrowserTabRoute } from "../browser/browserTab";
 import { isMusicTabRoute } from "../music/musicTab";
 import { isUpstreamRoute, upstreamChatOfRoute, upstreamChatRouteOf } from "../../../shared/upstreamRoutes";
 import { isVerifyRoute, verifyChatRouteOf } from "../../../shared/verify/verifyRoutes";
+import { verifyRunOfChat } from "../../state/verifyLanes";
 import { openTargetBesideUpstreamChat } from "../upstream/upstreamChatLinks";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import {
@@ -2375,6 +2376,12 @@ function AppNavigationBridge() {
       const upstreamRoute = upstreamChatRouteOf(cloudAccountNow()?.upstream, target);
       if (upstreamRoute) {
         navigate(upstreamRoute);
+        return true;
+      }
+      // A reviewer's chat that Verify's pages showed already, whichever computer holds it.
+      const knownVerifyRoute = verifyChatRouteOf({ sessionId: target.sessionId, verifyRunId: verifyRunOfChat(target.sessionId) });
+      if (knownVerifyRoute) {
+        navigate(knownVerifyRoute);
         return true;
       }
       if (target.sessionId && target.savedCopy && !options.forceLocal) {

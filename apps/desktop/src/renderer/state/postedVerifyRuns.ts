@@ -3,6 +3,7 @@ import { isVerifyRunLive, type VerifyFinding, type VerifyRunDetail } from "../..
 import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "./accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
+import { reportVerifyFailure } from "./verifyHomeStore";
 
 /**
  * Reviews that a pull request's comments name. A review posts when it is over,
@@ -16,6 +17,8 @@ const KEPT = 40;
 const retryAt = new Map<string, number>();
 const RETRY_MS = 30_000;
 const ENDING_MS = 10_000;
+/** Counts the answers given to bugs. A read that one of them overtook says what was true before it. */
+let answers = 0;
 /** Reads on their way. */
 const busy = new Set<string>();
 const listeners = new Set<() => void>();
@@ -47,10 +50,15 @@ function read(runId: string): void {
   if (busy.has(runId)) return;
   busy.add(runId);
   const stamp = accountReadStamp();
-  void bridge.getRun({ runId }).catch(() => ({ ok: false as const, code: "network" })).then((answer) => {
+  const from = answers;
+  void bridge.getRun({ runId }).catch((error: unknown) => {
+    reportVerifyFailure(error, "posted-run");
+    return { ok: false as const, code: "network" };
+  }).then((answer) => {
     // Another account's turn: `busy` was emptied for it.
     if (!isAccountReadCurrent(stamp)) return;
     busy.delete(runId);
+    if (answer.ok && answers !== from) { read(runId); return; }
     if (answer.ok) { put(runId, answer.result); return; }
     if (answer.code !== "not_found") retryAt.set(runId, Date.now() + RETRY_MS);
     // A review that could be read before keeps what it said.
@@ -82,6 +90,7 @@ export function usePostedVerifyRun(runId: string): VerifyRunDetail | null | unde
 
 /** An answer given to one bug shows in every card of its review. */
 export function patchPostedFinding(runId: string, next: VerifyFinding): void {
+  answers += 1;
   const detail = reads.get(runId);
   if (detail) put(runId, { ...detail, findings: detail.findings.map((finding) => (finding.id === next.id ? next : finding)) });
 }

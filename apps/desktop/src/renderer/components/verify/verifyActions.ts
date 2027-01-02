@@ -6,7 +6,8 @@ import type { VerifyFeedback, VerifyFinding, VerifyRepoConfig, VerifyRepoConfigC
 import { ipcErrorMessage } from "../../lib/format";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
-import { patchVerifyConfig, patchVerifyRun, readVerifyHome, verifyHomeNow, whileChangingVerify } from "../../state/verifyHomeStore";
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { addVerifyRepo, patchVerifyConfig, patchVerifyRun, readVerifyHome, reportVerifyFailure, verifyConfigNow, whileChangingVerify } from "../../state/verifyHomeStore";
 import { showToast } from "../app/toast/toastStore";
 
 /** What the person does on Verify's pages. Each answers what the account said, or null after it told the person why not. */
@@ -27,8 +28,10 @@ async function told<T>(title: string, answer: Promise<AdeCloudAccountAnswer<T>>)
 
 /** One click: on, with the defaults, on the computer that has the repository. */
 export async function enableVerify(repo: string, machineKey: string, pin: OpenProjectBinding | null): Promise<boolean> {
+  const stamp = accountReadStamp();
   const saved = await told(`Couldn't turn on ${BRAND.VERIFY_TAB_LABEL}`, window.ade.verify.saveRepo({ repo, config: { enabled: true, computeConfig: { target: { kind: "own_machine", machineKey } } } }, pin));
-  if (!saved) return false;
+  if (!saved || !isAccountReadCurrent(stamp)) return false;
+  addVerifyRepo(saved);
   await readVerifyHome({ available: true });
   return true;
 }
@@ -49,7 +52,7 @@ export async function cancelVerify(runId: string): Promise<VerifyRun | null> {
 export async function answerFinding(runId: string, findingId: string, feedback: VerifyFeedback, repo: string | null): Promise<VerifyFinding | null> {
   const given = await told("Couldn't save your answer", window.ade.verify.sendFeedback({ runId, findingId, feedback }));
   if (!given) return null;
-  const config = repo ? verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase())?.config : null;
+  const config = repo ? verifyConfigNow(repo) : null;
   if (repo && config) patchVerifyConfig(repo, { ...config, memoryRules: given.memoryRules });
   if (feedback === "intended_behavior" && !given.memoryRules.some((rule) => rule.sourceFindingId === findingId)) {
     showToast({ tone: "warning", title: "The rule list is full", message: "This bug is marked, but no rule was saved. Delete an old rule to make room." });
@@ -60,7 +63,7 @@ export async function answerFinding(runId: string, findingId: string, feedback: 
 export async function deleteVerifyRule(repo: string, ruleId: string): Promise<boolean> {
   const gone = await told("Couldn't delete the rule", window.ade.verify.deleteMemoryRule({ repo, ruleId }));
   if (!gone) return false;
-  const config = verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase())?.config;
+  const config = verifyConfigNow(repo);
   if (config) patchVerifyConfig(repo, { ...config, memoryRules: config.memoryRules.filter((rule) => rule.id !== ruleId) });
   return true;
 }
@@ -75,17 +78,35 @@ export function applyVerifyChange(config: VerifyRepoConfig, change: VerifyRepoCo
 
 export type VerifySaveState = { kind: "idle" | "saving" | "saved" | "error"; message?: string };
 
+/** The saves of one repository. Its card on Home and its settings page share them, so an older save never lands after a newer one. */
+type RepoSaves = {
+  queue: Promise<unknown>;
+  waiting: number;
+  /** What the account has, to go back to. */
+  kept: VerifyRepoConfig | null;
+};
+const savesByRepo = new Map<string, RepoSaves>();
+registerAccountOwnedCache("verify: saves", () => savesByRepo.clear());
+function savesOf(repo: string): RepoSaves {
+  const key = repo.toLowerCase();
+  const own = savesByRepo.get(key) ?? { queue: Promise.resolve(), waiting: 0, kept: null };
+  savesByRepo.set(key, own);
+  return own;
+}
+
+/** The settings that a change is about, by name. */
+const partsOf = (change: VerifyRepoConfigChange): string[] => Object.entries(change).flatMap(([name, value]) => (
+  name === "filters" || name === "computeConfig" || name === "environmentConfig" ? Object.keys(value ?? {}).map((part) => `${name}.${part}`) : [name]
+));
+
 /**
  * A repository's settings, saved as they are changed, one save at a time and in
  * order. A change shows at once; one the account refuses goes back to what it has.
  */
 export function useVerifySettings(summary: VerifyRepoSummary, pin: OpenProjectBinding | null): { config: VerifyRepoConfig; save: (change: VerifyRepoConfigChange) => Promise<boolean>; state: VerifySaveState } {
   const [state, setState] = useState<VerifySaveState>({ kind: "idle" });
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
-  const waiting = useRef(0);
-  /** What the account has, to go back to. */
-  const kept = useRef(summary.config);
-  if (!waiting.current) kept.current = summary.config;
+  /** Why each setting is not saved. It stays until that setting is, as its text does in its field. */
+  const failed = useRef(new Map<string, string>());
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -102,24 +123,35 @@ export function useVerifySettings(summary: VerifyRepoSummary, pin: OpenProjectBi
   const [stamp] = useState(accountReadStamp);
   const save = useLatestCallback((change: VerifyRepoConfigChange): Promise<boolean> => {
     if (!isAccountReadCurrent(stamp)) return Promise.resolve(false);
-    const shown = () => verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase())?.config ?? summary.config;
+    const shown = () => verifyConfigNow(repo) ?? summary.config;
+    const saves = savesOf(repo);
+    if (!saves.waiting || !saves.kept) saves.kept = shown();
     patchVerifyConfig(repo, applyVerifyChange(shown(), change));
-    waiting.current += 1;
+    saves.waiting += 1;
     setState({ kind: "saving" });
-    const done = queue.current.then(async () => {
+    const done = saves.queue.then(async () => {
       if (!isAccountReadCurrent(stamp)) return false;
-      const answer = await whileChangingVerify(window.ade.verify.saveRepo({ repo, config: change }, pin)).catch((error: unknown) => ({ ok: false as const, message: ipcErrorMessage(error) }));
-      waiting.current -= 1;
+      const answer = await whileChangingVerify(window.ade.verify.saveRepo({ repo, config: change }, pin)).catch((error: unknown) => {
+        reportVerifyFailure(error, "save");
+        return { ok: false as const, message: ipcErrorMessage(error) };
+      });
+      saves.waiting -= 1;
       if (!isAccountReadCurrent(stamp)) return false;
-      if (answer.ok) kept.current = answer.result.config;
+      if (answer.ok) saves.kept = answer.result.config;
+      for (const part of partsOf(change)) {
+        if (answer.ok) failed.current.delete(part);
+        else failed.current.set(part, answer.message);
+      }
       // Another change is on its way: the page shows that one already.
       // Rules are learned and deleted by other calls, so a save that is not about them leaves them as they are.
-      if (!waiting.current) patchVerifyConfig(repo, change.memoryRules ? kept.current : { ...kept.current, memoryRules: shown().memoryRules });
-      if (mounted.current) setState(answer.ok ? { kind: waiting.current ? "saving" : "saved" } : { kind: "error", message: answer.message });
+      const kept = saves.kept ?? shown();
+      if (!saves.waiting) patchVerifyConfig(repo, change.memoryRules ? kept : { ...kept, memoryRules: shown().memoryRules });
+      const problem = [...failed.current.values()].at(-1);
+      if (mounted.current) setState(problem !== undefined ? { kind: "error", message: problem } : { kind: saves.waiting ? "saving" : "saved" });
       else if (!answer.ok) showToast({ tone: "error", report: false, title: "Couldn't save your change", message: answer.message });
       return answer.ok;
     });
-    queue.current = done;
+    saves.queue = done;
     return done;
   });
   return { config: summary.config, save, state };

@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { ArrowRight, CaretRight } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
+import { countOtherSummaryBugs } from "../../../../shared/verify/verifyGithubFormat";
 import { verifyRunRoute } from "../../../../shared/verify/verifyRoutes";
 import type { VerifyProofPolicy, VerifyRunDetail } from "../../../../shared/verify/verifyTypes";
 import { relativeWhen } from "../../../lib/format";
@@ -44,7 +45,8 @@ function Summary({ marker, body, repo, timestamp }: PrVerifyCardProps) {
   const { verdict, rest, count } = readSummary(body);
   const findings = detail ? reportedFindings(detail.findings, policyOf(detail, repo)) : [];
   // The comment lists every bug still open on the pull request. Some can be from an earlier review.
-  const earlier = detail ? Math.max(0, count - findings.length) : 0;
+  // Every bug of this review counts as its own, one that is closed or that the settings hide by now too.
+  const earlier = detail ? countOtherSummaryBugs(rest, detail.findings) : 0;
   const pill = detail && !earlier ? verdictOf(detail.run, bugCounts(findings), policyOf(detail, repo)) : verdictOfText(verdict, count);
   const [whole, setWhole] = useState(false);
   return (
@@ -95,8 +97,7 @@ function Finding({ marker, body, repo }: PrVerifyCardProps) {
 }
 
 function OpenRun({ runId, primary = false }: { runId: string; primary?: boolean }) {
-  const navigate = useNavigate();
-  return <button type="button" className={primary ? "kit-btn" : "vf-link"} data-size={primary ? "sm" : undefined} onClick={() => navigate(verifyRunRoute(runId))}>Open Verify run<ArrowRight size={12} aria-hidden /></button>;
+  return <Link className={primary ? "kit-btn" : "vf-link"} data-size={primary ? "sm" : undefined} to={verifyRunRoute(runId)}>Open Verify run<ArrowRight size={12} aria-hidden /></Link>;
 }
 
 function Markdown({ repo, children }: { repo: string; children: string }) {

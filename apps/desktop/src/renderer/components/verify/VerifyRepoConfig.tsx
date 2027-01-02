@@ -90,30 +90,35 @@ export function useDraft(saved: string, commit: (text: string) => Promise<boolea
   const [draft, setDraft] = useState<string | null>(null);
   const latest = useRef({ draft, saved, commit });
   latest.current = { draft, saved, commit };
+  /** Counts what is typed, so a save clears only the text it was for. */
+  const edits = useRef(0);
   /** The text on its way to the account. */
-  const sending = useRef<string | null>(null);
+  const sending = useRef<{ text: string; edit: number } | null>(null);
   const flush = useRef(() => {
     const { draft: text, saved: before, commit: keep } = latest.current;
-    if (text === null || text === sending.current) return;
-    const done = () => setDraft((now) => (now === text ? null : now));
+    if (text === null) return;
+    if (sending.current?.text === text) { sending.current.edit = edits.current; return; }
     const kept = text === before ? undefined : keep(text);
-    if (!kept) { done(); return; }
-    sending.current = text;
+    if (!kept) { setDraft(null); return; }
+    const sent = { text, edit: edits.current };
+    sending.current = sent;
     void kept.then((ok) => {
-      if (sending.current === text) sending.current = null;
-      if (ok) done();
+      if (sending.current === sent) sending.current = null;
+      if (ok && sent.edit === edits.current) setDraft(null);
     });
   }).current;
   // Another tab or page opened with the field still focused: what was typed is kept.
   useEffect(() => flush, [flush]);
-  return { value: draft ?? saved, onChange: setDraft, onBlur: flush, dirty: draft !== null && draft !== saved };
+  const onChange = useRef((text: string) => { edits.current += 1; setDraft(text); }).current;
+  return { value: draft ?? saved, onChange, onBlur: flush, dirty: draft !== null && draft !== saved };
 }
 
-/** A list written as text, one item a line or with commas. */
+/** A list written as text: commands one a line, where the same one can come twice, or names with commas. */
 export function ListField({ id, label, hint, value, placeholder, onSave, lines = false }: { id: string; label: string; hint?: string; value: readonly string[]; placeholder: string; onSave: (value: string[]) => Promise<boolean> | void; lines?: boolean }) {
   const text = value.join(lines ? "\n" : ", ");
   const field = useDraft(text, (next) => {
-    const items = [...new Set(next.split(lines ? "\n" : /[\n,]/).map((item) => item.trim()).filter(Boolean))];
+    const written = next.split(lines ? "\n" : /[\n,]/).map((item) => item.trim()).filter(Boolean);
+    const items = lines ? written : [...new Set(written)];
     return items.join("\n") === value.join("\n") ? undefined : onSave(items);
   });
   return (

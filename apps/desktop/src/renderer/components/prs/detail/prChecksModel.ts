@@ -318,6 +318,7 @@ export function hydrateWorkflowGraph(
       detailsUrl: item.detailsUrl,
       startedAt: item.startedAt,
       completedAt: item.completedAt,
+      appSlug: item.appSlug ?? null,
     }));
 
   return { ...graph, nodes, externalChecks };

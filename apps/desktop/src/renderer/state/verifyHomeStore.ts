@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { BRAND } from "../../shared/brand";
-import { isVerifyRunLive, type VerifyHome, type VerifyRepoConfig, type VerifyRun } from "../../shared/verify/verifyTypes";
+import { isVerifyRunLive, type VerifyHome, type VerifyRepoConfig, type VerifyRun, type VerifySavedRepo } from "../../shared/verify/verifyTypes";
+import { captureError } from "../../shared/sentry/capture";
 import { isStructurallyEqual } from "../lib/stableIdentity";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
@@ -43,6 +44,14 @@ registerAccountOwnedCache("verify: home", () => {
   publish(EMPTY);
 });
 
+const reported = new Set<string>();
+/** A call that broke, rather than one the account refused. Once each: a page that follows a review asks every few seconds. */
+export function reportVerifyFailure(error: unknown, call: string): void {
+  if (reported.has(call)) return;
+  reported.add(call);
+  captureError(error, { level: "warning", handled: true, fingerprint: ["verify", call] });
+}
+
 /** Counts the person's changes. A read that one of them overtook says what was true before it. */
 let changes = 0;
 let lastChange: Promise<unknown> = Promise.resolve();
@@ -56,11 +65,14 @@ export function whileChangingVerify<T>(work: Promise<T>): Promise<T> {
     changes += 1;
     changing -= 1;
   });
-  lastChange = Promise.allSettled([lastChange, done]);
+  // Without its answers: each change would hold every one before it.
+  lastChange = Promise.allSettled([lastChange, done]).then(() => undefined);
   return done;
 }
 
-let reading: { available: boolean; done: Promise<void> } | null = null;
+type Reading = { available: boolean; done: Promise<void> };
+let reading: Reading | null = null;
+const superseded = new WeakSet<Reading>();
 
 /**
  * Reads the account's Verify page. `available` also asks GitHub which
@@ -78,10 +90,14 @@ export function readVerifyHome({ available }: { available: boolean }): Promise<v
   const stamp = accountReadStamp();
   if (!state.home) publish({ status: "loading" });
   const from = changes;
-  const own = { available, done: Promise.resolve() };
+  const own: Reading = { available, done: Promise.resolve() };
   own.done = bridge.home({ available })
-    .catch((error: unknown) => ({ ok: false as const, code: "network", status: 0, message: error instanceof Error && error.message ? error.message : `${BRAND.NAME} couldn't reach your account.` }))
+    .catch((error: unknown) => {
+      reportVerifyFailure(error, "home");
+      return { ok: false as const, code: "network", status: 0, message: error instanceof Error && error.message ? error.message : `${BRAND.NAME} couldn't reach your account.` };
+    })
     .then((answer): void | Promise<void> => {
+      if (superseded.has(own)) return reading?.done;
       if (reading === own) reading = null;
       if (!isAccountReadCurrent(stamp)) return undefined;
       if (changing || changes !== from) return lastChange.then(() => (isAccountReadCurrent(stamp) ? readVerifyHome({ available }) : undefined));
@@ -101,6 +117,8 @@ export function readVerifyHome({ available }: { available: boolean }): Promise<v
       publish({ home: kept && isStructurallyEqual(kept, next) ? kept : next, status: "ready", code: null, message: null, readAt: Date.now(), ...(listed ? { listedAt: Date.now(), listFailed: false } : {}) });
       return undefined;
     });
+  // The fuller read says everything the one before it does, and later.
+  if (reading) superseded.add(reading);
   reading = own;
   return own.done;
 }
@@ -108,6 +126,19 @@ export function readVerifyHome({ available }: { available: boolean }): Promise<v
 /** Shows a change at once; the next read brings the account's own answer. */
 export function patchVerifyHome(change: (home: VerifyHome) => VerifyHome): void {
   if (state.home) publish({ home: change(state.home) });
+}
+
+/** The settings of a repository as the page shows them now, with a change that is still being saved. */
+export const verifyConfigNow = (repo: string): VerifyRepoConfig | null => state.home?.repos.find((entry) => entry.repo.toLowerCase() === repo.toLowerCase())?.config ?? null;
+
+/** A repository that was just turned on shows at once, also when the next read fails. */
+export function addVerifyRepo({ repo, config }: VerifySavedRepo): void {
+  const isIt = (entry: { repo: string }) => entry.repo.toLowerCase() === repo.toLowerCase();
+  patchVerifyHome((home) => (home.repos.some(isIt) ? home : {
+    ...home,
+    availableRepos: home.availableRepos.filter((entry) => !isIt(entry)),
+    repos: [{ repo, config, snapshot: { health: "none", checkedAt: null, sha: null, detail: null }, lastRun: null, openFindings: 0, creditsThisMonthMilli: 0, updatedAt: Date.now() }, ...home.repos],
+  }));
 }
 
 export function patchVerifyConfig(repo: string, config: VerifyRepoConfig): void {
@@ -118,10 +149,14 @@ export function patchVerifyConfig(repo: string, config: VerifyRepoConfig): void 
 export function patchVerifyRun(run: VerifyRun): void {
   patchVerifyHome((home) => {
     const known = home.recentRuns.some((entry) => entry.id === run.id);
+    const last = home.recentRuns.at(-1);
+    // An old review opened from a link is not a recent one.
+    const old = last !== undefined && run.createdAt < last.createdAt;
     const key = run.repo.toLowerCase();
     return {
       ...home,
-      recentRuns: known ? home.recentRuns.map((entry) => (entry.id === run.id ? { ...entry, ...run } : entry)) : [run, ...home.recentRuns],
+      recentRuns: known ? home.recentRuns.map((entry) => (entry.id === run.id ? { ...entry, ...run } : entry))
+        : old ? home.recentRuns : [run, ...home.recentRuns].sort((a, b) => b.createdAt - a.createdAt),
       repos: home.repos.map((entry) => {
         const last = entry.lastRun;
         if (entry.repo.toLowerCase() !== key || (last && last.id !== run.id && last.createdAt >= run.createdAt)) return entry;

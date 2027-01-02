@@ -20,6 +20,7 @@ import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { resolveModelDescriptorWithRuntimeCatalog } from "../shared/ModelPicker/modelCatalog";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
+import { verifyConfigNow } from "../../state/verifyHomeStore";
 import { Group, ListField, type VerifySettingsProps } from "./VerifyRepoConfig";
 import { onRadioKeys } from "./verifyParts";
 import type { VerifyPlace, VerifyPlaces } from "./verifyPlaces";
@@ -212,7 +213,8 @@ function CloudSize({ target, onChange }: { target: VerifyMachineTarget; onChange
 /** Files that need another computer, such as an iPhone app that needs a Mac. The first match wins. */
 function PathMachines({ entries, fallback, repo, places, onChange }: { entries: readonly VerifyPathMachine[]; fallback: VerifyMachineTarget; repo: string; places: VerifyPlaces; onChange: (next: VerifyPathMachine[]) => Promise<boolean> }) {
   const [adding, setAdding] = useState(false);
-  const replace = (index: number, next: VerifyPathMachine | null) => onChange(entries.flatMap((entry, at) => (at === index ? (next ? [next] : []) : [entry])));
+  // From the newest list: two rows can be saved in one go, as the page closes.
+  const replace = (index: number, change: Partial<VerifyPathMachine> | null) => onChange((verifyConfigNow(repo)?.computeConfig.pathBasedMachines ?? entries).flatMap((entry, at) => (at === index ? (change ? [{ ...entry, ...change }] : []) : [entry])));
   return (
     <Group
       title="Other computers for some files"
@@ -223,10 +225,10 @@ function PathMachines({ entries, fallback, repo, places, onChange }: { entries: 
         <div className="kit-panel vf-paths">
           {entries.map((entry, index) => (
             <div key={index} className="vf-path">
-              <ListField id={`vf-path-${index}`} label="Files" placeholder="apps/ios/**" value={entry.paths} onSave={(paths) => replace(index, paths.length ? { ...entry, paths } : null)} />
-              <TargetPicker target={entry.target} repo={repo} places={places} onChange={(target) => replace(index, { ...entry, target })} />
+              <ListField id={`vf-path-${index}`} label="Files" placeholder="apps/ios/**" value={entry.paths} onSave={(paths) => replace(index, paths.length ? { paths } : null)} />
+              <TargetPicker target={entry.target} repo={repo} places={places} onChange={(target) => void replace(index, { target })} />
               <button type="button" className="kit-icon-btn" aria-label={`Remove ${entry.paths.join(", ")}`} title="Remove" onClick={() => replace(index, null)}><Trash size={13} aria-hidden /></button>
-              <CloudSize target={entry.target} onChange={(target) => replace(index, { ...entry, target })} />
+              <CloudSize target={entry.target} onChange={(target) => void replace(index, { target })} />
             </div>
           ))}
           {adding ? <NewPath fallback={fallback} repo={repo} places={places} onDone={(entry) => { setAdding(false); if (entry) void onChange([...entries, entry]); }} /> : null}

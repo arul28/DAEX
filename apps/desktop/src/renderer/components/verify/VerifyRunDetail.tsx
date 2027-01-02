@@ -11,9 +11,10 @@ import { openExternalUrl } from "../../lib/openExternal";
 import { useLatestCallback } from "../../lib/stableIdentity";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { useCloudAccount } from "../../state/cloudAccountStore";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { noteVerifyLanes } from "../../state/verifyLanes";
 import { patchPostedFinding } from "../../state/postedVerifyRuns";
-import { patchVerifyRun } from "../../state/verifyHomeStore";
+import { patchVerifyRun, reportVerifyFailure } from "../../state/verifyHomeStore";
 import { cancelVerify, startVerify } from "./verifyActions";
 import { VerifyFindingCard } from "./VerifyFindingCard";
 import { VerifyBack, VerifyMessage, VerifyPill, useMounted, useNow } from "./verifyParts";
@@ -24,7 +25,7 @@ const LIVE_POLL_MS = 3_000;
 const WAITING_POLL_MS = 10_000;
 
 /** One review, by its id. It is read again while it runs and someone looks. */
-export function useVerifyRunDetail(runId: string | null): { detail: Detail | null; error: { code: string; message: string } | null; retry: () => void; set: (detail: Detail) => void } {
+export function useVerifyRunDetail(runId: string | null): { detail: Detail | null; error: { code: string; message: string } | null; retry: () => void; set: (runId: string, change: (detail: Detail) => Detail) => void } {
   const [read, setRead] = useState<{ id: string | null; detail: Detail | null; error: { code: string; message: string } | null }>({ id: null, detail: null, error: null });
   const visible = useDocumentVisible();
   const wanted = useRef(runId);
@@ -37,9 +38,14 @@ export function useVerifyRunDetail(runId: string | null): { detail: Detail | nul
     if (!id || busy.current === id || !window.ade.verify) return;
     busy.current = id;
     const from = version.current;
-    const answer = await window.ade.verify.getRun({ runId: id }).catch((error: unknown) => ({ ok: false as const, code: "network", message: ipcErrorMessage(error) }));
+    const stamp = accountReadStamp();
+    const answer = await window.ade.verify.getRun({ runId: id }).catch((error: unknown) => {
+      reportVerifyFailure(error, "run");
+      return { ok: false as const, code: "network", message: ipcErrorMessage(error) };
+    });
     if (busy.current === id) busy.current = null;
-    if (wanted.current !== id || version.current !== from) return;
+    // Another account signed in meanwhile: this review is not theirs to see.
+    if (!isAccountReadCurrent(stamp) || wanted.current !== id || version.current !== from) return;
     if (answer.ok) {
       noteVerifyLanes([answer.result.run]);
       patchVerifyRun({ ...answer.result.run, bugs: bugCounts(answer.result.findings) });
@@ -53,9 +59,9 @@ export function useVerifyRunDetail(runId: string | null): { detail: Detail | nul
     const timer = window.setInterval(() => void load(), status === "running" ? LIVE_POLL_MS : WAITING_POLL_MS);
     return () => window.clearInterval(timer);
   }, [load, status, visible]);
-  const set = useCallback((detail: Detail) => {
+  const set = useCallback((id: string, change: (detail: Detail) => Detail) => {
     version.current += 1;
-    setRead({ id: detail.run.id, detail, error: null });
+    setRead((was) => (was.id === id && was.detail ? { id, detail: change(was.detail), error: null } : was));
   }, []);
   const current = read.id === runId ? read : null;
   return { detail: current?.detail ?? null, error: current?.error ?? null, retry: load, set };
@@ -71,9 +77,9 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
   const mounted = useMounted();
   const answered = useLatestCallback((next: VerifyFinding) => {
     if (!detail) return;
-    const findings = detail.findings.map((finding) => (finding.id === next.id ? next : finding));
-    set({ ...detail, findings });
-    patchVerifyRun({ ...detail.run, bugs: bugCounts(findings) });
+    const withAnswer = (findings: readonly VerifyFinding[]) => findings.map((finding) => (finding.id === next.id ? next : finding));
+    set(runId, (now) => ({ ...now, findings: withAnswer(now.findings) }));
+    patchVerifyRun({ ...detail.run, bugs: bugCounts(withAnswer(detail.findings)) });
     patchPostedFinding(runId, next);
   });
   if (!run) {
@@ -101,7 +107,7 @@ export function VerifyRunDetail({ runId, home, places }: { runId: string; home: 
     setBusy(true);
     const ended = await cancelVerify(run.id);
     setBusy(false);
-    if (ended && detail) set({ ...detail, run: ended });
+    if (ended) set(ended.id, (now) => ({ ...now, run: ended }));
   };
   const ref = verifyRepoRefOf(run.repo);
   return (

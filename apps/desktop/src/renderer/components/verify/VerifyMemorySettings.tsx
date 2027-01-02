@@ -10,11 +10,16 @@ import { Group, useDraft, type VerifySettingsProps } from "./VerifyRepoConfig";
 export function VerifyMemorySettings({ summary, config, save, home }: VerifySettingsProps) {
   const field = useDraft(config.customInstructions, (customInstructions) => save({ customInstructions }));
   const [text, setText] = useState("");
+  const [adding, setAdding] = useState(false);
   const add = async () => {
     const rule = text.trim();
-    if (!rule) return;
+    if (!rule || adding) return;
+    setAdding(true);
     const added: VerifyMemoryRule = { id: `own-${crypto.randomUUID()}`, text: rule, createdAt: Date.now() };
-    if (await save({ memoryRules: [...config.memoryRules, added] })) setText("");
+    const saved = await save({ memoryRules: [...config.memoryRules, added] });
+    setAdding(false);
+    // The next rule may be half typed by now.
+    if (saved) setText((now) => (now.trim() === rule ? "" : now));
   };
   const full = config.memoryRules.length >= VERIFY_LIMITS.memoryRules;
   return (
@@ -32,7 +37,7 @@ export function VerifyMemorySettings({ summary, config, save, home }: VerifySett
         ) : <div className="kit-panel vf-rules-none"><Lightbulb size={20} weight="duotone" aria-hidden /><span>Press “Intended behavior” on a bug, and the rule shows here.</span></div>}
         <form className="vf-rule-add" onSubmit={(event) => { event.preventDefault(); void add(); }}>
           <input className="kit-input" value={text} maxLength={VERIFY_LIMITS.memoryRuleText} disabled={full} placeholder={full ? "No room for more rules" : "Add a rule yourself"} aria-label="Add a rule" onChange={(event) => setText(event.target.value)} />
-          <button type="submit" className="kit-btn" disabled={!text.trim() || full}>Add</button>
+          <button type="submit" className="kit-btn" disabled={!text.trim() || full || adding}>Add</button>
         </form>
       </Group>
     </>

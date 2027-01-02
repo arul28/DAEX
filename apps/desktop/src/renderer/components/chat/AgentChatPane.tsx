@@ -1860,6 +1860,13 @@ function LiveChatMessageList({
   );
   return <AgentChatMessageList {...rest} events={displayEvents} />;
 }
+/** What a chat that is only read (`inspectOnly`) leaves out of its transcript: every action that sends, answers or changes. */
+const INSPECT_ONLY_TRANSCRIPT = {
+  threadComments: null, onInsertDraft: undefined, onAddAttachment: undefined, onRewindFiles: undefined, onCancelQueuedMessage: undefined, onRestoreCancelledQueue: undefined,
+  onApproval: undefined, onQuietTurnRecovery: undefined, onRecoverContinuity: undefined, onRunUnprocessedMessage: undefined, onEditUnprocessedMessage: undefined,
+  onDismissUnprocessedMessage: undefined, onReactToMessage: undefined, onRetryProviderFailure: undefined, onRetryCompaction: undefined, onChooseProviderFailureModel: undefined,
+  onOpenModelPicker: undefined, onSwitchFreeModel: undefined, onStopSubagent: undefined, onForkFromTurn: undefined,
+} satisfies Partial<Parameters<typeof AgentChatMessageList>[0]>;
 /**
  * Backoff ladder for silent older-history paging retries. Only after the last
  * rung fails does the message list get a latched, user-visible retry.
@@ -5893,7 +5900,7 @@ function AgentChatPaneContent({
   hideWorkspaceChrome?: boolean;
   /** Suppress the WorkSurfaceHeader row entirely (the host surface renders its own header, e.g. the CTO page). */
   hideSurfaceHeader?: boolean;
-  /** A chat that is only read, such as a reviewer's in DAEX Verify: no prompt box, and nothing can be dropped on it. */
+  /** A chat that is only read, such as a reviewer's in DAEX Verify: no prompt box, nothing can be dropped on it, and its transcript offers nothing that sends or changes. */
   inspectOnly?: boolean;
   /** Host-owned action for the composer's machine chip (the CTO's home machine). */
   machineChipAction?: ComposerMachineChipAction | null;
@@ -33243,7 +33250,7 @@ function AgentChatPaneContent({
                     <TeamBoardAvailableContext.Provider value={teamBoard.available && !subagentView}>
                     <ChatInfoHostContext.Provider value={true}>
                     <ThreadEntityProvider skillNames={threadEntitySkillNames}>
-                      <SceneReplyContext.Provider value={subagentView ? null : handleSceneReply}>
+                      <SceneReplyContext.Provider value={subagentView || inspectOnly ? null : handleSceneReply}>
                       <ChatTerminalRevealContext.Provider value={subagentView ? false : chatTerminalVisible ? revealCodeBlockTerminal : null}>
                       <SponsoredOutletsContext.Provider value={sponsoredSlotHidden ? null : sponsoredOutlets}>
                       <CloudQueuedBubbleContext.Provider value={subagentView ? null : cancelQueuedBubble}>
@@ -33396,6 +33403,7 @@ function AgentChatPaneContent({
                         onOpenProofDrawer={subagentView ? undefined : openProofDrawer}
                         onOpenTurnSources={subagentView ? undefined : openTurnSources}
                         onForkFromTurn={subagentView || !canShowHandoff || !handoffForkSupported ? undefined : openForkFromTurn}
+                        {...(inspectOnly ? INSPECT_ONLY_TRANSCRIPT : null)}
                       />
                       </CloudQueuedBubbleNoteContext.Provider>
                       </CloudQueuedBubbleContext.Provider>

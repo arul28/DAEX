@@ -21,7 +21,8 @@ const rank = (place: VerifyPlace): number => (place.isThis ? 0 : place.online ? 
 
 function placesOf(copies: readonly RepositoryCopy[]): VerifyPlace[] {
   const byKey = new Map<string, VerifyPlace>();
-  for (const copy of [...copies].sort((a, b) => Number(b.isMain) - Number(a.isMain))) {
+  // A copy whose folder is gone has no address, so another one on the same computer goes first.
+  for (const copy of [...copies].sort((a, b) => Number(b.address !== null) - Number(a.address !== null) || Number(b.isMain) - Number(a.isMain))) {
     if (copy.isAdeCloud || !copy.machineKey || byKey.has(copy.machineKey)) continue;
     byKey.set(copy.machineKey, { machineKey: copy.machineKey, name: copy.isThisMachine ? "This computer" : copy.machineName, isThis: copy.isThisMachine, online: copy.online, pin: copy.address });
   }

@@ -5,7 +5,7 @@ import { BRAND } from "../../../shared/brand";
 import type { OpenProjectBinding, ProjectSecretSummary } from "../../../shared/types";
 import { VERIFY_LIMITS, type VerifyBootRecipe, type VerifyBootTest, type VerifyBootTier, type VerifyEnvironmentConfig, type VerifyEnvironmentMode, type VerifySnapshotRefreshPolicy } from "../../../shared/verify/verifyTypes";
 import { ipcErrorMessage } from "../../lib/format";
-import { readVerifyHome, verifyHomeNow } from "../../state/verifyHomeStore";
+import { readVerifyHome, verifyConfigNow } from "../../state/verifyHomeStore";
 import { ModernRow, ModernRows, SettingsSelect } from "../settings/primitives";
 import { CheckMark } from "../settings/providers/computers/AccountComputersMenu";
 import "../settings/providers/computers/computerSignIns.css";
@@ -30,6 +30,11 @@ const TIERS: Record<VerifyBootTier["tier"], { name: string; hint: string }> = {
 };
 const TIER_IDS = Object.keys(TIERS) as Array<VerifyBootTier["tier"]>;
 const EMPTY_RECIPE: VerifyBootRecipe = { install: [], start: null, smoke: [], port: null };
+/** Null for no text, undefined for text that is no port. */
+const portOf = (text: string): number | null | undefined => {
+  const value = Number(text);
+  return !text.trim() ? null : Number.isInteger(value) && value > 0 && value < 65_536 ? value : undefined;
+};
 
 export function VerifyAppSettings(props: VerifySettingsProps) {
   const { config, save } = props;
@@ -57,7 +62,8 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
   const app = config.environmentConfig;
   const recipe = app.bootRecipe ?? EMPTY_RECIPE;
   const setRecipe = (change: Partial<VerifyBootRecipe>) => {
-    const next = { ...recipe, ...change };
+    // Two fields can be saved in one go, as the page closes: each adds to what the other just changed.
+    const next = { ...(verifyConfigNow(summary.repo) ?? config).environmentConfig.bootRecipe ?? EMPTY_RECIPE, ...change };
     return set({ bootRecipe: next.install.length || next.start || next.smoke.length || next.port ? next : null });
   };
   const [busy, setBusy] = useState<"detect" | "test" | null>(null);
@@ -75,7 +81,7 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
     setFound(evidence);
     if (!proposal.bootRecipe) return;
     // The person's own notes are never written over.
-    const notesNow = verifyHomeNow()?.repos.find((entry) => entry.repo.toLowerCase() === summary.repo.toLowerCase())?.config.environmentConfig.verifyMd;
+    const notesNow = verifyConfigNow(summary.repo)?.environmentConfig.verifyMd;
     await set({ bootRecipe: proposal.bootRecipe, readyCheckUrl: proposal.readyCheckUrl, ...(notesNow?.trim() ? {} : { verifyMd: proposal.verifyMd }) });
   });
   const boot = () => run("test", async (at) => {
@@ -87,9 +93,11 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
   const start = useDraft(recipe.start ?? "", (text) => setRecipe({ start: text.trim() || null }));
   const ready = useDraft(app.readyCheckUrl ?? "", (text) => set({ readyCheckUrl: text.trim() || null }));
   const port = useDraft(recipe.port ? String(recipe.port) : "", (text) => {
-    const value = Number(text);
-    return setRecipe({ port: Number.isInteger(value) && value > 0 && value < 65_536 ? value : null });
+    const value = portOf(text);
+    // What is no port stays in the field, and the saved one stays saved.
+    return value === undefined ? Promise.resolve(false) : setRecipe({ port: value });
   });
+  const badPort = portOf(port.value) === undefined;
   const health = snapshotWords(summary.snapshot, Date.now());
   const offline = pin ? undefined : "Its computer is offline";
   return (
@@ -112,7 +120,7 @@ function AppGroup({ summary, config, pin, set }: VerifySettingsProps & { set: (c
           <ListField id="vf-smoke" label="Check commands (optional)" lines placeholder="npm run smoke" value={recipe.smoke} onSave={(smoke) => setRecipe({ smoke })} />
           <div className="vf-field"><label htmlFor="vf-start">Start</label><input id="vf-start" className="kit-input vf-mono" value={start.value} placeholder="npm run dev" spellCheck={false} autoComplete="off" onChange={(event) => start.onChange(event.target.value)} onBlur={start.onBlur} /></div>
           <div className="vf-field-pair">
-            <div className="vf-field"><label htmlFor="vf-port">Port</label><input id="vf-port" className="kit-input vf-mono" inputMode="numeric" value={port.value} placeholder="5173" autoComplete="off" onChange={(event) => port.onChange(event.target.value)} onBlur={port.onBlur} /></div>
+            <div className="vf-field"><label htmlFor="vf-port">Port</label><input id="vf-port" className="kit-input vf-mono" inputMode="numeric" value={port.value} placeholder="5173" autoComplete="off" aria-invalid={badPort || undefined} onChange={(event) => port.onChange(event.target.value)} onBlur={port.onBlur} />{badPort ? <small className="vf-crit" role="alert">1 to 65535</small> : null}</div>
             <div className="vf-field"><label htmlFor="vf-ready">Ready address (optional)</label><input id="vf-ready" className="kit-input vf-mono" value={ready.value} placeholder="http://localhost:5173/" spellCheck={false} autoComplete="off" onChange={(event) => ready.onChange(event.target.value)} onBlur={ready.onBlur} /></div>
           </div>
           <div className="vf-field" data-wide><label htmlFor="vf-notes">How to use your app (VERIFY.md)</label><textarea id="vf-notes" className="kit-input vf-area" rows={5} maxLength={VERIFY_LIMITS.verifyMd} value={notes.value} placeholder="Sign in as demo@example.com. The cart is at /cart." onChange={(event) => notes.onChange(event.target.value)} onBlur={notes.onBlur} /></div>
@@ -147,7 +155,7 @@ function BootResult({ test }: { test: VerifyBootTest | null }) {
           );
         })}
       </ol>
-      {test ? <p data-ok={test.ok || undefined}><b>{test.ok ? "Your app starts." : "Your app didn't start."}</b></p> : <p>Installing and starting your main branch. This can take a few minutes.</p>}
+      {test ? <p data-ok={test.ok || undefined}><b>{!test.ok ? "Your app didn't start." : byId.get("port")?.status === "passed" ? "Your app starts." : "Installed. Add a start command and a port to test your app."}</b></p> : <p>Installing and starting your main branch. This can take a few minutes.</p>}
       {test?.detail ? <pre className="vf-detail-text" tabIndex={0}>{test.detail}</pre> : null}
     </div>
   );

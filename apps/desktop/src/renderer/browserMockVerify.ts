@@ -7,7 +7,7 @@
  *  - `clean`: everything was reviewed and nothing was found.
  *  - `stale`: `working`, and the app was last started before newer commits on main.
  *  - `offline`: the computer of a repository went silent, a test start failed, and GitHub lets no check be written.
- *  - `no-github`: GitHub is not connected.
+ *  - `no-github`: GitHub is not connected. `partial`: `new`, and GitHub stopped answering halfway through its list.
  *  - `failed`: every read fails. `old-server`: the server has no Verify.
  * Every state but `failed` and `old-server` comes with what is around Verify (`browserMockVerifyAround.ts`).
  * What is changed in the page stays until it is loaded again.
@@ -91,9 +91,9 @@ function pageOf(state: string, now: number): { home: VerifyHome; findings: Map<s
     availableRepos: state === "no-github" ? [] : [
       { repo: "kite-ui/kite", private: false, defaultBranch: "main" }, { repo: "pocket-sql/pocket-sql", private: false, defaultBranch: "main" }, { repo: "openroute/openroute", private: true, defaultBranch: "trunk" },
     ],
-    cloudRates: { small: 5, medium: 10, large: 25, xlarge: 40, full_vm: 25, mac: 300 }, github: state === "no-github" ? "not_connected" : "ok",
+    cloudRates: { small: 5, medium: 10, large: 25, xlarge: 40, full_vm: 25, mac: 300 }, github: state === "no-github" ? "not_connected" : state === "partial" ? "unavailable" : "ok",
   };
-  if (state === "new" || state === "no-github") return { home: empty, findings };
+  if (state === "new" || state === "no-github" || state === "partial") return { home: empty, findings };
 
   const sql = { repo: "pocket-sql/pocket-sql" };
   const kite = { repo: "kite-ui/kite" };

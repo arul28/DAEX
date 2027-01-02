@@ -30,7 +30,7 @@ import { machineCatalogKey } from "../workspace/machineIdentity";
 import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
 import { isActivityRoute } from "../../lib/legacyRoutes";
 import { dropOwnedSitePrompts, waitingSitePrompt } from "../../lib/sitePromptArrival";
-import { forgetPendingLinkSavedBy, pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
+import { forgetPendingLinkSavedBy, pendingPageOf, pendingTargetAtAge, pendingTargetSavedAtMs, readPendingPage, readPendingTarget, stashPendingTarget, stripExpiredCallParam } from "./pendingTarget";
 import { WEB_CLOUD_SETTINGS_PATH, peekCloudLink, takeCloudLink } from "./cloudPlanLink";
 import { hasGithubCloudConnectIntent, peekGithubReturn } from "../../lib/githubCloudReturn";
 import {
@@ -978,7 +978,9 @@ export function WebClientRoot({
         const plainStart = isPlainStart(path, window.location.search);
         const accountPage = restoredTarget
           ? null
-          : isUpstreamRoute(path) || isVerifyRoute(path) || isActivityRoute(path) ? path : plainStart ? readPendingPage() : null;
+          // A Verify address also names a settings tab.
+          : isVerifyRoute(path) ? pendingPageOf(`${path}${window.location.search}`)
+          : isUpstreamRoute(path) || isActivityRoute(path) ? path : plainStart ? readPendingPage() : null;
         const machineFreeTarget = restoredTarget?.kind === "lane-share"
           || restoredTarget?.kind === "lane-share-link"
           || restoredTarget?.kind === "bot"

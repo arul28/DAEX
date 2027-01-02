@@ -11,6 +11,7 @@ import {
   useRootAppStore, type AppStoreApi,
 } from "../../state/appStore";
 import { useStableBinding } from "../../state/laneMachineRouting";
+import { reportVerifyFailure } from "../../state/verifyHomeStore";
 import { VerifyLanesListed } from "../../state/upstreamLanes";
 import { AgentChatPane } from "../chat/AgentChatPane";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
@@ -89,7 +90,11 @@ function ChatOfRun({ run, sessionId, pin }: { run: VerifyRun; sessionId: string;
     window.ade.agentChat.getSummary({ sessionId }, pin).then(
       // The link names a chat of this review, so nothing else of that computer opens here.
       (summary) => { if (open) setRead(summary && (ofThisRun || summary.verifyRunId === run.id) ? { state: "ready", summary } : { state: "gone", summary: null }); },
-      () => { if (open) setRead({ state: "failed", summary: null }); },
+      (error: unknown) => {
+        if (!open) return;
+        reportVerifyFailure(error, "chat");
+        setRead({ state: "failed", summary: null });
+      },
     );
     return () => { open = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the computer, not the object that names it.

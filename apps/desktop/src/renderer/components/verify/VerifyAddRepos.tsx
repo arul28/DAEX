@@ -22,11 +22,14 @@ export function VerifyAddRepos({ home, places, onAdded }: { home: VerifyHome; pl
     if (unlisted && !failed) void readVerifyHome({ available: true });
   }, [failed, unlisted]);
   if (unlisted && !failed) return <div className="vf-loading" role="status"><CircleNotch size={14} className="animate-spin" aria-hidden /> Looking for your repositories…</div>;
-  if (unlisted || home.github !== "ok") {
+  // GitHub can name some repositories and then stop answering. Those can still be turned on.
+  const partial = !unlisted && home.github === "unavailable" && home.availableRepos.length > 0;
+  const again = <button type="button" className={partial ? "vf-link" : "kit-btn"} onClick={() => void readVerifyHome({ available: true })}>Try again</button>;
+  if (unlisted || (home.github !== "ok" && !partial)) {
     return (
       <div className="vf-add-none">
         <p>{unlisted ? "Your repositories didn't load." : home.github === "not_connected" ? "Connect GitHub to see your repositories." : "GitHub didn't answer."}</p>
-        {!unlisted && home.github === "not_connected" ? <ConnectGithub /> : <button type="button" className="kit-btn" onClick={() => void readVerifyHome({ available: true })}>Try again</button>}
+        {!unlisted && home.github === "not_connected" ? <ConnectGithub /> : again}
       </div>
     );
   }
@@ -43,6 +46,7 @@ export function VerifyAddRepos({ home, places, onAdded }: { home: VerifyHome; pl
       {ranked.length
         ? <ul className="vf-add-list">{ranked.map(({ entry, on }) => <AddRow key={entry.repo} entry={entry} on={on} places={places} onAdded={onAdded} />)}</ul>
         : <p className="vf-none">{wanted ? `No repository matches “${filter.trim()}”.` : "Every repository you can change is here already."}</p>}
+      {partial ? <p className="vf-note" role="status">GitHub didn't list every repository. {again}</p> : null}
     </div>
   );
 }
