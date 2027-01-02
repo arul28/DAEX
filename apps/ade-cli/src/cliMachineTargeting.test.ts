@@ -1394,6 +1394,7 @@ describe("daex new chat --machine cloud", () => {
     ["new chat in CLI mode", ["new", "chat", "--mode", "cli"], {}],
     ["shell start-cli", ["shell", "start-cli", "--size", "medium"], { sizeId: "medium" }],
     ["new chat", ["new", "chat", "--mode", "chat", "--size", "medium"], { sizeId: "medium" }],
+    ["new chat, with a reason that starts with dashes", ["new", "chat", "--size", "medium", "--why", "--machine=mac-mini can't run the tests"], { sizeId: "medium" }],
     ["new chat, on a Mac", ["new", "chat", "--os", "mac"], { os: "mac" }],
     ["chat create", ["chat", "create", "--size", "medium"], { sizeId: "medium" }],
     ["new chat, by kind and memory", ["new", "chat", "--type", "container", "--memory", "16"], { sizeId: "standard-16gb" }],
@@ -1403,8 +1404,8 @@ describe("daex new chat --machine cloud", () => {
     process.env.ADE_CHAT_SESSION_ID = "lead-1";
     const run = await runCli(["--socket", socketPath, "--project-root", repo, "--json", ...command, "--machine", "cloud", "--no-wait", "--launch-id", LAUNCH, ...(command.includes("start-cli") ? chat.slice(2) : chat)]);
     expect(sent.map((call) => call.action)).toEqual(["lane_launch_status", "lane_launch"]);
-    const { launch } = sent[1]!.args;
-    expect(launch).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it" });
+    const { launch, why } = sent[1]!.args;
+    expect({ ...launch, why }).toMatchObject({ launchId: LAUNCH, cloud, prompt: "Fix it", why: command.includes("--why") ? command.at(-1) : undefined });
     const cli = command.includes("cli") || command.includes("start-cli");
     if (cli) expect(launch).toMatchObject({ kind: "cli", provider: "codex", modelId: chat[3], cli: { orchestrationParentSessionId: "lead-1", spawnKind: "subagent" } });
     else expect(launch.chat.create).toMatchObject({ orchestrationParentSessionId: "lead-1", spawnKind: "subagent" });

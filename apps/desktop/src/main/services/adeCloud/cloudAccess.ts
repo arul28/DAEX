@@ -89,6 +89,22 @@ export function cloudAccessDepsFor(args: {
 }
 
 /**
+ * The token of the account signed in at this call, and never another's: a
+ * request started for one account sends nothing once somebody else signed in.
+ */
+export function accessTokenOfThisAccount(
+  accountId: () => string | null,
+  accessToken: CloudAccessDeps["accessToken"],
+): CloudAccessDeps["accessToken"] {
+  const who = accountId();
+  return async (options) => {
+    if (accountId() !== who) return null;
+    const token = await accessToken(options);
+    return accountId() === who ? token : null;
+  };
+}
+
+/**
  * The desktop's wait for the account token before one ADE Cloud call. Near
  * its expiry the token comes from the brain (`createBrainRefreshBroker`),
  * whose own budget is 30 s, the whole IPC deadline of a read: this wait plus
