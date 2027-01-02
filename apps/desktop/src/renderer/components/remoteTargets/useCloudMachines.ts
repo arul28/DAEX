@@ -18,6 +18,10 @@ const SETTLING_POLL_FAST_FOR_MS = 60_000;
 const SETTLING_POLL_LIMIT_MS = 5 * 60_000;
 /** A surface that opens this soon after a read shares it instead of asking again. */
 const JOIN_LAST_READ_MS = 2_000;
+/** A read that brought no account is read again after each of these, then waits for focus or a cloud event. */
+const ACCOUNT_RETRY_MS = [2_000, 4_000, 8_000];
+/** After this long with no account, whoever waits for it goes on without it (`accountUnread`). */
+const ACCOUNT_UNREAD_AFTER_MS = 15_000;
 
 export type CloudMachinesState = {
   /** The last answer; it stays while a refresh runs, so the cards never flicker. */
@@ -25,12 +29,14 @@ export type CloudMachinesState = {
   loading: boolean;
   /** ADE could not ask at all (the call threw). */
   loadError: string | null;
+  /** The account could not be read in time: unknown for now, so nothing should keep waiting for it. */
+  accountUnread: boolean;
   refresh: () => void;
 };
 
 type Snapshot = Omit<CloudMachinesState, "refresh">;
 
-const EMPTY: Snapshot = { result: null, loading: false, loadError: null };
+const EMPTY: Snapshot = { result: null, loading: false, loadError: null, accountUnread: false };
 
 let snapshot = EMPTY;
 /**
@@ -100,9 +106,51 @@ function scheduleSettlingRead(result: CloudMachinesResult | null): void {
   settlingTimer = window.setTimeout(load, settlingFor < SETTLING_POLL_FAST_FOR_MS ? SETTLING_POLL_MS : SETTLING_POLL_SLOW_MS);
 }
 
+let accountRetries = 0;
+let accountRetryTimer: number | null = null;
+let accountUnreadTimer: number | null = null;
+
+function clearAccountWait(): void {
+  if (accountRetryTimer != null) window.clearTimeout(accountRetryTimer);
+  if (accountUnreadTimer != null) window.clearTimeout(accountUnreadTimer);
+  accountRetryTimer = null;
+  accountUnreadTimer = null;
+  accountRetries = 0;
+}
+
+/**
+ * One failed read must not leave a new draft without its account until the
+ * window takes focus: a prompt sent from Home waits for it.
+ */
+function followAccount(result: CloudMachinesResult | null): void {
+  if (result?.state === "ok" && result.account) {
+    clearAccountWait();
+    if (snapshot.accountUnread) publish({ accountUnread: false });
+    return;
+  }
+  // Signed out, or refused: reading again changes nothing.
+  if (!accountReadStamp().scope || result?.state === "access_refused") return;
+  const wait = ACCOUNT_RETRY_MS[accountRetries];
+  if (wait === undefined || accountRetryTimer != null) return;
+  accountRetries += 1;
+  accountRetryTimer = window.setTimeout(() => {
+    accountRetryTimer = null;
+    load();
+  }, wait);
+}
+
 function load(): void {
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines || listeners.size === 0) return;
+  // This read stands in for a retry that waits.
+  if (accountRetryTimer != null) window.clearTimeout(accountRetryTimer);
+  accountRetryTimer = null;
+  if (!snapshot.result?.account && !snapshot.accountUnread) {
+    accountUnreadTimer ??= window.setTimeout(() => {
+      accountUnreadTimer = null;
+      if (!snapshot.result?.account) publish({ accountUnread: true });
+    }, ACCOUNT_UNREAD_AFTER_MS);
+  }
   const current = ++generation;
   const account = accountReadStamp();
   const viewer = freeModelViewerGeneration();
@@ -125,10 +173,14 @@ function load(): void {
       if (result?.state === "ok" && result.account) retained = result;
       else if (result?.state === "not_connected" || result?.state === "access_refused") retained = null;
       publish({ result, loadError: null });
+      followAccount(result);
       scheduleSettlingRead(result);
     },
     (error: unknown) => {
-      if (current === generation) publish({ loadError: ipcErrorMessage(error) || extractError(error) });
+      if (current !== generation) return;
+      publish({ loadError: ipcErrorMessage(error) || extractError(error) });
+      // The last answer stays on screen; only a list with no account is read again.
+      followAccount(snapshot.result);
     },
   ).finally(() => {
     if (current === generation) {
@@ -145,7 +197,8 @@ onAccountScopeChange(() => {
   lastReadAt = 0;
   lastCompletedAt = 0;
   unsubscribedRefreshPromise = null;
-  publish({ result: null, loadError: null });
+  clearAccountWait();
+  publish({ result: null, loadError: null, accountUnread: false });
   if (listeners.size > 0) load();
 });
 
@@ -187,6 +240,7 @@ function subscribeWith(listener: () => void, settle: boolean): () => void {
     if (listeners.size > 0) return;
     stopWatching?.();
     clearSettlingTimer();
+    clearAccountWait();
     settlingSince = null;
     snapshot = EMPTY;
   };

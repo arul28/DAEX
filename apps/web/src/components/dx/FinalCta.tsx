@@ -44,7 +44,7 @@ export function FinalCta({ position = MARKETING_CTA_POSITIONS.HOME_FINAL, title 
   }, []);
 
   return (
-    <section ref={ref} className="dx-sheet dx-sheet-char dx-dark relative [--gx:50%] [--gy:40%]">
+    <section ref={ref} data-ade-analytics-section="final" className="dx-sheet dx-sheet-char dx-dark relative [--gx:50%] [--gy:40%]">
       <div aria-hidden className="dx-sheet-bg dx-mist">
         <img src="/images/redesign/mist-dark.webp" alt="" loading="lazy" decoding="async" className="absolute inset-0 h-full w-full object-cover opacity-80" />
         <div className="absolute inset-0 bg-[linear-gradient(180deg,rgba(17,15,26,0.92)_0%,rgba(17,15,26,0.35)_55%,rgba(17,15,26,0.15)_100%)]" />

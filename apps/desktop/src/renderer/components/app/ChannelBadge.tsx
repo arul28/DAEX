@@ -67,6 +67,7 @@ export function ChannelBadge({
     <span
       className="ade-shell-channel-badge shrink-0"
       data-static="true"
+      data-sidebar-toggle-slides=""
       style={dragOptOut}
       title={betaTrack ? `${BRAND.BETA_NAME}. Settings shows the version and the update track.` : `${label} build`}
       aria-label={betaTrack ? BRAND.BETA_NAME : `${label} build${shownVersion ? ` ${shownVersion}` : ""}`}

@@ -1002,6 +1002,12 @@ export function scopeAutomationAdeActionArgs(
   runId?: string,
 ): void {
   const candidates = Array.isArray(resolvedArgs) ? resolvedArgs : [resolvedArgs];
+  // A rule is never the person at a desktop, and no person typed its text.
+  for (const candidate of candidates) {
+    for (const target of isRecord(candidate) ? [candidate, candidate.message] : []) {
+      if (isRecord(target)) { delete target.inputOrigin; delete target.sentByUser; }
+    }
+  }
   if ((domain === "pty" && (action === "create" || action === "sendToSession" || action === "write"))
     || (domain === "terminal" && action === "write") || (domain === "chat" && action === "typeIntoCli")) {
     const input = candidates[0];

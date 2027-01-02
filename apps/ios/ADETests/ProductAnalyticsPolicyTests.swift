@@ -101,8 +101,9 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
 
     analytics.captureError(.pairing)
 
-    XCTAssertEqual(sink.events.count, ProductAnalytics.dailyEventLimit)
-    XCTAssertFalse(sink.events.contains { $0.name == "ade_mobile_error" })
+    // The day's room for screens and features is used up; an error still gets through.
+    XCTAssertEqual(sink.events.count, ProductAnalytics.dailyEventLimit + 1)
+    XCTAssertEqual(sink.events.last?.name, "ade_mobile_error")
   }
 
   /// Who a beta install belongs to. Testers' phones have TestFlight's receipt

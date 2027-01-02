@@ -12,7 +12,7 @@ import { AdeWordmark } from "../ui/AdeWordmark";
 import { PRIVACY_URL, TERMS_URL } from "../../../shared/legalLinks";
 import { markPrivacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
-import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
+import { captureWebSignIn, noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
 import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 
@@ -185,7 +185,10 @@ export function GlassSignInCard({
             className="ade-glass-link"
             disabled={blocked}
             onClick={() => {
-              if (isWebClientMode()) noteWebClientHumanInteraction();
+              if (isWebClientMode()) {
+                noteWebClientHumanInteraction();
+                captureWebSignIn("started", "hosted");
+              }
               void beginLogin();
             }}
           >
@@ -205,7 +208,10 @@ export function GlassSignInCard({
             className="ade-glass-primary"
             disabled={blocked}
             onClick={() => {
-              if (isWebClientMode()) noteWebClientHumanInteraction();
+              if (isWebClientMode()) {
+                noteWebClientHumanInteraction();
+                captureWebSignIn("started", "hosted");
+              }
               void beginLogin();
             }}
           >

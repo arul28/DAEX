@@ -1251,6 +1251,7 @@ import { validateProjectDestination, projectCloneFailureKind, type createProject
 import type { createAdeCliService } from "../cli/adeCliService";
 import { getErrorMessage, isPathEscapeError, isRecord, nowIso, resolvePathWithinRoot } from "../shared/utils";
 import { withDeadline, withTimeout } from "../shared/withTimeout";
+import { assertGitRuns } from "../git/git";
 import { createComputerUseArtifactPath, toProjectArtifactUri } from "../computerUse/localComputerUse";
 import { prepareMcpAppDocument, prepareSceneDocument } from "../scenes/sceneDocumentStore";
 import {
@@ -5269,7 +5270,12 @@ export function registerIpc({
       if (!parentDir) throw new Error("Parent directory is required.");
       const ctx = getCtx();
       try {
-        if ("validateOnly" in arg && arg.validateOnly === true) return validateProjectDestination(arg);
+        if ("validateOnly" in arg && arg.validateOnly === true) {
+          const destination = validateProjectDestination(arg);
+          // Asked now: a synced project is made on the account before anything here runs git.
+          await assertGitRuns(parentDir);
+          return destination;
+        }
         return await ctx.projectScaffoldService.createLocalProject({ name, parentDir, template: arg?.template, ...projectSyncOptions(arg) });
       } catch (error) {
         return surfaceCodedError(error);
@@ -12320,7 +12326,10 @@ export function registerIpc({
   handle(IPC.ptyCreateAuthTerminal, (_event, args) => createAuthTerminal(requirePtyService(), args));
   handle(IPC.ptyAuthTerminal, (_event, args) => requirePtyService().authTerminal(args));
   handle(IPC.ptyCreate, async (_event, arg: PtyCreateArgs): Promise<PtyCreateResult> => {
-    return await requirePtyService().create(arg, arg.runtimeCliLaunch?.initialPrompt ? { openingSubmit: { origin: "desktop" } } : undefined);
+    const prompt = arg.runtimeCliLaunch?.initialPrompt;
+    const created = await requirePtyService().create(arg, prompt ? { openingSubmit: { origin: "desktop" } } : undefined);
+    if (prompt) getCtx().agentChatService?.noteCliPersonText?.({ sessionId: created.sessionId, text: prompt });
+    return created;
   });
 
   handle(IPC.ptyResumeSession, async (_event, arg: PtyResumeSessionArgs): Promise<PtyResumeSessionResult> => {
@@ -12346,8 +12355,8 @@ export function registerIpc({
       ? await ctx.agentChatService.expandCliContinuation(arg)
       : arg.text;
     const result = await requirePtyService().sendToSession({ ...arg, text }, undefined, "desktop");
-    if ((arg.expandMentions || arg.attachments?.length) && arg.text.includes("@cloud:")) {
-      ctx.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: arg.sessionId, text: arg.text });
+    if (arg.expandMentions || arg.attachments?.length) {
+      ctx.agentChatService?.noteCliPersonText?.({ sessionId: arg.sessionId, text: arg.text });
     }
     if (result.resumed) {
       try {

@@ -277,6 +277,8 @@ import {
   type LaneDependencyStatusDeps,
 } from "../lanes/laneDependencyStatus";
 import {
+  notePersonLaunchMessage,
+  notePersonLaunchPrompt,
   parseAgentChatFileRefs,
   parseChatLaunchArgs,
   parseChatLaunchCompleteClientArgs,
@@ -434,7 +436,7 @@ import {
   readMachineChecksSetting,
   type PeerHealthProbeResult,
 } from "../../../shared/machineChecksTrust";
-import { cloudAccessDepsFor, cloudAccessEnabled, cloudNoProviderSentence, cloudServerFor, cloudVaultFromStore, getCloudProvider, requireCloudProvider, type CloudAccessDeps } from "../adeCloud/cloudAccess";
+import { accessTokenOfThisAccount, cloudAccessDepsFor, cloudAccessEnabled, cloudNoProviderSentence, cloudServerFor, cloudVaultFromStore, getCloudProvider, requireCloudProvider, type CloudAccessDeps } from "../adeCloud/cloudAccess";
 import { cloudAccessKey } from "../adeCloud/cloudAccessMemory";
 import type { CloudSavedChatList, CloudSavedChatPage } from "../../../shared/cloudSavedChats";
 import type { CloudSignInVaults } from "../adeCloud/cloudSignInStore";
@@ -460,6 +462,7 @@ import {
 import { accountAppConnection, cloudGitPreflight } from "../adeCloud/cloudGitCredential";
 import { approveSignInLink, findHeadlessChromium } from "../../../../../ade-cli/src/services/account/cloudHeadlessApproval";
 import { createCloudMachines } from "../adeCloud/cloudMachines";
+import type { CloudUseHost } from "../chat/agentChatService";
 import { CLOUD_ALWAYS_ALLOW_VAULT_KEY, createCloudAlwaysAllowStore } from "../adeCloud/cloudAlwaysAllow";
 import { CloudApiError, createCloudApiClient } from "../../../shared/cloudApiClient";
 import { AccountMachineDirectoryService } from "../../../../../ade-cli/src/services/account/accountMachineDirectoryService";
@@ -1448,7 +1451,10 @@ function buildChatDomainService(
     // commands (chat/chatLaunchArgs.ts), and the service auto-picks an empty model.
     startLaunch: (args?: unknown) => {
       const { inputOrigin, ...launch } = readObjectActionArg(args, "chat.startLaunch");
-      return launches().start(parseChatLaunchArgs(launch), undefined, parseSessionInputOrigin(inputOrigin) ? { origin: "desktop" } : undefined);
+      const parsed = parseChatLaunchArgs(launch);
+      const typed = parseSessionInputOrigin(inputOrigin) != null;
+      if (typed) notePersonLaunchPrompt(agentChatService, parsed);
+      return launches().start(parsed, undefined, typed ? { origin: "desktop" } : undefined);
     },
     getLaunch: (args?: unknown) =>
       runtime.chatLaunchService?.get(parseChatLaunchIdArgs(args, "chat.getLaunch")) ?? null,
@@ -1457,7 +1463,12 @@ function buildChatDomainService(
     resumeCloudCliSignIn: (args?: unknown) => launches().resumeCloudCliSignIn(parseResumeCloudCliSignInArgs(args)),
     retryLaunch: (args?: unknown) => launches().retry(parseChatLaunchIdArgs(args, "chat.retryLaunch")),
     startLaunchNow: (args?: unknown) => launches().startNow(parseChatLaunchIdArgs(args, "chat.startLaunchNow")),
-    queueLaunchMessage: (args?: unknown) => launches().queueMessage(parseChatLaunchQueueMessageArgs(args)),
+    queueLaunchMessage: (args?: unknown) => {
+      const { inputOrigin, ...record } = readObjectActionArg(args, "chat.queueLaunchMessage");
+      const message = parseChatLaunchQueueMessageArgs(record);
+      if (parseSessionInputOrigin(inputOrigin)) notePersonLaunchMessage(agentChatService, message);
+      return launches().queueMessage(message);
+    },
     completeLaunchClient: (args?: unknown) => launches().completeClient(parseChatLaunchCompleteClientArgs(args)),
     getParallelLaunchState: (args?: { parentLaneId?: string }) => {
       const parentLaneId = requireNonEmptyString(args?.parentLaneId, "parentLaneId");
@@ -1718,6 +1729,9 @@ function buildChatDomainService(
             : null,
         };
         noteSessionInputOrigin(sessionId, inputOrigin);
+        if (parseSessionInputOrigin(inputOrigin)) {
+          agentChatService.expectPersonCloudTags?.({ sessionId, text: typeof message.displayText === "string" ? message.displayText : readSendText(record) });
+        }
         void onHumanMessageSend?.(sessionId).catch(() => undefined);
         await agentChatService.sendMessage({
           ...withoutHostOnlyChatMetadata(record),
@@ -6276,6 +6290,7 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
   return {
     client: () => requireCloudProvider(credentials),
     getAccountToken: async (options) => (account.getStatus().signedIn ? await account.getAccessToken(options).catch(() => null) : null),
+    getAccountUserId: () => account.getStatus().userId ?? null,
     directoryBaseUrl,
     listAccountMachines: () => directory().listMachines(),
     renameMachine: (machineKey, name) => directory().renameMachine(machineKey, name),
@@ -6516,6 +6531,28 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
           },
         }
       : {}),
+    // "Can agents use DAEX Cloud?" (cloudUseQuestion.ts). A chat this brain can't reach rests and can't be told.
+    cloudUse: {
+      rootOf: async (chatSessionId) => {
+        // A helper's helper too: up to the one the person talks to. A starter on another computer ends the way up:
+        // the question then shows in that last chat, and on the Lead's as its mirror.
+        const seen = new Set([chatSessionId]);
+        for (let current = chatSessionId; ;) {
+          const parent = (await chatHolding(current))?.chat.getSessionOrchestrationParentId?.(current)?.trim() || null;
+          if (!parent || seen.has(parent) || !(await chatHolding(parent))?.sessions?.get(parent)) return current;
+          seen.add(parent);
+          current = parent;
+        }
+      },
+      turnOf: async (chatSessionId) => (await chatHolding(chatSessionId))?.chat.getActiveTurnId?.(chatSessionId) ?? null,
+      canTell: async (chatSessionId) => {
+        const row = (await chatHolding(chatSessionId))?.sessions?.get(chatSessionId);
+        return isChatToolType(row?.toolType);
+      },
+      tell: async (chatSessionId, note) => (await requireChatHolding(chatSessionId, local, runtime.logger)).chat.tellAgentAnswer({ sessionId: chatSessionId, note }),
+      note: async (chatSessionId, note) => (await requireChatHolding(chatSessionId, local, runtime.logger)).chat.queueAgentNote({ sessionId: chatSessionId, note }),
+      closeStale: async (chatSessionId) => (await chatHolding(chatSessionId))?.chat.closeStaleDeviceCards?.(chatSessionId, "cloud"),
+    },
     chatResumedSince: async (chatSessionId: string, askedAt: string | null) => {
       const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
       // Running since before the agent asked: not restarted for the change yet. Nor is it known for a card with no
@@ -6563,11 +6600,13 @@ const RUNNER_MEMBERSHIP_REFRESH_MS = 60 * 60_000;
 function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   service: OpaqueService;
   approvePhoneStart: CloudPhoneStartApprover;
+  cloudUseHost: CloudUseHost;
   status: () => Promise<CloudAccountStatus>;
   runnerStatus: (args?: unknown) => Promise<{ runners: Array<{ os: "linux" | "mac"; state: string }> }>;
   registerRunnerMembershipForSend: (chatId: string) => Promise<"registered" | "skipped">;
 } {
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
+  const accountId = () => runtime.accountAuthService?.getStatus().userId ?? null;
   const credentials = cloudAccessDeps(runtime);
   // ADE's account server for this account, or null when signed out.
   const accountApi = () => {
@@ -6575,7 +6614,8 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
     return baseUrl
       ? createCloudApiClient({
           baseUrl,
-          accessToken: async (options) => (signedIn() ? await runtime.accountAuthService!.getAccessToken(options).catch(() => null) : null),
+          accessToken: accessTokenOfThisAccount(accountId, async (options) =>
+            (signedIn() ? await runtime.accountAuthService!.getAccessToken(options).catch(() => null) : null)),
         })
       : null;
   };
@@ -6641,6 +6681,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   };
   const alwaysAllow = createCloudAlwaysAllowStore({
     vault: () => (signedIn() && runtime.accountVaultStore ? cloudVaultFromStore(runtime.accountVaultStore, CLOUD_ALWAYS_ALLOW_VAULT_KEY) : null),
+    accountId,
     machineStore: () => cloudMachineStore(),
     accountApi,
     logger: runtime.logger,
@@ -6677,8 +6718,9 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
     changed: () => undefined,
     logger: runtime.logger,
   });
-  const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
-    accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
+  const { actions: verbs, approvePhoneStart, cloudUseHost } = buildCloudAgentActionsBundle({
+    accountScope: accountId,
+    answers: () => cloudMachineStore(),
     machines,
     chatEnded: isCloudRunnerChatEnded,
     runnerSetupKey: (laneId) => runnerSetupKey(runtime, laneId),
@@ -6758,6 +6800,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
       access: async () => ({ enabled: await cloudAccessEnabled(credentials) }),
     },
     approvePhoneStart,
+    cloudUseHost,
     status: verbs.status,
     runnerStatus: verbs.runner_status,
     registerRunnerMembershipForSend,
@@ -7464,6 +7507,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     return { linux: stateOf("linux"), mac: stateOf("mac") };
   };
   const chatService = runtime.agentChatService ?? null;
+  chatService?.setCloudUseHost?.(cloud.cloudUseHost);
   const cloudApprovals = buildCloudChatApprovals(runtime);
   // Route cards through the cross-project owning-chat locator when available.
   const requestChatInput: CardRequestChatInput | null = cloudApprovals
@@ -7867,8 +7911,12 @@ export function getAdeActionDomainServices(
     file: () => toService(buildFileDomainService(runtime)),
     pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
-      create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
-        return runtime.ptyService.create(args, parseSessionInputOrigin(inputOrigin) ? { openingSubmit: { origin: "desktop" } } : undefined);
+      async create({ inputOrigin, ...args }: PtyCreateArgs & { inputOrigin?: unknown }) {
+        const typed = parseSessionInputOrigin(inputOrigin) != null;
+        const created = await runtime.ptyService.create(args, typed ? { openingSubmit: { origin: "desktop" } } : undefined);
+        const prompt = args.runtimeCliLaunch?.initialPrompt;
+        if (typed && prompt) runtime.agentChatService?.noteCliPersonText?.({ sessionId: created.sessionId, text: prompt });
+        return created;
       },
       async sendToSession({ inputOrigin, ...args }: PtySendToSessionArgs & { inputOrigin?: unknown }) {
         if (args.attachments?.length && !runtime.agentChatService) throw new Error("Agent chat service not available.");
@@ -7877,8 +7925,8 @@ export function getAdeActionDomainServices(
           ? await runtime.agentChatService.expandCliContinuation(args)
           : args.text;
         const result = await runtime.ptyService.sendToSession({ ...args, text }, undefined, trustedInputOrigin ? "desktop" : undefined);
-        if (trustedInputOrigin && (args.expandMentions || args.attachments?.length) && args.text.includes("@cloud:")) {
-          runtime.agentChatService?.recordCliPersonCloudMentions?.({ sessionId: args.sessionId, text: args.text });
+        if (trustedInputOrigin && (args.expandMentions || args.attachments?.length)) {
+          runtime.agentChatService?.noteCliPersonText?.({ sessionId: args.sessionId, text: args.text });
         }
         return result;
       },

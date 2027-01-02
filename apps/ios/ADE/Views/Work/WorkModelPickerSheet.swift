@@ -473,6 +473,8 @@ struct WorkModelPickerSheet: View {
   /// A tap on an ADE Free Model in a chat that reports to its parent: the reason, nothing picked.
   @State private var blockedFreeModelNotice = false
   @State private var showsCloudPlans = false
+  /// The API keys page, opened from a picker banner with the matching sheet.
+  @State private var apiKeysRequest: WorkApiKeysRequest?
   /// Incremented by the fleet observer only when the target remote host's
   /// connected boolean actually flips, so reconnect retries fire without
   /// re-rendering on unrelated fleet updates.
@@ -1102,6 +1104,26 @@ struct WorkModelPickerSheet: View {
     .sheet(isPresented: $showsCloudPlans) {
       CloudPaneSheet(syncService: syncService)
     }
+    .sheet(item: $apiKeysRequest, onDismiss: {
+      guard let place = payers.place else { return }
+      Task { await payers.refresh(place, host: payers.keyHost, using: syncService, force: true) }
+    }) { request in
+      NavigationStack {
+        SettingsApiKeysPage(
+          syncService: syncService,
+          keyHost: apiKeysHost,
+          preset: request.console ? .openCodeConsole : nil,
+          nativePreset: request.native,
+          forCloud: request.forCloud,
+          keyPlace: request.sheetPlace
+        )
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("Done") { apiKeysRequest = nil }
+          }
+        }
+      }
+    }
     .sheet(item: $consentModel) { model in
       WorkFreeModelsGateSheet(modelId: model.id, modelName: model.displayName) {
         if let failure = await cloudSaveFreeModelsAnswer(CloudSponsoredState.granted) { return failure }
@@ -1700,6 +1722,61 @@ struct WorkModelPickerSheet: View {
     }.padding().frame(maxWidth: .infinity, maxHeight: .infinity))
   }
 
+  /// The computer that can read the agents' own keys. A personal-computer chat
+  /// uses the host that reported that computer's key, including a local key that differs.
+  private var apiKeysHost: ProviderAccountsHost? {
+    if payers.place?.isCloud != true, let host = payers.keyHost { return host }
+    if syncService.providerAccountsConnected, syncService.supportsRemoteAction("ai.listAccountProviderApiKeys") {
+      return syncService
+    }
+    return payers.keyHost
+  }
+
+  /// A ready key says "Use …". A missing or blocked key names the one fix.
+  private func keyBannerAction(_ page: WorkPayerHarness, source: WorkPayerSource) -> (label: String, action: () -> Void)? {
+    guard source.kind == .account else { return nil }
+    let block = shownPayer?.block ?? source.block
+    guard block?.kind == .mode || block?.kind == .cliOnly else { return nil }
+    if let key = page.sources.first(where: { $0.kind == .key }) {
+      // The agent's own key, not another key that shares its tab.
+      let option = key.options.first { $0.kind == .key }
+      if let option, option.block == nil, option.selection.keyVersion != nil {
+        return ("Use \(key.label)", { selectedProviderTabKey = Self.payerTab(key.id) })
+      }
+      if let option, let label = option.block?.actionLabel, option.block?.kind != .checking {
+        return (label, { openPayerFix(page, source: key, option: option) })
+      }
+    }
+    guard let provider = page.addKey else { return nil }
+    return (WorkPayerBlock.addApiKey, { presentApiKeys(native: provider) })
+  }
+
+  /// A key opens its own sheet on the API keys page. On/off and other blocks stay in Settings.
+  private func openPayerFix(_ page: WorkPayerHarness, source: WorkPayerSource, option: WorkPayerOption?) {
+    let block = option?.block ?? source.block
+    if source.kind == .key, block?.kind != .off,
+       let provider = NativeApiKeyProvider(rawValue: source.id), provider != .copilot {
+      presentApiKeys(native: provider)
+      return
+    }
+    if page.harness == .opencode, block?.kind == .missing, option == nil,
+       source.id == "opencode" || source.id == "opencode-go" {
+      presentApiKeys(console: true)
+      return
+    }
+    let sync = syncService
+    dismiss()
+    // Settings can't open over a sheet that still closes.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sync.settingsPresented = true }
+  }
+
+  private func presentApiKeys(native: NativeApiKeyProvider? = nil, console: Bool = false) {
+    apiKeysRequest = WorkApiKeysRequest(
+      native: native, console: console, forCloud: payers.place?.isCloud == true,
+      placeName: payers.place?.name, scopeKey: payers.place?.machineKey
+    )
+  }
+
   /// When the user picks a valid, unblocked account or key in `WorkPayerBar`
   /// while the currently active model is already listed under that payer,
   /// commit it immediately (without dismissing the sheet) so closing the picker
@@ -1764,21 +1841,21 @@ struct WorkModelPickerSheet: View {
           shownPayers["\(page.harness.rawValue)|\(source.id)"] = next.selection
           commitShownPayerIfActiveModelMatches(next, in: page)
         },
-        onShowKey: page.sources.first { $0.kind == .key }.map { key in
-          (label: "Show \(key.label)", action: { selectedProviderTabKey = Self.payerTab(key.id) })
-        },
+        onShowKey: keyBannerAction(page, source: source),
         onRetryMachineMetadata: {
           Task { await payers.refreshMachineMetadata(using: syncService, force: true) }
         },
-        onSettings: {
-          let sync = syncService
-          dismiss()
-          // Settings can't open over a sheet that still closes.
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { sync.settingsPresented = true }
-        }
+        onSettings: { openPayerFix(page, source: source, option: shownPayer) }
       )
       .padding(.horizontal, 12)
       .padding(.bottom, 8)
+    } else if let page = payerPage, let provider = page.addKey,
+              !page.sources.contains(where: { $0.kind == .key }) {
+      // The empty key tab is gone. A personal-computer chat still needs a way to add the key.
+      Button(WorkPayerBlock.addApiKey) { presentApiKeys(native: provider) }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     } else if let grokState = grokBillingState, let onSelectGrokBilling {
       let stagedState = grokState.resolveStaged(stagedGrokBilling)
       let selectedMode: WorkGrokBillingBar.SelectedMode = {
@@ -2689,6 +2766,21 @@ struct WorkModelPickerSheet: View {
 
 // MARK: - Accounts and keys
 
+/// What the picker asked the API keys page to open.
+private struct WorkApiKeysRequest: Identifiable {
+  var native: NativeApiKeyProvider?
+  var console = false
+  var forCloud = false
+  var placeName: String? = nil
+  var scopeKey: String? = nil
+  var id: String { native?.rawValue ?? (console ? "opencode" : "keys") }
+  var sheetPlace: AccountProviderApiKeySheet.Place {
+    if forCloud { return .init(name: Brand.cloudName, scopeKey: IntegrationWhereScope.cloudKey, isCloud: true) }
+    guard let scopeKey else { return .init() }
+    return .init(name: placeName ?? "this computer", scopeKey: scopeKey, isCloud: false)
+  }
+}
+
 /// Grok Build billing switcher for an open chat's model picker
 /// (mirrors Desktop `ModelPickerContent.tsx` `grok-billing-switcher`).
 private struct WorkGrokBillingBar: View {
@@ -2839,7 +2931,7 @@ private struct WorkPayerBar: View {
   let source: WorkPayerSource
   let shown: WorkPayerOption?
   let onShow: (WorkPayerOption) -> Void
-  /// For a plan that needs a key in Cloud chat: opens the key's tab, and picks nothing.
+  /// For a plan that needs a key in Cloud chat: uses a ready key, or opens the fix. Picks nothing.
   let onShowKey: (label: String, action: () -> Void)?
   var onRetryMachineMetadata: (() -> Void)? = nil
   let onSettings: () -> Void

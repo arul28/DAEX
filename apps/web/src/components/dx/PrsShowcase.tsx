@@ -146,7 +146,7 @@ export function PrsShowcase({ bare }: { bare?: boolean }) {
 
   if (mode === "stack") {
     return (
-      <div ref={sectionRef}>
+      <div ref={sectionRef} data-ade-analytics-section="prs">
         <Container className="pb-[clamp(48px,6vw,80px)] pt-[clamp(56px,8vw,112px)]">
           {title}
           <ol className={cn("flex flex-col gap-10", !bare && "mt-8")}>
@@ -173,7 +173,7 @@ export function PrsShowcase({ bare }: { bare?: boolean }) {
 
   const pin = mode === "pin";
   return (
-    <div ref={sectionRef} className={cn("relative", pin && "h-[300svh]")}>
+    <div ref={sectionRef} data-ade-analytics-section="prs" className={cn("relative", pin && "h-[300svh]")}>
       <div className={cn("relative", pin ? "sticky top-0 flex h-[100svh] flex-col justify-start pb-5 pt-[calc(var(--dx-nav-h)+20px)]" : "pb-[clamp(48px,6vw,80px)] pt-[clamp(56px,8vw,112px)]")}>
         <Container>
           <div ref={headRef} className={bare ? undefined : "dx-glide"}>

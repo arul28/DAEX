@@ -1,5 +1,6 @@
 import { useAccountProjectList } from "../../state/accountProjectListStore";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { captureError } from "../../../shared/sentry/capture";
 import type {
@@ -371,6 +372,8 @@ export function useDraftMachineRouting({
   // A draft with no pick of its own starts where "Start on" says.
   const defaultMachineId = startOnMachineId?.trim() || boundMachineId;
   const desiredMachineId = initialDraftMachineId?.trim() || defaultMachineId;
+  // DAEX Cloud is the tab's own machine and never one of the rows below.
+  const cloudTab = boundMachineId === ADE_CLOUD_MACHINE_ID;
   const routingInputKey = JSON.stringify([projectBinding?.key ?? null, desiredMachineId]);
   /**
    * Whether the BOUND machine's lane list has actually been read. That list is
@@ -481,6 +484,9 @@ export function useDraftMachineRouting({
     // machine every time the composer is replaced by a selected session.
     if (!enabled) return;
     if (machineOptions.some((option) => option.id === machineId)) return;
+    // Moving a Cloud tab's draft to a computer that only looks alike (the same
+    // folder name) would leave it with no prompt box at all.
+    if (cloudTab && machineId === ADE_CLOUD_MACHINE_ID) return;
     // Preserve a persisted foreign choice only while the asynchronous catalog
     // is still loading. Once the catalog resolves (including a failed probe),
     // the local/bound machine is the safe fallback instead of leaving the
@@ -498,6 +504,7 @@ export function useDraftMachineRouting({
   }, [
     boundMachineId,
     chooseMachine,
+    cloudTab,
     connectionCatalogResolved,
     defaultMachineId,
     enabled,
@@ -716,7 +723,7 @@ export function useDraftMachineRouting({
 
   const executionBinding = useMemo<OpenProjectBinding | null>(() => {
     if (!selectedMachine) {
-      return machineOptions.length === 0 ? projectBinding : null;
+      return machineOptions.length === 0 || (cloudTab && machineId === ADE_CLOUD_MACHINE_ID) ? projectBinding : null;
     }
     if (selectedMachine.isBound) return projectBinding;
     const unionBinding = crossMachineLanesByMachineId[selectedMachine.id]?.binding ?? null;
@@ -751,8 +758,10 @@ export function useDraftMachineRouting({
       iconDataUrl: remoteProject.icon?.dataUrl ?? null,
     };
   }, [
+    cloudTab,
     connectionSnapshot,
     crossMachineLanesByMachineId,
+    machineId,
     machineOptions.length,
     projectBinding,
     selectedMachine,

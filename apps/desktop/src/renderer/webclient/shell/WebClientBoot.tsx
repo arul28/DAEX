@@ -14,6 +14,8 @@ import { createAccountNamespace } from "../adapter/account";
 import {
   captureWebClientOpened,
   captureWebPreConnectStep,
+  captureWebSitePrompt,
+  noteWebClientHumanInteraction,
   webGravityAttribution,
   webSignupAnonId,
   webSignupAttribution,
@@ -21,10 +23,18 @@ import {
   webSignupSource,
 } from "../preConnectAnalytics";
 import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
-import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
-import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
+import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams, takeCloudLink } from "./cloudPlanLink";
+import { clearGithubCloudConnectIntent, clearGithubReturnStash, githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingPage, readPendingTarget, stashPendingPage, stashPendingTarget } from "./pendingTarget";
 import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
+import {
+  bindSitePrompts,
+  sitePromptSignInDue,
+  spendSitePromptSignIn,
+  takeSitePromptArrival,
+  waitingSitePrompt,
+  type WaitingSitePrompt,
+} from "../../lib/sitePromptArrival";
 import { parseCloudCode } from "../../../../../account-directory/src/cloud/inviteCode";
 import { ProgressScreen, ScreenShell } from "./ScreenShell";
 import { reportWebBootError } from "./WebBootErrorBoundary";
@@ -48,10 +58,39 @@ function handoffSignupSurface(search: string): "desktop" | "cli" | null {
 }
 
 /**
+ * The sign-in picked on daex.dev, which the card starts by itself, once. A
+ * page that came back from it starts nothing: it shows how that ended.
+ */
+function sitePromptAutoStart(prompt: WaitingSitePrompt | null, cameBack: boolean): ClerkSignInSetup["autoStart"] {
+  if (!prompt?.trusted || !prompt.signIn) return undefined;
+  const method = prompt.signIn;
+  const ended = (how: "sign_in_failed" | "sign_in_cancelled") => captureWebSitePrompt({ outcome: how, signIn: method }, null);
+  // Opened again without a return: the person pressed Back there, or closed it.
+  if (prompt.signInStarted && !cameBack) ended("sign_in_cancelled");
+  return {
+    method,
+    due: !cameBack && sitePromptSignInDue(prompt) != null,
+    spend: () => {
+      if (!spendSitePromptSignIn(prompt.id)) return false;
+      // The person wrote and pressed on daex.dev: the steps held for a human go out before the page leaves.
+      noteWebClientHumanInteraction();
+      captureWebSitePrompt({ outcome: "sign_in_started", signIn: method }, null);
+      return true;
+    },
+    ended,
+  };
+}
+
+/**
  * DAEX's own sign-in card for the signed-out page. Undefined when this build
  * has no Clerk configuration; the card then shows its one button.
  */
-function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: boolean, landingUrl: string): ClerkSignInSetup | undefined {
+function webClerkSignInSetup(
+  accountClient: BrowserAccountClient,
+  resumeOAuth: boolean,
+  landingUrl: string,
+  autoStart: ClerkSignInSetup["autoStart"],
+): ClerkSignInSetup | undefined {
   const fapiBase = accountClient.clerkFrontendApiBase();
   if (!fapiBase) return undefined;
   return {
@@ -61,6 +100,7 @@ function webClerkSignInSetup(accountClient: BrowserAccountClient, resumeOAuth: b
     oauthReturnUrl: `${window.location.origin}${WEB_CLIENT_SIGN_IN_RETURN_PATH}`,
     resumeOAuth,
     landingUrl,
+    ...(autoStart ? { autoStart } : {}),
     signupOrigin: {
       surface: "web_client",
       promoCode: pendingPromoCode,
@@ -239,6 +279,14 @@ export function WebClientBoot() {
       }
 
       const resumeOAuth = path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
+      const sitePromptArrival = takeSitePromptArrival();
+      // What the person just asked for on daex.dev goes before whatever waited from earlier: a link, a page, a plan or a return from GitHub.
+      if (sitePromptArrival?.trusted) {
+        stashPendingTarget(null);
+        takeCloudLink();
+        clearGithubReturnStash();
+        clearGithubCloudConnectIntent();
+      }
       if (signInRoute) window.history.replaceState(null, "", WELCOME_PATH);
       // A link in this URL replaces any stored one. A stored link keeps its own
       // age, so revisiting DAEX Web does not keep an abandoned link alive.
@@ -290,6 +338,7 @@ export function WebClientBoot() {
         if (linkInUrl && !pendingTarget) stashPendingPage(landingUrl);
         if (inviteInUrl) holdPendingInvite(inviteInUrl, { linked: true });
         captureWebClientOpened(null);
+        if (sitePromptArrival) captureWebSitePrompt({ outcome: "arrived", trusted: sitePromptArrival.trusted }, null);
         // Prune any previous account's cached catalogs and account-owned
         // environments in parallel with loading the sign-in screen, without
         // loading the full sync client.
@@ -309,18 +358,26 @@ export function WebClientBoot() {
         const linkWaiting = (pendingTarget ?? readPendingTarget() ?? readPendingPage()) != null || peekCloudLink() != null;
         // The sign-in came back and failed: the card says why.
         const callbackFailure = wasCallback && snapshot.state === "auth_expired" ? snapshot.message : null;
-        const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl);
+        const sitePrompt = waitingSitePrompt(null);
+        const cameBack = resumeOAuth || wasCallback || new URL(landingUrl).searchParams.has("githubAuth");
+        const clerk = webClerkSignInSetup(accountClient, resumeOAuth, landingUrl, sitePromptAutoStart(sitePrompt, cameBack));
+        const subtitle = sitePrompt
+          ? sitePrompt.trusted ? "Your prompt is saved. Sign in to build it." : "Your prompt opens after you sign in."
+          : undefined;
         captureWebPreConnectStep("gate_viewed", null);
         setPhase({
           kind: "signed-out",
           SignIn: function SignIn() {
-            return <WebSignInScreen linkWaiting={linkWaiting} clerk={clerk} callbackFailure={callbackFailure} invite />;
+            return <WebSignInScreen linkWaiting={linkWaiting} subtitle={subtitle} clerk={clerk} callbackFailure={callbackFailure} invite />;
           },
         });
         return;
       }
 
-      if (codeInUrl?.kind === "invite") {
+      if (snapshot.userId) bindSitePrompts(snapshot.userId);
+      if (sitePromptArrival) captureWebSitePrompt({ outcome: "arrived", trusted: sitePromptArrival.trusted }, snapshot.userId);
+      // A prompt on its way to Home keeps the page: the invite is then entered as it is after a sign-in.
+      if (codeInUrl?.kind === "invite" && !sitePromptArrival?.trusted) {
         window.history.replaceState(null, "", `/settings?tab=general&invite=${codeInUrl.code}`);
       } else if (codeInUrl) {
         // `PendingInviteRedeemer` enters it once the account reads, and says what happened.

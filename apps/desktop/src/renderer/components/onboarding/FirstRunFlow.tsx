@@ -12,7 +12,6 @@ import {
   EXTERNAL_SESSION_PROVIDER_LABELS,
   type ExternalSessionProvider,
   type OnboardingProjectCandidate,
-  type OnboardingProjectDiscovery,
 } from "../../../shared/types";
 import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ONBOARDING_CHAT_WINDOW_DAYS, ONBOARDING_CHAT_WINDOW_MS } from "../../../shared/onboardingChatWindow";
@@ -35,6 +34,8 @@ import { FirstRunGithubStrip, useFirstRunGithub } from "./FirstRunGithubStrip";
 import { accountInitials, useAccountStatus } from "../../lib/account";
 import type { AdeAccountStatus } from "../../../shared/types";
 import { firstRunAgents } from "./firstRunAgentModel";
+import { prefetchOnboardingDiscovery } from "./onboardingDiscovery";
+export { prefetchOnboardingDiscovery } from "./onboardingDiscovery";
 import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import "./firstRunWelcome.css";
@@ -108,26 +109,6 @@ export function FirstRunWelcome({
       </div>
     </div>
   );
-}
-
-/**
- * One discovery per setup run, started as early as the flow knows it will
- * need it, so "Bring your projects in" usually opens with its list already
- * there. `fresh` starts over (a replay from the help menu).
- */
-let discoveryPromise: Promise<OnboardingProjectDiscovery> | null = null;
-
-export function prefetchOnboardingDiscovery(options: { fresh?: boolean } = {}): Promise<OnboardingProjectDiscovery> | null {
-  const discover = window.ade.app.discoverOnboardingProjects;
-  // The hosted web client has no local folders to discover.
-  if (!isAdeAvailable(discover)) return null;
-  if (options.fresh || !discoveryPromise) {
-    discoveryPromise = discover().catch((error: unknown) => {
-      discoveryPromise = null;
-      throw error;
-    });
-  }
-  return discoveryPromise;
 }
 
 type DiscoveryState =

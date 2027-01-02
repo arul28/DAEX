@@ -33,6 +33,9 @@ export function lastFailure(events: readonly AgentChatEventEnvelope[], sessionId
   return policy;
 }
 
+/** Asking a connected computer that doesn't answer can take minutes. Until it does, the keys are "unknown". */
+const KEYS_UNKNOWN_AFTER_MS = 15_000;
+
 export function useCloudKeyStatus(scope: string | null) {
   const account = useAccountScope();
   const [tick, setTick] = useState(0);
@@ -48,16 +51,22 @@ export function useCloudKeyStatus(scope: string | null) {
       const id = ++request;
       const stamp = accountReadStamp();
       void readCloudKeys().catch(() => null).then((rows) => {
-        if (id !== request || !isAccountReadCurrent(stamp)) return;
+        if (id !== request) return;
+        // The account was read again meanwhile: without a new read the status stays "loading".
+        if (!isAccountReadCurrent(stamp)) return refresh();
         setKeys({ scope: readKey, saved: rows });
       });
     };
     refresh();
+    const slow = window.setTimeout(() => {
+      setKeys((current) => current?.scope === readKey ? current : { scope: readKey, saved: null });
+    }, KEYS_UNKNOWN_AFTER_MS);
     window.addEventListener("focus", refresh);
     const off = window.ade.cloud?.onCloudSignInChanged?.(refresh);
     const logins = window.ade.providerLogins?.onChanged?.(refresh);
     return () => {
       logins?.();
+      window.clearTimeout(slow);
       request++;
       off?.();
       window.removeEventListener("focus", refresh);

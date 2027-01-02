@@ -866,9 +866,11 @@ export const homeComposerDraftStore = {
 // list. Nothing waits on a toast the person might miss.
 subscribeHomePromptHandoffExpired((handoff) => {
   const store = useHomeComposerDraftStore.getState();
-  const typed = store.draft.trim().length > 0 || store.attachments.length > 0;
   const merged = mergeAttachments(store.attachments, [...handoff.attachments]);
   const restoredText = renumberAttachmentTokens(handoff.text, handoff.attachments, merged);
+  // Home keeps the sent words until their chat has them: still there, they must not come back twice.
+  const kept = store.draft.trim() === restoredText.trim();
+  const typed = !kept && (store.draft.trim().length > 0 || store.attachments.length > 0);
   const destination = handoff.homeDestination;
   if (!typed && destination) useHomeComposerDraftStore.setState({ destination, restoredDestination: destination });
   if (handoff.launch.connection && !handoff.launch.connectionDefaultModelId && handoff.modelId && !store.requestedModelId) {
@@ -877,9 +879,11 @@ subscribeHomePromptHandoffExpired((handoff) => {
       : handoff.launch.pick?.kind === "local" ? "local" : machineKey, {
       connection, machineKey: machineKey ?? null, by: "person", ...(presetId ? { presetId } : {}),
     });
+  } else if (!typed && !handoff.launch.connection && handoff.launch.executionDestination === "cloud" && handoff.modelId && !store.requestedModelId) {
+    store.requestModel(handoff.modelId);
   }
   store.setAttachments(merged);
-  store.setDraft(store.draft.trim() ? `${store.draft}\n\n${restoredText}` : restoredText);
+  store.setDraft(typed && store.draft.trim() ? `${store.draft}\n\n${restoredText}` : restoredText);
   showToast({
     tone: "warning",
     title: "Your prompt didn't send",

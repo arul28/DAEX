@@ -1,5 +1,5 @@
 import React from "react";
-import { Claude, Codex, Cursor, GithubCopilot, Kimi, OpenCode, Qwen } from "../../lib/lobeIcons";
+import { Claude, Codex, GithubCopilot, Grok, Kimi, OpenCode, Qwen } from "../../lib/lobeIcons";
 import type { TerminalToolType } from "../../../shared/types";
 import { cn } from "../ui/cn";
 import { toneText } from "../lanes/laneDesignTokens";
@@ -100,12 +100,11 @@ export const KimiLogo: React.FC<LogoProps> = ({ size = 16, className }) => (
   <Kimi.Color size={size} className={lobeMarkClass(cn(className, "ade-mark-kimi"))} />
 );
 
-// Grok Build retains the Cursor cube, in plain text colour as on grok.com/build.
-// Individual Grok models keep their own mark.
+// Grok's own mark, in plain text colour as on grok.com/build.
 export const GrokLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (
   appearance === "provider-mark"
-    ? <Cursor size={size} className={lobeMarkClass(className)} style={{ color: "var(--color-fg)" }} />
-    : <Cursor.Avatar size={size} className={lobeMarkClass(className)} />
+    ? <Grok size={size} className={lobeMarkClass(className)} style={{ color: "var(--color-fg)" }} />
+    : <Grok.Avatar size={size} className={lobeMarkClass(className)} />
 );
 
 const DroidToolLogo: React.FC<LogoProps> = ({ size = 16, className, appearance }) => (

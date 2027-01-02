@@ -1,10 +1,10 @@
 import { useEffect } from "react";
 import { ShieldCheck } from "@phosphor-icons/react";
 
+import { BRAND } from "../../../shared/brand";
 import { PRIVACY_CHANGES_URL } from "../../../shared/legalLinks";
 import { openExternalUrl } from "../../lib/openExternal";
 import { markPrivacyPolicyNoticeSeen, privacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
-import { BRAND } from "../../../shared/brand";
 import { dismissToast, showToast } from "./toast/toastStore";
 
 const PRIVACY_POLICY_TOAST_ID = "privacy-policy-updated";

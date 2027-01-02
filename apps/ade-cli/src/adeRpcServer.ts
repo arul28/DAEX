@@ -8737,10 +8737,13 @@ async function runTool(args: {
       scopeAccessDenied("Turn trigger reports are private to the owner's devices.", "run_ade_action:usage.getTurnUsageSummary");
     }
     // `inputOrigin` names the desktop a person is talking from, and show
-    // requests follow it. Only a user client may say where that person is.
+    // requests follow it. It also says a person typed the text that comes with
+    // it, which can let a start go with no card (a `@cloud:` tag): so, as for
+    // `sentByUser`, only the desktop may say it, never a plain `ade` shell.
     // Only the DAEX app of this computer may say that the person is here.
-    const claimedOrigin = agentCaller ? null : parseSessionInputOrigin(providedObjectArgs.inputOrigin);
-    const baseObjectArgs = agentCaller && "inputOrigin" in providedObjectArgs
+    const notDesktop = !mayUseUserOnlyActions(session);
+    const claimedOrigin = notDesktop ? null : parseSessionInputOrigin(providedObjectArgs.inputOrigin);
+    const baseObjectArgs = notDesktop && "inputOrigin" in providedObjectArgs
       ? (({ inputOrigin: _notADesktop, ...agentArgs }) => agentArgs)(providedObjectArgs)
       : claimedOrigin?.local && !mayUseThisDesktopOnlyActions(session)
         ? { ...providedObjectArgs, inputOrigin: { ...claimedOrigin, local: false } }
@@ -9840,7 +9843,7 @@ async function runTool(args: {
     // scalar `arg` object, or positional `argsList[0]`).
     let dispatchArgsList = argsList;
     let dispatchScalarArg: unknown = toolArgs.arg;
-    if (agentCaller) {
+    if (notDesktop) {
       const first = dispatchArgsList ? dispatchArgsList[0] : dispatchScalarArg;
       if (isRecord(first) && "inputOrigin" in first) {
         const { inputOrigin: _untrusted, ...clean } = first;

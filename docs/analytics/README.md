@@ -21,7 +21,7 @@ brain event is declared but never captured, or a dashboard in
 | Source | Events | Declared in |
 |---|---|---|
 | Desktop, brain, CLI, hosted web client | `ade_*` | `PRODUCT_ANALYTICS_EVENTS`, `apps/desktop/src/shared/types/productAnalytics.ts`; properties allowlisted in `productAnalyticsPolicy.ts` |
-| Hosted web client before a computer connects | `ade_app_opened` (`source: web_client_boot`), `ade_feature_used` (`feature: onboarding`, `action: web_gate_viewed` / `web_signed_in` / `web_no_machine` / `web_machine_picked` / `web_cloud_started`, plus zero-machine fallback for Focus Home, Tour, and Publish funnel steps, `source: web_pre_connect`) | `apps/desktop/src/renderer/webclient/preConnectAnalytics.ts` (its own closed list), sent from the browser through `app.ade-app.dev/_t/batch/` (`webclient/public/_worker.js`) |
+| Hosted web client before a computer connects | `ade_app_opened` (`source: web_client_boot`), `ade_feature_used` (`feature: onboarding`, `action: web_gate_viewed` / `web_sign_in` / `web_signed_in` / `web_no_machine` / `web_machine_picked` / `web_cloud_started`, plus zero-machine fallback for Focus Home, Tour, and Publish funnel steps, `source: web_pre_connect`) | `apps/desktop/src/renderer/webclient/preConnectAnalytics.ts` (its own closed list), sent from the browser through `app.ade-app.dev/_t/batch/` (`webclient/public/_worker.js`) |
 | In-app surveys (desktop and web) | `survey shown`, `survey dismissed`, `survey sent` | the same list; sent by `main/services/analytics/surveyService.ts` on desktop and `apps/account-directory/src/surveys/analytics.ts` (via `webclient/adapter/surveys.ts`) on hosted web |
 | iOS | `ade_mobile_*` | `ADEAnalyticsEventName`, `apps/ios/ADE/Services/ProductAnalytics.swift` |
 | Marketing site | `ade_marketing_*` | `MARKETING_ANALYTICS_EVENTS`, `apps/web/src/lib/marketingAnalytics.ts` |
@@ -47,7 +47,8 @@ before touching storage or flushing, and its edge proxy (`/_t/batch/` in
 `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode`, `Content-Type: application/json`,
 bot/impossible user-agent checks, and Cloudflare bot signals. It sends
 `surface: web`, `client: web`, `is_internal` (a development build, or a browser
-marked with `?ade_internal=1`), at most 20 events per browser a day with a
+marked with `?ade_internal=1`), at most 20 events per browser a day
+(20 more for the key steps, `KEY_STEP_ACTIONS`) with a
 dedupe window per step, signed out under an anonymous browser id with no person
 profile, signed in under the account hash. It is production-only
 (`app.ade-app.dev` / `app.daex.dev`, `VITE_POSTHOG_PROJECT_TOKEN` from
@@ -438,6 +439,37 @@ them in PostHog and update this list in the same branch.
   deploy by design. Baseline before it: about 5% of real site visitors
   pressed the download CTA (4 of about 85 real non-`/open` viewers on
   2026-11-30). Read conversion on the "Homepage cloud CTA" card.
+- **Which way people sign in on the web, and why it fails** is counted from the
+  first web client deploy after 2027-01-02 (`action: web_sign_in`, with
+  `auth_method`, `outcome`, `reason` and `error_code`). Before it, only the card
+  being seen and a finished sign-in were.
+- **Key steps keep their own room** in each daily limit from the same release:
+  40 a computer, 20 a browser, and on iPhone their own limits. Before it, a busy
+  day's screens could use up the limit, so a missing prompt, sign-in or error on
+  a heavy user's day may only be a dropped event.
+- **People and install charts leave out** signed-out iPhones with no App Store
+  receipt (`distribution: unknown`, mostly Apple's test phones: 94 of 107 in the
+  30 days to 2027-01-02) and DAEX Cloud computers (`ade_cloud`), for past weeks
+  too, so they step down everywhere at once. Do the same in a query of your own.
+- **Home page sections, unnamed link clicks, live demo use and active time**
+  are counted from the first site deploy after 2027-01-01
+  (`marketingEngagement.ts`). Before it, scroll depth can only be guessed from
+  heatmap positions.
+- **The hero prompt box test** runs from the first site deploy after
+  2027-01-02 on the home page, `/free`, `/cloud` and `/ios-apps`.
+  `apps/web/index.html` picks `box` or `classic` once per browser, 50/50,
+  before first paint (`apps/web/src/lib/homeBox.ts`; `classic` when storage is
+  off), and every site event then carries `home_box_group`. The exposure is
+  `ade_marketing_prompt_box` with `action: seen`, in both groups, with the page
+  in `screen`. The server's `ade_signed_up` and the app's events do not carry the
+  group: compare them per person, as the "Hero test" cards do, since the web app
+  links the site's anonymous id (`daex_aid`) to the account at sign-up. A
+  visitor with site analytics off sends nothing and has no such link. A
+  sign-up from the box keeps `signup_entry: site_cloud_cta`, the same value as
+  the classic cloud button, so tell them apart by the group. The box's words never
+  reach an event: they wait in the browser for 7 days at most (`homePrompt.ts`)
+  and go to the web app after the `#` of the address
+  (`apps/desktop/src/shared/sitePrompt.ts`).
 - **`ade_signed_up` has `signup_surface`, `signup_source` and
   `signup_entry`** from the first account-directory deploy after 2026-11-30;
   earlier sign-ups, and reconcile backfills, have none or `unknown`. Desktop

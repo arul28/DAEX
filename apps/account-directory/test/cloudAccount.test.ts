@@ -5788,23 +5788,23 @@ describe("ADE Cloud account data and event wakes", () => {
         { id: "chat:iphone:chat_9", scope: "chat", os: "iphone", target: "chat_9", label: "Checkout test", createdAt: 3000 },
       ],
     });
-    // An older app's save of its own field passes through and leaves the rules untouched.
-    expect((await save({ machinesPerDay: 5 })).status).toBe(200);
-    expect(await limits()).toMatchObject({
-      machinesPerDay: 5,
-      alwaysAllow: [
-        { id: "project:linux:github.com/acme/widgets", scope: "project", os: "linux" },
-        { id: "all:mac", scope: "all", os: "mac" },
-        { id: "chat:iphone:chat_9", scope: "chat", os: "iphone" },
-      ],
-    });
+    const ids = async () => ((await limits()).alwaysAllow as Row[]).map((rule) => rule.id);
+    const allLinux = { scope: "all", os: "linux", target: null, label: null, createdAt: 9000 };
+    // A "no" ends every Linux yes. An old list can't bring one back, not even after the "no" became "ask", and whatever its rules' times say. An older app's own field changes neither.
+    for (const [change, linuxRefusedAt] of [[{ alwaysAllow: rules, linuxRefusedAt: 5000 }, 5000], [{ alwaysAllow: [...rules, allLinux], linuxLastNoAt: 5000 }, 5000], [{ machinesPerDay: 5 }, 5000], [{ alwaysAllow: rules, linuxRefusedAt: null }, null], [{ alwaysAllow: [...rules, allLinux] }, null]] as Array<[Row, number | null]>) {
+      expect((await save(change)).status).toBe(200);
+      // Older computers read the stored item itself: no Linux rule there either.
+      expect([await ids(), String((stored as Row | null)?.value).includes('"os":"linux"')]).toEqual([["all:mac", "chat:iphone:chat_9"], false]);
+      expect(await limits()).toMatchObject({ linuxRefusedAt, linuxLastNoAt: 5000 });
+    }
+    // A yes that names that "no" counts, and an older app's next save keeps it.
+    for (const named of [{ linuxLastNoAt: 5000 }, {}]) await save({ alwaysAllow: [rules[1], allLinux], ...named });
+    expect((await ids()).sort()).toEqual(["all:linux", "all:mac"]);
     // Malformed rules are refused with 400.
-    expect((await save({ alwaysAllow: "yes" })).status).toBe(400);
-    expect((await save({ alwaysAllow: [{ scope: "project", os: "linux", target: "" }] })).status).toBe(400);
-    expect((await save({ alwaysAllow: [{ scope: "all", os: "windows", target: null }] })).status).toBe(400);
-    // Removing rules saves cleanly.
-    expect((await save({ alwaysAllow: [] })).status).toBe(200);
-    expect(await limits()).toMatchObject({ alwaysAllow: [], machinesPerDay: 5 });
+    const badRules = [{ scope: "project", os: "linux", target: "" }, { scope: "all", os: "windows", target: null }].map((rule) => ({ alwaysAllow: [rule] }));
+    for (const bad of [{ alwaysAllow: "yes" }, { alwaysAllow: [], linuxRefusedAt: "no" }, ...badRules]) expect((await save(bad)).status).toBe(400);
+    expect((await save({ alwaysAllow: [], linuxRefusedAt: null })).status).toBe(200);
+    expect(await limits()).toMatchObject({ alwaysAllow: [], machinesPerDay: 5, linuxRefusedAt: null });
   });
 
   // A repository renamed on GitHub: its current name also finds what the old name saved (names only, never a value),

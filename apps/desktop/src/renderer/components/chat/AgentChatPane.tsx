@@ -541,6 +541,7 @@ import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } fr
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
 import { ApplePlanComposer } from "./ApplePlanCard";
+import { CloudLaneApprovalComposer } from "./CloudLaneApprovalCard";
 import { PendingInputStack } from "./PendingInputStack";
 import {
   findUserMessageForTurn,
@@ -683,7 +684,7 @@ import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, 
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
 import { homeCloudLaunchOptions, useHomePromptHandoff, type HomeCloudLaunchOptions } from "./useHomePromptHandoff";
 import { HomeSendCover } from "./HomeSendCover";
-import { matchesHomePromptProjectTarget, peekHomePromptHandoff, type HomePromptHandoffTarget } from "../../lib/homePromptHandoff";
+import { clearHomeSendCover, getHomeSendCover, matchesHomePromptProjectTarget, peekHomePromptHandoff, returnHomePromptHandoff, type HomePromptGate, type HomePromptHandoffTarget } from "../../lib/homePromptHandoff";
 import {
   nextStashedPreHandoffDraftId,
   popStashedPreHandoffDraft,
@@ -854,6 +855,7 @@ import {
   useChatLeadStatus,
 } from "../leads/LeadHeaderBadge";
 import { LeadPromotionCard } from "../leads/LeadPromotionCard";
+import { LeadCloudUseChip } from "../leads/LeadCloudUseChip";
 import type { LeadWorkingInfo } from "../leads/LeadWorkingFooter";
 import { askWordsOf, leadChildBinding, OPTIMISTIC_LAUNCH_TTL_MS, setSessionLead, showLaunchedLead } from "../leads/leadApi";
 import { endLeadDraft, launchLeadOf, sendLeadDraft, setLeadDraftMode, type WithLaunchLead } from "../leads/leadDraft";
@@ -20669,7 +20671,12 @@ function AgentChatPaneContent({
           },
         }),
       });
-      if (!confirmed) return;
+      if (!confirmed) {
+        // Nothing was sent: a prompt from Home shows in the draft again, not as on its way.
+        const cover = getHomeSendCover();
+        if (cover?.phase === "submitted") clearHomeSendCover(cover.handoff.id);
+        return;
+      }
       setFreeModelsAdsOff(null);
     }
     if (copyTarget) {
@@ -29692,20 +29699,31 @@ function AgentChatPaneContent({
     ? findPrimaryDraftLane(draftShelfLanes.filter((lane) => lane.laneType == null || lane.laneType === "primary"))
     : null, [homeHandoffWork, adeCloudMode, draftShelfLanes]);
   const homeHandoffSendBlockedReason = payerBlock ?? cloudClaudeBlock ?? sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
-  const homeHandoffReady = hasComposerSurface
-    && !waitingForConnections
-    && (!cloudConnectionTarget || !Object.values(pickerKeys).includes("loading"))
-    && preferencesReady
-    && !loading
-    && !projectTransitionBlocksChat
-    && !busy
-    && (!homeHandoffWork || (
-      hydratedComposerDraftStorageKey === composerDraftStorageKeyValue
-      && draftMachineSelectionReconciled
-      && (adeCloudMode || draftExecutionBinding != null)
-    ))
-    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null)
-    && adeCloudNotice?.checking !== true;
+  // A reason that ends in "…" is a check still running (saved keys, a computer
+  // connecting). The prompt waits for its answer; it is not a refusal.
+  const homeHandoffChecking = homeHandoffSendBlockedReason?.trim().endsWith("…") === true;
+  // The first check that has not passed yet. Every one of them must end on
+  // its own: a read that fails is an answer here, never a wait for window focus.
+  const homeHandoffWaitingFor: HomePromptGate | null = !hasComposerSurface ? "surface"
+    : homeHandoffChecking || adeCloudNotice?.checking === true ? "checking"
+    : waitingForConnections ? "connections"
+    : cloudConnectionTarget && Object.values(pickerKeys).includes("loading") ? "keys"
+    : !preferencesReady ? "models"
+    : loading ? "sessions"
+    : projectTransitionBlocksChat ? "transition"
+    : busy ? "busy"
+    : homeHandoffWork && hydratedComposerDraftStorageKey !== composerDraftStorageKeyValue ? "draft"
+    : homeHandoffWork && (!draftMachineSelectionReconciled || (!adeCloudMode && draftExecutionBinding == null)) ? "machine"
+    // Unknown is never a block (`adeCloudAccountBlock`): the server checks the start, and says why if it can't.
+    : adeCloudMode && adeCloud.account == null && adeCloud.doBlock == null && !adeCloud.accountUnread ? "cloud_account"
+    : null;
+  const homeHandoffReady = homeHandoffWaitingFor === null;
+  /** The person stops waiting for a chat that opens too slowly: their prompt is in Home's box again. */
+  const takeHomePromptBack = (handoffId: string) => {
+    returnHomePromptHandoff(handoffId);
+    rootAppStoreApi.getState().openNewTab();
+    navigate("/work");
+  };
   const prevSelectedSessionIdForStashRef = useRef<string | null>(selectedSessionId);
   const homeHandoffStashKey = `${homeHandoffExecutionBinding?.key ?? projectBinding?.key ?? projectRoot ?? "personal"}\u0000${companionStateKey}`;
   const homeHandoffStashKeyRef = useRef(homeHandoffStashKey);
@@ -29768,7 +29786,8 @@ function AgentChatPaneContent({
       ? target.kind === "personal"
       : homeHandoffTargetsThisTab(target)),
     enabled: homeHandoffWork || homeHandoffPersonal,
-    ready: homeHandoffReady,
+    waitingFor: homeHandoffWaitingFor,
+    parked: homeHandoffWork && !isTileVisible,
     isPersonal: homeHandoffPersonal,
     projectRoot: homeHandoffWork ? (homeHandoffExecutionBinding?.rootPath ?? null) : projectRoot,
     bindingKey: homeHandoffExecutionBinding?.key ?? null,
@@ -32548,6 +32567,7 @@ function AgentChatPaneContent({
         {mcpRefreshChip}
         {pluginErrorsChip}
         {pendingSettingsChip}
+        {chatLead && selectedSessionId ? <LeadCloudUseChip leadChatId={selectedSessionId} /> : null}
         {sessionDelta ? (
           <StatusChip
             tone="neutral"
@@ -32772,6 +32792,17 @@ function AgentChatPaneContent({
               onDecline={() => handleApproval(steeringPendingInput.itemId, "decline")}
               onClose={() => handleApproval(steeringPendingInput.itemId, "cancel")}
             />
+          ) : steeringNativeCard?.kind === "cloud-lane-approval" ? (
+            <CloudLaneApprovalComposer
+              key={`${composerSessionId}:${steeringPendingInput.itemId}`}
+              request={steeringPendingInput.request}
+              card={steeringNativeCard.card}
+              responding={respondingApprovalIds.has(steeringPendingInput.itemId)}
+              error={pendingInputInlineErrorFor(steeringPendingInput.itemId)}
+              chatProvider={selectedSession?.provider ?? null}
+              onAnswer={(answers) => { void handleApproval(steeringPendingInput.itemId, "accept", null, answers); }}
+              onDecline={() => { void handleApproval(steeringPendingInput.itemId, "cancel"); }}
+            />
           ) : <AskQuestionComposer
             key={`${composerSessionId}:${steeringPendingInput.itemId}`}
             chatId={composerSessionId}
@@ -32957,7 +32988,13 @@ function AgentChatPaneContent({
         cover={(
           <AnimatePresence>
             {homeSendCover ? (
-              <HomeSendCover key={homeSendCover.id} text={homeSendCover.text} attachments={homeSendCover.attachments} />
+              <HomeSendCover
+                key={homeSendCover.handoff.id}
+                text={homeSendCover.handoff.text}
+                attachments={homeSendCover.handoff.attachments}
+                appearance={chatAppearanceRootStyle}
+                onBackToHome={homeSendCover.slow ? () => takeHomePromptBack(homeSendCover.handoff.id) : undefined}
+              />
             ) : null}
           </AnimatePresence>
         )}

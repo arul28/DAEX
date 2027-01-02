@@ -24,6 +24,7 @@ import { verifyAgentElementTarget } from "../agentObservation";
 import { runtimeActionFingerprint } from "./grouping";
 import { codedError } from "../codedError";
 import { AdeExpectedError, markExpected } from "../expectedError";
+import { sitePromptHash } from "../sitePrompt";
 import { runtimeActionReplyError } from "../runtimeActionReplyError";
 import { isExpectedOutcome } from "./expectedFailure";
 import { scrubFreeTextThenCut, scrubOutputTail, scrubRecord, scrubRelayPath, scrubString, scrubValue } from "./scrub";
@@ -179,6 +180,29 @@ describe("createSentryEventHooks", () => {
     expect(scrubString("http://127.0.0.1:63287/auth/callback?status=success&ticket=tF7kluHGptk1acMv.SecretPayload")).toBe(
       "http://127.0.0.1:63287/auth/callback?status=success&ticket=[redacted]",
     );
+  });
+
+  it("never sends a prompt typed on daex.dev, wherever its link lands", () => {
+    const hooks = createSentryEventHooks();
+    const words = "Build my secret startup";
+    const hash = sitePromptHash({ id: "prompt-0001", prompt: words, model: null, computer: "linux", signIn: null });
+    const url = `https://app.ade-app.dev/#${hash}`;
+    const sent = JSON.stringify([
+      hooks.beforeSend(errorEvent(`replaceState failed for ${url}`, {
+        tags: { route: `#${hash}` },
+        request: { url },
+        transaction: url,
+        extra: { encoded: encodeURIComponent(url), nested: encodeURIComponent(encodeURIComponent(url)) },
+        debug_meta: { images: [{ type: "sourcemap", code_file: url, debug_id: "1" }] },
+        exception: { values: [{ type: "Error", value: `replaceState failed for ${url}`, stacktrace: { frames: [{ filename: url, abs_path: url }] } }] },
+        breadcrumbs: [{ category: "navigation", data: { from: `/#${hash}`, to: "/" } }],
+      })),
+      hooks.beforeBreadcrumb({ category: "navigation", data: { from: "/", to: `/#${hash}` } }),
+      hooks.beforeSendSpan({ name: `navigate ${url}`, attributes: { "url.full": url } }),
+      hooks.beforeSendLog({ level: "warn", message: `opened ${url}`, attributes: { url } }),
+    ]);
+    expect(sent).toContain("daex_build=[redacted]");
+    expect(sent).not.toContain(hash.slice("daex_build=".length, "daex_build=".length + 12));
   });
 
   it("scrubs spans and breadcrumbs, which never pass beforeSend", () => {

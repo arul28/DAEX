@@ -74,6 +74,7 @@ export function SetupSteps({
           <StepMark state={step.state} />
           <span className="ade-step-title">
             {step.title}
+            {step.state === "done" ? <span className="sr-only"> (done)</span> : null}
             {step.hint ? <span className="ade-step-hint">{step.hint}</span> : null}
           </span>
           {step.action ? <span className="flex shrink-0 items-center gap-1.5">{step.action}</span> : <span />}

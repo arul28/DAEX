@@ -3,7 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowUpRight, Plus } from "@phosphor-icons/react";
 import type { NativeKeyRef, NativeKeySource } from "../../../../../shared/nativeKeyLink";
-import type { NativeKeyProvider } from "../../../../../shared/types/apiCredentials";
+import { parseApiKeyConnectTarget, type NativeKeyProvider } from "../../../../../shared/types/apiCredentials";
 import type { ConnectionId } from "../../../../../shared/connectionPreferences";
 import type { ApiConnection } from "./apiConnection";
 import { ApiConnectionEditor } from "./ApiConnectionEditor";
@@ -27,19 +27,24 @@ export function ApiConnections({ connections, sources, native, context, loading,
   notice?: ReactNode;
 }) {
   const [editor, setEditor] = useState<{ existing?: ApiConnection; provider?: ConnectionProviderId; link?: NativeKeyRef } | null>(null);
-  const [managing, setManaging] = useState<NativeKeyProvider | null>(null);
+  const [managing, setManaging] = useState<{ provider: NativeKeyProvider; forCloud?: boolean } | null>(null);
   const location = useLocation();
   const navigate = useNavigate();
   // Consume the request once. Refreshing the list or closing the sheet must
   // not reopen it, and a link must never overwrite an editor already in use.
   useEffect(() => {
     const params = new URLSearchParams(location.search);
-    if (!signedIn || params.get("connect") !== "opencode") return;
+    const connect = parseApiKeyConnectTarget(params.get("connect"));
+    if (!signedIn || !connect) return;
+    const forCloud = params.get("for") === "cloud";
     params.delete("connect");
+    params.delete("for");
     navigate({ pathname: location.pathname, search: params.toString(), hash: location.hash },
       { replace: true, state: location.state });
-    if (!managing) setEditor(current => current ?? { provider: "opencode-console" });
-  }, [location, managing, navigate, signedIn]);
+    if (managing || editor) return;
+    if (connect === "opencode") setEditor({ provider: "opencode-console" });
+    else setManaging({ provider: connect, forCloud });
+  }, [editor, location, managing, navigate, signedIn]);
   const nativeRows = native.list.filter(nativeKeyShows);
   const total = connections.length + nativeRows.length;
   const [expanded, expand] = useState<ConnectionId | null>(null);
@@ -82,7 +87,7 @@ export function ApiConnections({ connections, sources, native, context, loading,
           const link = sources.find(({ nativeKeyRef }) => nativeKeyRef.provider === keys.spec.store && nativeKeyRef.credentialId === "default")?.nativeKeyRef;
           return <NativeKeyRow key={keys.provider} keys={keys} context={rowContext}
             onLink={link && !keys.error && !keys.saved?.rejectedAt ? () => setEditor({ link }) : undefined}
-            onManage={() => setManaging(keys.spec.store)} />;
+            onManage={() => setManaging({ provider: keys.spec.store })} />;
         })}
       </div>}
       {signedIn && unread.length > 0 && <div className="apc-info apc-line" role="status">
@@ -91,7 +96,7 @@ export function ApiConnections({ connections, sources, native, context, loading,
       </div>}
       {empty && <ProviderChoices compact onPick={provider => setEditor({ provider })} />}
       {editor && <ApiConnectionEditor connection={editor.existing} provider={editor.provider} link={editor.link} nativeKeys={native.saved} onSaved={() => setSearch("")} onClose={() => setEditor(null)} />}
-      {managing && <NativeKeySheet provider={managing} on={native} onClose={() => setManaging(null)} />}
+      {managing && <NativeKeySheet provider={managing.provider} forCloud={managing.forCloud} on={native} onClose={() => setManaging(null)} />}
     </section>
   );
 }
