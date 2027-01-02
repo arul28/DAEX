@@ -124,6 +124,15 @@ it("runs nothing of a fork, whatever the agent hands over, and marks an earlier 
     const judged = await review(assignment({ priorFindings: [moved], lastReviewedSha: head }), { judge: judge({ keep: false, reason }) });
     expect(judged.rechecks).toEqual([{ findingId: "moved", status }]);
   }
+  // A bug that was only read and is proven now, in another file, stays one bug: with its id, so its thread, and with the proof.
+  const read: VerifyFinding = { id: "read", tier: "VERIFIED_STATIC", severity: "high", file: "total.cjs", line: 9, inDiff: false, title: "The total of an empty cart throws", explanation: "" };
+  const sameBug = (prompt: string) => {
+    const fresh = [...prompt.matchAll(/^id: (\S+)$/gm)].map(([, id]) => id!).find((id) => id !== "read")!;
+    return [{ id: fresh, keep: true, reason: "REAL" }, { id: "read", keep: false, reason: "DUPLICATE", of: fresh }].map((line) => JSON.stringify(line)).join("\n");
+  };
+  const merged = await review(assignment({ priorFindings: [read] }), { detective: () => suspect, scientist: () => script("threw"), judge: sameBug });
+  expect(merged.findings).toMatchObject([{ id: "read", tier: "PROVEN", file: "sum.cjs" }]);
+  expect(merged.rechecks).toEqual([{ findingId: "read", status: "still_failing" }]);
   // With dependencies that don't install, "ok" may only mean that there was nothing to look at.
   const broken = assignment({ priorFindings: [earlier("gone", "false")], lastReviewedSha: head });
   broken.config.environmentConfig.bootRecipe = { install: ["exit 1"], start: null, smoke: [], port: null };

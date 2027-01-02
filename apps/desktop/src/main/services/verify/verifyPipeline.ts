@@ -402,6 +402,7 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
     /* Judge */
     const earlier = priorFindings.filter((finding) => !rechecks.some((entry) => entry.findingId === finding.id));
     let kept: VerifyFinding[] = [];
+    const proven = new Map<string, VerifyFinding>();
     if (fresh.length || earlier.length) {
       board.set("judge", "running");
       const verdicts: ReturnType<typeof judgeVerdictsIn> = new Map();
@@ -424,15 +425,21 @@ export async function runVerifyReview(assignment: VerifyRunAssignment, outer: Ve
       kept = judgedFindings(fresh, verdicts, earlier.filter((finding) => verdicts.get(finding.id)?.keep));
       for (const finding of earlier) {
         const verdict = verdicts.get(finding.id);
-        rechecks.push({ findingId: finding.id, status: verdict?.keep ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
+        // The same bug, proven now: the earlier one takes the proof and keeps its id, and with it its thread and what the person said.
+        const proof = verdict?.keep === false && verdict.reason === "DUPLICATE" ? kept.find((entry) => entry.id === verdict.of && entry.tier === "PROVEN") : undefined;
+        if (proof) {
+          proven.set(finding.id, { ...proof, id: finding.id });
+          kept = kept.filter((entry) => entry !== proof);
+        }
+        rechecks.push({ findingId: finding.id, status: verdict?.keep || proof ? "still_failing" : verdict?.reason === "FIXED" ? "fixed" : "unknown" });
       }
       const left = fresh.filter(unanswered).length + earlier.filter(unanswered).length;
       board.set("judge", finished && !left ? "done" : "failed", !verdicts.size ? "The judge did not answer. Only proven bugs are kept"
-        : `${plural(kept.length, "bug")} kept${left ? `, no answer about ${left}` : finished ? "" : ", stopped before its end"}`);
+        : `${plural(kept.length + proven.size, "bug")} kept${left ? `, no answer about ${left}` : finished ? "" : ", stopped before its end"}`);
     } else {
       board.set("judge", "skipped", "Nothing to judge");
     }
-    const open = priorFindings.filter((finding) => stateOf(finding) !== "fixed");
+    const open = priorFindings.filter((finding) => stateOf(finding) !== "fixed").map((finding) => proven.get(finding.id) ?? finding);
     const news = kept.filter((finding) => !open.some((bug) => isSameBug(bug, finding)));
     return { findings: verifyFindingsThatFit([...news, ...open]), rechecks, steps: board.steps };
   } finally {

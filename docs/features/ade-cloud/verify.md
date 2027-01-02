@@ -48,6 +48,8 @@ what it found. On the iPhone, its comments show as cards in a pull request.
   that needs the judge's yes. The judge drops a proven bug only as
   `INTENDED_BEHAVIOR`, `UNREALISTIC_CALLER` or `BROKEN_HARNESS`. A `DUPLICATE`
   goes only when it names another proven bug that stays.
+  An earlier bug that is proven again under another name takes the proof and
+  keeps its id, its thread and its feedback.
 - **An earlier bug is fixed only when its script says so** with its dependencies
   installed. When they don't install, it stays open. When the script can no longer
   tell, such as when its code is gone, the judge reads it, and only its `FIXED`
