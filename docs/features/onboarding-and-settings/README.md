@@ -175,8 +175,8 @@ Renderer components are under `renderer/components/`.
   starts, as a Work cloud tab does. Work's draft launch saves held files and
   copies files saved on another computer before it launches (a DAEX Cloud
   launch uploads them itself). One Home prompt is on its way at a time; one no
-  pane takes comes back on Home (after a minute if its project is not in
-  front, after five if it is), and an account change drops
+  pane takes comes back on Home (after a minute if its new chat is not on
+  screen, after five if it is; only a chat on screen takes it), and an account change drops
   it. The
   destination pane covers its draft with the prompt as the chat's first
   message (`chat/HomeSendCover.tsx`) until the chat shows or the pane says why

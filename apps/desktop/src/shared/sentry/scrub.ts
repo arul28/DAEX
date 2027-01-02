@@ -16,6 +16,7 @@
  */
 
 import { SECRET_TOKEN_PATTERNS } from "../secretTokenShapes";
+import { SITE_PROMPT_HASH_KEY } from "../sitePrompt";
 
 const REDACTED = "[redacted]";
 const MAX_STRING_LENGTH = 4_000;
@@ -39,6 +40,9 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   // made every word start rescan the whole run, seconds on one long line.
   /(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@:]+:[^\s/@]+@/gi,
 ];
+
+/** A prompt on its way from daex.dev, after the `#` of the web app's address (`shared/sitePrompt.ts`). */
+const SITE_PROMPT_PARAM = new RegExp(`(${SITE_PROMPT_HASH_KEY}(?:=|%3D))[A-Za-z0-9_%-]*`, "gi");
 
 /** Query parameters whose value is a credential. */
 const SECRET_QUERY_PARAM = /([?&](?:token|access_token|refresh_token|id_token|code|state|key|api_key|apikey|secret|client_secret|signature|sig|password|auth|(?:__clerk_)?ticket)=)[^&#\s]*/gi;
@@ -120,6 +124,7 @@ function scrubStringBody(
   if (!options?.skipCoveredControl) {
     output = scrubCoveredControlDetails(output);
   }
+  output = output.replace(SITE_PROMPT_PARAM, `$1${REDACTED}`);
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     output = output.replace(pattern, (match, prefix?: string) =>

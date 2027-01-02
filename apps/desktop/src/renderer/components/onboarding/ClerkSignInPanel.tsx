@@ -153,7 +153,8 @@ export function ClerkSignInPanel({
   const providers = PROVIDER_ORDER.filter((strategy) => environment?.socialStrategies.includes(strategy));
   const inAppBrowser = isEmbeddedInAppBrowser();
   const showInAppGoogleHint = inAppBrowser && providers.includes("oauth_google");
-  const chromeIntentUrl = showInAppGoogleHint && isAndroidUserAgent() && typeof window !== "undefined"
+  // Android can't pass the part after `#` on to Chrome, where a prompt from daex.dev is: Copy link takes it along.
+  const chromeIntentUrl = showInAppGoogleHint && !waitingSitePromptHash() && isAndroidUserAgent() && typeof window !== "undefined"
     ? androidChromeIntentUrl(webBrowserHandoffHref())
     : null;
 

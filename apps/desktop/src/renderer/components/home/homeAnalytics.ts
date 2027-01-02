@@ -13,7 +13,8 @@ import type {
 } from "../../../shared/types/productAnalytics";
 export type { WebNoMachineHomeCta, WebNoMachineHomeSurface };
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
-import { sitePromptInBox } from "../../lib/sitePromptBox";
+import { waitingSitePrompt } from "../../lib/sitePromptArrival";
+import { sitePromptInBox, sitePromptWasTaken } from "../../lib/sitePromptBox";
 import type { HomeWidgetType } from "./homeLayout";
 
 /**
@@ -51,8 +52,17 @@ let firstPageGroup: HomeFirstPageGroup | null = null;
 registerAccountOwnedCache("home: first page group", () => {
   firstPageGroup = null;
 });
-export function noteHomeFirstPage(group: HomeFirstPageGroup): void {
-  firstPageGroup = group;
+const FIRST_PAGE_KEY = "ade.home.firstPage.v1";
+/** `shown`: the first page on screen now, or null on a Home with projects, where the one this browser kept stands. */
+export function noteHomeFirstPage(userId: string, shown: HomeFirstPageGroup | null): void {
+  const key = `${FIRST_PAGE_KEY}:${userId}`;
+  try {
+    if (shown && window.localStorage.getItem(key) !== shown) window.localStorage.setItem(key, shown);
+    const kept = shown ?? window.localStorage.getItem(key);
+    firstPageGroup = kept === "new" || kept === "classic" ? kept : null;
+  } catch {
+    if (shown) firstPageGroup = shown;
+  }
 }
 const firstPageProps = (): { first_page_group?: HomeFirstPageGroup } => (firstPageGroup ? { first_page_group: firstPageGroup } : {});
 
@@ -118,8 +128,11 @@ export function captureHomeLandingSeen(args: {
   samplePromptGroup: HomeSamplePromptGroup | null;
   /** Which first page this empty Home shows; null when it has projects, or no account to choose by. */
   firstPageGroup: HomeFirstPageGroup | null;
+  userId: string | null;
 }): void {
   const bucket = homeProjectCountBucket(args.projectCount);
+  // Home opened for a prompt from daex.dev, in its box already or about to be: the first-page tests leave it out.
+  const forSitePrompt = sitePromptWasTaken() || (args.userId !== null && waitingSitePrompt(args.userId) !== null);
   capture(
     "home_landing_seen",
     {
@@ -129,8 +142,9 @@ export function captureHomeLandingSeen(args: {
       free_github_gate_mode: args.freeGithubGateMode,
       ...(args.samplePromptGroup ? { sample_prompt_group: args.samplePromptGroup } : {}),
       ...(args.firstPageGroup ? { first_page_group: args.firstPageGroup } : {}),
+      ...(forSitePrompt ? { site_prompt: true } : {}),
     },
-    `home_landing_seen:${args.hasProjects ? "1" : "0"}:${bucket}:${args.freeGithubGateMode}:${args.samplePromptGroup ?? ""}:${args.firstPageGroup ?? ""}`,
+    `home_landing_seen:${forSitePrompt ? "site:" : ""}${args.hasProjects ? "1" : "0"}:${bucket}:${args.freeGithubGateMode}:${args.samplePromptGroup ?? ""}:${args.firstPageGroup ?? ""}`,
     DAY_MS,
   );
 }

@@ -2029,7 +2029,7 @@ export function TopBar({
     isSettingsTabOpen,
     isNewTabOpen,
   ].join("|");
-  const revealActiveTab = useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
+  const { revealActiveTab, settleStrip } = useProjectTabStripOverflow(tabStripRef, tabStripLayoutKey);
 
   const confirmAndCloseRemoteTargetTabs = useCallback(
     async (
@@ -3074,7 +3074,13 @@ export function TopBar({
           </PagePictureContext.Provider>
         ) : null}
       </div>
-      <SidebarToggleSlot visible={projectSurfaceVisible} shortcut={sidebarToggleShortcut} locked={projectSidebarLocked} />
+      <SidebarToggleSlot
+        visible={projectSurfaceVisible}
+        shortcut={sidebarToggleShortcut}
+        locked={projectSidebarLocked}
+        tabStripRef={tabStripRef}
+        settleStrip={settleStrip}
+      />
 
       {/* Branding */}
       <AdeWordmark

@@ -21,25 +21,25 @@ import { accountProjectListUserId } from "../state/accountProjectListClient";
  * pane (Work tab for local/remote/DAEX Cloud projects, or `/bots` for a
  * project-less personal chat).
  *
- * While the prompt's own project stays in front, it waits for that project's
- * pane. Once the person is somewhere else it expires, so a cancelled or failed
+ * While the prompt's new chat stays on screen, it waits for that pane, and only
+ * there is it taken. Once the person is somewhere else it expires, so a cancelled or failed
  * navigation can never deliver a stale prompt into an unrelated chat later.
  */
 
 export const HOME_PROMPT_HANDOFF_EVENT = "ade:home:prompt-handoff";
 export const FIRST_RUN_PREFERRED_PROJECT_EVENT = "ade:home:first-run-preferred-project";
 
-/** How long a prompt waits while its project is not in front (it failed to open, or the person left). */
+/** How long a prompt waits while its new chat is not on screen (it failed to open, or the person left). */
 const HANDOFF_TTL_MS = 60_000;
-/** The longest it waits for a project that is in front. Then its words go back to Home. */
+/** The longest it waits for a new chat that is on screen. Then its words go back to Home. */
 const HANDOFF_HARD_LIMIT_MS = 5 * 60_000;
-/** Past the first limit, how often the project in front is checked. */
+/** Past the first limit, how often what is on screen is checked. */
 const HANDOFF_RECHECK_MS = 2_000;
 
 /** What keeps the destination pane from taking the prompt: one closed word, for the report when it never does. */
 export type HomePromptGate =
   | "no_pane" | "surface" | "checking" | "connections" | "keys" | "models" | "sessions" | "transition"
-  | "busy" | "draft" | "machine" | "cloud_account" | "destination";
+  | "busy" | "draft" | "machine" | "cloud_account" | "destination" | "parked";
 
 export type HomePromptHandoffTarget =
   | {
@@ -152,9 +152,17 @@ function olderThan(handoff: HomePromptHandoff, limitMs: number): boolean {
   return Date.now() - handoff.createdAt > limitMs;
 }
 
-/** Whether the project the prompt is for is in front. Before the app restored its tabs, it may be. */
+/** Whether Work is the page on screen. Its panes stay mounted behind every other page. */
+function workPageOpen(): boolean {
+  if (typeof window === "undefined" || !window.location) return true;
+  const { hash, pathname } = window.location;
+  const path = (hash?.startsWith("#/") ? hash.slice(1) : pathname ?? "").split(/[?#]/, 1)[0]!;
+  return path === "/work" || path.startsWith("/work/");
+}
+
+/** Whether the prompt's new chat is on screen. Before the app restored its tabs, it may be. */
 function destinationInFront(target: HomePromptHandoffTarget): boolean {
-  if (target.kind !== "project") return false;
+  if (target.kind !== "project" || gate === "parked" || !workPageOpen()) return false;
   const state = useAppStore.getState();
   if (!state.projectHydrated) return true;
   if (state.isNewTabOpen || state.showWelcome) return false;
@@ -164,6 +172,11 @@ function destinationInFront(target: HomePromptHandoffTarget): boolean {
     bindingKey: binding?.key,
     accountProjectId: isAdeCloudBinding(binding) ? binding.projectId : null,
   });
+}
+
+/** Past the time a prompt may be sent out of sight. */
+export function homePromptNeedsSight(handoff: HomePromptHandoff): boolean {
+  return olderThan(handoff, HANDOFF_TTL_MS);
 }
 
 function handoffExpired(handoff: HomePromptHandoff): boolean {
@@ -544,6 +557,7 @@ export function claimHomePromptHandoff(
 ): HomePromptHandoff | null {
   pruneExpired();
   if (!pendingHandoff) return null;
+  if (pendingHandoff.target.kind === "project" && !workPageOpen()) return null;
   if (!predicate(pendingHandoff)) return null;
   const claimed = pendingHandoff;
   pendingHandoff = null;

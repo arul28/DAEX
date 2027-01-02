@@ -10,12 +10,13 @@ const TAB_STRIP_EDGE_PX = 20;
  * `layoutKey` changes, and lets a plain mouse wheel scroll it too; trackpads
  * and shift-wheel already scroll it natively. Attributes are written straight
  * to the DOM so scrolling never re-renders the top bar. Returns the reveal, for
- * a switch that keeps the same tab in front (tab search picking it again).
+ * a switch that keeps the same tab in front (tab search picking it again), and
+ * `settleStrip`, which the sidebar toggle's slide reads the bar after.
  */
 export function useProjectTabStripOverflow(
   stripRef: RefObject<HTMLDivElement | null>,
   layoutKey: string,
-): () => void {
+): { revealActiveTab: () => void; settleStrip: () => void } {
   const pressedRef = useRef(false);
 
   const syncEdges = useCallback(() => {
@@ -80,6 +81,12 @@ export function useProjectTabStripOverflow(
     };
   }, [revealActiveTab, stripRef, syncEdges]);
 
+  /** What a layout change does: the tab in front comes into view, unless a press holds the strip. */
+  const settleStrip = useCallback(() => {
+    if (pressedRef.current) syncEdges();
+    else revealActiveTab();
+  }, [revealActiveTab, syncEdges]);
+
   // On a layout change, measure after the browser's own layout of the frame,
   // not inside React's commit: offsetLeft/scrollWidth read here forced a
   // synchronous layout of the whole page (twice at launch, 15 ms, the second
@@ -88,21 +95,17 @@ export function useProjectTabStripOverflow(
   // active tab in view on the frame the change paints. A strip with no box
   // yet is handled when it gets one.
   useLayoutEffect(() => {
-    const run = () => {
-      if (pressedRef.current) syncEdges();
-      else revealActiveTab();
-    };
     const strip = stripRef.current;
     if (!strip || typeof ResizeObserver !== "function") {
-      run();
+      settleStrip();
       return;
     }
     // Keep observing: the search button and other header controls can take
     // space after a switch and clip the tab we just brought into view.
-    const observer = new ResizeObserver(run);
+    const observer = new ResizeObserver(settleStrip);
     observer.observe(strip);
     return () => observer.disconnect();
-  }, [layoutKey, revealActiveTab, stripRef, syncEdges]);
+  }, [layoutKey, settleStrip, stripRef]);
 
-  return revealActiveTab;
+  return { revealActiveTab, settleStrip };
 }

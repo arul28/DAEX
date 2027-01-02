@@ -66,6 +66,12 @@ async function request(operation: ApiConnectionOperation): Promise<ApiConnection
   return response.result;
 }
 
+/** Whether the account has an API key of the person's own. One read of its own, which keeps nothing. */
+export async function readHasAccountKey(): Promise<boolean> {
+  const list = await request({ action: "list" });
+  return Boolean(list.connections?.length || list.nativeKeys?.length);
+}
+
 function readPreferences(result: ApiConnectionResult) {
   const preferences = parseConnectionPreferences(result.preferences);
   if (!preferences || !result.preferencesRevision) throw new Error("Refresh your connection settings and try again.");

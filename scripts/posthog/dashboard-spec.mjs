@@ -240,6 +240,7 @@ export const PROPERTIES = Object.freeze({
   // The app's first-page test (`home/homeFirstPage.ts`) and what was pressed on it.
   FIRST_PAGE_GROUP: "first_page_group",
   FIRST_PAGE_CARD: "first_page_card",
+  SITE_PROMPT: "site_prompt",
   CHECKLIST_STEP: "checklist_step",
   PROJECT_COUNT_BUCKET: "project_count_bucket",
   FREE_GITHUB_GATE_MODE: "free_github_gate_mode",
@@ -789,6 +790,8 @@ const PLAN_CHANGE = `event = '${EVENTS.CLOUD_ACTION}' and properties.action = 'p
 const PAID_PLAN = "properties.plan in ('plus', 'pro', 'max') and ifNull(toString(properties.comp), '') != 'true'";
 const HOME = `event = '${EVENTS.FEATURE_USED}' and properties.feature = 'home'`;
 const EMPTY_HOME = `${HOME} and properties.action = 'home_landing_seen' and toString(properties.has_projects) = 'false'`;
+/** Came to Home with a prompt typed on the site. Home's own tests leave these people out: they are in the site's test. */
+const SITE_PROMPT_HOME = `${HOME} and properties.action = 'home_landing_seen' and toString(properties.site_prompt) = 'true'`;
 const ATTEMPT = `${HOME} and properties.action = 'home_prompt_attempted'`;
 const SIGNUP = `event = '${EVENTS.SIGNED_UP}'`;
 const GRAVITY_CAMPAIGNS = hogqlList(["gravity-free", "gravity-cloud", "gravity-mac", "gravity-ios"]);
@@ -912,7 +915,7 @@ function sampleExperimentTable() {
         groupArrayIf(timestamp, ${USER_TURN}) as runs
       from events where {filters} and timestamp >= now() - interval 30 day
         and event in ('${EVENTS.FEATURE_USED}', '${EVENTS.AI_GENERATION}')
-      group by person_id having countIf(${exposure}) > 0
+      group by person_id having countIf(${exposure}) > 0 and countIf(${SITE_PROMPT_HOME}) = 0
     )
   ) group by arm, follow_up order by follow_up, arm`);
 }
@@ -1005,7 +1008,7 @@ function firstPageTestTable() {
         arraySort(groupArrayIf(timestamp, ${USER_TURN})) as runs
       from events where {filters} and timestamp >= now() - interval 30 day
         and event in (${hogqlList([EVENTS.FEATURE_USED, EVENTS.PROJECT_OPENED, EVENTS.AI_GENERATION])})
-      group by person_id having countIf(${exposure}) > 0
+      group by person_id having countIf(${exposure}) > 0 and countIf(${SITE_PROMPT_HOME}) = 0
     ) where landed <= now() - interval 72 hour
   ) group by arm order by arm`);
 }
@@ -2526,7 +2529,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "home-first-page-test",
           "First page • new vs classic",
-          "30d people by first empty Home, once 72h have passed. Pressed send, had a project and ran an agent: first 48h. Came back: a turn 20h or more after the first, within 72h. Everyone here is signed in; people who sign in and never see Home aren't counted.",
+          "30d people by first empty Home, once 72h have passed. Pressed send, had a project and ran an agent: first 48h. Came back: a turn 20h or more after the first, within 72h. Everyone here is signed in; people who sign in and never see Home aren't counted. People who came with a prompt typed on the site are left out.",
           firstPageTestTable(),
         ),
         insight(
@@ -2543,7 +2546,7 @@ export const dashboardSpec = Object.freeze({
         insight(
           "home-sample-experiment",
           "Sample prompts • shown vs hidden",
-          "Classic first page only, since the first-page test began. First assigned empty Home per person in 30d → attempted → user turn within 24h of landing. Run % divides by exposed people. Compare full-day rows only. In-progress rows are provisional. Unassigned landings excluded.",
+          "Classic first page only, since the first-page test began. First assigned empty Home per person in 30d → attempted → user turn within 24h of landing. Run % divides by exposed people. Compare full-day rows only. In-progress rows are provisional. Unassigned landings and people who came with a prompt typed on the site are excluded.",
           sampleExperimentTable(),
         ),
         insight(

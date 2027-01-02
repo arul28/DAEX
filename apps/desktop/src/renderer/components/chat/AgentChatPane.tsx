@@ -681,7 +681,7 @@ import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, 
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
 import { homeCloudLaunchOptions, useHomePromptHandoff, type HomeCloudLaunchOptions } from "./useHomePromptHandoff";
 import { HomeSendCover } from "./HomeSendCover";
-import { matchesHomePromptProjectTarget, peekHomePromptHandoff, returnHomePromptHandoff, type HomePromptGate, type HomePromptHandoffTarget } from "../../lib/homePromptHandoff";
+import { clearHomeSendCover, getHomeSendCover, matchesHomePromptProjectTarget, peekHomePromptHandoff, returnHomePromptHandoff, type HomePromptGate, type HomePromptHandoffTarget } from "../../lib/homePromptHandoff";
 import {
   nextStashedPreHandoffDraftId,
   popStashedPreHandoffDraft,
@@ -20678,7 +20678,12 @@ function AgentChatPaneContent({
           },
         }),
       });
-      if (!confirmed) return;
+      if (!confirmed) {
+        // Nothing was sent: a prompt from Home shows in the draft again, not as on its way.
+        const cover = getHomeSendCover();
+        if (cover?.phase === "submitted") clearHomeSendCover(cover.handoff.id);
+        return;
+      }
       setFreeModelsAdsOff(null);
     }
     if (copyTarget) {
@@ -29758,6 +29763,7 @@ function AgentChatPaneContent({
       : homeHandoffTargetsThisTab(target)),
     enabled: homeHandoffWork || homeHandoffPersonal,
     waitingFor: homeHandoffWaitingFor,
+    parked: homeHandoffWork && !isTileVisible,
     isPersonal: homeHandoffPersonal,
     projectRoot: homeHandoffWork ? (homeHandoffExecutionBinding?.rootPath ?? null) : projectRoot,
     bindingKey: homeHandoffExecutionBinding?.key ?? null,

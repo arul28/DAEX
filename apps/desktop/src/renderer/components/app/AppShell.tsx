@@ -1499,8 +1499,9 @@ ${githubReaderPin.key}`;
     try {
       const clamped = getStoredZoomLevel();
       const zoomLevel = displayZoomToLevel(clamped);
-      window.ade.zoom.setLevel(zoomLevel);
+      // First: a browser has no window zoom, and its call throws.
       applyShellHeaderInset(clamped);
+      window.ade.zoom.setLevel(zoomLevel);
       syncNativeTitleBar({ displayZoom: clamped });
     } catch {
       // ignore

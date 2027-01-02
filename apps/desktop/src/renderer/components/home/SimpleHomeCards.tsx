@@ -8,11 +8,14 @@ import { connectGithubForCloud } from "../../lib/githubConnect";
 import { relativeTimeCompact } from "../../lib/format";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { prefetchOnboardingDiscovery } from "../onboarding/firstRunActions";
+import { useAdeCloudEnabled } from "../../state/cloudAccess";
+import { useCloudAccountReadFailed } from "../../state/cloudAccountStore";
+import { prefetchOnboardingDiscovery } from "../onboarding/onboardingDiscovery";
 import { WelcomeCardHead } from "../projects/ProjectWelcomeSidePanels";
 import { SetupSteps, type SetupStep } from "../projects/SetupSteps";
 import { DaexRoundMark, ProviderLogo } from "../shared/ProviderLogos";
 import { AppleGlyph, LinuxGlyph } from "../cloudLane/machineCard/CloudOsBadge";
+import { HomeCardLoading, RowsLoading } from "./HomeCardsLoading";
 import { captureHomeCardPressed, captureHomeChecklist } from "./homeAnalytics";
 import type { HomeChecklist } from "./homeChecklist";
 import { useHomeFreePick, type HomeFreePick } from "./homeFreePick";
@@ -39,8 +42,8 @@ function CodeRow({ icon, name, title, meta, onOpen }: { icon: ReactNode; name: s
       <button type="button" className="ade-welcome-row-main" title={title} onClick={onOpen}>
         <span className="ade-welcome-row-icon" data-fallback="true">{icon}</span>
         <span className="ade-welcome-row-name"><span>{name}</span></span>
+        <span className="ade-home-code-meta">{meta}</span>
       </button>
-      <span className="ade-home-code-meta">{meta}</span>
     </div>
   );
 }
@@ -54,10 +57,6 @@ function PickRow({ icon, name, after, pressed, onPress }: { icon: ReactNode; nam
       <span className="ade-home-free-go" aria-hidden>{pressed ? <Check size={14} weight="bold" /> : <CaretRight size={12} />}</span>
     </button>
   );
-}
-
-function RowsLoading() {
-  return <div className="ade-home-rows-loading" aria-hidden><i /><i /><i /></div>;
 }
 
 /** The logos of the free models' makers, one over the other. */
@@ -80,9 +79,11 @@ function ModelLogos({ makers }: { makers: readonly string[] }) {
  */
 function YourCode({ web, account, onNewProject, onAddRepo, onOpenFolder }: HomeCodeActions & { web: boolean; account: CloudAccountState | null }) {
   const github = useGithubAccountApp();
-  const { ask, computer } = useHomeFreePick();
+  const computer = useHomeFreePick((state) => state.computer);
   const offers = useHomeFreeOffers(account);
-  const repos = useAccountGithubRepositories(github.connected);
+  const cloudOn = useAdeCloudEnabled();
+  const accountReadFailed = useCloudAccountReadFailed();
+  const repos = useAccountGithubRepositories(github.connected, { timed: false });
   const [folders, setFolders] = useState<OnboardingProjectCandidate[] | null>(null);
   useEffect(() => {
     if (web) return undefined;
@@ -150,9 +151,10 @@ function YourCode({ web, account, onNewProject, onAddRepo, onOpenFolder }: HomeC
     );
   }
 
-  const reading = !github.loaded || (github.connected && repos.fetchedAt == null && !repos.error) || (!web && folders == null) || account == null;
+  const reading = !github.loaded || (github.connected && repos.fetchedAt == null && !repos.error) || (!web && folders == null)
+    || (account == null && cloudOn && !accountReadFailed);
   if (reading && !waited) {
-    return <section className="kit-card ade-home-card" aria-label="Projects" aria-busy><div className="kit-card-head" /><RowsLoading /></section>;
+    return <HomeCardLoading />;
   }
 
   const fromGithub = { label: "Add from GitHub", onClick: press("add_from_github", () => onAddRepo()) };
@@ -174,7 +176,7 @@ function YourCode({ web, account, onNewProject, onAddRepo, onOpenFolder }: HomeC
               name={item.name}
               after={item.after}
               pressed={item.pick === "models" ? undefined : item.pick === computer}
-              onPress={press(FREE_CARD[item.pick], () => ask(item.pick))}
+              onPress={press(FREE_CARD[item.pick], () => useHomeFreePick.getState().ask(item.pick))}
             />
           ))}
         </div>

@@ -126,54 +126,74 @@ function saveLastSignInProvider(provider: LastSignInProvider): void {
 
 type PendingGithubAuth = { signInId: string; redeemSecret: string; mode: "install" | "authorize"; savedAt: number };
 
-const STORAGE_NAMES = ["sessionStorage", "localStorage"] as const;
+/** The storage every tab shares comes first: GitHub can come back in a tab that didn't start the sign-in. */
+const STORAGE_NAMES = ["localStorage", "sessionStorage"] as const;
+
+/** One row per sign-in, so one tab never ends another tab's. */
+function githubAuthKey(signInId: string): string {
+  return `${GITHUB_AUTH_PENDING_KEY}:${signInId}`;
+}
+
+/** The sign-ins still open, newest first. Old and unreadable rows are removed. */
+function pendingGithubAuths(): PendingGithubAuth[] {
+  const found: PendingGithubAuth[] = [];
+  for (const name of STORAGE_NAMES) {
+    try {
+      const store = window[name];
+      for (const key of Object.keys(store).filter((entry) => entry.startsWith(GITHUB_AUTH_PENDING_KEY))) {
+        let row: Partial<PendingGithubAuth> | null = null;
+        try {
+          row = JSON.parse(store.getItem(key) ?? "null") as Partial<PendingGithubAuth> | null;
+        } catch {
+          // Unreadable: removed below.
+        }
+        if (
+          typeof row?.signInId !== "string"
+          || typeof row.redeemSecret !== "string"
+          || typeof row.savedAt !== "number"
+          || Date.now() - row.savedAt > GITHUB_AUTH_PENDING_TTL_MS
+        ) {
+          store.removeItem(key);
+          continue;
+        }
+        found.push({
+          signInId: row.signInId,
+          redeemSecret: row.redeemSecret,
+          mode: row.mode === "authorize" ? "authorize" : "install",
+          savedAt: row.savedAt,
+        });
+      }
+    } catch {
+      // Blocked storage (the getter itself can throw SecurityError in hardened browsers).
+    }
+  }
+  return found.sort((left, right) => right.savedAt - left.savedAt);
+}
 
 function savePendingGithubAuth(signInId: string, redeemSecret: string, mode: "install" | "authorize"): boolean {
+  pendingGithubAuths();
+  const key = githubAuthKey(signInId);
   const serialized = JSON.stringify({ signInId, redeemSecret, mode, savedAt: Date.now() } satisfies PendingGithubAuth);
   for (const name of STORAGE_NAMES) {
     try {
       const store = window[name];
-      store.setItem(GITHUB_AUTH_PENDING_KEY, serialized);
-      if (store.getItem(GITHUB_AUTH_PENDING_KEY) === serialized) return true;
+      store.setItem(key, serialized);
+      if (store.getItem(key) === serialized) return true;
     } catch {
-      // Try next storage backend (getter itself can throw SecurityError in hardened browsers).
+      // Try the next storage.
     }
   }
   return false;
 }
 
 function readPendingGithubAuth(signInId?: string): PendingGithubAuth | null {
-  for (const name of STORAGE_NAMES) {
-    try {
-      const raw = window[name].getItem(GITHUB_AUTH_PENDING_KEY);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw) as Partial<PendingGithubAuth>;
-      if (
-        typeof parsed.signInId !== "string"
-        || typeof parsed.redeemSecret !== "string"
-        || typeof parsed.savedAt !== "number"
-        || Date.now() - parsed.savedAt > GITHUB_AUTH_PENDING_TTL_MS
-        || (signInId !== undefined && parsed.signInId !== signInId)
-      ) {
-        continue;
-      }
-      return {
-        signInId: parsed.signInId,
-        redeemSecret: parsed.redeemSecret,
-        mode: parsed.mode === "authorize" ? "authorize" : "install",
-        savedAt: parsed.savedAt,
-      };
-    } catch {
-      // Ignore corrupt/blocked storage.
-    }
-  }
-  return null;
+  return pendingGithubAuths().find((row) => signInId === undefined || row.signInId === signInId) ?? null;
 }
 
-function clearPendingGithubAuth(): void {
+function clearPendingGithubAuth(signInId: string): void {
   for (const name of STORAGE_NAMES) {
     try {
-      window[name].removeItem(GITHUB_AUTH_PENDING_KEY);
+      window[name].removeItem(githubAuthKey(signInId));
     } catch {
       // Ignore blocked storage.
     }
@@ -504,16 +524,16 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
             const directory = setupRef.current.directoryBaseUrl?.replace(/\/+$/, "");
             const pending = readPendingGithubAuth(githubAuthReturn.signInId);
             if (!directory || !pending) {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               throw new ClerkApiError({ code: "github_auth_missing", message: "That GitHub sign-in expired. Try again.", status: 0 });
             }
             if (githubAuthReturn.status === "denied") {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               if (pending.mode === "install") setShowDirectGithubFallback(true);
               throw new ClerkApiError({ code: "github_auth_denied", message: "GitHub sign-in was cancelled.", status: 0 });
             }
             if (githubAuthReturn.status === "requested") {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               setShowDirectGithubFallback(true);
               throw new ClerkApiError({
                 code: "github_auth_requested",
@@ -522,7 +542,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
               });
             }
             if (!githubAuthReturn.code) {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               throw new ClerkApiError({ code: "github_auth_missing_code", message: "GitHub sign-in didn't complete. Try again.", status: 0 });
             }
             const res = await fetch(`${directory}${GITHUB_APP_PATHS.authRedeem}`, {
@@ -537,7 +557,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
             });
             const data = await res.json().catch(() => null) as GithubAppAccountAuthRedeemResponse | null;
             if (data?.resultCode === "two_factor_required") {
-              clearPendingGithubAuth();
+              clearPendingGithubAuth(githubAuthReturn.signInId);
               await startClerkOAuth("oauth_github", false);
               return;
             }
@@ -549,7 +569,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
                   handled: true,
                 });
               } else {
-                clearPendingGithubAuth();
+                clearPendingGithubAuth(githubAuthReturn.signInId);
               }
               const message = data?.resultCode === "no_verified_email"
                 ? "GitHub didn't share a verified email address. Verify your email on GitHub or sign in another way."
@@ -560,7 +580,7 @@ export function useClerkSignIn(setup: ClerkSignInSetup) {
                     : "GitHub sign-in didn't complete. Try again.";
               throw new ClerkApiError({ code: data?.resultCode ?? "github_auth_failed", message, status: res.status });
             }
-            clearPendingGithubAuth();
+            clearPendingGithubAuth(githubAuthReturn.signInId);
             if (initialClient.sessions.length > 0) await api.removeSessions();
             const signedIn = await api.createSignIn({ strategy: "ticket", ticket: data.ticket });
             if (signedIn.status === "complete" && signedIn.createdSessionId) {

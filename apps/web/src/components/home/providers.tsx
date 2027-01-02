@@ -1,6 +1,6 @@
 import claudeColor from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import codexColor from "@lobehub/icons-static-svg/icons/codex-color.svg";
-import grokBuildMono from "@lobehub/icons-static-svg/icons/cursor.svg";
+import grokBuildMono from "@lobehub/icons-static-svg/icons/grok.svg";
 import opencodeMono from "@lobehub/icons-static-svg/icons/opencode.svg";
 import metaColor from "@lobehub/icons-static-svg/icons/meta-color.svg";
 import copilotMono from "@lobehub/icons-static-svg/icons/githubcopilot.svg";

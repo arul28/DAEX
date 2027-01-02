@@ -62,7 +62,7 @@ import { createWebBots } from "./bots";
 import { createCloudChatLaunches } from "./cloudChatLaunches";
 import { cancelLinearSignIn } from "./linearSignIn";
 import { captureCloudChatAutoOpened } from "../../components/home/homeAnalytics";
-import { captureWebPreConnectStep } from "../preConnectAnalytics";
+import { captureWebPreConnectStep, captureWebSitePrompt } from "../preConnectAnalytics";
 import { takeSitePromptStart } from "../../lib/sitePromptBox";
 import { bytesToBase64 } from "../../../shared/base64";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -1999,7 +1999,12 @@ export function createFederatedWebAdapter({
         ? await chat.stageBrowserAttachment({ file: new File([bytes], filename, { type: contentType }), filename }, pin)
         : await chat.saveTempAttachment({ data: bytesToBase64(bytes), filename }, pin);
     },
-    onStarted: () => captureWebPreConnectStep("cloud_started", accountClient.getSnapshot().userId ?? null, { sitePrompt: takeSitePromptStart() }),
+    onStarted: () => {
+      const userId = accountClient.getSnapshot().userId ?? null;
+      const sitePrompt = takeSitePromptStart();
+      captureWebPreConnectStep("cloud_started", userId, { sitePrompt });
+      if (sitePrompt) captureWebSitePrompt({ outcome: "sent" }, userId);
+    },
     onChatOpened: captureCloudChatAutoOpened,
     onComputersChanged: () => {
       invalidateServerComputers();

@@ -9,6 +9,7 @@ import {
   clearHomeSendCover,
   getHomeSendCover,
   HOME_PROMPT_HANDOFF_EVENT,
+  homePromptNeedsSight,
   peekHomePromptHandoff,
   matchesHomePromptProjectTarget,
   noteHomePromptGate,
@@ -79,6 +80,8 @@ export function useHomePromptHandoff(args: {
   enabled: boolean;
   /** The check the pane still waits for, or null when it can take a prompt. */
   waitingFor: HomePromptGate | null;
+  /** The pane is mounted out of sight (another page or chat is open): it takes no prompt. */
+  parked: boolean;
   isPersonal: boolean;
   projectRoot: string | null;
   bindingKey: string | null;
@@ -138,9 +141,9 @@ export function useHomePromptHandoff(args: {
     const current = argsRef.current;
     if (!current.enabled) return;
     const prepared = current.prepareDestination();
-    if (!prepared || current.waitingFor) {
+    if (!prepared || current.waitingFor || current.parked) {
       const waiting = peekHomePromptHandoff();
-      if (waiting && current.coverMatches(waiting.target)) noteHomePromptGate(current.waitingFor ?? "destination");
+      if (waiting && current.coverMatches(waiting.target)) noteHomePromptGate(current.parked ? "parked" : current.waitingFor ?? "destination");
       return;
     }
 
@@ -186,6 +189,7 @@ export function useHomePromptHandoff(args: {
   }, [
     args.enabled,
     args.waitingFor,
+    args.parked,
     args.isPersonal,
     args.projectRoot,
     args.bindingKey,
@@ -207,6 +211,13 @@ export function useHomePromptHandoff(args: {
       return undefined;
     }
     if (!args.enabled || !ready || args.busy || args.attachmentTransferPending) return undefined;
+    // Taken while in sight, held up since: it is not sent behind another page. The words stay in the draft.
+    if (args.parked && homePromptNeedsSight(pendingSubmit.handoff)) {
+      setPendingSubmit(null);
+      dropCover(pendingSubmit.handoff.id);
+      pendingSubmit.handoff.onLaunchRejected?.("expired");
+      return undefined;
+    }
     if (args.sendBlockedReason != null && !current.isSendBlockedExempt(pendingSubmit.handoff.text)) {
       setPendingSubmit(null);
       dropCover(pendingSubmit.handoff.id);
@@ -255,6 +266,7 @@ export function useHomePromptHandoff(args: {
     pendingSubmit,
     args.enabled,
     ready,
+    args.parked,
     args.busy,
     args.attachmentTransferPending,
     args.sendBlockedReason,

@@ -3,7 +3,6 @@ import {
   Anthropic,
   Claude,
   Codex,
-  Cursor,
   Gemini,
   GithubCopilot,
   Google,
@@ -275,7 +274,7 @@ export function ProviderLogo({
     case "openai":
       return <OpenAI size={size} className={c} />;
     case "grok":
-      return <Cursor.Avatar size={size} className={c} />;
+      return <Grok.Avatar size={size} className={c} />;
     case "factory":
     case "droid":
       return <DroidLogo size={size} className={className} />;

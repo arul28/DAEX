@@ -774,8 +774,8 @@ export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string
 
 /** Why a prompt from daex.dev did not send itself: `not_trusted` and `too_old` never try, `draft_kept` found other words in the box. */
 export const SITE_PROMPT_BLOCKS = [
-  "not_trusted", "too_old", "draft_kept", "edited", "left", "offline", "account", "projects", "models", "model_unavailable",
-  "mac_unavailable", "connection", "other_prompt", "cloud_gate", "account_notice", "send_refused",
+  "not_trusted", "too_old", "draft_kept", "edited", "left", "offline", "account", "account_unread", "projects", "models", "model_unavailable",
+  "mac_unavailable", "connection", "other_prompt", "cloud_gate", "account_notice", "terms", "send_refused",
 ] as const;
 export type SitePromptBlock = (typeof SITE_PROMPT_BLOCKS)[number];
 

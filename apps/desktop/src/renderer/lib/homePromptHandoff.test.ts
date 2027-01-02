@@ -6,6 +6,7 @@ import {
   clearHomePromptHandoff,
   getHomeSendCover,
   matchesHomePromptProjectTarget,
+  noteHomePromptGate,
   queueHomePromptHandoff,
   subscribeHomePromptHandoffExpired,
 } from "./homePromptHandoff";
@@ -38,7 +39,12 @@ describe("a prompt waiting for its project", () => {
     at(binding);
     send();
   });
+  const open = (route: string) => vi.stubGlobal("window", {
+    location: { hash: `#${route}`, pathname: "/" },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  });
   afterEach(() => {
+    vi.unstubAllGlobals();
     stop();
     clearHomePromptHandoff();
     vi.useRealTimers();
@@ -65,6 +71,34 @@ describe("a prompt waiting for its project", () => {
     vi.advanceTimersByTime(10 * 60_000);
     expect(returned).toEqual(["words"]);
     expect(getHomeSendCover()).toBeNull();
+  });
+
+  it("is not taken behind another page of its project, and goes back to Home after a minute there", () => {
+    vi.advanceTimersByTime(20_000);
+    open("/settings?tab=agents");
+    expect(claimFor(binding)).toBeNull();
+    vi.advanceTimersByTime(45_000);
+    expect(returned).toEqual(["words"]);
+    open("/work");
+    expect(claimFor(binding)).toBeNull();
+  });
+
+  it("is taken when the person comes back to Work in time", () => {
+    open("/prs");
+    vi.advanceTimersByTime(40_000);
+    expect(claimFor(binding)).toBeNull();
+    open("/work");
+    vi.advanceTimersByTime(60_000);
+    expect(returned).toEqual([]);
+    expect(claimFor(binding)?.text).toBe("words");
+  });
+
+  it("goes back to Home after a minute while another chat hides its pane on Work", () => {
+    open("/work");
+    noteHomePromptGate("parked");
+    vi.advanceTimersByTime(65_000);
+    expect(returned).toEqual(["words"]);
+    expect(claimFor(binding)).toBeNull();
   });
 
   it("goes back to Home when its project never becomes ready", () => {

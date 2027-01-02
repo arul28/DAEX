@@ -89,11 +89,13 @@ import { openExternalUrl } from "../../lib/openExternal";
 import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import { useAccountStatus } from "../../lib/account";
 import { AdeWordmark } from "../ui/AdeWordmark";
-import { homeFirstPageGroupFor, MOCK_FIRST_PAGE } from "../home/homeFirstPage";
+import { homeExpectsNoProject, homeFirstPageGroupFor, MOCK_FIRST_PAGE } from "../home/homeFirstPage";
 import { useHomeChecklist } from "../home/homeChecklist";
-import { HomeChecklistCard, SimpleHomeCards, type HomeChecklistActions } from "../home/SimpleHomeCards";
+import { HomeCardLoading, SimpleHomeCardsLoading } from "../home/HomeCardsLoading";
+import type { HomeChecklistActions } from "../home/SimpleHomeCards";
 import { useOpenSettingsRoute } from "../settings/useOpenSettingsRoute";
 import { useSitePromptHome } from "../home/useSitePrompt";
+import { useSitePromptBox } from "../../lib/sitePromptBox";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import {
   useDirectoryUnavailableAutoRetry,
@@ -116,7 +118,7 @@ import {
   InstallAdeChip,
   useGetStartedState,
 } from "./GetStartedCard";
-import { useHasOwnComputer, useOwnWebComputers } from "../../state/ownComputers";
+import { useHasOwnComputer, useOwnWebComputers, useSureOwnWebComputer } from "../../state/ownComputers";
 import { homeRowRecordScope, withHomeDisplayNames, type HomeWebComputer } from "./homeProjectRows";
 import { useProjectRecords } from "../../lib/useProjectRecords";
 import { useHomeRowRemoval } from "./useHomeRowRemoval";
@@ -143,6 +145,10 @@ import { UpstreamMark } from "../upstream/UpstreamMark";
 // someone customizes the page, never on the boot path.
 const HomeEditTools = lazy(() => import("../home/HomeEditTools"));
 const HomeComposer = lazy(() => import("../home/HomeComposer"));
+// The new first page's cards: an account with projects never loads them.
+const loadHomeCards = () => import("../home/SimpleHomeCards");
+const SimpleHomeCards = lazy(() => loadHomeCards().then((m) => ({ default: m.SimpleHomeCards })));
+const HomeChecklistCard = lazy(() => loadHomeCards().then((m) => ({ default: m.HomeChecklistCard })));
 const CommandPalette = lazy(() =>
   import("../app/CommandPalette").then((m) => ({ default: m.CommandPalette })),
 );
@@ -257,7 +263,7 @@ export function ProjectWelcomePage() {
   // The width the grid actually packed to (fewer, centred columns on a wide
   // window), so the hero's buttons end where the cards end.
   const packedGridWidth = useHomeGridMetrics((s) => s.packedWidth);
-  const homeMode = useSitePromptHome(useHomeLayoutStore((s) => s.layout.mode));
+  const { mode: homeMode, leaveFocus } = useSitePromptHome(useHomeLayoutStore((s) => s.layout.mode));
   const homeItems = useHomeLayoutStore((s) => s.layout.items);
   const switchChatDashboard = useHomeLayoutStore((s) => s.switchChatDashboard);
   const editingHome = useHomeLayoutStore((s) => s.editing);
@@ -403,6 +409,7 @@ export function ProjectWelcomePage() {
   }, [webMachines]);
   // A chat with no project runs on a computer of the person's own, never on an ADE Cloud computer.
   const ownWebMachines = useOwnWebComputers();
+  const sureOwnComputer = useSureOwnWebComputer(ownWebMachines);
   // An offline own computer is hidden everywhere: the button never names or dials one.
   const activeWebMachine = useMemo(() => {
     const online = ownWebMachines.filter((machine) => machine.status !== "offline");
@@ -849,6 +856,10 @@ export function ProjectWelcomePage() {
     return () => window.removeEventListener(FIRST_RUN_PREFERRED_PROJECT_EVENT, syncPreferred);
   }, []);
   const [manualSelection, setManualSelection] = useState<HomePickerSelection | null>(null);
+  // A prompt from daex.dev starts a new project, whatever was picked here before it came.
+  useEffect(() => useSitePromptBox.subscribe(({ box }, { box: last }) => {
+    if (box && box.id !== last?.id) setManualSelection(null);
+  }), []);
   const setComposerDraft = useHomeComposerDraftStore((state) => state.setDraft);
   const composerAttachments = useHomeComposerDraftStore((state) => state.attachments);
   const setComposerAttachments = useHomeComposerDraftStore((state) => state.setAttachments);
@@ -899,12 +910,16 @@ export function ProjectWelcomePage() {
   const firstPageGroup = accountStatus.userId ? homeFirstPageGroupFor(accountStatus.userId) : MOCK_FIRST_PAGE;
   const newFirstPage = firstPrompt && firstPageGroup === "new";
   const simpleHome = newFirstPage && destinationsHydrated;
-  // The account gets the new page, but its projects are still loading: neither page shows yet, so none has to go again.
-  const firstPageWaits = newFirstPage && !destinationsHydrated && !(accountListFailed && (webMode || accountStatus.signedIn));
+  // A new account gets the new page, but its project list is still loading: neither page shows yet, so none has to go again.
+  const expectsNoProject = useMemo(() => (accountStatus.userId ? homeExpectsNoProject(accountStatus.userId) : true), [accountStatus.userId]);
+  const firstPageWaits = newFirstPage && expectsNoProject && !destinationsHydrated && !(accountListFailed && (webMode || accountStatus.signedIn));
   const shownFirstPage = emptyHome && destinationsHydrated && !accountStatusLoading && accountStatus.userId ? firstPageGroup : null;
   useEffect(() => {
-    if (shownFirstPage) noteHomeFirstPage(shownFirstPage);
-  }, [shownFirstPage]);
+    if (accountStatus.userId) noteHomeFirstPage(accountStatus.userId, shownFirstPage);
+  }, [accountStatus.userId, shownFirstPage]);
+  useEffect(() => {
+    if (firstPageWaits) void loadHomeCards().catch(() => undefined);
+  }, [firstPageWaits]);
   // A preview has no account behind it, so it is told what a new web user starts on: DAEX Cloud.
   useEffect(() => {
     if (!simpleHome || !MOCK_FIRST_PAGE || !isWebClientMode()) return;
@@ -917,14 +932,16 @@ export function ProjectWelcomePage() {
   // A repository or folder from the first page: its window opens with it, the person confirms, and the
   // prompt box has that project selected. Home stays open.
   const openChooseProject = useCallback((request: Omit<AddProjectRequest, "choose">) => {
-    if (request.repoUrl || request.folderPath) captureHomeCodeImport("opened", request.repoUrl ? "repo" : "folder");
+    captureHomeCodeImport("opened", request.intent === "project-clone" ? "repo" : "folder");
     skipDesktopFirstAccountTab();
     setProjectRequest({ ...request, choose: true });
   }, []);
   const [chosenAccountProject, setChosenAccountProject] = useState<string | null>(null);
   const [focusPromptWanted, setFocusPromptWanted] = useState(false);
+  const chooseIntent = projectRequest?.intent;
   const takeChosenProject = useCallback((chosen: ChosenProject) => {
-    captureHomeCodeImport("completed", chosen.kind === "account" ? "repo" : "folder");
+    // By the window that opened, as "opened" counts it: signed out, a cloned repository comes back as a folder.
+    captureHomeCodeImport("completed", chooseIntent === "project-clone" ? "repo" : "folder");
     setFocusPromptWanted(true);
     if (chosen.kind === "account") {
       setChosenAccountProject(chosen.projectId);
@@ -936,7 +953,7 @@ export function ProjectWelcomePage() {
       rootPath: chosen.rootPath,
       displayName: basenameCrossPlatform(chosen.rootPath) || chosen.rootPath,
     });
-  }, [handleSelectComposerTarget]);
+  }, [chooseIntent, handleSelectComposerTarget]);
   // The account's list brings the added project a moment later.
   useEffect(() => {
     const item = chosenAccountProject ? pickerItems.find((entry) => entry.row.kind === "account" && entry.row.key === chosenAccountProject) : null;
@@ -1055,8 +1072,9 @@ export function ProjectWelcomePage() {
       freeGithubGateMode,
       samplePromptGroup,
       firstPageGroup: shownFirstPage,
+      userId: accountStatus.userId ?? null,
     });
-  }, [accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup, shownFirstPage]);
+  }, [accountStatus.userId, accountStatusLoading, destinationsHydrated, emptyHome, freeGithubGateMode, homeHydrated, homeMode, homeProjectCount, samplePromptGroup, shownFirstPage]);
 
   const webDirectoryLoading = workspace?.directoryLoading === true;
   const checklist = useHomeChecklist({
@@ -1064,7 +1082,8 @@ export function ProjectWelcomePage() {
     web: isWebClientMode(),
     emptyHome: simpleHome,
     hasProject: homeProjectCount > 0 ? true : destinationsHydrated ? false : null,
-    hasDesktopApp: webMode && ownWebMachines.length > 0 ? true : webDirectoryLoading ? null : false,
+    // The step stays ticked, so a cloud computer that only looks like the person's own for a moment must not tick it.
+    hasDesktopApp: webDirectoryLoading && !sureOwnComputer ? null : sureOwnComputer,
   });
   const checklistActions = useMemo((): HomeChecklistActions => ({
     project: focusHomePrompt,
@@ -1183,7 +1202,11 @@ export function ProjectWelcomePage() {
   const checklistStays = homeMode === "chat" && !editingHome && checklist.stays;
   const renderFocusWidget = useCallback((ctx: WidgetRenderContext) => (
     checklistStays && ctx.item.type === "heatmap" && !ctx.preview
-      ? <HomeChecklistCard checklist={checklist} actions={checklistActions} closable />
+      ? (
+          <Suspense fallback={<HomeCardLoading />}>
+            <HomeChecklistCard checklist={checklist} actions={checklistActions} closable />
+          </Suspense>
+        )
       : renderWidget(ctx)
   ), [checklist, checklistActions, checklistStays, renderWidget]);
 
@@ -1206,7 +1229,8 @@ export function ProjectWelcomePage() {
     if (!webMode || hasOwnComputer || !homeHydrated) return;
     let surface: WebNoMachineHomeSurface | null = null;
     if (homeMode === "chat") {
-      surface = homeRows.length === 0 ? "focus_install_pill" : "focus_composer_only";
+      // The new first page has no install pill.
+      surface = homeRows.length === 0 && !simpleHome ? "focus_install_pill" : "focus_composer_only";
     } else if (homeMode === "dashboard" && !editingHome && webMachines.length === 0) {
       surface = getStarted.show ? "dashboard_get_started" : "dashboard_install_card";
     }
@@ -1226,6 +1250,7 @@ export function ProjectWelcomePage() {
     homeMode,
     homeProjectCount,
     homeRows.length,
+    simpleHome,
     webMachines.length,
     webMode,
   ]);
@@ -1376,6 +1401,7 @@ export function ProjectWelcomePage() {
                   if (webMode && !hasOwnComputer && webMachines.length === 0) {
                     captureWebNoMachineCtaClicked("switch_home_mode");
                   }
+                  leaveFocus();
                   switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard");
                 }}
               >
@@ -1512,15 +1538,17 @@ export function ProjectWelcomePage() {
               {firstPrompt && !simpleHome && samplePromptGroup === "shown" ? <SamplePrompts disabled={composerSubmitting || composerSendRequested} /> : null}
 
               {simpleHome ? (
-                <SimpleHomeCards
-                  web={isWebClientMode()}
-                  account={cloudAccount}
-                  checklist={checklist}
-                  actions={checklistActions}
-                  onNewProject={() => openProjectWindow("project-create")}
-                  onAddRepo={(repoUrl) => openChooseProject({ intent: "project-clone", repoUrl })}
-                  onOpenFolder={(folderPath) => openChooseProject({ intent: "project-browse", folderPath })}
-                />
+                <Suspense fallback={<SimpleHomeCardsLoading />}>
+                  <SimpleHomeCards
+                    web={isWebClientMode()}
+                    account={cloudAccount}
+                    checklist={checklist}
+                    actions={checklistActions}
+                    onNewProject={() => openProjectWindow("project-create")}
+                    onAddRepo={(repoUrl) => openChooseProject({ intent: "project-clone", repoUrl })}
+                    onOpenFolder={(folderPath) => openChooseProject({ intent: "project-browse", folderPath })}
+                  />
+                </Suspense>
               ) : firstPageWaits ? null : (
                 <div
                   className="ade-home-chat-widgets"

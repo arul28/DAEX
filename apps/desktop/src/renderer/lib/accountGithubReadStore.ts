@@ -21,6 +21,8 @@ import { reuseStructurallyEqualValue } from "./stableIdentity";
  * - A refresh every 60 s, only while at least one component shows it and the
  *   window is visible. Hidden: no timer at all. Visible again after 60 s or
  *   more: one read at once.
+ * - A list that only offers something to pick (`timed: false`) is read when it
+ *   shows, and again only on a press or a GitHub connect.
  * - Every read is ETag'd by the client: an unchanged answer is a `304`, which
  *   GitHub does not count against the rate limit. It keeps the stored data's
  *   identity, so nothing that depends on it runs again.
@@ -74,6 +76,8 @@ type Entry = {
   request: GithubDirectRequest;
   snapshot: AccountGithubReadSnapshot<unknown>;
   listeners: Set<() => void>;
+  /** How many listeners keep the answer fresh; the rest only read it once. */
+  timed: number;
   inFlight: Promise<void> | null;
   timer: unknown;
   nextAt: number;
@@ -120,7 +124,7 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
 
   const schedule = (entry: Entry): void => {
     unschedule(entry);
-    if (entry.listeners.size === 0 || !deps.isVisible() || isSettledPull(entry)) return;
+    if (entry.timed === 0 || !deps.isVisible() || isSettledPull(entry)) return;
     const wait = Math.max(0, entry.nextAt - now());
     entry.timer = setTimer(() => {
       entry.timer = null;
@@ -188,7 +192,7 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
         unschedule(entry);
         continue;
       }
-      if (entry.listeners.size === 0 || isSettledPull(entry)) continue;
+      if (entry.listeners.size === 0 || isSettledPull(entry) || (entry.timed === 0 && entry.snapshot.fetchedAt != null)) continue;
       if (now() >= entry.nextAt) void read(entry, true);
       else schedule(entry);
     }
@@ -207,7 +211,7 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
     const key = accountGithubReadKey(request);
     let entry = entries.get(key);
     if (!entry) {
-      entry = { request, snapshot: EMPTY, listeners: new Set(), inFlight: null, timer: null, nextAt: 0, scope: null };
+      entry = { request, snapshot: EMPTY, listeners: new Set(), timed: 0, inFlight: null, timer: null, nextAt: 0, scope: null };
       entries.set(key, entry);
     }
     return entry;
@@ -215,17 +219,20 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
 
   return {
     /** Starts reading when the first listener comes; stops every timer when the last one goes. */
-    subscribe(request: GithubDirectRequest, listener: () => void): () => void {
+    subscribe(request: GithubDirectRequest, listener: () => void, options: { timed?: boolean } = {}): () => void {
       const entry = entryFor(request);
+      const timed = options.timed !== false;
       entry.listeners.add(listener);
+      if (timed) entry.timed += 1;
       ensureVisibilityListener();
-      if (entry.listeners.size === 1) {
+      if (entry.listeners.size === 1 || (timed && entry.timed === 1)) {
         if (now() >= entry.nextAt && deps.isVisible()) void read(entry, entry.snapshot.fetchedAt != null);
         else schedule(entry);
       }
       return () => {
-        entry.listeners.delete(listener);
-        if (entry.listeners.size === 0) unschedule(entry);
+        if (!entry.listeners.delete(listener)) return;
+        if (timed) entry.timed -= 1;
+        if (entry.timed === 0) unschedule(entry);
         ensureVisibilityListener();
       };
     },

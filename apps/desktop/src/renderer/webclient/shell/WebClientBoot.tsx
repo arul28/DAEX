@@ -23,8 +23,8 @@ import {
   webSignupSource,
 } from "../preConnectAnalytics";
 import { isAppRoute, isPlainStart, WELCOME_PATH } from "./appRoutes";
-import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams } from "./cloudPlanLink";
-import { githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
+import { cloudLinkFromSearch, peekCloudLink, stashCloudLink, stripCloudLinkParams, takeCloudLink } from "./cloudPlanLink";
+import { clearGithubCloudConnectIntent, clearGithubReturnStash, githubReturnFromSearch, stashGithubReturn, stripGithubReturnParams } from "./githubCloudLink";
 import { readPendingPage, readPendingTarget, stashPendingPage, stashPendingTarget } from "./pendingTarget";
 import { holdPendingInvite, pendingPromoCode } from "../../lib/pendingInvite";
 import {
@@ -280,8 +280,13 @@ export function WebClientBoot() {
 
       const resumeOAuth = path === WEB_CLIENT_SIGN_IN_RETURN_PATH;
       const sitePromptArrival = takeSitePromptArrival();
-      // What the person just asked for on daex.dev goes before a link they opened earlier.
-      if (sitePromptArrival?.trusted) stashPendingTarget(null);
+      // What the person just asked for on daex.dev goes before whatever waited from earlier: a link, a page, a plan or a return from GitHub.
+      if (sitePromptArrival?.trusted) {
+        stashPendingTarget(null);
+        takeCloudLink();
+        clearGithubReturnStash();
+        clearGithubCloudConnectIntent();
+      }
       if (signInRoute) window.history.replaceState(null, "", WELCOME_PATH);
       // A link in this URL replaces any stored one. A stored link keeps its own
       // age, so revisiting DAEX Web does not keep an abandoned link alive.
