@@ -102,7 +102,10 @@ export function scrubCoveredControlDetails(message: string): string {
   return message.replace(/((?:The observed control|Matching element) is covered by )[\s\S]*/, `$1${REDACTED}`);
 }
 
-export function scrubString(input: string, options?: { maxLength?: number }): string {
+function scrubStringBody(
+  input: string,
+  options?: { maxLength?: number; skipCoveredControl?: boolean },
+): string {
   if (!input) return input;
   const maxLength = options?.maxLength ?? MAX_STRING_LENGTH;
   let output: string;
@@ -114,7 +117,9 @@ export function scrubString(input: string, options?: { maxLength?: number }): st
   } else {
     output = input;
   }
-  output = scrubCoveredControlDetails(output);
+  if (!options?.skipCoveredControl) {
+    output = scrubCoveredControlDetails(output);
+  }
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
     output = output.replace(pattern, (match, prefix?: string) =>
@@ -125,6 +130,10 @@ export function scrubString(input: string, options?: { maxLength?: number }): st
   // Only inside URLs: a file path such as `src/host/tunnel.ts` must stay whole.
   output = output.replace(URL_WITH_PATH, (url) => scrubRelayPath(url));
   return output;
+}
+
+export function scrubString(input: string, options?: { maxLength?: number }): string {
+  return scrubStringBody(input, options);
 }
 
 // The local part is capped at 64 characters, the most an address may have (RFC
@@ -140,17 +149,24 @@ const FILE_URL = /\bfile:\/\/[^\s"'`<>]*/gi;
 // `C:\a`, `C:/a` (not `C://`, a URL) and `\\server\share`.
 const WINDOWS_ABSOLUTE_PATH = /(?:\b[A-Za-z]:(?=\\|\/(?!\/))|\\\\[^\s\\"'`]+(?=\\))[\\/][^\s"'`<>]*/g;
 
+function scrubFreeTextBody(
+  input: string,
+  options?: { maxLength?: number; skipCoveredControl?: boolean },
+): string {
+  return scrubStringBody(input, options)
+    .replace(EMAIL, "[email]")
+    .replace(FILE_URL, "[path]")
+    .replace(WINDOWS_ABSOLUTE_PATH, "[path]")
+    .replace(POSIX_ABSOLUTE_PATH, "[path]");
+}
+
 /**
  * Text a person typed and chose to send (a survey answer, a note on a report).
  * On top of {@link scrubString}'s secrets, it removes email addresses and
  * absolute paths, which name the person or their machine.
  */
 export function scrubFreeText(input: string, options?: { maxLength?: number }): string {
-  return scrubString(input, options)
-    .replace(EMAIL, "[email]")
-    .replace(FILE_URL, "[path]")
-    .replace(WINDOWS_ABSOLUTE_PATH, "[path]")
-    .replace(POSIX_ABSOLUTE_PATH, "[path]");
+  return scrubFreeTextBody(input, options);
 }
 
 /**
@@ -277,15 +293,14 @@ export function scrubOutputTail(text: string, options: { maxLines: number; lineC
       kept = lineEnd === -1 ? "" : kept.slice(lineEnd + 1);
     }
   }
-  // Redact multi-line private keys across the whole tail before splitting, then
-  // scrub each line individually so a fail-closed covered-control line cannot
-  // wipe subsequent fatal stderr lines and growth (e.g. `[path]`) never clips
-  // the newest line.
-  PRIVATE_KEY_PATTERN.lastIndex = 0;
-  return kept
-    .replace(PRIVATE_KEY_PATTERN, REDACTED)
+  // Run all multi-line-capable secret patterns (PEM keys, wrapped Bearer and
+  // key=value credentials, emails, paths) across the full tail before
+  // splitting, then apply fail-closed covered-control redaction per line so a
+  // covered-control warning never wipes subsequent fatal stderr lines and
+  // replacement growth (e.g. `[path]`) never clips the newest line.
+  return scrubFreeTextBody(kept, { maxLength: Math.max(kept.length, 1), skipCoveredControl: true })
     .split(/\r?\n/)
-    .map((line) => scrubFreeText(line, { maxLength: Math.max(line.length, 1) }))
+    .map((line) => scrubCoveredControlDetails(line))
     .filter((line) => line.trim().length > 0)
     .slice(-options.maxLines)
     .map((line) => (line.length > options.lineChars ? `${line.slice(0, options.lineChars)}…` : line));

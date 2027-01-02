@@ -144,6 +144,14 @@ describe("createSentryEventHooks", () => {
       { maxLines: 5, lineChars: 200 },
     );
     expect(truncatedTail.join("\n")).not.toContain("private-");
+    // Credentials wrapped across newlines are still redacted before splitting stderr tails.
+    const wrappedCredTail = scrubOutputTail(
+      ["Authorization: Bearer\nsuper_secret_token_123456", "api_key:\nmy_secret_key_7890", "[error] FATAL: crash"].join("\n"),
+      { maxLines: 5, lineChars: 200 },
+    );
+    expect(wrappedCredTail.join("\n")).not.toContain("super_secret_token_123456");
+    expect(wrappedCredTail.join("\n")).not.toContain("my_secret_key_7890");
+    expect(wrappedCredTail.at(-1)).toBe("[error] FATAL: crash");
     // Error stacks preserve frames for both complete and truncated covered-control messages.
     const completeErr = new Error(`The observed control is covered by ${blocker}. Observe again before clicking.`);
     completeErr.stack = `Error: ${completeErr.message}\n    at clickTarget (app.ts:42:5)`;
