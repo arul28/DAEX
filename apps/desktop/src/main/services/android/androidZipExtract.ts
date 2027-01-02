@@ -191,18 +191,32 @@ function entryDataOffset(fd: number, entry: ZipEntry): number {
 /**
  * The entries whose names pass `wanted`, as UTF-8 text, read whole. For small
  * archives (an SDK jar of a few MB); an entry with a method ADE cannot read
- * is skipped.
+ * is skipped. Output is capped per entry and in total so a zip bomb cannot
+ * exhaust the main process.
  */
+const MAX_TEXT_ENTRY_BYTES = 16 * 1024 * 1024;
+const MAX_TEXT_TOTAL_BYTES = 64 * 1024 * 1024;
+
 export function readZipTextEntries(zipPath: string, wanted: (name: string) => boolean): Map<string, string> {
   const texts = new Map<string, string>();
   const entries = readZipEntries(zipPath).filter((entry) => !entry.directory && !entry.encrypted && wanted(entry.name));
   if (entries.length === 0) return texts;
   const fd = fs.openSync(zipPath, "r");
   try {
+    let total = 0;
     for (const entry of entries) {
       if (entry.method !== 0 && entry.method !== 8) continue;
+      // A stored entry's size is its compressed size, so refuse it before reading.
+      if (entry.method === 0 && entry.compressedSize > MAX_TEXT_ENTRY_BYTES) {
+        throw new ZipExtractError(`The archive's text entry ${entry.name} exceeds ${MAX_TEXT_ENTRY_BYTES} bytes.`);
+      }
       const raw = entry.compressedSize === 0 ? Buffer.alloc(0) : readExactly(fd, entry.compressedSize, entryDataOffset(fd, entry));
-      texts.set(entry.name, (entry.method === 8 ? zlib.inflateRawSync(raw) : raw).toString("utf8"));
+      const inflated = entry.method === 8
+        ? zlib.inflateRawSync(raw, { maxOutputLength: MAX_TEXT_ENTRY_BYTES })
+        : raw;
+      total += inflated.byteLength;
+      if (total > MAX_TEXT_TOTAL_BYTES) throw new ZipExtractError(`The archive's text entries exceed ${MAX_TEXT_TOTAL_BYTES} bytes.`);
+      texts.set(entry.name, inflated.toString("utf8"));
     }
   } finally {
     fs.closeSync(fd);
@@ -227,6 +241,14 @@ function resolvePhysically(base: string, target: string): string {
 
 export type ZipExtractProgress = { entriesDone: number; entryCount: number; bytesDone: number; bytesTotal: number };
 
+/**
+ * Caps for extracted output. System images unpack to several GB (up to ~6.4 GB
+ * installed), so the total stays generous while stopping a small zip bomb from
+ * filling the disk; symlinks are tiny target paths.
+ */
+const MAX_SYMLINK_TARGET_BYTES = 64 * 1024;
+const MAX_EXTRACTED_OUTPUT_BYTES = 8 * 1024 * 1024 * 1024;
+
 export type ZipExtractOptions = {
   signal?: AbortSignal;
   onProgress?: (progress: ZipExtractProgress) => void;
@@ -235,9 +257,10 @@ export type ZipExtractOptions = {
 
 /**
  * Extracts every entry of `zipPath` under `destination` (made if missing).
- * Throws on a damaged archive, an unsafe name, an encrypted entry or an
- * unknown compression method; the caller removes the half-written folder.
- * Progress counts compressed bytes, the part a download already measured.
+ * Throws on a damaged archive, an unsafe name, an encrypted entry,
+ * unknown compression method or output over the cap; the caller removes the
+ * half-written folder. Progress counts compressed bytes, the part a download
+ * already measured.
  */
 export async function extractZip(zipPath: string, destination: string, options: ZipExtractOptions = {}): Promise<{ entries: number; bytes: number }> {
   const platform = options.platform ?? process.platform;
@@ -246,6 +269,7 @@ export async function extractZip(zipPath: string, destination: string, options: 
   fs.mkdirSync(root, { recursive: true });
   const bytesTotal = entries.reduce((sum, entry) => sum + entry.compressedSize, 0);
   let bytesDone = 0;
+  let outputBytes = 0;
   let entriesDone = 0;
   let lastReport = 0;
   const report = (force = false) => {
@@ -278,6 +302,14 @@ export async function extractZip(zipPath: string, destination: string, options: 
       const counter = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           bytesDone += chunk.length;
+          // Compressed entries are counted after inflate instead (outputCounter).
+          if (entry.method === 0) {
+            outputBytes += chunk.length;
+            if (outputBytes > MAX_EXTRACTED_OUTPUT_BYTES) {
+              callback(new ZipExtractError("The archive expands to more data than expected."));
+              return;
+            }
+          }
           report();
           callback(null, chunk);
         },
@@ -287,12 +319,17 @@ export async function extractZip(zipPath: string, destination: string, options: 
         const raw = entry.compressedSize === 0
           ? Buffer.alloc(0)
           : readExactly(fd, entry.compressedSize, start);
-        const data = entry.method === 8 ? zlib.inflateRawSync(raw) : raw;
+        const data = entry.method === 8
+          ? zlib.inflateRawSync(raw, { maxOutputLength: MAX_SYMLINK_TARGET_BYTES })
+          : raw;
+        outputBytes += data.byteLength;
+        if (outputBytes > MAX_EXTRACTED_OUTPUT_BYTES) throw new ZipExtractError("The archive expands to more data than expected.");
         bytesDone += entry.compressedSize;
         symlinks.push({ target: data.toString("utf8"), linkPath: outPath });
         entriesDone += 1;
         continue;
       }
+      if (outputBytes > MAX_EXTRACTED_OUTPUT_BYTES) throw new ZipExtractError("The archive expands to more data than expected.");
       const source = entry.compressedSize === 0
         ? null
         : fs.createReadStream(zipPath, { start, end: start + entry.compressedSize - 1, signal: options.signal });
@@ -304,7 +341,18 @@ export async function extractZip(zipPath: string, destination: string, options: 
           sink.once("error", reject);
         });
       } else if (entry.method === 8) {
-        await pipeline(source, counter, zlib.createInflateRaw(), sink, { signal: options.signal });
+        const inflate = zlib.createInflateRaw();
+        const outputCounter = new Transform({
+          transform(chunk: Buffer, _encoding, callback) {
+            outputBytes += chunk.length;
+            if (outputBytes > MAX_EXTRACTED_OUTPUT_BYTES) {
+              callback(new ZipExtractError("The archive expands to more data than expected."));
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+        await pipeline(source, counter, inflate, outputCounter, sink, { signal: options.signal });
       } else {
         await pipeline(source, counter, sink, { signal: options.signal });
       }

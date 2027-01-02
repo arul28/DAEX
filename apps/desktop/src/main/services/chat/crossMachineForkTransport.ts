@@ -40,11 +40,12 @@ export async function gunzipFromBase64Async(contentBase64Gzip: string, maxBytes:
   return await gunzip(Buffer.from(contentBase64Gzip, "base64"), { maxOutputLength: maxBytes });
 }
 
-export function gunzipFromBase64(contentBase64Gzip: string, maxBytes?: number): Buffer {
+export function gunzipFromBase64(
+  contentBase64Gzip: string,
+  maxBytes: number = CROSS_MACHINE_FORK_MAIN_MAX_UNCOMPRESSED,
+): Buffer {
   const compressed = Buffer.from(contentBase64Gzip, "base64");
-  return maxBytes === undefined
-    ? zlib.gunzipSync(compressed)
-    : zlib.gunzipSync(compressed, { maxOutputLength: maxBytes });
+  return zlib.gunzipSync(compressed, { maxOutputLength: maxBytes });
 }
 
 export function enforceCrossMachineForkEncodedBudget(

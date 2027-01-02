@@ -4020,18 +4020,19 @@ export function registerIpc({
     // Validate the path is within known safe directories only.
     // Reject requests to reveal arbitrary paths (e.g. ~/.ssh, /etc, /System).
     const allowedDirs = getAllowedDirs(getCtx);
-    const allowed = allowedDirs.some((dir) => {
+    let canonical: string | null = null;
+    for (const dir of allowedDirs) {
       try {
-        resolvePathWithinRoot(dir, normalized);
-        return true;
+        canonical = resolvePathWithinRoot(dir, normalized);
+        break;
       } catch {
-        return false;
+        // try the next allowed directory
       }
-    });
-    if (!allowed) {
+    }
+    if (!canonical) {
       throw pathOutsideAllowedDirsError();
     }
-    shell.showItemInFolder(normalized);
+    shell.showItemInFolder(canonical);
   });
 
   handle(IPC.appOpenPath, async (_event, arg: { path: string }): Promise<void> => {
@@ -4040,26 +4041,34 @@ export function registerIpc({
     const ctx = getCtx();
     const normalized = resolveRendererSuppliedPath(raw, ctx.project.rootPath);
     const allowedDirs = getAllowedDirs(getCtx);
-    let allowed = allowedDirs.some((dir) => {
+    let target: string | null = null;
+    for (const dir of allowedDirs) {
       try {
-        resolvePathWithinRoot(dir, normalized);
-        return true;
+        target = resolvePathWithinRoot(dir, normalized);
+        break;
       } catch {
-        return false;
+        // try the next allowed directory
       }
-    });
+    }
     // Pi keeps its user-owned profile outside the project roots. Permit only
     // the three known JSON config files, never arbitrary files under ~/.pi.
-    if (!allowed) {
+    if (!target) {
       const pi = resolvePiInstallation();
       const piConfigPaths = [pi.settingsPath, pi.authPath, pi.modelsPath].map((value) => path.resolve(value));
-      allowed = piConfigPaths.some((candidate) => pathsEqual(candidate, normalized));
+      const matched = piConfigPaths.find((candidate) => pathsEqual(candidate, normalized));
+      if (matched) {
+        try {
+          target = fs.realpathSync(matched);
+        } catch {
+          target = matched;
+        }
+      }
     }
     // Home artifacts require the chat-scoped, read-only preview endpoint.
-    if (!allowed) {
+    if (!target) {
       throw pathOutsideAllowedDirsError();
     }
-    const errorMessage = await shell.openPath(normalized);
+    const errorMessage = await shell.openPath(target);
     if (errorMessage) {
       throw new Error(`Failed to open path: ${errorMessage}`);
     }

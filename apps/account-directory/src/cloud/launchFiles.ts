@@ -138,6 +138,13 @@ export async function handleGetFile(env: CloudEnv, row: LaunchRow, fileId: strin
   if (!object) return notFound();
   return new Response(object.body, {
     status: 200,
-    headers: { "content-type": object.httpMetadata?.contentType ?? "application/octet-stream", "cache-control": "no-store" },
+    headers: {
+      "content-type": object.httpMetadata?.contentType ?? "application/octet-stream",
+      "cache-control": "no-store",
+      // Uploaded attachments are untrusted bytes served from the account
+      // origin: force a download and stop browsers sniffing an HTML/script type.
+      "content-disposition": "attachment",
+      "x-content-type-options": "nosniff",
+    },
   });
 }

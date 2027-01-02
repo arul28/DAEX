@@ -141,10 +141,14 @@ function fillCredentials(draft: ConnectionDraft, old?: StoredApiConnection): boo
     (!!draft.key || draft.headers.length > 0 || isLoopback(new URL(draft.baseUrl)));
 }
 
+// Wildcard DNS services whose names can point at loopback or private space inside the Worker.
+const PRIVATE_DNS_ALIAS_SUFFIX = /(^|\.)(nip\.io|sslip\.io|xip\.io|localtest\.me|lvh\.me|traefik\.me)$/i;
+
 async function check(draft: ConnectionDraft, model: string | null): Promise<Response> {
   const base = apiBase(draft.baseUrl);
   if (!base || isLoopback(base) || base.protocol !== "https:" ||
-      /(^|\.)(ade-app\.dev|daex\.dev)$/i.test(base.hostname)) {
+      /(^|\.)(ade-app\.dev|daex\.dev)$/i.test(base.hostname) ||
+      PRIVATE_DNS_ALIAS_SUFFIX.test(base.hostname)) {
     return badRequest("Check this endpoint from the computer running the server.");
   }
   // No incoming cookies, account bearer or service binding is forwarded. Only

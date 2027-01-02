@@ -28,6 +28,11 @@ const MCP_RESPONSE_TIMEOUT_MS = 11 * 60 * 1000;
 // The brain refuses a longer path; refusing it here answers at once instead of
 // leaving the request to wait out MCP_RESPONSE_TIMEOUT_MS.
 const MCP_MAX_PATH_CHARS = 8_192;
+// Mirrors the CLI's own `MAX_HTTP_RESPONSE_ENVELOPE_CHARS` (4M characters): an
+// oversized brain answer would otherwise be copied into the Workers Response
+// and client stream. Checked in UTF-16 units so any answer the CLI would send
+// fits, without encoding a copy just to measure it.
+const MAX_MCP_RESPONSE_BODY_CHARS = 4 * 1024 * 1024;
 const MCP_FORWARDED_REQUEST_HEADERS = [
   "authorization",
   "content-type",
@@ -212,6 +217,11 @@ function mcpResponseFromBrain(parsed: Record<string, unknown>, accountMount: boo
     }
   }
   const body = typeof parsed.body === "string" ? parsed.body : "";
+  // A brain is trusted for the machine, but not its response size: a huge
+  // string would be copied into the Workers Response and client stream.
+  if (body.length > MAX_MCP_RESPONSE_BODY_CHARS) {
+    return mcpErrorResponse(502, "response_too_large", "That computer's answer was too large.");
+  }
   const empty = status === 204 || status === 304 || (status === 202 && body === "");
   return new Response(empty ? null : body, { status, headers });
 }
