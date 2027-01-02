@@ -19,7 +19,7 @@ import {
   type EmailRow,
 } from "../emailFrame";
 import { readEmailSuppression } from "../resendWebhook";
-import { isQuotaError, nonCriticalEmailHold, noteQuotaSpent, noteResendSent, type BudgetDb } from "./resendBudget";
+import { isQuotaError, nonCriticalEmailHold, noteQuotaSpent, noteResendSent, releaseMonthlyAlertClaim, type BudgetDb } from "./resendBudget";
 import { reportCloudFailure } from "./store";
 
 const RESEND_URL = "https://api.resend.com/emails";
@@ -153,9 +153,20 @@ function renderCloudEmail(email: RenderedEmail): string {
   });
 }
 
-/** Appends callout items and action links to the plain-text copy when not already present. */
-function plainTextWithActions(email: Pick<RenderedEmail, "text" | "callout" | "action" | "secondary">): string {
-  const sections = [email.text];
+/**
+ * Builds the plain-text copy with any summary rows (unless `compactText` already
+ * carries the full operational report), callout items, and action URLs that are
+ * not already present in `email.text`.
+ */
+function plainTextWithActions(email: Pick<RenderedEmail, "text" | "rows" | "callout" | "action" | "secondary" | "compactText">): string {
+  const sections: string[] = [];
+  if (!email.compactText && email.rows?.length) {
+    const missingRows = email.rows.filter((row) => row.detail.trim() && !email.text.includes(row.detail.trim()));
+    if (missingRows.length) {
+      sections.push(missingRows.map((row) => `${row.title}: ${row.detail}`).join("\n"));
+    }
+  }
+  sections.push(email.text);
   if (email.callout?.items.length) {
     const missing = email.callout.items.filter((item) => item.trim() && !email.text.includes(item.trim()));
     if (missing.length) {
@@ -230,47 +241,55 @@ export async function postToResend(
   });
   if (response.ok) {
     const crossed = await noteResendSent(env, response.headers, askedAt);
-    // Notify the owner once at 80% / 95% of Pro's monthly allowance (never recurse on an owner alert itself).
-    if (crossed && sender !== "owner" && env.CLOUD_ALERT_EMAIL?.trim()) {
-      const subject = `DAEX Resend usage reached ${crossed.threshold}% of monthly quota`;
-      const text = `DAEX has sent ${crossed.used.toLocaleString("en-US")} of ${crossed.cap.toLocaleString("en-US")} emails in ${crossed.month} (UTC).\nWelcome and lifecycle campaigns pause automatically at 90%, and the final 2% (up to 1,000 emails) is reserved for owner alerts, security notices, billing, and credits emails.`;
-      try {
-        const alertResponse = await fetch(RESEND_URL, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${resendKey}`,
-            "content-type": "application/json",
-            "idempotency-key": `resend-monthly-${crossed.month}-${crossed.threshold}`,
-          },
-          body: JSON.stringify({
-            from: FROM_ADDRESS,
-            to: [env.CLOUD_ALERT_EMAIL.trim()],
-            subject,
-            text,
-            html: renderCloudEmail({
+    // Notify the owner once at 80% / 95% of Pro's monthly allowance. Uses `fetch` directly so it never recurses
+    // through `postToResend`; releases the claim on failure/unconfigured address so a later send can retry.
+    if (crossed) {
+      const alertTo = env.CLOUD_ALERT_EMAIL?.trim();
+      if (!alertTo) {
+        await releaseMonthlyAlertClaim(env, crossed.month, crossed.threshold);
+      } else {
+        const subject = `DAEX Resend usage reached ${crossed.threshold}% of monthly quota`;
+        const text = `DAEX has sent ${crossed.used.toLocaleString("en-US")} of ${crossed.cap.toLocaleString("en-US")} emails in ${crossed.month} (UTC).\nWelcome and lifecycle campaigns pause automatically at 90%, and the final 2% (up to 1,000 emails) is reserved for owner alerts, security notices, billing, and credits emails.`;
+        try {
+          const alertResponse = await fetch(RESEND_URL, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${resendKey}`,
+              "content-type": "application/json",
+              "idempotency-key": `resend-monthly-${crossed.month}-${crossed.threshold}`,
+            },
+            body: JSON.stringify({
+              from: FROM_ADDRESS,
+              to: [alertTo],
               subject,
               text,
-              badge: { label: "RESEND QUOTA", tone: crossed.threshold >= 95 ? "red" : "amber" },
-              rows: [
-                { title: "Month (UTC)", detail: crossed.month },
-                { title: "Sent", detail: crossed.used.toLocaleString("en-US") },
-                { title: "Monthly allowance", detail: crossed.cap.toLocaleString("en-US") },
-              ],
-              action: { label: "Open Resend billing", url: "https://resend.com/settings/billing" },
-              footer: OWNER_FOOTER,
+              html: renderCloudEmail({
+                subject,
+                text,
+                badge: { label: "RESEND QUOTA", tone: crossed.threshold >= 95 ? "red" : "amber" },
+                rows: [
+                  { title: "Month (UTC)", detail: crossed.month },
+                  { title: "Sent", detail: crossed.used.toLocaleString("en-US") },
+                  { title: "Monthly allowance", detail: crossed.cap.toLocaleString("en-US") },
+                ],
+                action: { label: "Open Resend billing", url: "https://resend.com/settings/billing" },
+                footer: OWNER_FOOTER,
+              }),
+              tags: [{ name: "kind", value: "owner" }],
             }),
-            tags: [{ name: "kind", value: "owner" }],
-          }),
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        });
-        if (!alertResponse.ok) {
-          reportCloudFailure("cloud.email_monthly_alert_failed", { threshold: String(crossed.threshold), status: alertResponse.status });
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          });
+          if (!alertResponse.ok) {
+            await releaseMonthlyAlertClaim(env, crossed.month, crossed.threshold);
+            reportCloudFailure("cloud.email_monthly_alert_failed", { threshold: String(crossed.threshold), status: alertResponse.status });
+          }
+        } catch (error) {
+          await releaseMonthlyAlertClaim(env, crossed.month, crossed.threshold);
+          reportCloudFailure("cloud.email_monthly_alert_failed", {
+            threshold: String(crossed.threshold),
+            message: error instanceof Error ? error.message : "unknown",
+          });
         }
-      } catch (error) {
-        reportCloudFailure("cloud.email_monthly_alert_failed", {
-          threshold: String(crossed.threshold),
-          message: error instanceof Error ? error.message : "unknown",
-        });
       }
     }
     return { ok: true, status: response.status };
@@ -478,7 +497,7 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
     // Skip non-critical idle notices to permanently hard-bounced addresses to protect domain reputation.
     if (cleanup) {
       const suppressed = await readEmailSuppression(env, to);
-      if (suppressed?.reason === "bounced") {
+      if (suppressed?.hardBounced) {
         logEmail("cloud.email_skipped", { ...meta, reason: "suppressed_bounced" });
         return "skipped";
       }
@@ -610,7 +629,7 @@ export async function deliverLaneShareInviteEmail(env: CloudEmailEnv, invite: La
   const subject = `${who} shared a lane with you in DAEX`;
   const text = [
     `${who} invited you to collaborate on a lane in DAEX.`,
-    "Sign in to DAEX with this email address to accept. If you didn't expect this, you can safely ignore it.",
+    "Sign in to DAEX with this email address to accept (this invite expires in 24 hours). If you didn't expect this, you can safely ignore it.",
     `Open the invite: ${invite.link}`,
   ].join("\n");
   try {

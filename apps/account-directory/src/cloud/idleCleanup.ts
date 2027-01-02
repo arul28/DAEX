@@ -502,10 +502,10 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
         ...(sooner ? [sooner] : []),
         `Its memory, skills and routines stay safe in your ${BRAND.NAME} account.`,
         ...(timers ? ["On the Free plan, routines that run on a schedule don't count as using it."] : []),
-        `To keep this computer, click below or send your ${BRAND.BOT_NOUN} a message.`,
+        `To keep this computer, open Settings › ${BRAND.CLOUD_NAME} and choose Keep it, or send your ${BRAND.BOT_NOUN} a message.`,
       ].join("\n"),
       action: { label: `Open ${BRAND.BOT_NOUN} in ${BRAND.NAME}`, url: openScoutUrl(computer.bot_id) },
-      secondary: { label: `Manage in ${BRAND.CLOUD_NAME} settings`, url: OPEN_CLOUD_SETTINGS_URL },
+      secondary: { label: `Open ${BRAND.CLOUD_NAME} settings`, url: OPEN_CLOUD_SETTINGS_URL },
     };
   }
   if (computer.runner_chat_id) {
@@ -519,7 +519,7 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
         computer.runner_lane_id ? "Files that have not synced back to the lane will be lost. Check the shared workspace before deletion." : "Your chat and its code stay untouched.",
         `To keep this computer, choose Keep it in the chat header or Settings › ${BRAND.CLOUD_NAME}.`,
       ].join("\n"),
-      action: { label: `Keep it in ${BRAND.CLOUD_NAME}`, url: OPEN_CLOUD_SETTINGS_URL },
+      action: { label: `Open ${BRAND.CLOUD_NAME} settings`, url: OPEN_CLOUD_SETTINGS_URL },
       secondary: { label: `Open ${BRAND.NAME} in browser`, url: OPEN_WEB_APP_URL },
     };
   }
@@ -540,9 +540,9 @@ export function idleWarningEmail(computer: ComputerRow, state: Pick<IdleState, "
       ...(state.rule.bigDiskGb != null ? [CLOUD_IDLE_OUTSIDE_LANE_SENTENCE] : []),
       ignoredFilesSentence(ignoredFilesOf(computer)),
       ...(timers ? ["On the Free plan, messages and automations that run on a schedule don't count as using it."] : []),
-      "To keep this computer, click below or send a message in the lane.",
+      "To keep this computer, open Settings › DAEX Cloud and choose Keep it, or send a message in the lane.",
     ].join("\n"),
-    action: { label: "Keep it in DAEX Cloud", url: OPEN_CLOUD_SETTINGS_URL },
+    action: { label: "Open DAEX Cloud settings", url: OPEN_CLOUD_SETTINGS_URL },
     secondary: { label: "Open DAEX in browser", url: OPEN_WEB_APP_URL },
   };
 }

@@ -38,6 +38,8 @@ export type ResendWebhookEnv = {
 export type EmailSuppression = {
   reason: "bounced" | "complained";
   bounceType: string | null;
+  /** True whenever this address permanently bounced, even if a spam complaint also arrived. */
+  hardBounced: boolean;
   count: number;
 };
 
@@ -100,6 +102,7 @@ export async function recordEmailSuppression(
   const hash = await emailHash(env, address);
   if (!hash) return false;
   const now = entry.now ?? Date.now();
+  const bounceType = entry.reason === "bounced" ? (entry.bounceType?.trim() || "Permanent") : (entry.bounceType ?? null);
   await env.DB.prepare(`
     insert into email_suppressions (email_hash, reason, bounce_type, last_email_id, count, created_at, updated_at)
     values (?1, ?2, ?3, ?4, 1, ?5, ?5)
@@ -109,7 +112,7 @@ export async function recordEmailSuppression(
       last_email_id = coalesce(excluded.last_email_id, email_suppressions.last_email_id),
       count = email_suppressions.count + 1,
       updated_at = excluded.updated_at
-  `).bind(hash, entry.reason, entry.bounceType ?? null, entry.emailId ?? null, now).run();
+  `).bind(hash, entry.reason, bounceType, entry.emailId ?? null, now).run();
   return true;
 }
 
@@ -126,7 +129,13 @@ export async function readEmailSuppression(
       "select reason, bounce_type, count from email_suppressions where email_hash = ?",
     ).bind(hash).first<{ reason: string; bounce_type: string | null; count: number }>();
     if (!row || (row.reason !== "bounced" && row.reason !== "complained")) return null;
-    return { reason: row.reason, bounceType: row.bounce_type ?? null, count: Number(row.count ?? 1) };
+    const bounceType = row.bounce_type ?? null;
+    return {
+      reason: row.reason,
+      bounceType,
+      hardBounced: row.reason === "bounced" || Boolean(bounceType),
+      count: Number(row.count ?? 1),
+    };
   } catch (error) {
     warnCloud("resend_webhook.suppression_read_failed", { message: error instanceof Error ? error.message : "unknown" });
     return null;

@@ -65,7 +65,10 @@ const CRITICAL_SENDERS: ReadonlySet<string> = new Set([
   "credits_warn80",
   "credits_warn95",
   "credits_zero",
+  "delete_not_finished",
 ]);
+
+const FREE_DAILY_QUOTA = 100;
 
 export type MonthlyThresholdCrossed = {
   month: string;
@@ -81,6 +84,8 @@ type MonthRow = {
   refusals?: number;
   alerted80?: number;
   alerted95?: number;
+  sentry80?: number;
+  sentry95?: number;
 };
 
 function parseJson<T>(raw: string | undefined): T {
@@ -115,8 +120,9 @@ export async function noteResendSent(
       return null;
     }
     // Free plan (or response without monthly header): track the UTC day.
-    // Never clear `spent` unless the day rolled over or Resend's count actually dropped
-    // (a real daily reset), so a post-200% HTTP-200 glitch cannot clear `spent`.
+    // Never clear `spent` unless the day rolled over, Resend's count dropped
+    // below stored `used`, or a boundary refusal recorded `used = 0` and a real
+    // post-reset count (< 100) arrived (so post-200% HTTP-200 glitches cannot clear `spent`).
     const used = daily && /^\d{1,9}$/.test(daily) ? Number(daily) : null;
     await env.DB.prepare(`
       insert into cloud_settings (key, value, updated_at) values (?1, json_object('day', ?2, 'used', coalesce(?3, 1)), ?4)
@@ -125,7 +131,10 @@ export async function noteResendSent(
         when ?4 > cloud_settings.updated_at then json_set(
           cloud_settings.value,
           '$.spent', case
-            when ?3 is not null and ?3 < coalesce(json_extract(cloud_settings.value, '$.used'), 0) then 0
+            when ?3 is not null and (
+              ?3 < coalesce(json_extract(cloud_settings.value, '$.used'), 0)
+              or (coalesce(json_extract(cloud_settings.value, '$.used'), 0) = 0 and ?3 < ?5)
+            ) then 0
             when coalesce(json_extract(cloud_settings.value, '$.spent'), 0) = 1 then 1
             else 0
           end,
@@ -136,7 +145,7 @@ export async function noteResendSent(
           '$.used', max(coalesce(json_extract(cloud_settings.value, '$.used'), 0), coalesce(?3, coalesce(json_extract(cloud_settings.value, '$.used'), 0) + 1))
         ) end
       where json_extract(cloud_settings.value, '$.day') <= ?2
-    `).bind(DAY_KEY, utcDay(at), used, at).run();
+    `).bind(DAY_KEY, utcDay(at), used, at, FREE_DAILY_QUOTA).run();
     if (monthlyUsed != null) await recordMonthlyUsage(env, monthlyUsed, at, false);
     return null;
   } catch (error) {
@@ -153,9 +162,10 @@ async function recordMonthlyUsage(
 ): Promise<MonthlyThresholdCrossed | null> {
   if (!env.DB) return null;
   const month = utcMonth(at);
+  const cap = monthlyQuotaCap(env);
   const row = await env.DB.prepare(`
     insert into cloud_settings (key, value, updated_at)
-    values (?1, json_object('month', ?2, 'used', ?3, 'spent', 0, 'refusals', 0, 'alerted80', 0, 'alerted95', 0), ?4)
+    values (?1, json_object('month', ?2, 'used', ?3, 'spent', 0, 'refusals', 0, 'alerted80', 0, 'alerted95', 0, 'sentry80', 0, 'sentry95', 0), ?4)
     on conflict (key) do update set
       updated_at = max(cloud_settings.updated_at, excluded.updated_at),
       value = case
@@ -163,7 +173,9 @@ async function recordMonthlyUsage(
         when ?4 > cloud_settings.updated_at then json_set(
           cloud_settings.value,
           '$.spent', case
-            when ?3 < coalesce(json_extract(cloud_settings.value, '$.used'), 0) then 0
+            when ?3 < coalesce(json_extract(cloud_settings.value, '$.used'), 0)
+              or (coalesce(json_extract(cloud_settings.value, '$.used'), 0) = 0 and (?5 is null or ?3 < ?5))
+            then 0
             when coalesce(json_extract(cloud_settings.value, '$.spent'), 0) = 1 then 1
             else 0
           end,
@@ -173,11 +185,9 @@ async function recordMonthlyUsage(
       end
     where json_extract(cloud_settings.value, '$.month') <= ?2
     returning value
-  `).bind(MONTH_KEY, month, used, at).first<{ value: string }>();
+  `).bind(MONTH_KEY, month, used, at, cap).first<{ value: string }>();
 
-  if (!checkAlerts || !row) return null;
-  const cap = monthlyQuotaCap(env);
-  if (cap == null) return null;
+  if (!checkAlerts || !row || cap == null) return null;
   const state = parseJson<MonthRow>(row.value);
   if (state.month !== month) return null;
 
@@ -186,25 +196,44 @@ async function recordMonthlyUsage(
   if (used >= pct95 && !state.alerted95) {
     const claimed = await env.DB.prepare(`
       update cloud_settings
-      set value = json_set(value, '$.alerted95', 1, '$.alerted80', 1), updated_at = ?
+      set value = json_set(value, '$.alerted95', 1, '$.alerted80', 1, '$.sentry95', 1, '$.sentry80', 1), updated_at = ?
       where key = ? and json_extract(value, '$.month') = ? and coalesce(json_extract(value, '$.alerted95'), 0) = 0
     `).bind(at, MONTH_KEY, month).run();
     if ((claimed.meta?.changes ?? 0) === 1) {
-      sendCloudFailure("cloud.email_monthly_quota_near", { threshold: "95" }, "cloud", { month, used, cap });
+      if (!state.sentry95) sendCloudFailure("cloud.email_monthly_quota_near", { threshold: "95" }, "cloud", { month, used, cap });
       return { month, threshold: 95, used, cap };
     }
   } else if (used >= pct80 && !state.alerted80) {
     const claimed = await env.DB.prepare(`
       update cloud_settings
-      set value = json_set(value, '$.alerted80', 1), updated_at = ?
+      set value = json_set(value, '$.alerted80', 1, '$.sentry80', 1), updated_at = ?
       where key = ? and json_extract(value, '$.month') = ? and coalesce(json_extract(value, '$.alerted80'), 0) = 0
     `).bind(at, MONTH_KEY, month).run();
     if ((claimed.meta?.changes ?? 0) === 1) {
-      sendCloudFailure("cloud.email_monthly_quota_near", { threshold: "80" }, "cloud", { month, used, cap });
+      if (!state.sentry80) sendCloudFailure("cloud.email_monthly_quota_near", { threshold: "80" }, "cloud", { month, used, cap });
       return { month, threshold: 80, used, cap };
     }
   }
   return null;
+}
+
+/** Releases a monthly owner-email alert claim if delivery failed so the next send can retry under the same idempotency key. */
+export async function releaseMonthlyAlertClaim(
+  env: BudgetDb,
+  month: string,
+  threshold: 80 | 95,
+): Promise<void> {
+  if (!env.DB) return;
+  const field = threshold === 95 ? "$.alerted95" : "$.alerted80";
+  try {
+    await env.DB.prepare(`
+      update cloud_settings
+      set value = json_set(value, ?, 0)
+      where key = ? and json_extract(value, '$.month') = ?
+    `).bind(field, MONTH_KEY, month).run();
+  } catch (error) {
+    logCloud("cloud.email_count_failed", { message: error instanceof Error ? error.message : "unknown" });
+  }
 }
 
 // Only a known sender may label a quota refusal. Never forward an arbitrary email kind or idempotency key.
@@ -224,15 +253,17 @@ export async function noteQuotaSpent(env: BudgetDb, refusal: { resendError: stri
   const meta = { code: refusal.resendError ?? undefined, emailKind: QUOTA_SENDERS.has(sender) ? sender : "other" };
   try {
     if (env.DB) {
-      // On a paid plan (where `resend_month` tracks monthly usage and `resend_day` was dropped),
-      // `monthly_quota_exceeded` marks `resend_month` as spent too.
+      // Upsert `resend_month` on `monthly_quota_exceeded` so even a first monthly refusal
+      // without a prior `resend_month` row persists across midnight UTC.
       if (refusal.resendError === "monthly_quota_exceeded") {
         await env.DB.prepare(`
-          update cloud_settings set updated_at = max(updated_at, ?1), value = case
-            when json_extract(value, '$.month') < ?2 then json_object('month', ?2, 'used', 0, 'spent', 1, 'refusals', 1, 'alerted80', 1, 'alerted95', 1)
-            else json_set(value, '$.spent', 1, '$.refusals', coalesce(json_extract(value, '$.refusals'), 0) + 1) end
-          where key = ?3 and json_extract(value, '$.month') <= ?2
-        `).bind(at, utcMonth(at), MONTH_KEY).run();
+          insert into cloud_settings (key, value, updated_at)
+          values (?1, json_object('month', ?2, 'used', 0, 'spent', 1, 'refusals', 1, 'alerted80', 1, 'alerted95', 1, 'sentry80', 1, 'sentry95', 1), ?3)
+          on conflict (key) do update set updated_at = max(cloud_settings.updated_at, excluded.updated_at), value = case
+            when json_extract(cloud_settings.value, '$.month') < ?2 then excluded.value
+            else json_set(cloud_settings.value, '$.spent', 1, '$.refusals', coalesce(json_extract(cloud_settings.value, '$.refusals'), 0) + 1) end
+          where json_extract(cloud_settings.value, '$.month') <= ?2
+        `).bind(MONTH_KEY, utcMonth(at), at).run();
       }
       const marked = await env.DB.prepare(`
         insert into cloud_settings (key, value, updated_at) values (?1, json_object('day', ?2, 'used', 0, 'spent', 1, 'refusals', 1), ?3)
@@ -318,9 +349,7 @@ export async function nonCriticalEmailHold(
       .bind(DAY_KEY, MONTH_KEY).all<{ key: string; value: string }>();
     const stored = new Map((results ?? []).map((row) => [row.key, row.value]));
 
-    const today = parseJson<{ day?: string; spent?: number }>(stored.get(DAY_KEY));
-    if (today.day === utcDay(now) && today.spent) return { reason: "daily_quota_spent" };
-
+    // Check monthly hold first so a spent monthly quota is never masked by `resend_day`.
     const monthRow = parseJson<MonthRow>(stored.get(MONTH_KEY));
     if (monthRow.month === utcMonth(now)) {
       if (monthRow.spent) return { reason: "monthly_quota_spent" };
@@ -333,6 +362,9 @@ export async function nonCriticalEmailHold(
         if (used >= limit) return { reason: "owner_headroom_reserved", used, cap: limit };
       }
     }
+
+    const today = parseJson<{ day?: string; spent?: number }>(stored.get(DAY_KEY));
+    if (today.day === utcDay(now) && today.spent) return { reason: "daily_quota_spent" };
     return null;
   } catch (error) {
     logCloud("cloud.email_headroom_read_failed", { message: error instanceof Error ? error.message : "unknown" });

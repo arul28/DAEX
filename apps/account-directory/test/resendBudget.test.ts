@@ -234,7 +234,7 @@ it("a campaign email the quota refused leaves its account as it was, an earlier 
   const before = log();
 
   resend.used = 100;
-  quota = "monthly_quota_exceeded";
+  quota = "daily_quota_exceeded";
   await t.campaignsAt(AFTERNOON + 3 * MINUTE);
   expect([asked.map((email) => email.to), log()]).toEqual([[failedBefore], before]);
   // The other account, first in line this time.
@@ -376,6 +376,19 @@ it("does not clear daily spent status on a post-quota HTTP 200 unless the daily 
   // Real reset (count drops to 1) clears `spent`.
   await noteResendSent(env, new Headers({ "x-resend-daily-quota": "1" }), AFTERNOON + 4_000);
   expect(await lowPriorityHold(env.DB, AFTERNOON + 5_000)).toBeNull();
+
+  // Boundary refusal with no prior row (`used = 0, spent = 1`) still clears on a real post-reset count (`1`),
+  // while a first-ever `monthly_quota_exceeded` upserts `resend_month` and persists across midnight UTC.
+  env.DB.prepare("delete from cloud_settings where key in ('resend_day', 'resend_month')").run();
+  await noteQuotaSpent(env, { resendError: "daily_quota_exceeded", resendMessage: null }, MIDNIGHT + 1_000, "idle_warning");
+  expect(await lowPriorityHold(env.DB, MIDNIGHT + 2_000)).toEqual({ reason: "daily_quota_spent" });
+  await noteResendSent(env, new Headers({ "x-resend-daily-quota": "1" }), MIDNIGHT + 3_000);
+  expect(await lowPriorityHold(env.DB, MIDNIGHT + 4_000)).toBeNull();
+
+  env.DB.prepare("delete from cloud_settings where key in ('resend_day', 'resend_month')").run();
+  await noteQuotaSpent(env, { resendError: "monthly_quota_exceeded", resendMessage: null }, AFTERNOON, "idle_warning");
+  expect(await nonCriticalEmailHold(env, "idle_warning", AFTERNOON + 1_000)).toEqual({ reason: "monthly_quota_spent" });
+  expect(await lowPriorityHold(env.DB, MIDNIGHT + 1_000)).toEqual({ reason: "monthly_quota_spent" });
 });
 
 it("verifies Resend webhooks, reports async failures to Sentry, and suppresses permanently bounced or complained addresses without storing raw email", async () => {
@@ -430,12 +443,13 @@ it("verifies Resend webhooks, reports async failures to Sentry, and suppresses p
   expect(await sendCloudEmail(t.env, { userId: "bounced", kind: "idle_warning", subject: "s", text: "t" })).toBe("skipped");
   expect(asked).toHaveLength(0);
 
-  // Spam complaint suppresses welcome emails too and reports to Sentry.
+  // Spam complaint suppresses welcome emails too, reports to Sentry, and does NOT erase hard-bounce suppression for idle mail.
   expect((await postWebhook({
     type: "email.complained",
-    data: { email_id: "em_spam", to: ["complained@person.test"] },
+    data: { email_id: "em_spam", to: ["complained@person.test", "bounced@person.test"] },
   })).status).toBe(200);
   t.welcomeDue("complained");
   await t.welcomeAt(AFTERNOON + 10 * MINUTE);
   expect(t.welcomeRows().find((r) => r.user_id === "complained")?.outcome).toBe("skipped_suppressed");
+  expect(await sendCloudEmail(t.env, { userId: "bounced", kind: "idle_warning", subject: "s", text: "t" })).toBe("skipped");
 });

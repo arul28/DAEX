@@ -385,7 +385,7 @@ export async function warnPlanCleanupAhead(env: CloudEnv, account: AccountRow, c
   const starts = utcDate(account.period_end);
   const planName = CLOUD_PLAN_SENTENCE_NAMES[toPlan];
   logCloud("cloud.plan_cleanup_warned_ahead", { userId: account.user_id, to: toPlan, computers: cleanup.computerCount, limit: cleanup.computerLimit });
-  await sendCloudEmail(env, {
+  const sent = await sendCloudEmail(env, {
     userId: account.user_id,
     kind: "plan_cleanup",
     badge: { label: "PLAN LIMIT", tone: "amber" },
@@ -403,7 +403,7 @@ export async function warnPlanCleanupAhead(env: CloudEnv, account: AccountRow, c
     ].join("\n"),
     action: { label: "Manage cloud computers", url: OPEN_CLOUD_SETTINGS_URL },
   });
-  return true;
+  return sent === "sent";
 }
 
 /**
